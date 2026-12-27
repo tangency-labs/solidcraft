@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::SolveApp;
+use crate::{SolveApp, context_menu::RenameWhat};
 
 /// A row of the Analysis folder: a plane of the section, or a saved section.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,7 +51,7 @@ pub(crate) fn picked(app: &SolveApp) -> Option<&Section> {
     let alone = !app.session.has_selection()
         && app.viewport.notes.selected.is_none()
         && crate::browser::selected_weld(app).is_none()
-        && crate::browser::picked_view(app).is_none()
+        && !matches!(crate::browser::picked_named(app), Some(RenameWhat::View(_) | RenameWhat::Selection(_)))
         && t.picked_components.is_empty()
         && t.picked_canvases.is_empty()
         && t.picked_joints.is_empty()
@@ -111,14 +111,6 @@ pub(crate) fn toggle_picked(app: &mut SolveApp) -> bool {
         None => return false,
     }
     true
-}
-
-/// The saved section picked, for F2 to rename.
-pub(crate) fn picked_saved(app: &SolveApp) -> Option<String> {
-    match picked(app)? {
-        Section::Saved(name) => Some(name.clone()),
-        Section::Plane(_) => None,
-    }
 }
 
 /// Whether Delete takes the section picked: not while a dialog or a tool is open.

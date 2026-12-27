@@ -1926,6 +1926,8 @@ fn a_picked_section_and_any_other_pick_let_go_of_each_other() {
     let note = h.app.run("note.add", json!({"anchor": [0, 0, 20], "text": "Deburr"})).unwrap()["note"].clone();
     let note = solidcraft_engine::doc::ids::ObjectId::from_json(&note).unwrap();
     h.app.run("view.save", json!({"name": "Photo", "camera": h.app.cam})).unwrap();
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    h.app.run("named_selection.save", json!({"items": [{"type": "body", "name": body}], "name": "Kept"})).unwrap();
     h.frames(3);
     let picked = |h: &Harness| crate::section_look_at::picked(&h.app).is_some();
 
@@ -1938,10 +1940,11 @@ fn a_picked_section_and_any_other_pick_let_go_of_each_other() {
     click(&mut h, "row:Section 1");
     assert!(picked(&h) && h.app.viewport.notes.selected.is_none(), "the note is let go");
 
-    let later: [(&str, &dyn Fn(&mut crate::SolveApp)); 4] = [
+    let later: [(&str, &dyn Fn(&mut crate::SolveApp)); 5] = [
         ("a weld", &|app| crate::browser::pick_weld(app, weld, false)),
         ("a note", &|app| crate::model_notes::select(app, Some(note))),
-        ("a saved view", &|app| app.tree.picked_view = Some("Photo".into())),
+        ("a saved view", &|app| app.tree.picked_named = Some(crate::context_menu::RenameWhat::View("Photo".into()))),
+        ("a named selection", &|app| app.tree.picked_named = Some(crate::context_menu::RenameWhat::Selection("Kept".into()))),
         ("every body", &|app| app.session.selection_all_bodies = true),
     ];
     for (what, select) in later {

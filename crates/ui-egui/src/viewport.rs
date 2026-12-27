@@ -3066,6 +3066,13 @@ fn cached_appearance(
     resolved
 }
 
+/// Whether the model draws any face of `b` with a look of its own, from [`cached_appearance`].
+fn has_face_looks(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
+    !cached_appearance(app, doc, b).face_looks.is_empty()
+}
+
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     #[cfg(test)]
     app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11485,8 +11492,12 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+    // From the cache: a hover asks this every frame, and face appearances are slow to find (#39557).
     // Identification colours use the body's opacity, even on a face with a transparent finish.
-    let faces_opaque = app.ui.visual_style == 2 || Colouring::of(app).components || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
+    let preview = preview_doc.as_ref().unwrap_or(&app.session.doc);
+    let faces_opaque = app.ui.visual_style == 2
+        || Colouring::of(app).components
+        || cached_appearance(app, preview, b).face_looks.values().all(|l| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
         && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
@@ -11510,10 +11521,7 @@ impl HighlightInstances {
         // A live preview stands in for the body; a body with face appearances of its own is built
         // on the CPU, never as an instance. A faded or see-through placement is lit like an opaque
         // one: the highlight colour is the placement's own here, not the model's.
-        if app.preview.effective_replaced().contains(&b.name)
-            || app.session.surface_types
-            || !cached_appearance(app, &app.session.doc, b).face_looks.is_empty()
-        {
+        if app.preview.effective_replaced().contains(&b.name) || app.session.surface_types || has_face_looks(app, b) {
             return false;
         }
         let Some((mesh, m)) = shared_mesh(app, b) else { return false };
@@ -11702,7 +11710,7 @@ fn hovered_in_model(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, lit: 
         && !crate::render_workspace::active(app)
         && !app.preview.effective_replaced().contains(&b.name)
         && !app.session.surface_types
-        && cached_appearance(app, &app.session.doc, b).face_looks.is_empty()
+        && !has_face_looks(app, b)
         && app.viewport.instanced_at.lock().is_ok_and(|m| m.contains_key(&b.name))
 }
 
@@ -15516,7 +15524,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
     if app.viewport.pen_sketch_stroke.is_none()
-        && (hold_box || app.tool.is_none() && !ink_drag && !held)
+        && (hold_box || (app.tool.is_none() || crate::tools::takes_box(app)) && !ink_drag && !held)
         && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
         && primary_nav.is_none()
         && mode.is_none()
@@ -16318,6 +16326,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // A closed group is taken whole or not at all, as a click takes it.
         if app.dialog.is_none() {
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
+        }
+        if app.dialog.is_none() && crate::tools::takes_box(app) {
+            crate::tools::fix_boxed(app, &out);
+            return;
         }
     } else {
         // With no dialog the marquee takes what a click takes: the bodies and the regions of the
@@ -21765,6 +21777,28 @@ mod tests {
         let shown = from_cpu.chunks(4).filter(|p| p[..3] != from_cpu[..3]).count();
         assert!(shown > 2000, "the bodies are in view ({shown} px)");
         assert!(differ * 100 < shown, "{differ} of {shown} px differ between the plan and CPU pictures");
+    }
+
+    /// #39557: what a hover asks about a body's face looks is answered from the resolved
+    /// appearance, not by finding every face appearance again each time.
+    #[test]
+    fn hovering_resolves_a_bodys_face_looks_once() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+        h.app.run("appearance.assign", serde_json::json!({"faces": [[5, 5, 10]], "body": "Box", "color": "#ff0000"})).unwrap();
+        h.frames(2);
+        let b = app_body(&h.app, "Box");
+        h.app.viewport.appearance.lock().unwrap().bodies.clear();
+        let resolves = || h.app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+        let before = resolves();
+        for _ in 0..3 {
+            assert!(highlight_opaque(&h.app, &b, &None));
+        }
+        assert_eq!(resolves(), before + 1, "highlight_opaque reads the resolved looks");
+        for _ in 0..3 {
+            assert!(has_face_looks(&h.app, &b));
+        }
+        assert_eq!(resolves(), before + 1);
     }
 
     /// A hovered face with an appearance of its own (a machined metal bore in a painted body) is
@@ -30520,6 +30554,51 @@ mod tests {
         h.call("ui.set", json!({"lassoSelect": false}));
         h.step(&json!({"drag": loop_at(&[[15.0, 15.0], [85.0, 85.0]])})).unwrap();
         assert_eq!(curves(&h).len(), 4, "the window box takes all four lines inside it: {:?}", curves(&h));
+    }
+
+    /// #11663: while Fix/UnFix runs, a box or lasso fixes all it takes in one step, dimensions
+    /// passed over; drawn again it frees them. A click fixes one as before, and the selection stays.
+    #[test]
+    fn fix_takes_a_box_or_a_lasso_while_it_runs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let line = |h: &mut crate::scenario::Harness, a: [f64; 2], b: [f64; 2]| {
+            let made = h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+            made["created"]["curves"][0].as_str().unwrap().to_string()
+        };
+        let low = line(&mut h, [25.0, 25.0], [75.0, 25.0]);
+        let high = line(&mut h, [25.0, 60.0], [75.0, 70.0]);
+        let far = line(&mut h, [120.0, 25.0], [120.0, 75.0]);
+        h.app.run("sketch.dimension", json!({"entities": [low], "value": 50})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target":[70,50,0],"distance":230}));
+        let fixed = |h: &crate::scenario::Harness| {
+            let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            [&low, &high, &far].map(|id| sketch.curve_locked(sketch.curve_index(id).unwrap()))
+        };
+        let path = |pts: &[[f64; 2]]| pts.iter().map(|p| json!({"world": [p[0], p[1], 0.0]})).collect::<Vec<_>>();
+        h.app.start("sketch.constraint.fix");
+        h.frames(2);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
+        assert_eq!(fixed(&h), [true, true, false], "the box fixes the two lines in it");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "in one step");
+        assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.fix"), "the tool goes on");
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
+        assert_eq!(fixed(&h), [false; 3], "the same box frees them");
+        h.step(&json!({"click": {"world": [50.0, 25.0, 0.0]}})).unwrap();
+        assert_eq!(fixed(&h), [true, false, false], "a click still fixes one");
+        h.call("ui.set", json!({"lassoSelect": true}));
+        let around_far = [[110.0, 15.0], [110.0, 85.0], [130.0, 85.0], [130.0, 15.0], [112.0, 15.0]];
+        h.step(&json!({"drag": path(&around_far), "steps": 6})).unwrap();
+        assert_eq!(fixed(&h), [true, false, true], "the lasso fixes the line in it");
+        // Other tools take no box: the same box that Fix took does nothing for Parallel.
+        h.call("ui.set", json!({"lassoSelect": false}));
+        h.app.start("sketch.constraint.parallel");
+        h.frames(2);
+        h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
+        assert_eq!((fixed(&h), h.app.session.selection.len()), ([true, false, true], 0));
     }
 
     /// #26394: the last move and the release in one frame (a quick flick, or input queued while

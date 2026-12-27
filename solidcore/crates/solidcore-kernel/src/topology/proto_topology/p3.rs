@@ -3926,6 +3926,94 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let band = xsect_tol_3d_from_zones(k, zone, width);
         edge_piece_in_face_band(k, geometry, edge, piece, face, on_face.uv_param(), band)
     }
+
+    /// Not upstream (#37299). How far apart an edge's two crossings of a face it grazes are,
+    /// where the vertex definition `vd` is one point of the graze and `pc1`, `pc2` another, and
+    /// one of the two is a crossing. Along a graze the sine between the edge and the face changes
+    /// in proportion to the distance, through 0 halfway between the two crossings. So of two
+    /// points `dist` apart on the edge, the one with the larger sine is the crossing, that
+    /// halfway point lies `dist * larger / (larger + smaller)` from it, and the crossings are
+    /// twice that apart: `dist` where the other point is the other crossing (equal sines),
+    /// `2 * dist` where it is the halfway point (sine 0, of either sign by rounding). Both points
+    /// are the edge's own at the parameters the sines are taken at. `None` where the points are
+    /// not on one edge and one face, the sines do not have opposite signs, or one cannot be
+    /// computed.
+    ///
+    /// # Errors
+    ///
+    /// `Unported` and `Cancelled` from the evaluations; [`SolidError::InvalidInput`] for a
+    /// deleted definition.
+    pub(super) fn grazing_crossings_apart(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        vd: VertexDefId,
+        pc1: &PointClassification<O>,
+        pc2: &PointClassification<O>,
+    ) -> Result<Option<f64>> {
+        let (on_edge, on_face, edge_side, face_side) = match (pc1.point_class(), pc2.point_class())
+        {
+            (PointClassType::Edge, PointClassType::Face) => (pc1, pc2, 1, 2),
+            (PointClassType::Face, PointClassType::Edge) => (pc2, pc1, 2, 1),
+            _ => return Ok(None),
+        };
+        let there = self
+            .vertex_def(vd)
+            .ok_or(dangling("vertex definition is deleted"))?;
+        let set = [
+            on_edge,
+            on_face,
+            there.brep_point_classif(edge_side),
+            there.brep_point_classif(face_side),
+        ];
+        if !set.iter().all(|pc| pc.are_parameters_set()) {
+            return Ok(None);
+        }
+        let curve = on_edge
+            .object()
+            .and_then(|e| geometry.edge_curve(e))
+            .flatten()
+            .and_then(|c| geometry.curve(c));
+        let surface = on_face
+            .object()
+            .and_then(|f| geometry.face_surface(f))
+            .flatten()
+            .and_then(|s| geometry.surface(s));
+        let (Some(curve), Some(surface)) = (curve, surface) else {
+            return Ok(None);
+        };
+        let at = |t: f64, uv: Point2| -> Result<Option<(Point3, f64)>> {
+            let found = curve.evaluate(k, t, 1, true, true).and_then(|d| {
+                let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
+                let sine = d.get(1).map(|t| t.dot(normal) / t.length());
+                Ok(sine.filter(|s| s.is_finite()))
+            });
+            let sine = match found {
+                Ok(Some(sine)) => sine,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            match curve.evaluate_point(k, t) {
+                Ok(point) => Ok(Some((point, sine))),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(None),
+            }
+        };
+        let here = at(on_edge.t_param(), on_face.uv_param())?;
+        let old = at(
+            there.brep_t_param(edge_side),
+            there.brep_uv_param(face_side),
+        )?;
+        let (Some((here_at, here)), Some((old_at, old))) = (here, old) else {
+            return Ok(None);
+        };
+        let dist = here_at.distance(old_at);
+        if here * old >= 0.0 {
+            return Ok(None);
+        }
+        let (here, old) = (here.abs(), old.abs());
+        Ok(Some(2.0 * dist * (here.max(old) / (here + old))))
+    }
 }
 
 /// Not upstream (#17595). Whether every point of `edge` between the parameters `piece` is
