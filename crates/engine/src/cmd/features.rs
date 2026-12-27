@@ -8349,11 +8349,32 @@ pub(crate) fn carry_looks_to_built(s: &mut Session, unbuilt: &[(u64, Vec<String>
 }
 
 /// An edit of the mesh conversion `id` can tell more parts apart than it did as `before`: the new
-/// ones take the first one's material and appearance, as they do when a mesh is first converted.
+/// ones take the first one's material and appearance, as they do when a mesh is first converted. So
+/// does a first one with a new name, from the mesh it is made of, which an edit can keep beside it.
 pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[String]) {
+    let Some(FeatureKind::MeshConvert { body, .. }) = s.doc.feature(id).map(|f| &f.kind) else { return };
+    let mesh = body.0.clone();
     let mut parts = converted_parts(s, id).into_iter();
     let Some(first) = parts.next() else { return };
-    let new: Vec<(String, String)> = parts.filter(|part| !before.contains(part)).map(|part| (part, first.clone())).collect();
+    let own = (first != mesh && !before.contains(&first)).then(|| (first.clone(), mesh));
+    let new: Vec<(String, String)> = own.into_iter().chain(parts.filter(|part| !before.contains(part)).map(|part| (part, first.clone()))).collect();
+    carry_looks(s, &new);
+}
+
+/// An edit gave the mesh conversion `id`, which makes no bodies now, names for its parts in place of
+/// `before`. A part it had no name for was never made, so its name takes the mesh's material and
+/// appearance now: once it is built, a kept name says it was made before ([`carry_looks_to_built`]).
+/// A new name in place of another takes that one's.
+pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[String]) {
+    let Some(f) = s.doc.feature(id) else { return };
+    let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
+    let new: Vec<(String, String)> = f
+        .body_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty() && !before.contains(name))
+        .map(|(i, name)| (name.clone(), before.get(i).filter(|old| !old.is_empty()).unwrap_or(&body.0).clone()))
+        .collect();
     carry_looks(s, &new);
 }
 

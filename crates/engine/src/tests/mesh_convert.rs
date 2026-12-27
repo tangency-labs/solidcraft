@@ -1703,6 +1703,88 @@ fn the_parts_a_suppressed_conversion_makes_later_take_the_bodys_material() {
     }
 }
 
+/// #38132 review: names given to a suppressed conversion for parts it never made are no sign that it
+/// made them: the parts take the mesh's material and appearance.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_named_while_the_conversion_is_suppressed_take_the_bodys_material() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct","body_names":["Mesh","B","C"]}}));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "B", "C"]);
+    for part in ["Mesh", "B", "C"] {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}");
+        assert_eq!(s.doc.appearances.bodies.get(part).map(|l| l.name.as_str()), Some("white"), "{part}");
+    }
+}
+
+/// #38132 review: an edit that keeps the mesh beside its solids gives the first solid a new name. It
+/// takes the mesh's material and appearance with the others.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_beside_a_mesh_an_edit_keeps_take_its_material() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct","keep_mesh":true}}));
+    assert_no_errors(&s);
+    let parts = body_names(&s);
+    assert_eq!(parts.len(), 4, "{parts:?}");
+    for part in &parts {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part} of {parts:?}");
+        assert_eq!(s.doc.appearances.bodies.get(part).map(|l| l.name.as_str()), Some("white"), "{part} of {parts:?}");
+    }
+}
+
+/// #38132 review: opening a design while a conversion of the last one is suppressed changes nothing in
+/// the opened design: its conversion has the same id, and its parts keep having no material.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_design_opened_over_a_suppressed_conversion_keeps_its_parts_without_a_material() {
+    let path = std::env::temp_dir().join(format!("solidcraft-parts-{}.sc", std::process::id()));
+    let mut saved = mesh_of_blocks(3);
+    run(&mut saved, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = saved.doc.features.last().unwrap().id;
+    run(&mut saved, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut saved, "file.save", json!({"path": path}));
+
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    assert_eq!(s.doc.features.last().unwrap().id, id);
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let _ = std::fs::remove_file(&path);
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    assert_eq!(s.doc.materials, saved.doc.materials);
+}
+
+/// #38132 review: the parts of a mesh whose name leaves no room for a number are numbered after its
+/// start, and follow the mesh's new name as those of a short name do.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_with_a_long_name_follow_its_new_name() {
+    let mut s = mesh_of_blocks(3);
+    let long = "L".repeat(124);
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":long}));
+    run(&mut s, "mesh.convert", json!({"body":long,"method":"reconstruct"}));
+    let start = "L".repeat(120);
+    assert_eq!(body_names(&s), [long.clone(), format!("{start} (2)"), format!("{start} (3)")]);
+    run(&mut s, "timeline.rollback", json!({"position":1}));
+    run(&mut s, "body.rename", json!({"body":long,"name":"Stand"}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Stand", "Stand (2)", "Stand (3)"]);
+}
+
 /// #36008: a part named by hand as a numbered one (`Mesh (9)`) keeps that name when the mesh gets
 /// another, while the one beside it, still named after the mesh, follows.
 #[test]

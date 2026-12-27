@@ -16,7 +16,7 @@ use solidcore_kernel::Result;
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::Vec3;
 
-use super::faceted::{ShellBox, check_crossings, winding};
+use super::faceted::{ShellBox, check_crossings, placed, winding};
 use super::geometry::normalize;
 use super::{ReconstructionError, TriMesh, invalid, mesh_size};
 
@@ -520,8 +520,12 @@ fn holders(
         let shell = shells
             .get(hollow)
             .ok_or_else(|| invalid("missing shell facet"))?;
+        let refused = |check| ReconstructionError::FacetedValidity {
+            check,
+            detail: Some(placed(mesh, shells, hollow)),
+        };
         let place = middle(k, mesh, shell)?.ok_or_else(|| {
-            invalid("a hollow of the mesh is too thin to tell which part it is in")
+            refused("a hollow of the mesh is too thin to tell which part it is in")
         })?;
         for (&part, bounds) in outsides.iter().zip(&boxes) {
             k.check_cancelled("reconstruct mesh")?;
@@ -542,10 +546,9 @@ fn holders(
             }
         }
         if held.get(hollow).copied().flatten().is_none() {
-            return Err(invalid(
+            return Err(refused(
                 "a part of the mesh is wound inside out, or a hollow lies in no part: turn on Repair mesh first",
-            )
-            .into());
+            ));
         }
     }
     Ok(held)

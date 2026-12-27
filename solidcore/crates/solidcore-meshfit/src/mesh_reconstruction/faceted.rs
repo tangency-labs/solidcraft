@@ -285,12 +285,42 @@ pub(super) fn check_crossings(
             let message = label.message.unwrap_or_default();
             return Err(ReconstructionError::FacetedValidity {
                 check: INVALID_GEOMETRY,
-                detail: Some(format!("{}: {message}: the two shells cross", label.name)),
+                detail: Some(format!(
+                    "{}: {message}: the two shells cross: {}",
+                    label.name,
+                    placed(mesh, triangles, cavity)
+                )),
             });
         }
         holders.insert(cavity, holding);
     }
     Ok(holders)
+}
+
+/// Which shell of the mesh a refusal is about, and where it is: its number in the order of the
+/// shells' first facets, and the middle of its box.
+pub(super) fn placed(mesh: &TriMesh, shells: &[Vec<usize>], shell: usize) -> String {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let facets = shells.get(shell).map_or(&[][..], Vec::as_slice);
+    let corners = facets
+        .iter()
+        .filter_map(|&i| mesh.triangles.get(i))
+        .flatten();
+    for p in corners.filter_map(|&v| mesh.positions.get(v as usize)) {
+        for ((lo, hi), c) in lo.iter_mut().zip(&mut hi).zip(p.to_array()) {
+            *lo = lo.min(c);
+            *hi = hi.max(c);
+        }
+    }
+    let [x, y, z] = [0, 1, 2].map(|i: usize| match (lo.get(i), hi.get(i)) {
+        (Some(lo), Some(hi)) => (lo + hi) * 0.5,
+        _ => 0.,
+    });
+    format!(
+        "shell {} of {}, around ({x:.1}, {y:.1}, {z:.1}) mm",
+        shell + 1,
+        shells.len()
+    )
 }
 
 /// The point that speaks for a shell: the first corner of its first triangle.

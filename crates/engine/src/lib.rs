@@ -7004,7 +7004,8 @@ impl Session {
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
                     if pin {
-                        if !unbuilt_conversions.is_empty() {
+                        // Another design's conversions are not the ones listed (#38132 review).
+                        if !unbuilt_conversions.is_empty() && self.replacements == replacements {
                             cmd::carry_looks_to_built(self, &unbuilt_conversions);
                         }
                         if let Some(was) = unsplit {

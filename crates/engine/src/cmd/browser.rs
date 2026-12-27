@@ -3990,14 +3990,16 @@ fn apply_feature_body_renames(
     let unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
     let follows: Vec<(String, String, String)> = pairs
         .iter()
-        .filter_map(|(old, target)| {
-            let derived = format!("{old} (");
-            let any = s
-                .doc
-                .features
-                .iter()
-                .any(|f| unbuilt.contains(&f.id) && numbers_after(f, old) && f.body_names.iter().any(|n| n.starts_with(&derived)));
-            any.then(|| (old.clone(), target.clone(), derived))
+        .flat_map(|(old, target)| {
+            let (features, unbuilt) = (&s.doc.features, &unbuilt);
+            // A long name is shortened before its parts are numbered (#38132 review).
+            let start = solidcraft_doc::part_name_start(old);
+            let short = (start != old.trim()).then(|| format!("{start} ("));
+            [Some(format!("{old} (")), short].into_iter().flatten().filter_map(move |derived| {
+                let any =
+                    features.iter().any(|f| unbuilt.contains(&f.id) && numbers_after(f, old) && f.body_names.iter().any(|n| n.starts_with(&derived)));
+                any.then(|| (old.clone(), target.clone(), derived))
+            })
         })
         .collect();
     let mut taken: HashSet<String> = HashSet::new();

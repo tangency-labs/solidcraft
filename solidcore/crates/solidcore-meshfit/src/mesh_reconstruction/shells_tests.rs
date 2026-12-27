@@ -337,8 +337,16 @@ fn a_hollow_in_no_part_or_across_its_wall_is_refused() {
     };
     let beside = refused(([20., 0., 0.], [22., 2., 2.], true));
     assert!(beside.contains("lies in no part"), "{beside}");
+    assert!(
+        beside.contains("shell 2 of 2, around (21.0, 1.0, 1.0) mm"),
+        "{beside}"
+    );
     let across = refused(([8., 4., 4.], [12., 6., 6.], true));
     assert!(across.contains("cross"), "{across}");
+    assert!(
+        across.contains("shell 2 of 2, around (10.0, 5.0, 5.0) mm"),
+        "{across}"
+    );
 }
 
 /// Far from the origin the hollow is still found in its part, and a stopped kernel stops.

@@ -43022,6 +43022,17 @@ struct BodyNames {
     next: std::collections::HashMap<String, usize>,
 }
 
+/// What stands before the number in the names of a mesh's parts past the first, when the mesh is
+/// called `source`: the name itself, or its start where a name with a number would be longer than one
+/// may be ([`MAX_BODY_NAME`](crate::drawing::view::MAX_BODY_NAME)).
+pub fn part_name_start(source: &str) -> &str {
+    // Room for " (99999)": the same start for every part, so their numbers count on.
+    const ROOM: usize = 8;
+    let source = source.trim();
+    let most = crate::drawing::view::MAX_BODY_NAME - ROOM;
+    source.char_indices().nth(most).and_then(|(end, _)| source.get(..end)).map_or(source, str::trim_end)
+}
+
 impl BodyNames {
     fn new(st: &ModelState) -> Self {
         BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: std::collections::HashMap::new() }
@@ -43042,14 +43053,10 @@ impl BodyNames {
             return given.to_string();
         }
         let base = if given.is_empty() { source.trim() } else { given };
-        // Room for " (99999)": the same start for every part, so their numbers count on.
-        const ROOM: usize = 8;
-        if base.chars().count() + ROOM <= MOST {
-            return self.unique(base);
+        let start = part_name_start(base);
+        if start != base {
+            self.taken.insert(start.to_string());
         }
-        let start: String = base.chars().take(MOST - ROOM).collect();
-        let start = start.trim_end();
-        self.taken.insert(start.to_string());
         self.unique(start)
     }
 
