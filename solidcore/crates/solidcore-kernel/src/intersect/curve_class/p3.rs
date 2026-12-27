@@ -5002,9 +5002,9 @@ pub fn curve_within_edge(
 }
 
 /// [`curve_within_edge`] for [`curve_within_edges`]: by the curves' control points too
-/// ([`Proof::ControlPoints`]), and on a closed edge also for a stretch that ends at its vertex or
-/// goes all the way round from there, whichever way the two curves run
-/// ([`runs_from_closed_edge_vertex`]).
+/// ([`Proof::ControlPoints`]), and on a closed edge also for a stretch shorter than `tol` and for
+/// one that ends at its vertex or goes all the way round from there, whichever way the two curves
+/// run ([`runs_from_closed_edge_vertex`]).
 ///
 /// # Errors
 ///
@@ -5156,8 +5156,12 @@ fn curve_matches_edge(
         return Ok(false);
     };
     if short && closed {
-        // Close ends on a closed edge can bound a loop.
-        return runs_along(k, (curve, interval), (edge_crv, &edge_ivl), proof, tol);
+        // Close ends on a closed edge can bound a loop, or a piece shorter than `tol`, which only
+        // `Proof::ControlPoints` goes on to look for, as for any other piece.
+        let loops = runs_along(k, (curve, interval), (edge_crv, &edge_ivl), proof, tol)?;
+        if loops || proof == Proof::Tubes {
+            return Ok(loops);
+        }
     }
     let mut params = [0.0; 2];
     for (p, s) in ends.into_iter().zip(params.iter_mut()) {
@@ -7019,6 +7023,37 @@ mod tests {
                         .expect("proof"),
                     "from {from}, down {down}, on half the edge"
                 );
+            }
+        }
+    }
+
+    /// A piece of a closed edge shorter than the tolerance is on it, like a longer one: its ends are
+    /// as near each other as a loop's, but it is no loop. A ten-millionth of a turn of radius 10 is
+    /// 6.3e-6 long. Away from the edge's vertex, on both sides of it and from it, whichever way the
+    /// two run, also 0.5 tol off the edge; not 2 tol off.
+    #[test]
+    fn a_piece_shorter_than_the_tolerance_is_on_a_closed_edge() {
+        let k = Kernel::default();
+        let (tol, short) = (1e-5, 1e-7);
+        let all = Extent1d::from_min_max(0.0, 1.0);
+        let edge = rim(&k, 10.0, 0.0, 0.0, false);
+        for down in [false, true] {
+            // where the edge's vertex is on a rim that starts a quarter turn round
+            let vertex = if down { 0.25 } else { 0.75 };
+            for (from, a) in [
+                (0.0, 0.3),
+                (90.0, 0.3),
+                (90.0, vertex - 0.5 * short),
+                (0.0, 0.0),
+                (0.0, 1.0 - short),
+            ] {
+                for (up, want) in [(0.0, true), (0.5 * tol, true), (2.0 * tol, false)] {
+                    let curve = rim(&k, 10.0, up, from, down);
+                    let piece = Extent1d::from_min_max(a, a + short);
+                    let edges = [(&edge, &all, true)];
+                    let on = curve_within_edges(&k, (&curve, &piece), &edges, tol).expect("proof");
+                    assert_eq!(on, want, "from {from}, down {down}, at {a}, {up} up");
+                }
             }
         }
     }

@@ -960,32 +960,37 @@ fn joined_at(piece: &brep::Brep, vertices: &[usize]) -> Result<Joined> {
 /// record fails the extension ([`Body::ops_body_result`]). The join never ran, so none is the
 /// crease; only the join's own refusal is.
 fn joined_in(body: &Body, vertices: &[usize]) -> Result<Joined> {
-    const WHAT: &str = "extend: joining the edges beside the extension";
-    let form = body.ops_body_result(WHAT, || KernelError::Failed(format!("{WHAT}: the piece has no exact form")))?;
+    let form = body.ops_body_result(JOINING, || joining("the piece has no exact form"))?;
     let (ops, order) = &*form;
     match solidcore_ops::stitch::join_edges_at(ops, order, vertices) {
         Ok((joined, edit)) => {
-            let (record, _) = joined.to_record().map_err(|e| joining(e.to_string()))?;
+            let (record, _) = joined.to_record().map_err(|e| crate::body::ops_failure(JOINING, e))?;
             Ok(Ok((record, edit)))
         }
         Err(e) => join_refusal(e).map(Err),
     }
 }
 
-/// A failure joining the edges beside an extension.
-/// [`joined_at`]'s answer to the join's error: a geometric refusal is the crease (`Ok`); a
-/// cancelled, re-entered or out-of-fuel join fails the extension, and a kernel defect is
-/// [`KernelError::Internal`], so the caller tells it from a modelling failure.
+/// [`joined_at`]'s answer to the join's error: a geometric refusal is the crease (`Ok`); any other
+/// fails the extension as [`crate::body::ops_failure`] types it, a cancelled or out-of-fuel join
+/// [`KernelError::Stopped`] and a kernel defect [`KernelError::Internal`], so the caller tells
+/// them from a modelling failure.
 fn join_refusal(e: solidcore_ops::Error) -> Result<()> {
     match e {
-        solidcore_ops::Error::Internal(m) => Err(KernelError::Internal(format!("extend: joining the edges beside the extension: {m}"))),
-        e @ (solidcore_ops::Error::Cancelled | solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. }) => Err(joining(e)),
+        e @ (solidcore_ops::Error::Internal(_)
+        | solidcore_ops::Error::Cancelled
+        | solidcore_ops::Error::Reentered
+        | solidcore_ops::Error::OutOfFuel { .. }) => Err(crate::body::ops_failure(JOINING, e)),
         _ => Ok(()),
     }
 }
 
-fn joining(e: impl std::fmt::Display) -> KernelError {
-    KernelError::Failed(format!("extend: joining the edges beside the extension: {e}"))
+/// What an error of [`joined_at`] names.
+const JOINING: &str = "extend: joining the edges beside the extension";
+
+/// A failure joining the edges beside an extension.
+fn joining(e: &str) -> KernelError {
+    KernelError::Failed(format!("{JOINING}: {e}"))
 }
 
 /// The points of the vertices of face `f` of `r`, as stored.
@@ -2773,8 +2778,20 @@ fn held_by_a_corner(r: &brep::Brep, parts: &[Vec<usize>]) -> bool {
 fn whole_seams(piece: Piece, faces: &[usize], split_before: &[[f64; 3]], tol: f64) -> Result<Piece> {
     let (r, histories) = &piece;
     let mut at = split_seams(r, |f| histories.get(f).and_then(own_face), faces);
-    let spot = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
-    at.retain(|v| r.vertices.get(*v).is_some_and(|v| split_before.iter().all(|p| spot(p).dist(spot(&v.point)) > tol)));
+    if !at.is_empty() && !split_before.is_empty() {
+        let sheet = Body::from_record(r.clone())?;
+        let mut new = Vec::new();
+        for v in at {
+            let mut was_split = false;
+            for p in split_before {
+                was_split = was_split || vertex_near(&sheet, v, *p, tol)?;
+            }
+            if !was_split {
+                new.push(v);
+            }
+        }
+        at = new;
+    }
     if at.is_empty() {
         return Ok(piece);
     }
@@ -2927,8 +2944,12 @@ fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<us
             }
             let had: Vec<usize> = others(&before).into_iter().map(|(e, _)| e).collect();
             for side in record_edges(o, &open(o, f, &|i| was.get(i).copied()))? {
-                let ends_there = |e: usize| o.edges.get(e).is_some_and(|e| same_ends(o, side, e, tol));
-                let near: Vec<usize> = theirs.iter().filter(|(e, back)| *back || ends_there(*e)).map(|(e, _)| *e).collect();
+                let mut near = Vec::new();
+                for (e, back) in &theirs {
+                    if *back || same_ends(out, side, record_edge(o, *e)?, tol)? {
+                        near.push(*e);
+                    }
+                }
                 if lies_on(out, &near, side, tol)? && !any_lies_on(body, &had, &record_edges(r, &open(r, f, &Some))?, tol)? {
                     return Ok(true);
                 }
@@ -2938,17 +2959,16 @@ fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<us
     Ok(false)
 }
 
-/// Whether edges `a` and `b` of `r` end at the same points, either way round, within `tol` and
+/// Whether edges `a` and `b` of `body` end at the same points, either way round, within `tol` and
 /// their own tolerances.
-fn same_ends(r: &brep::Brep, a: &brep::Edge, b: &brep::Edge, tol: f64) -> bool {
-    let near = |v: u32, w: u32| match (r.vertices.get(v as usize), r.vertices.get(w as usize)) {
-        (Some(p), Some(q)) => {
-            Vec3::new(p.point[0], p.point[1], p.point[2]).dist(Vec3::new(q.point[0], q.point[1], q.point[2])) <= tol + a.tolerance.max(b.tolerance)
-        }
-        _ => false,
+fn same_ends(body: &Body, a: &brep::Edge, b: &brep::Edge, tol: f64) -> Result<bool> {
+    let reach = tol + a.tolerance.max(b.tolerance);
+    let near = |v: u32, w: u32| match body.record().vertices.get(w as usize) {
+        Some(w) => vertex_near(body, v as usize, w.point, reach),
+        None => Ok(false),
     };
     let ([p, q], [s, t]) = (a.vertices, b.vertices);
-    (near(p, s) && near(q, t)) || (near(p, t) && near(q, s))
+    Ok((near(p, s)? && near(q, t)?) || (near(p, t)? && near(q, s)?))
 }
 
 /// The edges `of` of `r`.
@@ -2965,9 +2985,29 @@ fn lies_on(b: &Body, on: &[usize], e: &brep::Edge, tol: f64) -> Result<bool> {
     if near.is_empty() {
         return Ok(false);
     }
-    let form = b.ops_body().ok_or_else(|| failed("bounds", "the surface has no solidcore form"))?;
+    let form = bounds_form(b)?;
     let (ops, order) = &*form;
-    ops.curve_on_edges_together(order, &near, e.parameters(), e.interval, tol + own).map_err(|err| failed("bounds", err.to_string()))
+    ops.curve_on_edges_together(order, &near, e.parameters(), e.interval, tol + own).map_err(bounds_failure)
+}
+
+/// What an error of the checks of a sheet sewn back on its bounds names.
+const BOUNDS: &str = "SMLib extend: bounds";
+
+/// `b` in solidcore-ops' form, for those checks.
+fn bounds_form(b: &Body) -> Result<crate::body::OpsForm> {
+    b.ops_body_result(BOUNDS, || failed("bounds", "the surface has no solidcore form"))
+}
+
+/// An error of those checks: stopped work stays stopped, so that [`falls_back`] passes it on.
+fn bounds_failure(e: solidcore_ops::Error) -> KernelError {
+    crate::body::ops_failure(BOUNDS, e)
+}
+
+/// Whether vertex `v` of `b`'s record lies within `tol` of `p`.
+fn vertex_near(b: &Body, v: usize, p: [f64; 3], tol: f64) -> Result<bool> {
+    let form = bounds_form(b)?;
+    let (ops, order) = &*form;
+    Ok(ops.vertex_distance(order, v, p).map_err(bounds_failure)?.value <= tol)
 }
 
 /// Whether one of `edges` lies on the edges `on` of `b` ([`lies_on`]).
@@ -3663,15 +3703,18 @@ mod tests {
     }
 
     /// A kernel defect while joining the edges beside the extension stays
-    /// [`KernelError::Internal`]; a cancelled join fails the extension; a refusal, the edges
-    /// turning there, is the crease.
+    /// [`KernelError::Internal`]; a cancelled or out-of-fuel join is [`KernelError::Stopped`], and a
+    /// re-entered one fails the extension; a refusal, the edges turning there, is the crease.
     #[test]
     fn a_kernel_defect_joining_the_edges_is_internal() {
         assert!(matches!(
             join_refusal(solidcore_ops::Error::Internal("boom".into())),
             Err(KernelError::Internal(m)) if m.contains("boom")
         ));
-        assert!(matches!(join_refusal(solidcore_ops::Error::Cancelled), Err(KernelError::Failed(_))));
+        for stop in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "join_edges_at", spent: 11, limit: 10 }] {
+            assert!(matches!(join_refusal(stop), Err(KernelError::Stopped(_))));
+        }
+        assert!(matches!(join_refusal(solidcore_ops::Error::Reentered), Err(KernelError::Failed(_))));
         assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
     }
 
@@ -4715,6 +4758,37 @@ mod tests {
         assert!(falls_back(&KernelError::Failed("sew".into())));
         assert!(falls_back(&KernelError::Internal("panic".into())));
         assert!(!falls_back(&KernelError::Stopped("cancelled".into())));
+    }
+
+    /// Work that runs out of its allowance going back to the bounds is stopped work, for one face
+    /// as for two: neither the untrim in place nor the refusal of faces that can't be sewn. So
+    /// from the check of the sewn sheet, which asks the kernel whether the old seam is still
+    /// sewn, and from the whole of it at any allowance: stopped, or the sheet it is without one.
+    #[test]
+    fn work_out_of_fuel_going_back_to_the_bounds_is_stopped() {
+        use solidcore_ops::fuel::{Fuel, within};
+        let (half, _) = parabola_pair();
+        for (faces, edges) in [(vec![0], 8), (vec![0, 1], 7)] {
+            let alone = untrimmed_alone(&half, &faces).unwrap();
+            let sewn = sewn_back_to_bounds(&half, &faces, &alone).unwrap().unwrap();
+            assert_eq!(not_as_before(&half, &sewn, &alone).unwrap(), None, "{faces:?}");
+            let spent = within(Fuel::Limit(0), || not_as_before(&half, &sewn, &alone));
+            assert!(matches!(&spent, Err(KernelError::Stopped(m)) if m.contains("curve_on_edges_together")), "{faces:?}: {spent:?}");
+            let (mut stops, mut built) = (0, false);
+            for limit in std::iter::once(0).chain((0..24).map(|n| 1_u64 << n)) {
+                let mut notes = Vec::new();
+                match within(Fuel::Limit(limit), || back_to_bounds(&half, &faces, &mut notes)) {
+                    Ok(out) => {
+                        assert_eq!((counts(&out), notes), ((2, 1, edges), vec![]), "{faces:?}, {limit}");
+                        built = true;
+                        break;
+                    }
+                    Err(KernelError::Stopped(_)) => stops += 1,
+                    Err(e) => panic!("{faces:?}, {limit}: {e}"),
+                }
+            }
+            assert!(built && stops > 0, "{faces:?}: built {built}, stopped {stops} times");
+        }
     }
 
     /// A face whose trim ran across its surface, not along its box: the saddle of
