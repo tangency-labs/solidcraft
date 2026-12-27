@@ -183,9 +183,9 @@ pub(crate) fn browser_row(kind: RecordKind) -> Option<BrowserRow> {
 
 /// Whether a press on what the sheet draws as `kind` drags it by itself (`drawing.object.move`): a
 /// dimension's text, a note (hole and hardware callouts are notes), a balloon, a GD&T frame or datum
-/// feature, a table, a revision tag, an image, a view's label and a placed symbol. A view drags by its
-/// own drag, which snaps; a centre mark or line sits on what it marks; a sheet sketch moves by editing
-/// it; a weld symbol moves by command only so far (#33763); the sheet's borders and title block stay put.
+/// feature, a weld symbol, a table, a revision tag, an image, a view's label and a placed symbol. A view
+/// drags by its own drag, which snaps; a centre mark or line sits on what it marks; a sheet sketch moves
+/// by editing it; the sheet's borders and title block stay put.
 pub(crate) fn drags_alone(kind: ObjectKind) -> bool {
     match kind {
         ObjectKind::Dimension
@@ -193,6 +193,7 @@ pub(crate) fn drags_alone(kind: ObjectKind) -> bool {
         | ObjectKind::Balloon
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature
+        | ObjectKind::WeldAnnotation
         | ObjectKind::PartsList
         | ObjectKind::RevisionTable
         | ObjectKind::RevisionTag
@@ -200,7 +201,6 @@ pub(crate) fn drags_alone(kind: ObjectKind) -> bool {
         | ObjectKind::ViewLabel
         | ObjectKind::PlacedSymbol => true,
         ObjectKind::View
-        | ObjectKind::WeldAnnotation
         | ObjectKind::CentreMark
         | ObjectKind::CentreLine
         | ObjectKind::Sketch

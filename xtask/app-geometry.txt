@@ -1311,14 +1311,6 @@ crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2
 crates/geom/src/drawing_view.rs:iso cross=1
 crates/geom/src/drawing_view.rs:projected_basis cross=1
-crates/geom/src/fill_general.rs:Net::frame cross=1,normalized=1
-crates/geom/src/fill_general.rs:check_folds cross=1,dot=1
-crates/geom/src/fill_general.rs:crown dot=1
-crates/geom/src/fill_general.rs:develop cross=2,dot=3,normalized=4
-crates/geom/src/fill_general.rs:fit_coupled dot=1
-crates/geom/src/fill_general.rs:fit_grid dot=1
-crates/geom/src/fill_general.rs:locate dot=5
-crates/geom/src/fill_general.rs:measure acos=1,components=1,dot=5
 crates/geom/src/fill_iso.rs:IsoEdge::tangent normalized=1
 crates/geom/src/fill_iso.rs:corner_agreement cross=2,dot=5,normalized=1
 crates/geom/src/fill_iso.rs:crowned dot=1
@@ -1542,7 +1534,7 @@ crates/kernel-solidcore/src/loft_rails.rs:section_planes cross=1,dot=1,normalize
 crates/kernel-solidcore/src/matchsurf.rs:Patch::normal_near cross=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:angle_deg dot=1
 crates/kernel-solidcore/src/matchsurf.rs:chain_distance dot=1
-crates/kernel-solidcore/src/matchsurf.rs:match_surface dot=1,normalized=1
+crates/kernel-solidcore/src/matchsurf.rs:match_surface_with_warning dot=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:seam_continuity dot=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:shape components=2,dot=6
 crates/kernel-solidcore/src/matchsurf.rs:support_faces dot=1
