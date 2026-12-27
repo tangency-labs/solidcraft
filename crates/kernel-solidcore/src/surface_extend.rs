@@ -2795,7 +2795,7 @@ impl StoppingFaces {
             Past::Through(face) => Some(face),
         };
         match (with_beside(), through) {
-            (Err(KernelError::Invalid(_)), Some(face)) => Err(cuts_the_surface_itself(face)),
+            (Err(e), Some(face)) if !halts(&e) => Err(cuts_the_surface_itself(face)),
             (cut, _) => Ok((cut?, faces(true))),
         }
     }
