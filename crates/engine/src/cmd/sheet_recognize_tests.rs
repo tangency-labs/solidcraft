@@ -1095,6 +1095,40 @@ fn flanges_that_meet_though_set_back_are_refused_or_said() {
     assert!(out["warning"].as_str().is_some_and(|w| w.contains("the sheet has 62.832 mm³ less than the body")), "{out}");
 }
 
+/// Cuts a hole of radius `r` through the plate of [`set_back_plate`] at (40, 30), widened by a cone to
+/// `wide` over the last `deep` mm to its upper face, and says what cutting it `wide` all through takes
+/// more: π wide² 2 less the bore π r² (2 − deep) and the frustum π deep (wide² + wide r + r²) / 3.
+fn widened_hole(s: &mut Session, body: &str, r: f64, wide: f64, deep: f64) -> f64 {
+    run(s, "solid.cylinder", json!({"radius": r, "height": 2, "base": [40, 30, -2], "operation": "cut", "targets": [body]}));
+    let cone = json!({"radius": r, "top_radius": wide, "height": deep, "base": [40, 30, -deep], "axis": "Z", "operation": "cut", "targets": [body]});
+    run(s, "solid.cone", cone);
+    PI * (2.0 * wide * wide - r * r * (2.0 - deep) - deep * (wide * wide + wide * r + r * r) / 3.0)
+}
+
+/// Review of #40299: a hole's chamfer (0.3 on a hole of 6: 10.999 mm³) or countersink (3.4 to 6, 1.3
+/// deep: 27.064 mm³) on the face read is not kept, as without set-back flanges. It lies far from their
+/// corner: a warning gives the volume, and the flanges, blamed for it when the body was refused, are not
+/// named. Beside flanges that do meet it changes nothing: the body is refused.
+#[test]
+fn a_widened_hole_is_not_put_down_to_set_back_flanges() {
+    for (n, (r, wide, deep, said)) in [(3.0, 3.3, 0.3, "10.999 mm³ less"), (1.7, 3.0, 1.3, "27.064 mm³ less")].into_iter().enumerate() {
+        let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 8.0), (1, 25.0, 90.0, 8.0)]), &format!("wide-{n}"));
+        let lost = widened_hole(&mut s, &body, r, wide, deep);
+        let before = volume(&mut s);
+        let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T"}));
+        let less = before - volume(&mut s);
+        assert!((less - lost).abs() < 1e-3, "{less}, not {lost}");
+        assert!(out["warning"].as_str().is_some_and(|w| w.contains(said) && !w.contains("flange")), "{out}");
+
+        let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 120.0, 0.0), (1, 25.0, 90.0, 6.0)]), &format!("wide-touch-{n}"));
+        widened_hole(&mut s, &body, r, wide, deep);
+        let before = volume(&mut s);
+        let e = s.execute("sheet.recognize", &json!({"body": body, "rule": "T"})).unwrap_err().to_string();
+        assert!(e.contains("mm³ less than the body") && e.contains("their walls touch"), "{e}");
+        assert!(s.model.state().surface_sheets.is_empty() && volume(&mut s) == before, "the body stays");
+    }
+}
+
 /// Points on the outer faces of the bend and the wall of [`set_back_plate`]'s 90° flange on side 3:
 /// the bend's cylinder, 6 mm about (4, -6) in y and z, at 45°, and the wall 2 mm off the plate.
 fn skipped_side_3() -> Value {
