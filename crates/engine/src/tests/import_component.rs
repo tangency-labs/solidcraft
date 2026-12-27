@@ -560,7 +560,7 @@ fn step_component_export_refuses_to_drop_bodies_placements_or_flat_options() {
 
 /// #26619 with #30858: `structure: component` writes the component's whole tree, so with a hidden
 /// body `visible_only` is refused instead of writing that body. With nothing hidden it changes
-/// nothing, and the default export still goes flat when a body is hidden.
+/// nothing, and the default export leaves the hidden body out and keeps its component (#31156).
 #[test]
 fn step_component_export_with_visible_only_refuses_a_hidden_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -585,9 +585,10 @@ fn step_component_export_with_visible_only_refuses_a_hidden_body() {
     let hidden = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Hidden")).unwrap();
     run(&mut s, "browser.visibility", json!({"visible": false, "items": [hidden]}));
     assert!(!s.body_visible(&hidden));
-    // The default export follows #26619: flat, without the hidden body.
-    run(&mut s, "file.export_step", json!({"path": at("flat.step"), "visible_only": true}));
-    assert_eq!(read(&at("flat.step")), (0, 1));
+    // The default export follows #26619 and #31156: without the hidden body, the shown one in its
+    // component, placed by the one link.
+    run(&mut s, "file.export_step", json!({"path": at("shown.step"), "visible_only": true}));
+    assert_eq!(read(&at("shown.step")), (1, 1));
     let error = s.execute("file.export_step", &component(true)).unwrap_err().to_string();
     assert!(error.contains("`structure: component`") && error.contains("hidden"), "{error}");
     assert_eq!(read(&at("part.step")), whole, "the refused export leaves the file as it was");
@@ -3068,6 +3069,169 @@ fn step_export_says_a_move_not_captured_yet() {
     assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
 }
 
+/// #31156: a STEP export of chosen bodies (the Browser's Export… of a component or a selection)
+/// keeps the components they are placed in, by name, with a link per placement, as the whole
+/// design's export does. Only the components that hold a chosen body are written.
+#[test]
+fn step_export_of_chosen_bodies_keeps_their_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartB"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let occurrence = |part: &str| {
+        let id = s.doc.components.iter().find(|c| c.name == part).unwrap().id;
+        s.doc.occurrences.iter().find(|o| o.component == id).unwrap().name.clone()
+    };
+    let (a, b) = (occurrence("PartA"), occurrence("PartB"));
+    let export = |s: &mut Session, file: &str, chosen: &[String]| {
+        let path = dir.path().join(file);
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "bodies": chosen}));
+        std::fs::read_to_string(&path).unwrap()
+    };
+
+    let both = export(&mut s, "both.step", &bodies);
+    for (part, placed) in [("PartA", &a), ("PartB", &b)] {
+        assert!(both.contains(&format!("PRODUCT('','{part}'")), "{part}: {both}");
+        assert!(both.contains(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{placed}','{placed}',")), "{placed}: {both}");
+    }
+    assert_eq!(both.matches("MANIFOLD_SOLID_BREP").count(), 2, "{both}");
+
+    // One body: its component alone, still by name and placed by a link.
+    let one = export(&mut s, "one.step", &bodies[..1]);
+    let parts = ["PartA", "PartB"].iter().filter(|part| one.contains(&format!("PRODUCT('','{part}'"))).count();
+    assert_eq!(parts, 1, "{one}");
+    assert_eq!(one.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 1, "{one}");
+    assert_eq!(one.matches("MANIFOLD_SOLID_BREP").count(), 1, "{one}");
+}
+
+/// #31156 (bherbruck on #33886): a STEP export of chosen bodies puts each one where the design
+/// shows it. The file is inserted into a new design and its bodies' boxes compared:
+/// - the issue's PartA at the origin and PartB at x = 40;
+/// - a component `Holder` of two 4 mm cubes (at x = 0 and x = 10, y = 50) placed twice, the
+///   second placement 30 along x: its body chosen there alone comes back at x = 30, once;
+/// - one cube chosen in each placement (the first at x = 0, the other at 10 + 30 = 40), so the
+///   two placements are written as two products, each with its own cube.
+#[test]
+fn step_export_of_chosen_bodies_puts_each_where_the_design_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartB"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 50, 0]}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 50, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Holder", "translate": [30, 0, 0]}));
+    // A shown body by where it is: the least corner of its box, in mm.
+    let named = |s: &Session, corner: [i64; 3]| {
+        let world = s.world_state().unwrap();
+        let found: Vec<String> = world
+            .bodies
+            .iter()
+            .filter(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox)[..3] == corner.map(|c| c * 1000))
+            .map(|b| b.name.clone())
+            .collect();
+        assert_eq!(found.len(), 1, "{corner:?}: {found:?}");
+        found[0].clone()
+    };
+    let round_trip = |s: &mut Session, file: &str, corners: &[[i64; 3]]| {
+        let chosen: Vec<String> = corners.iter().map(|c| named(s, *c)).collect();
+        let path = dir.path().join(file);
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "bodies": chosen}));
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        (shown_boxes(&back), std::fs::read_to_string(&path).unwrap())
+    };
+    let mm = |b: [i64; 6]| b.map(|v| v * 1000);
+
+    let (boxes, _) = round_trip(&mut s, "parts.step", &[[0, 0, 0], [40, 0, 0]]);
+    assert_eq!(boxes, [mm([0, 0, 0, 20, 20, 10]), mm([40, 0, 0, 50, 10, 10])]);
+
+    let (boxes, file) = round_trip(&mut s, "second.step", &[[30, 50, 0]]);
+    assert_eq!(boxes, [mm([30, 50, 0, 34, 54, 4])]);
+    assert_eq!(file.matches("PRODUCT('','Holder'").count(), 1, "{file}");
+
+    let (boxes, file) = round_trip(&mut s, "each.step", &[[0, 50, 0], [40, 50, 0]]);
+    assert_eq!(boxes, [mm([0, 50, 0, 4, 54, 4]), mm([40, 50, 0, 44, 54, 4])]);
+    assert_eq!(file.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2, "{file}");
+    assert_eq!(file.matches("MANIFOLD_SOLID_BREP").count(), 2, "{file}");
+}
+
+/// #31153 with #31156 (bherbruck on #33886): `instance_suffix: false` applies to a STEP export of
+/// chosen bodies as it does to the whole design's. `Pin` is placed twice and both bodies chosen:
+/// two links named `Pin`, and by default `Pin:1` and `Pin:2`. A component whose own name ends in
+/// `:1` keeps it and loses only its index.
+#[test]
+fn step_export_of_chosen_bodies_can_omit_the_instance_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}));
+    run(&mut s, "component.create", json!({"name": "Ratio 2:1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let chosen: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(chosen.len(), 3, "{chosen:?}");
+    let links = |text: &str, name: &str| text.matches(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}',")).count();
+    for command in ["file.export", "file.export_step"] {
+        let path = dir.path().join("chosen.step");
+        run(&mut s, command, json!({"path": path, "bodies": chosen}));
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(["Pin:1", "Pin:2", "Ratio 2:1:1"].map(|name| links(&kept, name)), [1, 1, 1], "{command}: {kept}");
+
+        run(&mut s, command, json!({"path": path, "bodies": chosen, "instance_suffix": false}));
+        let clean = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(["Pin", "Ratio 2:1"].map(|name| links(&clean, name)), [2, 1], "{command}: {clean}");
+        assert!(!clean.contains("Pin:1") && !clean.contains("Pin:2") && !clean.contains("Ratio 2:1:1"), "{command}: {clean}");
+    }
+}
+
+/// #31156 (CodeRabbit on #33886): a mesh chosen in a STEP export of chosen bodies is left out
+/// with a note by the name it has where it is placed, one for each placement chosen. A component
+/// `Holder` holds a mesh and is placed twice; with a box of another component chosen beside both
+/// placements of the mesh, the reply names each placement's mesh, not the mesh's own name once.
+#[test]
+fn step_export_of_chosen_bodies_notes_each_placed_mesh_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let stl = dir.path().join("Scan.stl");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Scan"}));
+    run(&mut s, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Holder", "translate": [30, 0, 0]}));
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 2, "corner": [0, 40, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let names: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+    let meshes: Vec<String> = world.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(meshes.len(), 2, "{names:?}");
+    assert_ne!(meshes[0], meshes[1], "{names:?}");
+    let path = dir.path().join("chosen.step");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "bodies": names}));
+    let text = reply.to_string();
+    for mesh in &meshes {
+        assert!(text.contains(&format!("{mesh}: skipped")), "{mesh}: {text}");
+    }
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written.matches("MANIFOLD_SOLID_BREP").count(), 1, "{written}");
+}
+
 /// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
 /// warning, while a design saved under the earlier 10,000-body cap keeps a feature warning on open
 /// and re-save saying the import was cut at insert and to insert it again to bring the rest.
@@ -3138,4 +3302,207 @@ fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resa
     assert_eq!(reopened_again.world_state().unwrap().bodies.len(), 10_000);
     let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
     assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
+}
+
+/// #35269 with #31156: a closed surface body chosen for a STEP export stays a surface when the
+/// design has components, as it does in the whole design's file. `Ring` holds a closed profile
+/// turned all the way round, which encloses a volume but is not a solid.
+#[test]
+fn step_export_of_a_chosen_closed_surface_body_stays_a_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Ring"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "body_name": "R"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    for (file, params) in [("whole.step", json!({})), ("chosen.step", json!({"bodies": bodies}))] {
+        let path = dir.path().join(file);
+        let mut params = params;
+        params["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export_step", params);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kinds = ["MANIFOLD_SOLID_BREP(", "SHELL_BASED_SURFACE_MODEL("].map(|kind| text.matches(kind).count());
+        assert_eq!(kinds, [0, 1], "{file}: solids and surface models");
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let world = back.world_state().unwrap();
+        assert_eq!(world.bodies.iter().map(|b| b.is_surface()).collect::<Vec<_>>(), [true], "{file}: read back");
+    }
+}
+
+fn gzipped(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(bytes).unwrap();
+    out.finish().unwrap()
+}
+
+fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+    solidcraft_io::safe_zip::write(files).unwrap()
+}
+
+/// `text` packed in each way a file may hold it, under names that fit its contents and names that
+/// do not. Each is `part` without its endings.
+fn packed_files(dir: &std::path::Path, text: &[u8]) -> Vec<String> {
+    let zip = zipped(&[("part.step", text)]);
+    let files = [
+        ("part.stpZ", zip.clone()),
+        ("part.STPZ", gzipped(text)),
+        ("part.stepZ", zipped(&[("notes/", b""), ("notes/readme.txt", b"about the part"), ("part.p21", text)])),
+        ("part.step.gz", gzipped(text)),
+        ("part.stp.gz", zip.clone()),
+        ("part.stp", zip),
+        ("part.stpz", text.to_vec()),
+    ];
+    let write = |(at, (name, bytes)): (usize, (&str, Vec<u8>))| {
+        // Two of the names are one on a disk that ignores case.
+        let folder = dir.join(at.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), bytes).unwrap();
+        folder.join(name).to_string_lossy().to_string()
+    };
+    files.into_iter().enumerate().map(write).collect()
+}
+
+/// What an import made: the design without its own identity, and each body's volume and colour.
+fn made(s: &Session) -> (Value, Vec<(String, i64, Value)>) {
+    let mut doc = serde_json::to_value(&*s.doc).unwrap();
+    for own in ["id", "links"] {
+        doc.as_object_mut().unwrap().remove(own);
+    }
+    // An import keeps the name its file has unpacked: `part.stp` for `part.stpZ`.
+    for file in doc["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.get_mut("file")) {
+        let name = file.as_str().unwrap().to_ascii_lowercase();
+        assert!(["part.step", "part.stp"].contains(&name.as_str()), "{name}");
+        *file = json!("part");
+    }
+    let world = s.world_state().unwrap();
+    let bodies = world.bodies.iter().map(|b| {
+        let volume = solidcraft_kernel::measure(&b.body).unwrap().volume;
+        (b.name.clone(), (volume * 1e6).round() as i64, json!(s.doc.body_color(b)))
+    });
+    (doc, bodies.collect())
+}
+
+/// A packed STEP file comes in as the file inside it does, opened or inserted, by either reader:
+/// the same bodies, volumes, names, colours, part numbers and assembly. Its ending does not have to
+/// say how it is packed. It is a copy, with no link, and the design is a new one that has no file:
+/// saving it never writes the packed file.
+#[test]
+fn a_packed_step_file_imports_as_the_file_inside_it() {
+    let dir = temp_dir("packed");
+    let plate = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 5.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
+    let part = |name: &str, number: &str, body, color| ExportProduct {
+        part_number: number.into(),
+        revision: "B".into(),
+        name: name.into(),
+        bodies: vec![ExportBody { name: name.into(), body, color: Some(color) }],
+        children: Vec::new(),
+    };
+    let products = [
+        ExportProduct {
+            part_number: "A-1".into(),
+            revision: "A".into(),
+            name: "Rig".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "Plate-1".into()), (2, at(4.0, 4.0, 5.0), "Pin-1".into()), (2, at(24.0, 4.0, 5.0), "Pin-2".into())],
+        },
+        part("Plate", "P-17", &plate, [0.8, 0.1, 0.1]),
+        part("Größe 4", "P-18", &pin, [0.1, 0.2, 0.9]),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let plain = dir.join("part.step").to_string_lossy().to_string();
+    std::fs::write(&plain, &text).unwrap();
+    let import = |command: &str, path: &str, reader: &str| {
+        let mut s = Session::default();
+        let reply = run(&mut s, command, json!({"path": path, "reader": reader}));
+        assert_eq!(reply["component_name"], "part", "{path}: {reply}");
+        (s, reply)
+    };
+    for command in ["doc.open", "file.insert_step"] {
+        for reader in ["solidcraft", "cadmpeg"] {
+            let (s, reply) = import(command, &plain, reader);
+            let (doc, bodies) = made(&s);
+            assert_eq!(bodies.len(), 3, "{command} {reader}: {bodies:?}");
+            assert_eq!(bodies.iter().map(|b| b.1).sum::<i64>(), 3_080_000_000, "{command} {reader}: {bodies:?}");
+            for path in packed_files(&dir, text.as_bytes()) {
+                let before = std::fs::read(&path).unwrap();
+                let (mut packed, packed_reply) = import(command, &path, reader);
+                let (packed_doc, packed_bodies) = made(&packed);
+                assert_eq!(packed_bodies, bodies, "{command} {reader} {path}");
+                assert_eq!(packed_doc, doc, "{command} {reader} {path}");
+                assert_eq!(packed_reply["bodies"], reply["bodies"], "{command} {reader} {path}");
+                assert!(packed.doc.links.is_empty(), "{path}: a copy, not a link");
+                assert!(packed.path.is_none(), "{path}: the design has no file of its own");
+                assert!(packed.execute("file.save", &json!({})).is_err(), "{path}");
+                assert!(packed.execute("file.save_as", &json!({"path": path})).is_err(), "{path}");
+                run(&mut packed, "file.save_as", json!({"path": dir.join("saved.sc").to_string_lossy()}));
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{path}: the packed file stays as it was");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The PMI of a packed file comes in as it does from the file inside it.
+#[test]
+fn a_packed_step_file_brings_its_pmi() {
+    let dir = temp_dir("packed-pmi");
+    let text = include_bytes!("../../../../docs/formats/samples/pmi-block.step");
+    let plain = dir.join("part.step").to_string_lossy().to_string();
+    std::fs::write(&plain, text).unwrap();
+    for command in ["doc.open", "file.insert_step"] {
+        let import = |path: &str| {
+            let mut s = Session::default();
+            let reply = run(&mut s, command, json!({"path": path, "pmi": true}));
+            (made(&s), reply["pmi"].clone())
+        };
+        let expected = import(&plain);
+        assert_eq!((expected.1["datums"].as_u64(), expected.1["tolerances"].as_u64()), (Some(2), Some(3)), "{}", expected.1);
+        for path in packed_files(&dir, text) {
+            assert!(import(&path) == expected, "{command} {path}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A packed file that is not one whole STEP file is refused with the reason, opened or inserted,
+/// and the open design stays as it is. So is a kind of STEP package SolidCraft does not read.
+#[test]
+fn a_packed_file_without_one_whole_step_file_is_refused() {
+    let dir = temp_dir("packed-refused");
+    let text = std::fs::read(part_file(&dir, "box")).unwrap();
+    let mut locked = zipped(&[("part.stp", &text)]);
+    let directory = locked.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+    for flags in [6, directory + 8] {
+        locked[flags] |= 1;
+    }
+    let short = gzipped(&text);
+    for (name, bytes, reason) in [
+        ("two.stpZ", zipped(&[("left.stp", &text), ("right.step", &text)]), "2 STEP files (left.stp, right.step)"),
+        ("empty.stpZ", zipped(&[]), "the archive is empty"),
+        ("other.stpZ", zipped(&[("part.stpx", b"<xml/>")]), "no STEP file (.step or .stp), only part.stpx"),
+        ("up.stpZ", zipped(&[("../part.stp", &text)]), "unsafe entry `../part.stp`"),
+        ("locked.stpZ", locked, "encrypted (`part.stp` needs a password)"),
+        ("short.step.gz", short[..short.len() / 2].to_vec(), "damaged or cut short"),
+        ("package.stpA", zipped(&[("part.stp", &text)]), ".stpA archive holds several STEP files"),
+        ("part.stpx", b"<xml/>".to_vec(), "holds STEP data as XML"),
+    ] {
+        let path = dir.join(name).to_string_lossy().to_string();
+        std::fs::write(&path, bytes).unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+            let before = s.doc.clone();
+            let said = s.execute(command, &json!({"path": path})).unwrap_err().to_string();
+            assert!(said.contains(reason) && said.contains(name), "{command} {name}: {said}");
+            assert_eq!(s.doc, before, "{command} {name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -564,7 +564,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     let naming = own
         .as_ref()
         .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
-    let given = Given { standard, letters: &letters, own, naming, on_model: true };
+    let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
         && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
@@ -831,7 +831,11 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
     let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0, scale);
+    let on_face = match selection::items(&d.inputs, 0).first() {
+        Some(sel) => matches!(sel, Sel::Face { .. }),
+        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id)),
+    };
+    model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
 
