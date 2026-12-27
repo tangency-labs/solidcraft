@@ -103,6 +103,7 @@ fn go(app: &mut SolveApp, mut params: Value) {
 
 /// Per frame: open the answer of an upload, or report its failure.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    use crate::dialogs_save_mesh::over_unread;
     let answer = app.easyprint.rx.lock().ok().and_then(|rx| rx.try_recv().ok());
     let Some(answer) = answer else {
         if app.easyprint.busy.load(Ordering::SeqCst) {
@@ -115,7 +116,6 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     // This upload's, also when it failed: the next one may come from a command that sets none.
     let (threads, unread) = std::mem::take(&mut app.easyprint.threads);
     // It comes a while after the file was made: a warning about a newer one is not lost to it.
-    let over_unread = crate::dialogs_save_mesh::over_unread;
     match answer {
         Ok(url) => {
             #[cfg(test)]
