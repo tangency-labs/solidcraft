@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::runs_along::share_a_stretch;
 use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::{Aabb2, Aabb3, Bvh, Ring};
@@ -2893,6 +2894,34 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             }
         })
     };
+    // The lines and arcs that end in each corner.
+    let mut at_corner = std::collections::HashMap::<usize, Vec<usize>>::new();
+    for &(point, ci) in &curve_endpoints {
+        let Some(corner) = endpoint_groups.get(point) else { continue };
+        let there = at_corner.entry(*corner).or_default();
+        if !there.contains(&ci) {
+            there.push(ci);
+        }
+    }
+    // Whether the end `e` was joined with an end of the shape's own curve, and one more line or
+    // arc leaves that corner along that curve: a side drawn twice, once a hair longer. Both leave
+    // from the corner. Cut there too, the longer one would leave from a point beside it, and the
+    // hairline between the two hides the regions around it.
+    let mut doubled = std::collections::HashMap::<(usize, usize), bool>::new();
+    let mut ends_beside_double = |e: Corner, own: [Corner; 2]| -> bool {
+        let (Some((corner, q, _)), [Some((c0, a, ci)), Some((c1, b, _))]) = (e, own) else { return false };
+        if c0 == c1 || q == a || q == b || (corner != c0 && corner != c1) {
+            return false;
+        }
+        *doubled.entry((corner, ci)).or_insert_with(|| {
+            let own = sk.segs(ci);
+            let along = |co: usize| match (own.as_slice(), sk.segs(co).as_slice()) {
+                ([x], [y]) => share_a_stretch(x, y, tol),
+                _ => false,
+            };
+            at_corner.get(&corner).is_some_and(|there| there.iter().any(|&co| co != ci && along(co)))
+        })
+    };
     // The curves' own ends: a piece end no other piece of the same curve shares (a free-form
     // curve's chord joints are shared; a closed curve has none).
     let mut by_curve: std::collections::HashMap<usize, Vec<Vec2>> = std::collections::HashMap::new();
@@ -2952,7 +2981,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // curve would keep a piece from the cut to its end that starts and ends at one
             // corner, and no loop gets past it. An end that merely lies near stays a cut, so a
             // line overshooting a corner keeps the short piece open.
-            if touches_own_end(end_corners.get(k).copied().flatten(), own) {
+            let end = end_corners.get(k).copied().flatten();
+            if touches_own_end(end, own) || ends_beside_double(end, own) {
                 continue;
             }
             if let Some(p) = ends.get(k)
@@ -5918,6 +5948,65 @@ mod tests {
             assert!((profiles[0].area - 900.0).abs() < 1e-3, "step {step}: area={}", profiles[0].area);
             assert!(profiles[0].region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9), "step {step}: open joint");
         }
+    }
+
+    /// A side drawn twice, one of the two a hair longer or shorter at a corner, closes the area
+    /// all the same: with lines and with arcs, whichever comes first, past the corner and short of
+    /// it, and turned. The ends within [`ENDPOINT_JOIN_TOL`] are one corner, and the longer side was
+    /// cut there too, which left a hairline between the two.
+    #[test]
+    fn a_side_drawn_twice_and_a_hair_longer_closes_its_area() {
+        let (w, h, r) = (5.0, 12.0, 5.0);
+        let line = |a: (f64, f64), b: (f64, f64)| (a, b, None);
+        let mut lost = Vec::new();
+        for off in [2e-6, 8e-6, 1.2e-5, 3e-5, 6e-5, 9e-5, 9.5e-5, 1.5e-4, 1e-3] {
+            for turn in [0.0, 0.3, 1.1, 2.1, 4.0] {
+                let whole = line((0.0, 0.0), (0.0, h));
+                let rest = [line((0.0, h), (w, h)), line((w, h), (w, 0.0)), line((w, 0.0), (0.0, 0.0))];
+                let bow = |by: f64| {
+                    let end = Vec2::from_angle(by) * r;
+                    ((end.x, end.y), (-r, 0.0), Some((0.0, 0.0)))
+                };
+                let mut cases = Vec::new();
+                for other in [
+                    line((0.0, off), (0.0, h)),
+                    line((0.0, -off), (0.0, h)),
+                    line((-1e-13, -off), (0.0, h)),
+                    line((0.0, -off), (0.0, h + off)),
+                    line((0.0, off), (0.0, h / 2.0)),
+                ] {
+                    cases.push(([&[other][..], &rest, &[whole]].concat(), w * h));
+                    cases.push(([&[whole][..], &rest, &[other]].concat(), w * h));
+                }
+                for by in [off / r, -off / r] {
+                    let base = line((-r, 0.0), (r, 0.0));
+                    cases.push((vec![base, bow(0.0), bow(by)], PI * r * r / 2.0));
+                    cases.push((vec![bow(by), base, bow(0.0)], PI * r * r / 2.0));
+                }
+                for (i, (curves, area)) in cases.into_iter().enumerate() {
+                    let mut sk = Sketch::new();
+                    let mut at = |(x, y): (f64, f64)| {
+                        let d = Vec2::from_angle(turn);
+                        sk.add_point(Vec2::new(x * d.x - y * d.y, x * d.y + y * d.x), None).unwrap()
+                    };
+                    let kinds: Vec<CurveKind> = curves
+                        .iter()
+                        .map(|&(a, b, center)| match center {
+                            Some(c) => CurveKind::Arc { c: at(c), a: at(a), b: at(b) },
+                            None => CurveKind::Line { a: at(a), b: at(b) },
+                        })
+                        .collect();
+                    for kind in kinds {
+                        sk.add_curve(kind, None).unwrap();
+                    }
+                    let found: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
+                    if (found - area).abs() > 0.02 {
+                        lost.push(format!("{i} by {off:e} turned {turn}: {found}"));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{} lost their area:\n{}", lost.len(), lost.join("\n"));
     }
 
     /// Reference O(L^2) `assemble` matching the original nested-loop nesting logic verbatim.
