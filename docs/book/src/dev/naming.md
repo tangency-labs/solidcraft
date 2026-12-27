@@ -137,6 +137,17 @@ surface of a plane, cylinder, cone, sphere or torus), which the feature stores l
 with the name it then gets as before. Nothing new is stored in the design. `model.faces` lists
 that point for every face.
 
+### Walls made from a projected edge
+
+A sketch curve holds at most 500 points, so a long projected edge (the outline a round leaves on a
+face) is held in pieces, cut where the points run out. When the edge moves, its pieces are laid out
+anew under ids of their own, as many as before or not. The link then records which curves took the
+place of which (`Link::earlier_curves`; all of them carry the same exact edge name in
+`curve_edges`), and a side built from a new curve also answers to the names it would have had from
+the ones that are gone (`F6:side:s4` to `F6:side:s1`), as do the rounds on it. The new ids stay the
+names, so a reference saved after the move is found as well. An edge saved on such a side that is in
+several pieces now is all of them.
+
 ### Profiles picked by their curves
 
 A profile picked by a point or an index is stored by the curve ids of its outer loop

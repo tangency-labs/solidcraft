@@ -3947,3 +3947,31 @@ fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_after_its_sketch_is_edit
         assert_boss_as_built_at(&s, rim, &format!("edited at 3 mm, then {rim} mm"));
     }
 }
+
+/// #26530: the same one storey up. The outline of the boss's top is named after the rounds beside it,
+/// and those after the walls they round, so the names of its edges change with the walls' too. A round
+/// on a second boss, built on that outline, keeps its edge.
+#[test]
+fn a_round_two_storeys_above_a_projected_rim_keeps_its_edge_when_the_rim_moves() {
+    let two_storeys = |rim: f64| {
+        let mut s = boss_on_a_rounded_ellipse(rim);
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 17]}, "name": "T2"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "T2", "distance": 4, "operation": "join", "name": "Boss2"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 9.5 - rim, 21]], "radius": 0.25, "name": "Top2"}));
+        assert_eq!(error(&s, "Top2"), None, "premise: rim {rim}");
+        s
+    };
+    for (from, to) in [(4.0, 3.0), (4.0, 3.9), (2.0, 4.0)] {
+        let mut s = two_storeys(from);
+        run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": to}}));
+        for feature in ["Rim", "Boss", "Top", "Boss2", "Top2"] {
+            assert_eq!(error(&s, feature), None, "{from} mm to {to} mm: {feature}");
+        }
+        let built = two_storeys(to);
+        let faces = |s: &Session| s.model.state().bodies[0].body.face_count();
+        assert_eq!(faces(&s), faces(&built), "{from} mm to {to} mm: {:?}", names(&s, "Body1"));
+        let (is, want) = (volume_of(&s, "Body1"), volume_of(&built, "Body1"));
+        assert!((is - want).abs() < 1e-6 * want, "{from} mm to {to} mm: {is} mm³, {want} mm³ when built at {to} mm");
+    }
+}

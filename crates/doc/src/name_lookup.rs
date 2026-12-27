@@ -1147,6 +1147,24 @@ pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     numbered.then_some(whole)
 }
 
+/// The names of the edges of `b` between faces that answer exactly to the two that edge name `name`
+/// names, as they are named now: one or more, where the sides those faces stand on were drawn on
+/// other curves when the name was saved. None for a name with a number (`~k`), which only a place
+/// can tell from its siblings.
+pub(crate) fn edge_names_now(b: &ModelBody, name: &str) -> Vec<String> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let faces = naming::names(b);
+    let edges = naming::edge_name_index(b);
+    let topology = b.body.topology();
+    let read = WantedEdge::read(name);
+    (0..topology.edge_count())
+        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| read.matches(&faces, p as usize, q as usize).is_some_and(exactly)))
+        .filter_map(|i| edges.names.get(i).cloned())
+        .collect()
+}
+
 /// The pieces of a saved whole edge that a later feature split by putting a vertex on it
 /// (#21997: a whole-turn revolve join's turned seam does): the saved name then answers to the
 /// numbered edges between its faces (`…~1`, `…~2`). Every such piece is returned when they join

@@ -30,7 +30,7 @@ impl Sketch {
     /// The curves of link `id`, each with the name of the model edge it was projected from, where
     /// the link knows them. None for a section: its names are those of faces, and two curves with
     /// one name are not pieces of one curve there.
-    pub(super) fn curves_by_edge(&self, id: &str) -> Vec<(String, String)> {
+    pub fn curves_by_edge(&self, id: &str) -> Vec<(String, String)> {
         let Some(link) = self.link(id).filter(|l| l.kind == LinkKind::Project) else { return Vec::new() };
         let curves = self.link_curves(id);
         if link.curve_edges.len() != curves.len() {
@@ -43,8 +43,10 @@ impl Sketch {
     /// ([`Sketch::curves_by_edge`]). An exact edge name is that of one edge, so all the curves with
     /// it are pieces of that edge, before as now. The curves that are gone were cut from it at no
     /// place the model knows, so none of the new ones is one of them alone: each new one stands for
-    /// all that are gone, or each that is left where there is no new one.
-    pub(super) fn note_earlier_curves(&mut self, id: &str, before: &[(String, String)]) {
+    /// all that are gone, or each that is left where there is no new one. The names `before` are
+    /// those the edges have now: a caller that knows an edge was renamed gives its new names, one
+    /// entry for each.
+    pub fn note_earlier_curves(&mut self, id: &str, before: &[(String, String)]) {
         let here: BTreeSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
         let Some(link) = self.link(id) else { return };
         let gone = before.iter().filter(|(curve, edge)| !edge.is_empty() && !here.contains(curve.as_str()));

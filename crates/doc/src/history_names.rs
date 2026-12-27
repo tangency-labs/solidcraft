@@ -854,13 +854,14 @@ impl<'a> OperandNames<'a> {
     }
 
     /// The other names of edge `edge`, named `name`: those it has by the names of the other rounds
-    /// a face beside it was made of (see [`merged`]).
+    /// a face beside it was made of (see [`merged`]), or by the other curves a side beside it was
+    /// drawn on (see [`another_curve`]).
     fn edge_twins(&self, edge: usize, name: &str) -> Vec<String> {
         let mut all = vec![name.to_string()];
         let uses = self.body.as_ref().and_then(|body| body.body.topology().edge_uses(edge));
         for face in uses.into_iter().flatten().map(|u| u.face as usize) {
             let Some((own, info)) = self.names.faces.get(face).zip(self.names.info.get(face)) else { continue };
-            for twin in info.synonyms.iter().filter(|twin| another_round(own, twin)) {
+            for twin in info.synonyms.iter().filter(|twin| another_round(own, twin) || another_curve(own, twin)) {
                 let more: Vec<String> = all.iter().filter_map(|n| edge_written_with(n, own, twin)).collect();
                 for n in more {
                     if all.len() <= MAX_TWINS && !all.contains(&n) {
@@ -1168,6 +1169,16 @@ fn another_round(a: &str, b: &str) -> bool {
         return f == g && another_round(a, b);
     }
     (a_core != b_core && a_stem == b_stem && a_core != a_stem && b_core != b_stem) || twin_blends(a_core, b_core)
+}
+
+/// Whether `a` and `b` name one whole side after two of the sketch curves it was drawn on, or was
+/// before its sketch laid them out anew (`F6:side:s4` and `F6:side:s1`, #26530).
+fn another_curve(a: &str, b: &str) -> bool {
+    let side = |name: &str| {
+        let (made, role) = name.split_once(':')?;
+        (role.starts_with("side:") && crate::naming::strip_piece(name) == name).then(|| (made.to_string(), instance_suffix(name).1.to_string()))
+    };
+    a != b && side(a).is_some_and(|x| side(b) == Some(x))
 }
 
 /// Whether piece name `name` is the piece named `current`, written with other round names: told
