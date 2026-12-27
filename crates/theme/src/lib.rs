@@ -672,6 +672,35 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
     authored
 }
 
+/// `ink` while it reads at 4.5:1 on every one of `fills`, taken as opaque; a translucent ink also
+/// stays as authored. Otherwise the first colour that does read on the way from `ink` to
+/// `primary`, so it keeps the theme's hue, or to white or black (trying both) when `primary` is
+/// not readable either. A pair that can't be made to read keeps `ink`.
+pub fn readable_ink(ink: Color32, primary: Color32, fills: &[Color32]) -> Color32 {
+    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, fill.to_opaque()) >= 4.5);
+    let Some(first) = fills.first() else {
+        return ink;
+    };
+    if ink.a() != 255 || passes(ink) {
+        return ink;
+    }
+    // The nearer pole first; fills of different lightness may need the other one.
+    let (pole, other) = if panel_luminance(first.to_opaque()) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
+    let primary = if primary.a() == 255 && passes(primary) { primary } else { pole };
+    // Walk toward the primary ink, then toward each pole, in small steps,
+    // and keep the first colour that reads on every fill.
+    for target in [primary, pole, other] {
+        for step in 1..=64_u16 {
+            let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
+            let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
+            if passes(candidate) {
+                return candidate;
+            }
+        }
+    }
+    ink
+}
+
 /// Keep a theme's panel colours and lift only the canonical panel inks that miss
 /// 4.5:1 on any of the given opaque `fills`. A failing ink moves toward the
 /// theme's own primary text first, so it keeps the theme's hue, and toward
@@ -679,31 +708,8 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
 /// that already pass, and translucent inks, stay as authored; a pair that
 /// still fails is left for [`panel_fallback_tokens`].
 pub fn panel_readable_inks(mut tokens: Tokens, fills: &[Color32]) -> Tokens {
-    let fills: Vec<Color32> = fills.iter().map(|fill| fill.to_opaque()).collect();
-    let Some(first) = fills.first().copied() else {
-        return tokens;
-    };
-    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, *fill) >= 4.5);
-    // The nearer pole first; fills of different lightness may need the other one.
-    let (pole, other) = if panel_luminance(first) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
-    let primary = if tokens.text.a() == 255 && passes(tokens.text) { tokens.text } else { pole };
-    let lift = |ink: Color32| -> Color32 {
-        if ink.a() != 255 || passes(ink) {
-            return ink;
-        }
-        // Walk toward the primary ink, then toward each pole, in small steps,
-        // and keep the first colour that reads on every fill.
-        for target in [primary, pole, other] {
-            for step in 1..=64_u16 {
-                let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
-                let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
-                if passes(candidate) {
-                    return candidate;
-                }
-            }
-        }
-        ink
-    };
+    let primary = tokens.text;
+    let lift = |ink: Color32| readable_ink(ink, primary, fills);
     tokens.text = lift(tokens.text);
     tokens.text_dim = lift(tokens.text_dim);
     tokens.form_ink = lift(tokens.form_ink);
@@ -1518,6 +1524,27 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// The ink for error text and symbols on `form_error_fill`: `form_error` where it reads there
+    /// at 4.5:1, else that red moved toward the form's ink until it does (#30991).
+    pub fn error_ink(&self) -> Color32 {
+        self.error_ink_over(self.dialog_body)
+    }
+
+    /// Ink for the tinted error box over the surface that backs it.
+    pub fn error_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[composite(self.form_error_fill, background.to_opaque())])
+    }
+
+    /// Error reports sit directly on the dialog body, without the tinted box.
+    pub fn error_report_ink(&self) -> Color32 {
+        self.error_report_ink_over(self.dialog_body)
+    }
+
+    /// [`Self::error_report_ink`] for error text painted straight on `background` instead.
+    pub fn error_report_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[background])
+    }
+
     /// Default for theme files that omit card_fill; built-in palettes retain their glass overlays.
     pub fn derived_card_fill(&self) -> Color32 {
         let [r, g, b, _] = self.form_ink.to_srgba_unmultiplied();
@@ -1587,6 +1614,17 @@ impl Tokens {
             return published.view;
         }
         Tokens::viewport_own(vision()).unwrap_or_else(|| Tokens::themed(is_dark(), vision())).with_background(viewport_background())
+    }
+
+    /// The fill behind quiet text drawn straight onto the view, and the text's colour (#36534): the
+    /// panel's colour with nothing let through, so the model's colour never matters, and the dim
+    /// text. A theme whose dim text is too faint on its panel gets its plain text instead, or black
+    /// or white, one of which reads on any colour.
+    pub fn text_on_view(&self) -> (Color32, Color32) {
+        let [r, g, b, _] = self.panel.to_srgba_unmultiplied();
+        let fill = Color32::from_rgb(r, g, b);
+        let reads = |ink: &Color32| contrast_ratio(composite(*ink, fill), fill) >= 4.5;
+        (fill, [self.text_dim, self.text, Color32::BLACK].into_iter().find(reads).unwrap_or(Color32::WHITE))
     }
 
     pub fn protect_tab_panel(&mut self) {
@@ -2091,6 +2129,22 @@ mod tests {
     }
 
     #[test]
+    fn translucent_error_fill_keeps_readable_red_on_a_dark_editor_popup() {
+        let mut t = Tokens::light();
+        t.dialog_body = Color32::WHITE;
+        t.control_fill = Color32::BLACK;
+        t.form_ink = Color32::BLACK;
+        t.form_error = Color32::from_rgb(255, 128, 128);
+        t.form_error_fill = Color32::from_black_alpha(64);
+
+        let popup = composite(t.form_error_fill, t.control_fill);
+        assert!(contrast_ratio(t.error_ink(), composite(t.form_error_fill, t.dialog_body)) >= 4.5);
+        let ink = t.error_ink_over(t.control_fill);
+        assert_eq!(ink, t.form_error);
+        assert!(contrast_ratio(ink, popup) >= 4.5);
+    }
+
+    #[test]
     fn panel_readable_inks_try_the_other_pole_when_the_nearer_one_cannot_pass_every_fill() {
         let mut tokens = Tokens::dark();
         let grey = Color32::from_gray(128);
@@ -2236,6 +2290,32 @@ mod tests {
                 assert_eq!(t.figure_highlight, Color32::WHITE, "a model highlight stays light in either theme");
                 assert_eq!(t.figure_shadow, Color32::BLACK, "a model shadow stays dark in either theme");
             }
+        }
+    }
+
+    /// #36534: the text drawn on the view reads on its fill in every theme, also one with a faint dim
+    /// text on a middling panel (#606060 on #c0c0c0), a see-through panel or one text colour that
+    /// reads on neither; and a theme whose dim text reads keeps it.
+    #[test]
+    fn text_on_the_view_reads_whatever_the_theme() {
+        let mut themes: Vec<Tokens> =
+            [false, true].into_iter().flat_map(|dark| ColorVision::ALL.map(|vision| Tokens::themed(dark, vision))).collect();
+        for t in &themes {
+            assert_eq!(t.text_on_view().1, t.text_dim);
+        }
+        let grey = Color32::from_gray;
+        for (panel, dim, text) in [
+            (grey(0xc0), grey(0x60), grey(0)),
+            (Color32::from_rgba_unmultiplied(0x76, 0x76, 0x76, 0), grey(0x76), grey(0x80)),
+            (Color32::from_rgba_unmultiplied(20, 20, 30, 90), grey(0x76), grey(0xf0)),
+        ] {
+            let mut t = Tokens::themed(true, ColorVision::ALL[0]);
+            (t.panel, t.text_dim, t.text) = (panel, dim, text);
+            themes.push(t);
+        }
+        for t in themes {
+            let (fill, ink) = t.text_on_view();
+            assert!(fill.is_opaque() && contrast_ratio(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
         }
     }
 
