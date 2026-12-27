@@ -138,3 +138,107 @@ fn cylinder_top_to_offset_circle_adds_frustum_volume() {
     let added = volume(&mut s) - before;
     assert!(rel(added, expected) < 1e-3, "{added} vs {expected}");
 }
+
+/// #40184: an oval 12 high, a loft from it down to a circle of radius 10, shelled 3 thick with the
+/// loft's sides and bottom open, so the wall ends below on the loft's side faces, and a stem of
+/// radius 11 from below up to the inside of the top. The stem meets the long inner walls (radius
+/// 61, about y = 52.307 and y = -52.307) in four upright edges, one of them at
+/// [`STEM_EDGE`] and the others its mirror images in x and in y.
+fn stem_in_a_shell_over_a_loft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C", "offset": "-12.0"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "O", "offset": "0"}));
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [20.0, 0], "start": [22.857142857142858, -7.472398188926869], "end": [22.857142857142858, 7.472398188926869], "id": "r"}),
+    );
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [0, -52.306787322488084], "start": [22.857142857142858, 7.472398188926869], "end": [-22.857142857142858, 7.472398188926869], "id": "t"}),
+    );
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [-20.0, 0], "start": [-22.857142857142858, 7.472398188926869], "end": [-22.857142857142858, -7.472398188926869], "id": "l"}),
+    );
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [0, 52.306787322488084], "start": [-22.857142857142858, -7.472398188926869], "end": [22.857142857142858, -7.472398188926869], "id": "b"}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "O", "distance": 12.0, "operation": "new", "name": "E"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "C"}, {"sketch": "O"}], "operation": "join", "name": "L"}));
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"body": "Body1", "faces": [[1.0, 1.0, -12.0], [0, 10.846606338755958, -6.0], [0, -10.846606338755958, -6.0], [19.0, 0, -6.0], [-19.0, 0, -6.0]], "tangent_chain": true, "thickness": "3.0"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S", "offset": "-16.0"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 11.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 26.5, "operation": "join", "name": "Stem"}));
+    s
+}
+
+/// One upright edge between the stem and an inner wall.
+const STEM_EDGE: (f64, f64) = (7.2656364954634585, -8.258966419340224);
+
+/// The part without rounds, as 0.72.0 measures it, and what one round of 0.45, 0.505 and 1 adds:
+/// the region between the stem's circle, the wall's and the ball's, each point of it filled
+/// from the loft's side face up to the inside of the top at z = 9. That face is ruled between the
+/// circle's and the oval's splines; the region was integrated over it by Gauss points, apart from
+/// the kernel. For 0.45 and 0.5, which 0.72.0 rounds, the integral agrees with it to 4e-6 mm³.
+const STEM_PLAIN: f64 = 16435.38506;
+const STEM_FILLS: [(f64, f64); 3] = [(0.45, 6.254314), (0.505, 7.725164), (1.0, 25.905577)];
+
+/// A round of one of those edges runs out below on the loft's side face. To close its end the
+/// kernel continued that face by 7.5 times the radius, which from 0.505 on put a crease
+/// into it that the validity check does not pass, and the round was refused. It is then built with
+/// the face continued only as far as needed. 0.45 built before and builds the same.
+#[test]
+fn an_upright_round_runs_out_onto_a_lofts_side_face() {
+    let (x, y) = STEM_EDGE;
+    for (radius, fill) in STEM_FILLS {
+        let mut s = stem_in_a_shell_over_a_loft();
+        let plain = volume(&mut s);
+        assert!((plain - STEM_PLAIN).abs() < 1e-4, "{plain}");
+        run(&mut s, "solid.fillet", json!({"edges": [[x, y, 1]], "radius": radius}));
+        let got = volume(&mut s) - plain;
+        assert!((got - fill).abs() < 1e-4, "radius {radius}: added {got}, not {fill}");
+    }
+}
+
+/// All four edges at once: the part is its own mirror image in x and in y, so four times the fill.
+#[test]
+fn four_upright_rounds_run_out_onto_a_lofts_side_faces() {
+    let (x, y) = STEM_EDGE;
+    let mut s = stem_in_a_shell_over_a_loft();
+    let plain = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[x, y, 1], [-x, y, 1], [x, -y, 1], [-x, -y, 1]], "radius": 1}));
+    let got = volume(&mut s) - plain;
+    let [.., (_, fill)] = STEM_FILLS;
+    assert!((got - 4.0 * fill).abs() < 4e-4, "added {got}, not four times {fill}");
+}
+
+/// `fillet-onto-loft-side-reduced-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI
+/// (`file.save`, without a preview): the part above with one edge rounded 1 and the option to
+/// reduce a radius that does not fit. 0.72.0 refused 1 and reduced it to 0.502: 16443.0267 mm³.
+/// This build rounds it 1 (the blend family's pending result version,
+/// `blend-end-on-a-free-form-face-left-open.txt`), but the saved round keeps its size until it is
+/// given another.
+#[test]
+fn a_reduced_round_onto_a_lofts_side_saved_by_0_72_0_keeps_its_size() {
+    let (x, y) = STEM_EDGE;
+    let mut fresh = stem_in_a_shell_over_a_loft();
+    let made = run(&mut fresh, "solid.fillet", json!({"edges": [[x, y, 1]], "radius": 1, "fit": "reduce"}));
+    let now = volume(&mut fresh);
+    let [.., (_, fill)] = STEM_FILLS;
+    assert!((now - STEM_PLAIN - fill).abs() < 1e-4, "not reduced: {now}, {made}");
+    let file = "fillet-onto-loft-side-reduced-0.72.0.sc";
+    super::blend_fit::stays_as_saved_until_its_size_changes(file, "Fillet1", 0.502, 16443.0267027826, now);
+}

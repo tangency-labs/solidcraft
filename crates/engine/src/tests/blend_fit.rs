@@ -1499,7 +1499,7 @@ fn warning(s: &Session, name: &str) -> String {
 /// volume of `saved` though this version builds more, stays as it was: opened, rebuilt from the
 /// design alone, saved and opened again, renamed, and with an edit elsewhere in the design. An
 /// edit that asks for the same round keeps it too; one of its size gets `now`, and says so.
-fn stays_as_saved_until_its_size_changes(file: &str, name: &str, radius: f64, saved: f64, now: f64) {
+pub(super) fn stays_as_saved_until_its_size_changes(file: &str, name: &str, radius: f64, saved: f64, now: f64) {
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6;
     assert!((saved - now).abs() > 1e-3, "this version builds another size");
     let (mut s, said) = opened_as_saved(file);

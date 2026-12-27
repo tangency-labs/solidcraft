@@ -22,11 +22,14 @@
 //! end face whose side edges are both cliff edges, the end face is the side face whose
 //! surface holds the other side edge or, where neither surface holds it and only one tangent
 //! plane at the vertex holds the other side edge's direction there, that plane's face (WR-783);
-//! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
+//! otherwise, as upstream, the first side's, whatever its surface. A free-form end face is
+//! continued no further than the blend needs where the session's caller asks for it
+//! (`short_end`, tangency-labs/solidcraft#40184). There is no recursion.
 
 mod chord_end;
 mod foot;
 pub(crate) mod reach;
+mod short_end;
 
 use std::collections::BTreeMap;
 
@@ -65,6 +68,13 @@ use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, Vertex, VertexId};
 
 const OP: &str = "blend::fillet_corner::topology::make_nx1_corner_topology";
+
+/// How far an end surface is continued past its sides, in sizes of the blend
+/// ([`find_surface_extension_dist_at_corner`]).
+///
+/// In `prog_test`, Fillet test `my_test_suite_0` iter: 2 will create a surface with a slight
+/// crease for extension values greater than about 7.5.
+const EXTENSION_FACTOR: f64 = 7.5;
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -429,10 +439,7 @@ pub fn find_surface_extension_dist_at_corner(
         SolverObject::SurfaceSurface(_) => {}
     }
 
-    // In prog_test, Fillet test my_test_suite_0 iter: 2 will create a surface
-    // with a slight crease for extension values greater than about 7.5.
-    let rad_factor = 7.5;
-    Ok(rad_factor * ext_dist)
+    Ok(EXTENSION_FACTOR * ext_dist)
 }
 
 /// `SmVariableRadiusFS::GetFilletRadius` at the corner end of `fillet_edgeuse`: the law's
@@ -2733,6 +2740,9 @@ impl FilletCorner {
 
         // compute how much to extend the sideSurface to make sure it covers the 'hole'
         let has_turned_back = turned_back.iter().any(Option::is_some);
+        // the blend's size, where the end face is continued by the whole multiple of it
+        let size = (extend_edge.is_some() && !has_turned_back && ext_dist > EFF_ZERO)
+            .then_some(ext_dist / EXTENSION_FACTOR);
         let mut do_extend = extend_edge.is_some() || has_turned_back;
         if ext_dist > EFF_ZERO && !do_extend && matches!(solver, SolverObject::ConstantRadius(_)) {
             ext_dist *= 0.1; // use only a small extension
@@ -2870,6 +2880,28 @@ impl FilletCorner {
                     }
                     _ => None,
                 };
+                // Not upstream: a free-form end face continued no further than the blend needs,
+                // on the last try of a blend that was refused (`short_end`)
+                let free_form = target
+                    .face(face)?
+                    .surface
+                    .as_ref()
+                    .is_some_and(short_end::is_free_form);
+                if let (Some(size), true, false) = (size, free_form, tangent_end) {
+                    self.free_form_end = true;
+                    if self.short_end_face {
+                        ext_dist = short_end::needed_extension(
+                            k,
+                            target,
+                            solver.base(),
+                            face,
+                            vertex,
+                            size,
+                            linear,
+                            ext_dist,
+                        )?;
+                    }
+                }
                 let surface = need(
                     target.face(face)?.surface.as_ref(),
                     "end face without surface",
