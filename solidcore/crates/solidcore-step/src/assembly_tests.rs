@@ -586,10 +586,12 @@ fn a_cone_of_nearly_a_right_angle_is_its_plane_and_a_steeper_one_a_cone() {
 #[test]
 fn a_cone_is_its_plane_by_its_own_climb_not_its_edges_misfit() {
     let right = std::f64::consts::FRAC_PI_2;
+    // 1.5707963, as a writer with seven decimals has it.
+    let seven_decimals = (right * 1e7).floor() / 1e7;
     for (half_angle, side, off, plane) in [
         (right - 7e-12, 10.0, 2e-6, true),
-        (1.5707963, 10.0, 0.0, true),
-        (1.5707963, 1000.0, 2e-6, true),
+        (seven_decimals, 10.0, 0.0, true),
+        (seven_decimals, 1000.0, 2e-6, true),
         (right - 1e-5, 10.0, 0.0, false),
         (right - 7e-12, 10.0, 2e-3, false),
     ] {
