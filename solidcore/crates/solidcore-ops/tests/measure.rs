@@ -2470,7 +2470,7 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
 /// A tolerant imported-style rim need not lie on either of the surfaces it joins. The exact
 /// cylinder still fits the record: its radius-r, height-h faces and pcurves are unchanged,
 /// while the closed rim is moved radially and axially by g. Its tube covers sqrt(2) g and
-/// its end vertex's ball covers the same gap. Thus V = integral_0^h pi r^2 dz = pi r^2 h,
+/// its end vertex's ball covers the same gap. Thus `V = integral_0^h pi r^2 dz = pi r^2 h`,
 /// independent of g. Interior face points and picks must use those trimmed surfaces.
 #[test]
 fn tolerant_closed_rims_keep_exact_face_points_and_picks() {
@@ -2549,7 +2549,7 @@ fn tolerant_closed_rims_keep_exact_face_points_and_picks() {
                     let distance = body.edge_face_largest_gap(&order, rim, face).unwrap();
                     assert!(distance + 1e-9 >= gap, "{case}: gap {distance}");
                     assert!(
-                        distance <= 2.0_f64.sqrt() * gap + 1e-9,
+                        distance <= std::f64::consts::SQRT_2 * gap + 1e-9,
                         "{case}: gap {distance}"
                     );
                 }
