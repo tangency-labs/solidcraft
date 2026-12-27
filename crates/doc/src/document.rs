@@ -4649,15 +4649,6 @@ pub enum FeatureKind {
         /// The first picked edge's distance (with `edge_distances` empty, every edge's).
         #[walk(length = "Distance")]
         distance: Expr,
-        /// The distances of the picked edges after the first (#34041), one per point of `edges`
-        /// past the first, in its order. Empty, every edge moves by `distance`, as features saved
-        /// before it do (`format/pending/surface-extend-edge-distances.rs`).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[walk(length = |_i: usize, _n: usize| "Edge distance")]
-        edge_distances: Vec<Expr>,
-        /// Picked edges whose distance varies along them (#34041), each between places on it.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        varying: Vec<VaryingDistance>,
         /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
         /// design.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4672,6 +4663,18 @@ pub enum FeatureKind {
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
+        /// The distances of the picked edges after the first (#34041), one per point of `edges`
+        /// past the first, in its order. Empty, every edge moves by `distance`, as features saved
+        /// before it do (`format/pending/surface-extend-edge-distances.rs`).
+        ///
+        /// These and `varying` are the feature's last inputs, after `angle` and `up_to`: an older build,
+        /// which doesn't read them, saves the names of the inputs before them, by their place.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Edge distance")]
+        edge_distances: Vec<Expr>,
+        /// Picked edges whose distance varies along them (#34041), each between places on it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        varying: Vec<VaryingDistance>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         neighbours: bool,
         /// A result whose shells close stays a surface body (#21969). New features save it;
@@ -8558,6 +8561,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
 
 /// The document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")] // the derived fns are its own, called by the impls after it
 pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
@@ -8653,7 +8657,7 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(deserialize_with = "crate::format::deserialize_features", serialize_with = "crate::pick_distances::serialize_features")]
+    #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9329,6 +9333,19 @@ fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>
 
 fn default_units() -> String {
     "mm".into()
+}
+
+/// As its file holds it ([`crate::pick_distances::in_file`]).
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Document::serialize(&crate::pick_distances::in_file(self), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Document::deserialize(deserializer)
+    }
 }
 
 impl Default for Document {

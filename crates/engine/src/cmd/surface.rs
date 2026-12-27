@@ -11971,6 +11971,33 @@ mod tests {
         }
     }
 
+    /// `surface-extend-each-units-0.74.0.sc`: a design in inches with three 20 × 20 mm sheets, each
+    /// with its edges x = 20 and z = 20 extended by a and b, (20 + a) · (20 + b), and a 5 × 5 mm box
+    /// `d5 + 10 mm` long. The 0.74.0 release CLI, which reads only the first distance, changed its units
+    /// to millimetres and saved it.
+    /// - `Quarter`, 2 mm and `1/4`: that was 6.35 mm and is 0.25 mm in the new units (445.5 mm²). It is
+    ///   dropped, with a warning, and both edges move by 2 mm as in that release: 484 mm².
+    /// - `First`, 1 mm and 3 mm (483 mm²), and `Second`, 2 mm and 6 mm (572 mm²), say their units and
+    ///   stay. That release saved no names for their second distances, d5 and d7. `Second` is the
+    ///   earlier one in the timeline and would now get d5, the lowest free name, and the box be
+    ///   6 + 10 mm long (400 mm³). Each has its own back: 3 + 10 mm, 325 mm³.
+    #[test]
+    fn distances_per_edge_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-extend-each-units-0.74.0.sc", windowed);
+            for (name, want) in [("Quarter", 484.0), ("First", 483.0), ("Second", 572.0)] {
+                assert!((area(&s, name) - want).abs() < 1e-6, "{name}: {} for {want}", area(&s, name));
+            }
+            assert!((volume(&s, "Box") - 325.0).abs() < 1e-6, "{}", volume(&s, "Box"));
+            for (name, names) in [("Quarter", json!(["d8"])), ("First", json!(["d4", "d5"])), ("Second", json!(["d6", "d7"]))] {
+                let f = saved_feature(&s, name);
+                assert_eq!(f["param_names"], names, "{f}");
+                let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+                assert_eq!((f.get("edge_distances").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
+            }
+        }
+    }
+
     /// The model saved with distances of the edges' own, or one that varies, says so, also in its
     /// format, which an older build (one that moves every edge by the first) then doesn't read: it
     /// would keep these sheets as bodies of its own. Without the mark it is such a build's, and is
@@ -16939,6 +16966,34 @@ mod tests {
                 }
             }
             assert!(said.contains("(1 mm, 3 mm)"), "{opened}");
+        }
+    }
+
+    /// `thicken-varying-units-0.74.0.sc`: a design in inches with a 20 × 10 mm sheet (200 mm²) thickened
+    /// three times, evenly from x = 0 to x = 20, and a 5 × 5 mm box `d3 + 10 mm` long. The 0.74.0 release
+    /// CLI, which reads only the first size, changed its units to millimetres and saved it.
+    /// - `Quarter`, from 2 mm to `1/4`: that was 6.35 mm and is 0.25 mm in the new units (225 mm³). It is
+    ///   dropped, with a warning, and the slab is 2 mm thick as in that release: 400 mm³.
+    /// - `First`, 1 mm to 3 mm (400 mm³), and `Second`, 2 mm to 6 mm (800 mm³), say their units and
+    ///   stay. That release saved no names for their second sizes, d3 and d5. `Second` is the earlier one
+    ///   in the timeline and would now get d3, the lowest free name, and the box be 6 + 10 mm long
+    ///   (400 mm³). Each has its own back: 3 + 10 mm, 325 mm³.
+    #[test]
+    fn varying_thicknesses_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-units-0.74.0.sc");
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        s.settle_recheck(true);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        for (name, want) in [("Quarter", 400.0), ("First", 400.0), ("Second", 800.0), ("Box", 325.0)] {
+            let got = volume(&s, name);
+            assert!((got - want).abs() < want * 1e-6, "{name}: {got} for {want}");
+        }
+        for (name, names) in [("Quarter", json!(["d6"])), ("First", json!(["d2", "d3"])), ("Second", json!(["d4", "d5"]))] {
+            let f = feature_in_file(&s, name);
+            assert_eq!(f["param_names"], names, "{f}");
+            let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+            assert_eq!((f.get("varying").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
         }
     }
 

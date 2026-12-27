@@ -498,8 +498,8 @@ fn write_container(
     let whole = doc.newer_file.is_some();
     let mut features = Vec::new();
     let mut features_text = Vec::new();
-    for in_file in solidcraft_doc::features_in_file(&doc.features) {
-        let replacements = match &in_file.feature.kind {
+    for feature in &solidcraft_doc::in_file(doc).features {
+        let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
                 // as MAX_STEP_BYTES still fits in a design file.
@@ -534,7 +534,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(&in_file, replacements).map_err(invalid)?;
+        let mut value = replace(feature, replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -6117,7 +6117,8 @@ mod tests {
             }
             let what = format!("{compression:?}, newer: {newer}");
             let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
-            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}});
+            let inputs = json!({"units": "mm", "names": [doc.features[1].param_names[1]]});
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}, "inputs": inputs});
             assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
             for thickness in ["1", "2"] {
                 let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();

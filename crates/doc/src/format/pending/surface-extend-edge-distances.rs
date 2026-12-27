@@ -15,5 +15,11 @@
 //! older build writes all three back as they came, whatever it did to the feature; where its
 //! distance, edges or those settings are not the same any more, or it goes up to a target, this
 //! build drops them with a warning, and every edge moves by `distance`, as that build showed.
+//! `inputs` beside them has the design's `units` and the parameter `names` of `edge_distances` and of
+//! the sizes in `varying`, in that order. A release that changes the units leaves a distance it can't read
+//! as it was written: a feature with one that is another length in the new units (`1/4`, in inches and then in
+//! millimetres) loses them in the same way. It saves no names for them either: they get the ones in
+//! `names` back where nothing else has them. They are the feature's last inputs, after the angle, so
+//! that the names that release does save stay right.
 //! Where they are the same, the model that build saved with the design (every edge moved by
 //! `distance`) is not taken for the feature's, nor kept as the saved body: the design is evaluated.

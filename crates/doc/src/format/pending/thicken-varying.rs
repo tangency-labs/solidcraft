@@ -16,6 +16,10 @@
 //! they came, whatever it did to the feature; where the thickness or the sheets are not the same any
 //! more, or a sheet is in another component, this build drops them with a warning, and the sheet is
 //! `thickness` thick everywhere, as that build showed.
+//! `inputs` beside them has the design's `units` and the parameter `names` of the sizes in `then`. A
+//! release that changes the units leaves a size it can't read as it was written: one that is another
+//! length in the new units (`1/4`, in inches and then in millimetres) is dropped in the same way. It
+//! saves no names for them either: they get the ones in `names` back where nothing else has them.
 //! Where they are the same, the model that build saved with the design (the sheet `thickness` thick
 //! everywhere) is not taken for the feature's, nor kept as the saved body: the design is evaluated.
 //! So it does with a feature given to `timeline.add` as a file has it, always: the ids don't say

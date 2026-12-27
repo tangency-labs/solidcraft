@@ -35,7 +35,9 @@ fn through_an_older_build(edit: impl Fn(&mut Value)) -> Document {
 fn distances_of_picks_are_saved_with_what_they_go_with() {
     let d = each();
     let file = saved(&d);
-    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]]});
+    let names = &d.features[0].param_names[1..];
+    assert_eq!(names.len(), 2);
+    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]], "inputs": {"units": "mm", "names": names}});
     assert_eq!(file["features"][0]["distances_saved_with"], note);
     let opened = through_an_older_build(|_| {});
     assert_eq!(opened.features[0].kind, d.features[0].kind);
@@ -102,6 +104,55 @@ fn distances_an_older_build_left_alone_are_kept() {
         assert_eq!((edge_distances.len(), varying.len()), (1, 1), "{what}");
         assert!(opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
     }
+}
+
+/// Distances of a design in inches, its units made millimetres by an older build, which leaves these as
+/// they were written: 2 mm and `second` for the edge x = 20 and y = 20, the last one going to `end`. They
+/// are kept where each is as long as before. A sum of plain numbers, as a distance or at the end of
+/// a varying one, was 6.35 mm and would be 0.25 mm: all are dropped, with a warning.
+#[test]
+fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
+    for (second, end, kept) in [("6 mm", "1/4 in", true), ("4", "5", true), ("1/4", "6 mm", false), ("6 mm", "1/4", false)] {
+        let mut d = each();
+        d.units = "in".into();
+        if let FeatureKind::SurfaceExtend { distance, edge_distances, varying, .. } = &mut d.features[0].kind {
+            *distance = "2 mm".into();
+            *edge_distances = vec![second.into()];
+            varying[0].places.then[0].size = end.into();
+        }
+        let mut file = saved(&d);
+        file["units"] = json!("mm");
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &opened.features[0].kind else { panic!("{second} to {end}") };
+        assert_eq!((edge_distances.len(), varying.len()), if kept { (1, 1) } else { (0, 0) }, "{second} to {end}");
+        let dropped = opened.load_warnings.iter().any(|said| said.starts_with("Each: changed in an older SolidCraft") && said.contains("(2 mm, "));
+        assert_eq!((opened.load_warnings.len(), dropped), if kept { (0, false) } else { (1, true) }, "{second} to {end}: {:?}", opened.load_warnings);
+    }
+}
+
+/// An older build knows two names of an Angle extension, its distance's and its angle's, and saves those.
+/// They are the first here too, so the angle's stays its own, and the names of the edges' other distances
+/// come back, also where the order of the timeline and the lowest free names (d1 and up) would give
+/// others.
+#[test]
+fn the_distances_an_older_build_saved_no_names_for_get_theirs_back() {
+    let names = |d: &Document| d.features.iter().map(|f| f.param_names.clone()).collect::<Vec<_>>();
+    let mut d = each();
+    if let FeatureKind::SurfaceExtend { mode, angle, .. } = &mut d.features[0].kind {
+        *mode = crate::ExtendMode::Law;
+        *angle = Some("30".into());
+    }
+    let labels: Vec<_> = d.features[0].kind.inputs().into_iter().map(|(label, _, _)| label).collect();
+    assert_eq!(labels, ["Distance", "Angle", "Edge distance", "Size at next place"]);
+    let second = d.add_feature(d.features[0].kind.clone(), Some("Second")).unwrap();
+    d.features[0].param_names = ["a", "t", "y", "z"].map(String::from).to_vec();
+    d.feature_mut(second).unwrap().param_names = ["b", "u", "w", "x"].map(String::from).to_vec();
+    let mut file = saved(&d);
+    file["features"][0]["param_names"] = json!(["a", "t"]);
+    file["features"][1]["param_names"] = json!(["b", "u"]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+    assert_eq!(names(&opened), names(&d));
 }
 
 /// Distances of a feature whose settings aren't the default ones say which they go with: an Angle
