@@ -54,6 +54,7 @@
 use super::cavity::material_at;
 use super::p1::ignored_unless_defect;
 use super::p2::select_offset_faceuse;
+use super::round_end::RoundEnds;
 use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
@@ -83,6 +84,10 @@ pub(super) const OP: &str = "offset::offset_executive::closing_strips";
 const SECTIONS: u32 = 64;
 /// The most steps the point at the wall's distance from two faces is worked out in.
 const STEPS: usize = 48;
+/// The steps of a corner that follow the tangent planes alone. Where a wall is about as thick as the
+/// radius of a hollow face, or thicker, such steps go round the foot and never settle: the ones after
+/// these take the face's curvature in.
+const TANGENT_STEPS: usize = 8;
 /// The halvings that find where between two sections a strip closes.
 const HALVINGS: usize = 40;
 /// The sections the part of a strip between its end and a closed run is looked at in.
@@ -161,9 +166,25 @@ impl Side {
 
     /// One step from the foot `uv` towards that of `p`, held in the surface's domain: past its
     /// boundary the surface goes on along its tangent plane there, as an offset face is extended.
-    fn step(&self, uv: Point2, s: Point3, [su, sv]: [Vec3; 2], p: Point3) -> Point2 {
+    /// `bend`: what the surface's curvature adds to the square of the way ([`Self::bend`]).
+    fn step(
+        &self,
+        uv: Point2,
+        s: Point3,
+        [su, sv]: [Vec3; 2],
+        p: Point3,
+        bend: [f64; 3],
+    ) -> Point2 {
         let r = p - s;
-        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let flat = [su.dot(su), su.dot(sv), sv.dot(sv)];
+        let [uu, both, vv] = bend;
+        let [e, f, g] = [flat[0] - uu, flat[1] - both, flat[2] - vv];
+        // (past the face's own centre the way has no least length there: along the tangent plane)
+        let [e, f, g] = if e > 0.0 && e * g - f * f > 0.0 {
+            [e, f, g]
+        } else {
+            flat
+        };
         let det = e * g - f * f;
         if det.is_nan() || det <= 0.0 {
             return uv;
@@ -176,6 +197,23 @@ impl Side {
     }
 }
 
+impl Side {
+    /// The surface's second derivatives at `uv`, along `uu`, `uv` and `vv`, each times `r`, the way
+    /// from the surface's point there; nought where it has none.
+    fn bend(&self, k: &Kernel, uv: Point2, r: Vec3) -> Result<[f64; 3]> {
+        let d = self
+            .surface
+            .evaluate(k, uv, 2, 2, EvaluateFlags::default())?;
+        Ok([(2, 0), (1, 1), (0, 2)].map(|(i, j)| {
+            let second = d.get(i).and_then(|row| row.get(j));
+            second
+                .map(|s| s.dot(r))
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.0)
+        }))
+    }
+}
+
 /// A section across a strip: the plane through `through` square to the unit `along`.
 #[derive(Clone, Copy)]
 pub(super) struct Section {
@@ -184,7 +222,9 @@ pub(super) struct Section {
 }
 
 /// The point of `section` at `wall` inside both `sides`, by Newton's method on their signed
-/// distances (whose gradients are the normals at the feet) from the feet `from`. `None` where the
+/// distances (whose gradients are the normals at the feet) from the feet `from`. The feet follow
+/// the tangent planes first, and the faces' curvature where that does not settle
+/// ([`TANGENT_STEPS`]; pinned by `the_corner_of_two_curved_offsets_is_where_they_meet`). `None` where the
 /// sides are parallel in the section and do not run on into each other, or the steps do not
 /// settle.
 pub(super) fn corner(
@@ -199,7 +239,7 @@ pub(super) fn corner(
     let [side_a, side_b] = sides;
     let [mut uv_a, mut uv_b] = from;
     let mut last: Option<Point3> = None;
-    for _ in 0..STEPS {
+    for step in 0..STEPS {
         let (Some((s_a, d_a, n_a)), Some((s_b, d_b, n_b))) =
             (side_a.at(k, uv_a)?, side_b.at(k, uv_b)?)
         else {
@@ -221,8 +261,16 @@ pub(super) fn corner(
             return Ok(Some(p));
         }
         last = Some(p);
-        uv_a = side_a.step(uv_a, s_a, d_a, p);
-        uv_b = side_b.step(uv_b, s_b, d_b, p);
+        let [bend_a, bend_b] = if step < TANGENT_STEPS {
+            [[0.0; 3]; 2]
+        } else {
+            [
+                side_a.bend(k, uv_a, p - s_a)?,
+                side_b.bend(k, uv_b, p - s_b)?,
+            ]
+        };
+        uv_a = side_a.step(uv_a, s_a, d_a, p, bend_a);
+        uv_b = side_b.step(uv_b, s_b, d_b, p, bend_b);
     }
     Ok(None)
 }
@@ -1046,7 +1094,7 @@ pub(super) fn split(
     tan_tol: f64,
 ) -> Result<Option<Splits>> {
     let mut found = Vec::new();
-    for f in b.face_list().to_vec() {
+    for f in faces_that_stay(k, b, open, wall, tan_tol)? {
         for strip in strips(k, b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
             found.extend(closing(k, b, strip, open, wall)?);
@@ -1067,6 +1115,24 @@ pub(super) fn split(
         done.insert(face);
     }
     Ok((!out.closed.is_empty()).then_some(out))
+}
+
+/// The faces of `b` without those the offset leaves out as a whole, as the last pieces of a round
+/// within its end's wall ([`RoundEnds`]). Such a piece looks closed along parts of its length too: a
+/// round whose radius changes by 0.15 mm within 0.75 mm of its end was split there into three at a
+/// wall of 0.776 mm, no part was the last piece any more, and the shell was refused.
+/// Pinned by `a_shell_passes_the_last_piece_of_a_varying_round` (solidcore-ops).
+fn faces_that_stay(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    tan_tol: f64,
+) -> Result<Vec<FaceId>> {
+    let gone = RoundEnds::find(k, b, wall, open, tan_tol)?.faces;
+    let mut faces = b.face_list().to_vec();
+    faces.retain(|f| !gone.contains(f));
+    Ok(faces)
 }
 
 /// Takes the closed parts out of `found` that tell an event another strip tells too (#39522).
@@ -1150,7 +1216,7 @@ pub(super) fn any(
     tan_tol: f64,
 ) -> Result<bool> {
     let mut b = original.clone_standing_for_self_keeping_definitions()?;
-    for f in b.face_list().to_vec() {
+    for f in faces_that_stay(k, &mut b, open, wall, tan_tol)? {
         for strip in strips(k, &mut b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
             let Some((shape, runs)) = closing(k, &mut b, strip, open, wall)? else {
@@ -1675,7 +1741,8 @@ pub(super) mod tests {
     }
 
     /// What `split` makes of the chamfered block, and how many faces, edges and vertices the
-    /// block gains; `any` must say beforehand whether it splits a strip, which leaves corners.
+    /// block gains; `any` must say beforehand whether it finds a piece that closes: in part, or all
+    /// of the chamfer, which is wider at one end than at the other.
     fn split_at(wall: f64, open_at: f64) -> (Option<Splits>, Brep, [usize; 3]) {
         let mut k = Kernel::default();
         let b = widening_chamfer(&mut k);
@@ -1693,8 +1760,8 @@ pub(super) mod tests {
         assert_eq!(count(&b), before, "`any` leaves the body alone");
         let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
         let made = split(&mut k, &mut copy, &open, wall, SMOOTH).unwrap();
-        let splits = made.as_ref().is_some_and(|m| !m.corners.is_empty());
-        assert_eq!(splits, closes, "wall {wall}");
+        let found = made.as_ref().is_some_and(|m| !m.closed.is_empty());
+        assert_eq!(found, closes, "wall {wall}");
         let after = count(&copy);
         let gained = [0, 1, 2].map(|i| after[i] - before[i]);
         (made, copy, gained)

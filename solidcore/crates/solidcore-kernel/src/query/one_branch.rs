@@ -190,7 +190,11 @@ impl OneBranch<'_> {
     fn tangents(&self, boxes: [Box2; 2]) -> Result<Option<([Tangents; 2], f64)>> {
         let ([n1, n2], [b1, b2]) = (&self.nets, boxes);
         Ok(match (first_partials(n1, b1)?, first_partials(n2, b2)?) {
-            (Some((a, on_a)), Some((b, on_b))) => Some(([a, b], round_up(on_a + on_b))),
+            (Some((a, on_a)), Some((b, on_b))) => {
+                // (two that jump nowhere: nought is no rounded sum, and no gap at all is needed)
+                let jump = on_a + on_b;
+                Some(([a, b], if jump > 0.0 { round_up(jump) } else { 0.0 }))
+            }
             _ => None,
         })
     }
@@ -259,7 +263,9 @@ fn first_partials(net: &NetSurface, [u, v]: Box2) -> Result<Option<(Tangents, f6
                     None => return Ok(None),
                 }
             };
-            jump = round_up(jump + slack);
+            if slack > 0.0 {
+                jump = round_up(jump + slack);
+            }
         }
     }
     Ok(all.map(|all| (all, jump)))
