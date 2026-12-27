@@ -11855,8 +11855,8 @@ fn a_piece_of_a_frozen_projection_stays_when_it_is_resumed_after_a_reversal() {
 /// by a release that keeps no record of the source's points, where the source's sketch was replaced by
 /// one drawn from the other end, and where the projection was repaired to such a spline. So it is where
 /// the source follows a parameter that was changed before: by the next change of it the piece goes
-/// along, and it is still there when the source is suppressed. After each step the design shows the
-/// same from what is stored.
+/// along. It is still there when the source is suppressed or deleted, right away and after such a
+/// change. After each step the design shows the same from what is stored.
 #[test]
 fn a_piece_stays_on_its_part_however_its_source_came_to_run_the_other_way() {
     let ways = ["reversed", "pasted", "older", "replaced", "repaired"];
@@ -11921,6 +11921,11 @@ fn a_piece_stays_on_its_part_however_its_source_came_to_run_the_other_way() {
         };
         assert_eq!(said(&s), Vec::<String>::new(), "{what}, {t}");
         near(&s, 0.0, "done");
+        for lost in ["timeline.suppress", "timeline.delete"] {
+            let mut without = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            run(&mut without, lost, json!({"feature": if what == "repaired" { "Other" } else { "Station" }}));
+            near(&without, 0.0, lost);
+        }
         change(&mut s, t + 5);
         assert_eq!(said(&s), Vec::<String>::new(), "{what}, {t}, moved");
         // The points of the other spline follow no parameter.
