@@ -7091,7 +7091,9 @@ fn cut_at_the_seam(
             if !(before.0 < mid && mid < after.0) {
                 break;
             }
-            let Some(w) = drop_at(mid, Some(before.1))? else {
+            // (from no guess: beside the seam a point has a foot on either side of it, and a drop
+            // from a guess takes the one nearest the guess, not the point)
+            let Some(w) = drop_at(mid, None)? else {
                 return Ok(vec![piece]);
             };
             if across(w, before.1) {

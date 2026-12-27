@@ -69,6 +69,7 @@ use std::collections::BTreeMap;
 
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{geodesic_end, Side};
+use crate::curve::line::Line;
 use crate::error::curve::CurveFailure;
 use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -637,10 +638,10 @@ impl Ground {
     /// it meets one before that.
     fn carry(&self, k: &Kernel, from: Point3, along: Vec3, reach: f64) -> Result<Curve> {
         if self.plane {
-            Ok(Curve::from(create_line_segment(
-                from,
-                from + along * reach,
-            )?))
+            // (on its own length, as a geodesic is: its parameters are read as lengths)
+            let to = from + along * reach;
+            let long = Extent1d::from_raw(0.0, reach);
+            Line::create_line_segment(3, from, to, Some(&long)).map(Curve::from)
         } else {
             geodesic(k, &self.on, &self.on_dom, from, along, reach, self.tol)
         }

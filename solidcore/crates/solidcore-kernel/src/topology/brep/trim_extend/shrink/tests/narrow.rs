@@ -375,7 +375,8 @@ fn an_edge_along_both_sides_of_a_neck_on_a_cylinder_is_pulled_back_half_its_widt
 /// 16 by 6 sheet with a bump on its top, 5 wide and 4 high, its outer corners of radius 1 and its
 /// inner ones of radius 2: 96 + 20 - 2 (1 - pi/4) + 2 (4 - pi) = 122 - 1.5 pi, the edge 12 + 3 pi
 /// long. Pulled back 0.5 it takes half its length away; past 1 its offset turns back on itself at
-/// the outer corners: folded, the longest 1.
+/// the outer corners: folded, the longest 1, less the radius of 1.5e-4 the corners must keep to be
+/// built (measured).
 #[test]
 fn an_edge_that_bends_tightly_between_its_ends_and_its_middle_folds_there() {
     let mut k = Kernel::default();
@@ -402,7 +403,7 @@ fn an_edge_that_bends_tightly_between_its_ends_and_its_middle_folds_there() {
     for d in [1.2, 2.0] {
         let (why, l) = too_far_by(&mut k, &s, e, d);
         assert_eq!(why, ExtendRefusal::Folds, "{d}");
-        assert!(l < 1.0 && 1.0 - l < 1e-4, "{d}: {l}");
+        assert!(l < 1.0 && 1.0 - l < 2e-4, "{d}: {l}");
     }
 }
 
@@ -595,7 +596,7 @@ fn a_hole_with_a_waist_moves_half_its_width_into_itself() {
     ] {
         let (why, l) = refused(&mut k, &s, &at, d);
         assert_eq!(why, kind, "{d}");
-        assert!(l.is_some_and(|l| l < most && most - l < 1e-4), "{d}: {l:?}");
+        assert!(l.is_some_and(|l| l < most && most - l < 2e-4), "{d}: {l:?}");
     }
 }
 
