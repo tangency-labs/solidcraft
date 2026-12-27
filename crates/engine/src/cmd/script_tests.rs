@@ -477,6 +477,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
     s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
     s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    s.doc_mut().other_entries.insert("extra/data.bin".into(), Some(b"hello".into()));
     s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
         id: solidcraft_doc::ids::ObjectId::numbered(90),
         component: 0,
@@ -511,6 +512,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "construction plane sizes",
         "the design's Front and Top",
         "plugin data",
+        "another program's data in the design's file",
         "bend notes (sheet.bend_notes.add)",
         "live-canvas plugin screens (plugin.screen)",
         "materials the imported files gave their bodies",

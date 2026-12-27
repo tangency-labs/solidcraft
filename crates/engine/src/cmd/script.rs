@@ -655,7 +655,7 @@ script_fields! {
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
-        edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
+        edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, other_entries, render,
         bend_notes, plugin_screens, file_materials,
     ],
     other: [
@@ -744,6 +744,7 @@ fn timeline_steps(
         (doc.plane_extents.is_empty(), "construction plane sizes"),
         (doc.view_frame.is_none(), "the design's Front and Top"),
         (doc.plugin_data.is_empty(), "plugin data"),
+        (doc.other_entries.is_empty(), "another program's data in the design's file"),
         (doc.render.is_empty(), "render settings"),
         (doc.bend_notes.is_empty(), "bend notes (sheet.bend_notes.add)"),
         (doc.plugin_screens.is_empty(), "live-canvas plugin screens (plugin.screen)"),
