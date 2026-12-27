@@ -167,7 +167,7 @@ use crate::geom::attribute::{
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
-use crate::math::{det, Point3, Vec3};
+use crate::math::det;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::geom::Rectangle;
@@ -3958,7 +3958,11 @@ impl MovedFold {
     /// # Errors
     ///
     /// Those of the topology queries.
-    fn ends(&self, b: &Brep, rail: EdgeId) -> Result<Vec<(Point3, Vec3, [bool; 2])>> {
+    fn ends(
+        &self,
+        b: &Brep,
+        rail: EdgeId,
+    ) -> Result<Vec<(crate::math::Point3, crate::math::Vec3, [bool; 2])>> {
         let mut found = Vec::new();
         if !edge::curve(b, rail)?.is_some_and(|x| matches!(x.kind(), CurveKind::Line(_))) {
             return Ok(found);
@@ -3986,7 +3990,7 @@ impl MovedFold {
     /// How far along `out` from `at` a line ends on the planes, and by how much on the first of
     /// them: above zero there, below on the second; `None` for a line that does not come out of the
     /// body through both.
-    fn meets(&self, at: Point3, out: Vec3) -> Option<(f64, f64)> {
+    fn meets(&self, at: crate::math::Point3, out: crate::math::Vec3) -> Option<(f64, f64)> {
         let mut met = [0.0; 2];
         for (met, p) in met.iter_mut().zip(self.planes) {
             let rate = p.normal.dot(out);
@@ -4009,9 +4013,9 @@ impl MovedFold {
 /// ([`MovedFold::leaves`]).
 #[derive(Debug, Clone, Copy)]
 struct SharpEnd {
-    at: Point3,
+    at: crate::math::Point3,
     /// The normals of the two flat faces the edge is between.
-    walls: [Vec3; 2],
+    walls: [crate::math::Vec3; 2],
     /// How far the end is from the plane of the fold's other face, along the edge.
     past: f64,
 }
