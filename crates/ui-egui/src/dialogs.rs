@@ -8803,8 +8803,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(d) = app.dialog.take() else {
         // The window a check was for closed: it stops (#6901).
         app.op_check.abandon();
+        if app.cable_route.is_some() {
+            let escape = escape_pressed && !app.esc_handled && escape_routed_here;
+            crate::dialogs_assembly::cable_card(app, ctx, corner, escape);
+        }
         return;
     };
+    if app.cable_route.is_some() {
+        // A Browser row can start a different dialog directly during this frame.
+        crate::cable_route::cancel(app);
+    }
     // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
     if matches!(d.kind, Kind::PluginPick { .. }) {
         // Escape stops picking at once; the plugin's window closes on it too, as a tool's does.
@@ -9944,6 +9952,10 @@ fn enter_applies(d: &Dialog) -> bool {
 /// the next frame, as Enter does, in the dialogs where Enter runs OK. Otherwise the status line
 /// says there is no OK to run.
 pub(crate) fn confirm(app: &mut SolveApp) {
+    if let Some(draft) = app.cable_route.as_mut() {
+        draft.apply();
+        return;
+    }
     match app.dialog.as_mut() {
         Some(d) if enter_applies(d) => d.confirm = true,
         _ => {
@@ -10049,6 +10061,9 @@ fn pick_first(input: &SelInput) -> String {
 
 /// Close the dialog without applying it (Esc, Cancel). An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
+    if app.cable_route.is_some() {
+        crate::cable_route::cancel(app);
+    }
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
             crate::dialogs_appearance::cancelled(app, k);

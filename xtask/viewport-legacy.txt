@@ -782,7 +782,6 @@ render.texture.remove
 route.accept
 route.body
 route.check
-route.create
 route.delete
 route.edit
 route.list

@@ -1650,7 +1650,7 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
     if app.view_windows.child_tool_owner(tab) == Some(id) {
         crate::view_confirm::show(app, ui.ctx());
         crate::dialogs::show(app, ui.ctx());
-        if app.dialog.is_none() {
+        if app.dialog.is_none() && app.cable_route.is_none() {
             app.view_windows.tool_owner.remove(&tab);
         }
     }

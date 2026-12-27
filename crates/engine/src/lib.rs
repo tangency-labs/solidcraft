@@ -1586,6 +1586,32 @@ impl ComputedCommands {
         &self.computed.doc
     }
 
+    /// Try subsequent gestures on an already evaluated result. The copy has no history
+    /// and a separate cancellation token: cancelling it cannot stop the original job.
+    pub fn preview_copy(&self, stop: solidcraft_kernel::Stop) -> Session {
+        self.computed.scratch_until(stop)
+    }
+
+    /// A route edit can leave a dependent Cable feature in the timeline with a rebuild
+    /// error even when the route itself is valid. Do not adopt a broken installation.
+    pub fn check_cable_bodies(&self, route: u64) -> Result<()> {
+        for feature in &self.computed.doc.features {
+            if feature.suppressed || !matches!(feature.kind, solidcraft_doc::FeatureKind::CableBody { route: id, .. } if id == route) {
+                continue;
+            }
+            let result = self
+                .computed
+                .model
+                .result(feature.id)
+                .filter(|result| !result.skipped && !result.stale)
+                .ok_or_else(|| EngineError::Other(format!("the cable feature `{}` has not been evaluated", feature.name)))?;
+            if let Some(error) = &result.error {
+                return Err(EngineError::of_feature(result, error.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Read-only Forms feedback from this exact, still-unaccepted transaction.
     /// Displaying it does not change the source design or its recovery journal.
     pub fn form_preview(&self) -> Option<&forms_prototype::Form> {

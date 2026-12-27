@@ -236,6 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<crate::schema::route_check::RouteChecked>)
         .params(route_check::DOC),
     CommandSpec::new("route.create", "New Cable Route", crate::checked!("route.create", routes::create))
+        .at("ASSEMBLE", "MOTION")
         .icon("trace")
         .contract(&TypedContract::<crate::schema::routes::RouteCreateParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteCreated>)
@@ -258,6 +259,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteGuideReadParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteGuided>)
         .params(routes::GUIDE_DOC),
+    CommandSpec::new("route.preview", "Preview Cable Route", crate::checked!("route.preview", routes::preview))
+        .icon("trace")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&TypedContract::<crate::schema::routes::RoutePreviewParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RoutePreviewed>)
+        .params(routes::PREVIEW_DOC),
     CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
         .icon("checkpoint")
         .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())

@@ -6,6 +6,8 @@ use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::form::registration::{Definition, Input, Mode, Registration, Route, Visit};
 
 use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
@@ -13,7 +15,162 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+pub const REGISTRATIONS: &[Definition] = &[
+    register_cable_route,
+    || Ok(Registration::NonInteractive { command: "route.guide", reason: "Attaches a supplied edge to a route; picking belongs to the route tool." }),
+    || Ok(Registration::NonInteractive { command: "route.preview", reason: "Solves a supplied route and optional grip without opening a tool." }),
+];
+
+fn register_cable_route() -> Result<Registration, String> {
+    let boundary = NodeId::new("cable").map_err(|e| e.to_string())?;
+    let mut modes = Vec::new();
+    for name in ["path", "rounded", "flexible", "edge", "virtual"] {
+        for limit in [false, true] {
+            let mut draft = crate::cable_route::CableDraft::default();
+            // Each repeated schema slot is registered once. Include both end cards
+            // and an intermediate card: only that one can slide or round a corner.
+            draft.anchors.extend((0..3).map(|i| crate::cable_route::Anchor {
+                point: Some(cad_values::Vec3::new(i as f64, 0.0, 0.0)),
+                direction: (i == 0 && name == "flexible").then_some([1.0, 0.0, 0.0]),
+                round: i == 1 && name == "rounded",
+                radius: (i == 1 && name == "rounded").then_some(5.0),
+                ..Default::default()
+            }));
+            draft.flexible = !matches!(name, "path" | "rounded");
+            draft.min_bend_radius = limit.then_some(10.0);
+            if matches!(name, "edge" | "virtual") {
+                draft.pick = crate::cable_route::Pick::Guide;
+            }
+            draft.virtual_radius = (name == "virtual").then_some(5.0);
+            let key = if limit { format!("{name}.limited") } else { name.to_owned() };
+            modes.push(cable_mode(&boundary, NodeId::new(key).map_err(|e| e.to_string())?, draft)?);
+        }
+    }
+    Ok(Registration::Interactive { command: "route.create", boundary, modes, inventory: None })
+}
+
+/// Each reference card borrows its own local action buffers. Visit it before
+/// those buffers drop, including its fields even when the card is folded.
+struct CableFields(Result<Visit, String>);
+
+impl crate::dialogs::tool_body::ToolBody for CableFields {
+    fn picks(&mut self, _: crate::dialogs::tool_body::Picks<'_>) {
+        self.0 = Err("Cable picks must be declared in the form".into());
+    }
+
+    fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+        let previous = std::mem::replace(&mut self.0, Err(String::new()));
+        self.0 = previous.and_then(|visit| visit.batch(&fields));
+    }
+}
+
+/// Bind the same fields the tool presents. A point pick supplies a placement and its
+/// point together; a real rounded edge additionally supplies the guide frame and radius.
+fn cable_mode(boundary: &NodeId, key: NodeId, mut draft: crate::cable_route::CableDraft) -> Result<Mode, String> {
+    const ANCHOR: &[&str] =
+        &["anchors[].occurrence", "anchors[].occurrence[]", "anchors[].point[]", "anchors[].point.x", "anchors[].point.y", "anchors[].point.z"];
+    const GUIDE: &[&str] = &[
+        "guide.occurrence",
+        "guide.occurrence[]",
+        "guide.point[]",
+        "guide.point.x",
+        "guide.point.y",
+        "guide.point.z",
+        "guide.along[]",
+        "guide.normal[]",
+    ];
+    let field = |id: &str| boundary.child(id).map_err(|e| e.to_string());
+    let panel_only = |field, reason| Route::PanelOnly { field, reason, reviewer: "cable tool author (agent self-review)" };
+    let mut inputs = vec![
+        Input {
+            parameter: None,
+            route: Route::PickGroup { field: field("anchors")?, role: NodeId::new("cable:anchors").map_err(|e| e.to_string())?, parameters: ANCHOR },
+        },
+        Input { parameter: Some("name"), route: Route::Panel(field("name")?) },
+        Input { parameter: None, route: Route::Panel(field("flexible")?) },
+        Input { parameter: None, route: Route::Panel(field("body")?) },
+        Input { parameter: None, route: Route::Panel(field("limit")?) },
+        Input { parameter: Some("od"), route: panel_only(field("od")?, "Outside diameter specifies cable stock, not a path displacement.") },
+        Input {
+            parameter: Some("lengths[]"),
+            route: Route::System { reason: "Span lengths are determined by distributing the cut length, if any." },
+        },
+    ];
+    for parameter in ["section.kind", "section.width", "section.thickness", "anchors[].normal[]"] {
+        inputs.push(Input { parameter: Some(parameter), route: Route::System { reason: "The round cable tool does not author ribbon sections." } });
+    }
+    for (i, anchor) in draft.anchors.iter().enumerate() {
+        let card = field(&format!("cable:anchor:{i}"))?;
+        let child = |id: &str| card.child(id).map_err(|e| e.to_string());
+        inputs.push(Input { parameter: None, route: Route::Derived(child("position")?) });
+        if draft.flexible {
+            inputs.push(Input { parameter: (i == 0).then_some("anchors[].direction[]"), route: Route::Panel(child("direction")?) });
+            if anchor.direction.is_some() {
+                for id in ["x", "y", "z"] {
+                    inputs.push(Input {
+                        parameter: None,
+                        route: panel_only(child(id)?, "Components specify an exact clip axis, not distances to move the anchor."),
+                    });
+                }
+            }
+            if i == 1 {
+                inputs.push(Input { parameter: Some("anchors[].slides"), route: Route::Panel(child("slides")?) });
+            }
+        } else if i == 1 {
+            inputs.push(Input { parameter: Some("anchors[].round"), route: Route::Panel(child("round")?) });
+            let radius = if anchor.round {
+                panel_only(child("radius")?, "The specified bend bypasses the theoretical corner; that anchor is not the centre of an arc.")
+            } else {
+                Route::System { reason: "The path passes through this corner instead of rounding it." }
+            };
+            inputs.push(Input { parameter: Some("anchors[].radius"), route: radius });
+        }
+    }
+    let limit = if draft.min_bend_radius.is_some() {
+        panel_only(field("min_bend_radius")?, "The bend limit is a safety threshold, not an arc to place.")
+    } else {
+        Route::System { reason: "No minimum bend limit selected." }
+    };
+    inputs.push(Input { parameter: Some("min_bend_radius"), route: limit });
+    let mut guide = GUIDE.to_vec();
+    if draft.flexible {
+        for parameter in ["anchors[].round", "anchors[].radius"] {
+            inputs.push(Input { parameter: Some(parameter), route: Route::System { reason: "The solver determines flexible cable bends." } });
+        }
+        inputs.push(Input {
+            parameter: Some("cut_length"),
+            route: panel_only(field("cut_length")?, "Laid-out stock length is not the endpoint distance."),
+        });
+        if draft.pick == crate::cable_route::Pick::Guide {
+            for id in ["virtual_round", "flip"] {
+                inputs.push(Input { parameter: None, route: Route::Panel(field(id)?) });
+            }
+        }
+        if draft.virtual_radius.is_some() {
+            inputs.push(Input {
+                parameter: Some("guide.radius"),
+                route: panel_only(field("virtual_radius")?, "A sharp edge has no radius to drag. The guide envelope does not modify the part."),
+            });
+        } else {
+            guide.push("guide.radius");
+        }
+        inputs.push(Input {
+            parameter: None,
+            route: Route::PickGroup { field: field("guide")?, role: NodeId::new("cable:guide").map_err(|e| e.to_string())?, parameters: &guide },
+        });
+    } else {
+        for parameter in GUIDE.iter().copied().chain(["guide.radius", "cut_length", "anchors[].slides", "anchors[].direction[]"]) {
+            inputs.push(Input {
+                parameter: Some(parameter),
+                route: Route::System { reason: "Stock length, supports and sliding or directed clips require a flexible cable." },
+            });
+        }
+    }
+    let mut controls = crate::cable_panel::Controls::new(&draft);
+    let mut host = CableFields(Visit::new(boundary.clone()).batch(&crate::cable_panel::fields(&mut draft, &mut controls, "mm", 3)));
+    crate::cable_panel::anchors(&mut host, &mut draft, "mm", 3);
+    host.0?.finish(key, &inputs, None)
+}
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 

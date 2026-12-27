@@ -405,6 +405,77 @@ fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
     assert_eq!(shown(&h), ["Lead", "Spare"]);
 }
 
+fn add_lead(h: &mut Harness) -> u64 {
+    let result = h
+        .app
+        .run(
+            "route.create",
+            json!({
+                "name":"Lead", "od":2,
+                "anchors":[{"occurrence":[], "point":[0,0,60]}, {"occurrence":[], "point":[50,0,60]}]
+            }),
+        )
+        .unwrap();
+    assert!(h.app.cable_route.is_none(), "a programmatic create never opens a tool");
+    h.frames(3);
+    result["route"].as_u64().unwrap()
+}
+
+#[test]
+fn cable_route_start_is_a_draft_and_history_cancels_it() {
+    let mut h = harness();
+    let started = h.call("ui.start", json!({"command":"route.create"}));
+    assert_eq!(started["result"]["tool"], "route.create", "{started}");
+    h.frames(4);
+    assert!(h.app.viewport.dialog_rect.is_some());
+    assert!(h.app.session.doc.cable_routes.is_empty());
+    assert!(!h.app.viewport.corner_ok, "an empty draft cannot be applied");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.cable_route.is_none());
+    let route = add_lead(&mut h);
+    h.step(&json!({"click":{"handle":"row:Lead"}, "double":true})).unwrap();
+    h.frames(3);
+    let draft = h.app.cable_route.as_mut().unwrap();
+    assert_eq!((draft.route, draft.name.as_str(), draft.anchors.len()), (Some(route), "Lead", 2));
+    let original = draft.anchors.clone();
+    draft.drag_anchor(0, cad_values::Vec3::new(10.0, 10.0, 60.0));
+    assert_ne!(draft.anchors, original);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.cable_route.as_ref().unwrap().anchors, original, "Escape undoes just the drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.cable_route.is_none());
+    assert!(h.app.session.doc.cable_routes.is_empty(), "the draft made no extra undo step");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.cable_routes[0].id, route);
+}
+
+#[test]
+fn cable_route_menu_edits_and_deletes_but_protects_a_cable_feature() {
+    let mut h = harness();
+    let route = add_lead(&mut h);
+    let menu = |h: &mut Harness, item: &str| {
+        h.step(&json!({"click":{"handle":"row:Lead"}, "button":"right"})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget":item})).unwrap();
+        h.frames(3);
+    };
+    menu(&mut h, "Edit Cable Route");
+    assert_eq!(h.app.cable_route.as_ref().unwrap().route, Some(route));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.cable_route.is_none());
+    menu(&mut h, "Delete Cable Route");
+    assert!(h.app.session.doc.cable_routes.is_empty());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.cable_routes[0].id, route);
+    h.app.run("route.body", json!({"route":route})).unwrap();
+    let items = super::route_menu_items(&h.app, route);
+    let delete = items.iter().find(|item| item.id == "route.delete").unwrap();
+    assert!(!delete.enabled && delete.tip.is_some());
+    assert!(items.iter().any(|item| item.id == "route.edit" && item.enabled));
+}
+
 /// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
 #[test]
 fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {

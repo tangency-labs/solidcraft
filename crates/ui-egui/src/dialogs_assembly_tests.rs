@@ -255,6 +255,347 @@ fn two_boxes() -> SolveApp {
     SolveApp::new(s, Services::default())
 }
 
+// Two attachments at R50 about the hinge, 100 mm apart at rest. Only the
+// second moves. All the UI steps use the engine's strict command contracts.
+fn cable_on_boxes() -> (SolveApp, u64) {
+    let mut app = two_boxes();
+    app.home.open = false;
+    let joint = app
+        .run(
+            "joint.create",
+            json!({
+                "name":"Hinge", "type":"revolute", "flip":true,
+                "a":{"occurrence":"A:1", "point":[0,0,0], "z":[0,-1,0]},
+                "b":{"occurrence":"B:1", "point":[0,0,0], "z":[0,-1,0]}
+            }),
+        )
+        .unwrap()["joint"]
+        .as_u64()
+        .unwrap();
+    app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    app.start("route.create");
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    let draft = app.cable_route.as_mut().unwrap();
+    draft.pick_point(vec![a], "A:1".into(), Vec3::new(-50.0, 0.0, 0.0));
+    draft.pick_point(vec![b], "B:1".into(), Vec3::new(50.0, 0.0, 0.0));
+    assert_eq!(draft.cut_length, 110.0);
+    (app, joint)
+}
+
+#[test]
+fn cable_route_checks_the_released_shape_and_commits_the_body_in_one_undo() {
+    let (mut app, joint) = cable_on_boxes();
+    let (before, undo) = (app.session.doc.clone(), app.session.undo.len());
+    let ctx = egui::Context::default();
+    let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    let line = &d.spans[0];
+    assert!(line[line.len() / 2].z > 0.0);
+    let point = Vec3::new(0.0, 0.0, -18.0);
+    d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.5, point });
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(!d.can_apply() && d.report.is_none());
+    assert!(d.spans[0].iter().any(|p| p.dist(point) < 1e-6));
+    d.release();
+    d.min_bend_radius = Some(100.0);
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    let line = &d.spans[0];
+    let bottom = line[line.len() / 2];
+    assert!(bottom.z < 0.0 && bottom.dist(point) > 1e-3);
+    assert_eq!(d.anchors.len(), 2);
+    assert!(!d.risks.is_empty(), "a bend below R100 is flagged, not silently reshaped");
+    d.joint = Some(joint);
+    d.from = 0.0;
+    d.to = 120.0;
+    d.samples = 13;
+    d.check_motion();
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    let report = d.motion.as_ref().unwrap_or_else(|| panic!("{:?} {:?}", d.error, d.motion_error));
+    assert_eq!(report["shape"]["followed_accepted"], true);
+    assert_eq!(report["routed_mm"], json!(vec![110.0; 13]));
+    assert!((report["lengths_mm"][12].as_f64().unwrap() - 50.0).abs() < 1e-6);
+    assert_eq!(app.session.doc, before);
+    assert_eq!(app.session.undo.len(), undo);
+    d.apply();
+    tick(&mut app);
+    assert!(app.cable_route.is_none(), "{:?}", app.cable_route.as_ref().and_then(|d| d.error.as_ref()));
+    assert_eq!(app.session.undo.len(), undo + 1);
+    assert_eq!(app.session.doc.features.len(), before.features.len() + 1);
+    let installed = app.session.doc.cable_routes[0].clone();
+    assert_eq!(installed.anchors.len(), 2);
+    let line = &installed.accepted.as_ref().unwrap().spans[0].points;
+    assert!(line[line.len() / 2].dist(bottom) < 1e-6);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.cable_routes.is_empty());
+    assert_eq!(app.session.doc.features.len(), before.features.len());
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc.cable_routes[0], installed);
+    crate::cable_route::open(&mut app, Some(installed.id));
+    let body = app.cable_route.as_ref().unwrap().replaced_bodies[0].clone();
+    assert!(!app.body_visible(&body) && app.session.body_visible(&body));
+    app.cable_route.as_mut().unwrap().drag_anchor(0, Vec3::new(-45.0, 0.0, 5.0));
+    tick(&mut app);
+    crate::cable_route::cancel(&mut app);
+    assert!(app.body_visible(&body));
+    assert_eq!(app.session.doc.cable_routes[0], installed);
+    crate::cable_route::open(&mut app, Some(installed.id));
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.has_body);
+    assert_eq!(d.min_bend_radius, Some(100.0));
+    d.min_bend_radius = None;
+    tick(&mut app);
+    app.cable_route.as_mut().unwrap().apply();
+    tick(&mut app);
+    assert!(app.cable_route.is_none());
+    assert_eq!(app.session.doc.features.len(), before.features.len() + 1);
+    let edited = &app.session.doc.cable_routes[0];
+    assert_eq!(edited.accepted, installed.accepted);
+    assert_eq!(edited.min_bend_radius, None);
+}
+
+#[test]
+fn cable_route_rename_keeps_an_unspecified_diameter_and_an_unsupported_edit_keeps_the_draft() {
+    let mut app = two_boxes();
+    app.home.open = false;
+    let anchors = json!([{"occurrence":[], "point":[0,0,30]}, {"occurrence":[], "point":[50,0,30]}]);
+    let path = app.run("route.create", json!({"name":"Path","anchors":anchors})).unwrap()["route"].as_u64().unwrap();
+    let flat =
+        app.run("route.create", json!({"name":"Ribbon","anchors":anchors,"section":{"kind":"ribbon","width":4,"thickness":1}})).unwrap()["route"]
+            .as_u64()
+            .unwrap();
+    let ctx = egui::Context::default();
+    crate::dialogs_assembly::open_cable_route(&mut app, Some(path));
+    let d = app.cable_route.as_mut().unwrap();
+    assert_eq!(d.od, None);
+    d.name = "Power".into();
+    crate::dialogs_assembly::open_cable_route(&mut app, Some(flat));
+    crate::cable_route::tick(&mut app, &ctx);
+    let d = app.cable_route.as_mut().unwrap();
+    assert_eq!(d.route, Some(path));
+    assert!(d.can_apply(), "{:?}", d.error);
+    d.apply();
+    crate::cable_route::tick(&mut app, &ctx);
+    let edited = &app.session.doc.cable_routes[0];
+    assert_eq!(edited.name, "Power");
+    assert_eq!(edited.od, None);
+}
+
+#[test]
+fn cable_route_rejects_an_old_motion_read_and_a_late_apply() {
+    let (mut app, joint) = cable_on_boxes();
+    let (before, undo) = (app.session.doc.clone(), app.session.undo.len());
+    let ctx = egui::Context::default();
+    let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
+    // Synchronous worker, but leave its reply in the channel until the following
+    // input has changed, as when a native job finishes just before cancellation.
+    let leave_reply = |app: &mut SolveApp| {
+        let mut d = app.cable_route.take().unwrap();
+        d.start_if_needed(app, &ctx);
+        assert!(d.busy);
+        app.cable_route = Some(d);
+    };
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    d.joint = Some(joint);
+    d.samples = 3;
+    d.check_motion();
+    leave_reply(&mut app);
+    app.cable_route.as_mut().unwrap().to = 50.0;
+    tick(&mut app);
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.motion.is_none() && d.motion_error.is_none() && d.can_apply());
+    d.apply();
+    leave_reply(&mut app);
+    app.cable_route.as_mut().unwrap().cut_length = 112.0;
+    tick(&mut app);
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert_eq!(d.length_mm, Some(112.0));
+    assert!(d.can_apply() && !d.applying);
+    d.apply();
+    leave_reply(&mut app);
+    crate::cable_route::escape(&mut app);
+    tick(&mut app);
+    assert!(app.cable_route.is_none());
+    assert_eq!(app.session.doc, before);
+    assert_eq!(app.session.undo.len(), undo);
+}
+
+#[test]
+fn cable_route_regrabs_the_release_and_can_drop_just_a_failed_pull() {
+    let (mut app, _) = cable_on_boxes();
+    let ctx = egui::Context::default();
+    let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
+    app.cable_route.as_mut().unwrap().body = false;
+    tick(&mut app);
+    for z in [-18.0, 18.0] {
+        let d = app.cable_route.as_mut().unwrap();
+        d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.5, point: Vec3::new(0.0, 0.0, z) });
+        tick(&mut app);
+        let d = app.cable_route.as_mut().unwrap();
+        assert!(d.report.is_none() && d.error.is_none(), "{:?}", d.error);
+        d.release();
+        tick(&mut app);
+        let d = app.cable_route.as_ref().unwrap();
+        assert!(d.can_apply(), "{:?}", d.error);
+        assert!(d.spans[0][d.spans[0].len() / 2].z * z > 0.0);
+    }
+    let d = app.cable_route.as_mut().unwrap();
+    assert_eq!(d.pulls.len(), 2);
+    let expected = d.spans[0].clone();
+    d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.5, point: Vec3::new(0.0, 0.0, -30.0) });
+    d.release();
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.error.is_some() && !d.can_apply());
+    d.undo_pull();
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    assert_eq!(d.spans[0], expected);
+    d.apply();
+    tick(&mut app);
+    let route = &app.session.doc.cable_routes[0];
+    assert_eq!(route.anchors.len(), 2);
+    // The accepted points are a seed, not a frozen result. The committed route
+    // must draw the same re-solved line we saw before Apply.
+    assert!(route.accepted.is_some());
+    assert_eq!(app.session.shown_routes()[0].1, expected);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.cable_routes.is_empty());
+}
+
+#[test]
+fn cable_route_tries_a_guide_without_placing_it_and_checks_the_picked_part() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("component.create", &json!({"name":"Bracket","activate":true,"grounded":true})).unwrap();
+    s.execute("solid.box", &json!({"corner":[100,0,0],"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges":[[140,0,10]],"radius":8,"body":"Block"})).unwrap();
+    s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    let part = occ(&app, "Bracket");
+    let undo = app.session.undo.len();
+    app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    crate::cable_route::open(&mut app, None);
+    let ctx = egui::Context::default();
+    let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
+    let d = app.cable_route.as_mut().unwrap();
+    d.body = false;
+    for point in [Vec3::new(120.0, -2.0, 10.0), Vec3::new(160.0, 25.0, 10.0)] {
+        d.pick_point(Vec::new(), "root".into(), point);
+    }
+    d.cut_length = 56.0;
+    d.length_edited();
+    let edge = Vec3::new(140.0, 8.0, 10.0);
+    d.pick = crate::cable_route::Pick::Guide;
+    d.hover_edge(Some(edge));
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.guide.is_none() && d.hover.is_some() && !d.can_apply(), "{:?}", d.error);
+    d.pick_edge(edge);
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    assert_eq!(d.guide.as_ref().unwrap()["radius"], 8.0);
+    assert!(d.spans[0].iter().all(|p| cad_geom::det::hypot(p.x - 132.0, p.y - 8.0) >= 10.0 - 1e-6));
+    d.against = vec![part];
+    d.check_motion();
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    let motion = d.motion.as_ref().unwrap_or_else(|| panic!("{:?}", d.motion_error));
+    assert_eq!(motion["solved_interference"]["samples"].as_array().unwrap().len(), 1);
+    assert!(app.session.doc.cable_routes.is_empty());
+    d.apply();
+    tick(&mut app);
+    assert_eq!(app.session.doc.cable_routes[0].support.as_ref().unwrap().occurrence, [part]);
+    assert_eq!(app.session.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.cable_routes.is_empty());
+}
+
+#[test]
+fn cable_route_refuses_short_stock_and_a_failed_body_without_leaving_a_route() {
+    let (mut app, _) = cable_on_boxes();
+    let (before, undo) = (app.session.doc.clone(), app.session.undo.len());
+    let ctx = egui::Context::default();
+    let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
+    let d = app.cable_route.as_mut().unwrap();
+    d.cut_length = 95.0;
+    d.length_edited();
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(!d.can_apply() && d.spans.is_empty());
+    assert!(d.error.as_deref().is_some_and(|e| e.contains("5 mm too short")), "{:?}", d.error);
+    d.flexible = false;
+    d.pick = crate::cable_route::Pick::Point;
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(0.0, 0.0, 50.0));
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "the sharp path itself is valid: {:?}", d.error);
+    d.apply();
+    tick(&mut app);
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.error.as_deref().is_some_and(|e| e.contains("without rounding")), "{:?}", d.error);
+    assert!(!d.can_apply() && !d.applying && !d.busy);
+    assert_eq!(app.session.doc, before);
+    assert_eq!(app.session.undo.len(), undo);
+    d.anchors[1].round = true;
+    d.anchors[1].radius = Some(8.0);
+    tick(&mut app);
+    assert!(app.cable_route.as_ref().unwrap().can_apply());
+    crate::cable_route::cancel(&mut app);
+    assert_eq!(app.session.doc, before);
+    assert_eq!(app.session.undo.len(), undo);
+}
+
+#[test]
+fn cable_route_only_pins_on_request_and_keeps_the_grabbed_material_split() {
+    let (mut app, _) = cable_on_boxes();
+    let ctx = egui::Context::default();
+    let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
+    tick(&mut app);
+    // The grip is 40% along the material but not 40% along the chord. A
+    // reallocation by chord lengths would silently move cable through the pin.
+    let point = Vec3::new(-12.0, 0.0, -12.0);
+    let d = app.cable_route.as_mut().unwrap();
+    d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.4, point });
+    d.release();
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    assert_eq!(d.anchors.len(), 2);
+    d.pin();
+    assert_eq!(d.anchors.len(), 3);
+    assert_eq!(d.anchors[1].point, Some(point));
+    assert!(d.anchors[1].path.is_empty() && d.pulls.is_empty());
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    for (span, length) in d.spans.iter().zip([44.0, 66.0]) {
+        assert!((span.windows(2).map(|p| p[0].dist(p[1])).sum::<f64>() - length).abs() < 1e-6);
+    }
+    d.drag_anchor(1, Vec3::new(0.0, 0.0, 40.0));
+    tick(&mut app);
+    let d = app.cable_route.as_mut().unwrap();
+    assert!(!d.can_apply());
+    d.cancel_drag();
+    assert_eq!(d.anchors[1].point, Some(point));
+    d.remove(1);
+    tick(&mut app);
+    let d = app.cable_route.as_ref().unwrap();
+    assert_eq!(d.anchors.len(), 2);
+    assert_eq!(d.length_mm, Some(110.0));
+    assert!(app.session.doc.cable_routes.is_empty());
+}
+
 fn round_plates() -> SolveApp {
     let mut s = solidcraft_engine_app::session();
     for (name, x) in [("A", 0), ("B", 150)] {

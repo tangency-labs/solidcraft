@@ -10928,6 +10928,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         match doc.cable_routes.iter().find(|r| r.id == *route) {
             Some(r) => {
                 serde_json::to_string(r).unwrap_or_default().hash(&mut h);
+                // Following a free bow now damps its neutral spin about the chord.
+                // Don't reuse a body saved after that spin moved it off the installed side.
+                if r.accepted.is_some() && r.support.is_none() && r.anchors.len() == 2 && r.anchors.iter().all(|a| a.direction.is_none()) {
+                    "cable-follow-pinned-bow".hash(&mut h);
+                }
                 reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
                 if let Some(support) = &r.support
                     && !support.occurrence.is_empty()

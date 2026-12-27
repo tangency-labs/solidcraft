@@ -1,5 +1,5 @@
-//! `route.create`, `route.list`, `route.edit` and `route.delete`: the design's saved cable
-//! routes (part of #3719). A route's anchors are kept as the parts they sit on see them —
+//! Commands for the design's saved cable routes (part of #3719).
+//! A route's anchors are kept as the parts they sit on see them —
 //! the exact instance path, the component it expects at the leaf, the point in that
 //! component's own frame, and the linked sources the anchor was made against — so a part
 //! deleted, suppressed, reparented or replaced leaves the anchor broken, named by its
@@ -8,6 +8,8 @@
 use cad_geom::lean_geom::{GuideProfile, LeanWall, normal_share};
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor, RouteSection, RouteSupport};
+use solidcraft_feature_route::shape::Grip;
+use solidcraft_feature_route::{RoundedOutcome, centreline, measure, rounded};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::{self as kernel, EdgeCurveKind, FaceSurface};
 
@@ -17,7 +19,7 @@ use crate::schema::route_check::RouteGuideParam;
 use crate::schema::routes::{
     RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated,
     RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteGuideReadParams, RouteGuideShown, RouteGuided, RouteListed,
-    RouteSectionParam, RouteShown, RouteSupportShown,
+    RoutePreviewParams, RoutePreviewSpan, RoutePreviewed, RoutePull, RouteSectionParam, RouteShown, RouteSupportShown,
 };
 use crate::{Result, Session, Vec3};
 
@@ -25,7 +27,8 @@ use super::route_check::{Bends, anchor_count, radius};
 
 pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, \
      radius?: mm, round?: true}…] (2…64, in order along the route, as `route.check` takes them); name? (default: Route and the \
-     first number no route has); od?: the cable's outside diameter (mm, above 0) → route (its id), name, anchors. Each anchor is \
+     first number no route has); od?: the cable's outside diameter (mm, above 0); min_bend_radius?: mm above 0 for `route.check` \
+     to check bends in the laid path or solved cable, not a constraint → route (its id), name, anchors. Each anchor is \
      resolved to the part as shown and kept in that part's local coordinates. A component name must select one placement. If an \
      occurrence has several parent placements, give the full occurrence path. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
      fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. A cable of a set length: lengths?: [mm, one a span] or cut_length?: mm (shared out over the spans as laid at the pose shown), with each anchor's direction?: [x,y,z] (the cable's world direction there, which turns with the part) and slides?: true (a ring or guide, not a tie; corners only); `route.check` then solves the shape the cable takes. A route with lengths passes through every anchor: `round` is refused with them. A flat cable (ribbon): section?: {kind: ribbon, width, thickness} (mm; no `od`, no \
@@ -36,13 +39,14 @@ pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrenc
      `route.accept` and the Cable body keep the cable around it as the parts move — pushed, never pulled. Needs `od` and \
      `lengths` or `cut_length`; not with a ribbon `section`. One undo step";
 
-pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
+pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, min_bend_radius?, section?, lengths?, accepted?: {spans, length_mm}, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
      {state: broken, anchor, reason: path|point|component|source}], support?: {state: at, occurrence, path, at, along, normal, radius} | \
      {state: broken, reason}}]: every saved route, each anchor where it sits now or why it cannot be read, and its rounded \
      support where it sits. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
 
 pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point, radius?, round?}…] (replace them all, \
-     `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
+     `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); min_bend_radius? (mm above 0; null clears \
+     the check limit; omit to keep it); lengths? (null clears them; omit to keep \
      them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it); \
      guide? (null clears the support; omit to keep it; changing it clears the acceptance) → route (unchanged), name. One undo step";
 
@@ -59,11 +63,19 @@ route.check solves; one without, its anchors with their rounded corners; corner_
 rounds every corner it leaves sharp, for the body only, smaller where that does not fit (named in the warning). A ribbon \
 sweeps its rectangle, its face turned as its anchors hold it. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
-pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths) → route, name, spans, length_mm: the cable's \
+pub(super) const PREVIEW_DOC: &str = "route: id|name; pull?: {span: index from 0, fraction: strictly between 0 and 1 along that span, \
+     point: [x,y,z] world mm} → route, name, held, length_mm, spans: [{length_mm, points: [[x,y,z]…]}]. The cable's centreline at \
+     the design pose, ignoring uncaptured moves and exploded views. With lengths, follow the accepted installation if any. A pull \
+     temporarily holds that point of the cable. Without lengths: the laid path as one line, including rounded corners; no pull. \
+     Preview and pull require each anchor and guide in a flexible subassembly to stand as designed. Read-only";
+pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths); pull?: {span, fraction, point} as `route.preview` \
+does, but let go and solve again before saving. A pull requires each anchor and guide in a flexible subassembly to stand as \
+designed. Without a pull, solve cold. Ignore uncaptured moves and exploded views. \
+→ route, name, spans, length_mm: the cable's \
 solved shape where the parts are placed now, kept on the route as the installation the user accepted. Route Check's pose chain \
 and the Cable body's rebuild are seeded from it, so a cable with two mirror shapes follows the installed side instead of \
 whichever side a cold solve lands on; Route Check's reply says which it did (shape.followed_accepted). Editing the route's \
-anchors or lengths clears the acceptance. One undo step";
+anchors, lengths or guide clears the acceptance. One undo step";
 
 /// Why a saved anchor cannot be read.
 pub(super) enum Broken {
@@ -101,11 +113,15 @@ impl Broken {
 /// for a check, the ones the view shows for drawing — or why it cannot be read. The link
 /// guard is read off `t`'s document, which a scratch shares with the design.
 pub(super) fn anchor_at(t: &Session, anchor: &RouteAnchor, shown: bool) -> std::result::Result<Vec3, Broken> {
+    anchor_placement(t, anchor, shown).map(|(point, _)| point)
+}
+
+fn anchor_placement(t: &Session, anchor: &RouteAnchor, shown: bool) -> std::result::Result<(Vec3, solidcraft_doc::Mat), Broken> {
     if anchor.occurrence.is_empty() {
         if anchor.component != 0 {
             return Err(Broken::Component);
         }
-        return anchor.point.is_finite().then_some(anchor.point).ok_or(Broken::Point);
+        return anchor.point.is_finite().then_some((anchor.point, solidcraft_doc::IDENTITY)).ok_or(Broken::Point);
     }
     let placement = if shown { t.shown_occurrence_placement(&anchor.occurrence) } else { t.occurrence_placement(&anchor.occurrence) }
         .map_err(|_| Broken::Path)?;
@@ -117,7 +133,7 @@ pub(super) fn anchor_at(t: &Session, anchor: &RouteAnchor, shown: bool) -> std::
         return Err(Broken::Source);
     }
     let point = solidcraft_doc::apply_point(&placement.world, anchor.point);
-    point.is_finite().then_some(point).ok_or(Broken::Point)
+    point.is_finite().then_some((point, placement.world)).ok_or(Broken::Point)
 }
 
 /// The saved route `key` names (id or name). Borrow it so a hostile stored count is checked
@@ -310,7 +326,7 @@ fn cable_lengths(s: &Session, anchors: &[RouteAnchor], lengths: Option<Vec<f64>>
             let points = shown()?;
             solidcraft_feature_route::shape::lengths_for_cut(&points, cut).map(Some).ok_or_else(|| {
                 let reach: f64 = points.windows(2).map(|p| (p[1] - p[0]).len()).sum();
-                bad(cmd, format!("`cut_length` {cut} mm is shorter than the anchors are apart as shown ({reach} mm)"))
+                bad(cmd, format!("`cut_length` {cut} mm is shorter than the anchors are apart as shown ({reach} mm): {} mm too short", reach - cut))
             })
         }
     }
@@ -412,31 +428,68 @@ fn section_inputs(section: Option<&RouteSection>, od: Option<f64>, lengths: Opti
     Ok(())
 }
 
+/// Steps per rounded arc of a laid path, both in the view and in `route.preview`.
+const ARC_STEPS: usize = 16;
+
+/// A saved route must have valid shape inputs before solving it, also in the view.
+fn checked_shape(route: &CableRoute, cmd: &str) -> Result<Bends> {
+    let bends = Bends::saved(&route.anchors, None, &route.name, cmd)?;
+    shape_inputs(&flags(&route.anchors), route.lengths.as_deref(), cmd)?;
+    if let Some(lengths) = &route.lengths
+        && (lengths.len() != route.anchors.len() - 1 || lengths.iter().any(|l| !(0.0..1e7).contains(l)))
+    {
+        return Err(bad(cmd, "`lengths` lists one length a span, each a number of mm, 0 or more (smaller than 1e7)"));
+    }
+    Ok(bends)
+}
+
+/// Place the anchors and guide in the shown pose, including a joint drag. Never draw a chord
+/// instead of a fixed-length cable that failed to solve, or a stale guide from a different pose.
+fn shown_cable(s: &Session, route: &CableRoute) -> Option<Vec<Vec3>> {
+    let mut frame = None;
+    let mut placed = Vec::with_capacity(route.anchors.len());
+    for anchor in &route.anchors {
+        let (point, world) = anchor_placement(s, anchor, true).ok()?;
+        if placed.is_empty() {
+            frame = solidcraft_doc::part_frame(&world, point);
+        }
+        placed.push((point, anchor.direction.map(|d| turned(&world, d))));
+    }
+    let support = route.support.as_ref().map(|g| support_at(s, g, true)).transpose().ok()?;
+    route.shown_shape(&placed, frame, support).ok().map(|shape| shape.points())
+}
+
 impl Session {
     /// The saved routes the view draws, at the pose the world shows: each healthy route's
-    /// centreline — its marked corners' arcs where they construct and fit at that pose,
-    /// else its anchors' own polyline — while a route with invalid bend inputs or a broken
-    /// anchor is left out until it is repaired, and so is a route the browser hides (its own
-    /// eye, or the Cable routes folder's). The anchors ride the placements the view shows, as
-    /// component origins do.
+    /// centreline — its solved shape for a cable of set lengths, otherwise its marked corners'
+    /// arcs where they fit and its anchors' own polyline where they do not. A failed solve,
+    /// invalid bend inputs or a broken anchor leave the route out, and so does hiding it
+    /// with its own eye or the Cable routes folder's eye.
     pub fn shown_routes(&self) -> Vec<(String, Vec<Vec3>)> {
-        const STEPS: usize = 16;
+        self.shown_routes_except(None)
+    }
+
+    /// As [`Self::shown_routes`], skipping the route being edited before solving it.
+    /// The editor draws its draft instead. Other routes can have the same name.
+    pub fn shown_routes_except(&self, except: Option<u64>) -> Vec<(String, Vec<Vec3>)> {
         let mut out = Vec::with_capacity(self.doc.cable_routes.len());
         // The routes folder's eye hides them all, a route's own eye that route (#3719).
         if self.folder_hidden("c0/routes") {
             return out;
         }
-        for route in self.doc.cable_routes.iter().filter(|r| !self.visibility.hidden_routes.contains(&r.id)) {
-            let Ok(bends) = Bends::saved(&route.anchors, None, &route.name, "route.show") else { continue };
+        for route in self.doc.cable_routes.iter().filter(|r| Some(r.id) != except && !self.visibility.hidden_routes.contains(&r.id)) {
+            let Ok(bends) = checked_shape(route, "route.show") else { continue };
+            if route.lengths.is_some() {
+                if let Some(line) = shown_cable(self, route) {
+                    out.push((route.name.clone(), line));
+                }
+                continue;
+            }
             // Every anchor resolves, or the route draws nothing: a partial line would stand
             // for a part of the route the design no longer has.
             let points: Option<Vec<Vec3>> = route.anchors.iter().map(|anchor| anchor_at(self, anchor, true).ok()).collect();
             let Some(points) = points else { continue };
-            let line = if bends.corners.is_empty() {
-                points
-            } else {
-                solidcraft_feature_route::centreline(&points, &bends.corners, STEPS).unwrap_or(points)
-            };
+            let line = if bends.corners.is_empty() { points } else { centreline(&points, &bends.corners, ARC_STEPS).unwrap_or(points) };
             out.push((route.name.clone(), line));
         }
         out
@@ -448,6 +501,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let params: RouteCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     Bends::given(&params.anchors, None, cmd)?;
     let od = radius(params.od, cmd, "`od`")?;
+    let min_bend_radius = radius(params.min_bend_radius, cmd, "`min_bend_radius`")?;
     let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
     let section = params.section.map(|given| section_of(given, cmd)).transpose()?;
     let guide = params.guide.map(|given| make_support(s, given, cmd)).transpose()?;
@@ -460,7 +514,17 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let count = anchors.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, section, support: guide, accepted: None });
+    s.doc_mut().cable_routes.push(CableRoute {
+        id,
+        name: name.clone(),
+        anchors,
+        od,
+        min_bend_radius,
+        lengths,
+        section,
+        support: guide,
+        accepted: None,
+    });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
@@ -569,6 +633,7 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                 route: route.id,
                 name: route.name.clone(),
                 od: route.od,
+                min_bend_radius: route.min_bend_radius,
                 anchors: route
                     .anchors
                     .iter()
@@ -634,6 +699,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let re_anchored = params.anchors.is_some();
     let re_lengthed = params.lengths.is_some() || params.cut_length.is_some();
     let od = params.od.map(|od| radius(od, cmd, "`od`")).transpose()?;
+    let min_bend_radius = params.min_bend_radius.map(|r| radius(r, cmd, "`min_bend_radius`")).transpose()?;
     let section = params.section.map(|given| given.map(|given| section_of(given, cmd)).transpose()).transpose()?;
     let guide = params.guide.map(|given| given.map(|given| make_support(s, given, cmd)).transpose()).transpose()?;
     let normals_given = params.anchors.as_ref().is_some_and(|anchors| anchors.iter().any(|anchor| anchor.normal.is_some()));
@@ -687,6 +753,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
         anchors,
         od,
+        min_bend_radius: min_bend_radius.unwrap_or(route.min_bend_radius),
         lengths,
         support: guide,
         section,
@@ -866,21 +933,107 @@ fn rounded_guide(hit: &EdgeHit<'_>, face: usize, given: Option<f64>, cmd: &str) 
     Ok((point, n1, n2, radius))
 }
 
+/// The Cable feature and its placement digest read the design, not a flexible copy's pose.
+/// Do not preview or pull against a different placement from the one shown and checked.
+/// Uncaptured moves and exploded views are still ignored, not grounds for refusal.
+fn check_preview_pose(s: &Session, route: &CableRoute, cmd: &str) -> Result<()> {
+    if s.doc.assembly.poses.is_empty() {
+        return Ok(());
+    }
+    if let Some(i) = route.anchors.iter().position(|a| s.doc.path_is_posed(&a.occurrence)) {
+        return Err(bad(cmd, format!("route `{}` anchor {i}: {}", route.name, crate::frames::POSED_PICK)));
+    }
+    if route.support.as_ref().is_some_and(|g| s.doc.path_is_posed(&g.occurrence)) {
+        return Err(bad(cmd, format!("route `{}`'s rounded guide: {}", route.name, crate::frames::POSED_PICK)));
+    }
+    Ok(())
+}
+
+/// Validate the temporary grip before either a preview or a save.
+fn checked_pull(route: &CableRoute, pull: Option<RoutePull>, cmd: &str) -> Result<Option<Grip>> {
+    let Some(RoutePull { span, fraction, point }) = pull else { return Ok(None) };
+    let lengths = route.lengths.as_ref().ok_or_else(|| bad(cmd, "`pull` needs a cable with `lengths` or `cut_length`"))?;
+    if span >= lengths.len() {
+        return Err(bad(cmd, format!("`pull.span` must name a span of the cable (0 to {})", lengths.len().saturating_sub(1))));
+    }
+    if !(fraction > 0.0 && fraction < 1.0) {
+        return Err(bad(cmd, "`pull.fraction` must be strictly between 0 and 1"));
+    }
+    let point = Vec3::from(point);
+    if !point.is_finite() || point.len() >= 1e7 {
+        return Err(bad(cmd, "`pull.point` must be a world point less than 1e7 mm from the origin"));
+    }
+    Ok(Some(Grip { span, fraction, point }))
+}
+
+/// The path a route without lengths lays, as one line. Its length includes the actual arcs,
+/// not the chords the preview draws across them. A corner that does not fit is not a path.
+fn laid_preview(s: &Session, route: &CableRoute, bends: &Bends, cmd: &str) -> Result<RoutePreviewSpan> {
+    let points: Vec<_> = route.placed_anchors(&s.doc)?.into_iter().map(|(p, _)| p).collect();
+    let pose = std::slice::from_ref(&points);
+    let invalid = || bad(cmd, format!("the path of route `{}` cannot be laid at this pose: check its anchors and rounded corners", route.name));
+    let (length_mm, points) = if bends.corners.is_empty() {
+        let length_mm = measure(pose, &vec![None; points.len()], None).ok_or_else(invalid)?.max_mm;
+        (length_mm, points)
+    } else {
+        let sample = rounded(pose, &bends.corners).and_then(|mut samples| samples.pop()).ok_or_else(invalid)?;
+        let RoundedOutcome::Fits(length_mm) = sample.outcome else { return Err(invalid()) };
+        (length_mm, centreline(&points, &bends.corners, ARC_STEPS).ok_or_else(invalid)?)
+    };
+    if !length_mm.is_finite() || points.iter().any(|p| !p.is_finite()) {
+        return Err(invalid());
+    }
+    Ok(RoutePreviewSpan { length_mm, points: points.into_iter().map(Into::into).collect() })
+}
+
+/// `route.preview`: no state from the client except a temporary hold and the route identity.
+pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "route.preview";
+    let params: RoutePreviewParams = crate::schema::read(cmd, p)?;
+    let key = params.route.ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
+    let route = saved_route(s, &key, cmd)?;
+    let bends = checked_shape(route, cmd)?;
+    let grip = checked_pull(route, params.pull, cmd)?;
+    check_preview_pose(s, route, cmd)?;
+    let spans: Vec<_> = if route.lengths.is_some() {
+        let solved = route.preview_shape(&s.doc, grip).map_err(|e| bad(cmd, e.to_string()))?;
+        solved
+            .spans
+            .iter()
+            .map(|span| RoutePreviewSpan { length_mm: span.length_mm, points: span.points.iter().copied().map(Into::into).collect() })
+            .collect()
+    } else {
+        vec![laid_preview(s, route, &bends, cmd)?]
+    };
+    let length_mm = spans.iter().map(|span| span.length_mm).sum();
+    super::typed_reply(
+        cmd,
+        RoutePreviewed { route: route.id, name: route.name.clone(), held: grip.is_some(), spans, length_mm, param_warnings: Vec::new() },
+    )
+}
+
 /// `route.accept`: solve the route's cable where the parts are placed now and keep that
 /// installation on the route, for later solves to follow.
 pub(super) fn accept(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.accept";
-    let params: RouteAcceptParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-    let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
+    let params: RouteAcceptParams = crate::schema::read(cmd, p)?;
+    let key = params.route.ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
-    let (solved, placed) = solidcraft_doc::installation_now(&s.doc, &s.doc.cable_routes[index])?;
-    let length_mm: f64 = solved.spans.iter().map(|span| span.length_mm).sum();
+    let route = &s.doc.cable_routes[index];
+    checked_shape(route, cmd)?;
+    let (solved, placed) = match checked_pull(route, params.pull, cmd)? {
+        Some(grip) => {
+            check_preview_pose(s, route, cmd)?;
+            route.pulled_installation(&s.doc, grip).map_err(|e| bad(cmd, e.to_string()))?
+        }
+        None => solidcraft_doc::installation_now(&s.doc, route)?,
+    };
+    let length_mm = solved.length_mm();
     let accepted = AcceptedInstallation {
-        spans: solved.spans.iter().map(|span| AcceptedSpan { length_mm: span.length_mm, points: span.points.clone() }).collect(),
+        spans: solved.spans.into_iter().map(|span| AcceptedSpan { length_mm: span.length_mm, points: span.points }).collect(),
         anchors: placed.iter().map(|&(point, _)| point).collect(),
         directions: placed.iter().map(|&(_, direction)| direction).collect(),
     };
-    let route = &s.doc.cable_routes[index];
     let reply = RouteAccepted { route: route.id, name: route.name.clone(), spans: accepted.spans.len(), length_mm, param_warnings: Vec::new() };
     if route.accepted.as_ref() != Some(&accepted) {
         s.doc_mut().cable_routes[index].accepted = Some(accepted);

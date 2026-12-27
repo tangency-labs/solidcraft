@@ -990,6 +990,34 @@ measuring their union. A placement's Properties also shows where it sits: **Posi
 `occurrence.properties`; see
 [placement and measurement details](https://github.com/tangency-labs/solidcraft/blob/main/docs/assembly-properties.md).
 
+## Routing a round cable
+
+Activate the top assembly and capture or revert any moves. In **Assemble** open
+**Motion** and choose **New Cable Route**. Pick a vertex or hole centre on each
+part. The ends stay on the particular copies you picked.
+
+- **Flexible cable** suggests a cut length with 10% slack on the first pair of
+  picks. Enter the actual cut length and outside diameter. Drag an anchor to
+  move the attachment, or drag the cable between anchors to pull it to the
+  other side. Let go to see where it settles. Escape during a drag undoes that
+  drag. Only **Pin pull point to world** adds a fixed attachment.
+- To support the cable on one outside corner, use **Guide**. Pick a tangent
+  edge or end arc of a quarter round. For a sharp right angle specify a virtual
+  radius: the part stays sharp. The support extends along the edge; it does not
+  check the cable against the whole part.
+- Use **Defined path** instead for straight runs with specified corner radii.
+  Round the turns in **Anchor settings** before creating a cable body.
+
+Set **Minimum bend radius** to flag tighter bends without changing the shape.
+In **Motion check**, choose a joint, its range and the sample count. The distance
+through the anchors can change even though the cable's cut length stays fixed.
+For a flexible cable, add parts to check the solved body for overlap at each
+sample. A missing or unsolved sample is not a clearance result, and nothing
+between samples is checked.
+
+Confirm to save the route and, optionally, its body as one undo step. Double-click
+the route in the Browser to edit it. Cancel leaves the design unchanged.
+
 ## Part properties and the bill of materials
 
 A component definition carries its own **part properties**: a part number, a description and a

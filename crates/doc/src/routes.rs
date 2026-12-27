@@ -24,7 +24,8 @@ pub struct RouteAnchor {
     pub component: u64,
     /// The point in that component's own frame, in mm.
     pub point: Vec3,
-    /// The bend radius this anchor's corner allows, in mm. `None`: the route's own, or none.
+    /// The bend radius this anchor's corner allows, in mm. A saved rounded corner needs its
+    /// own radius: a route's minimum bend radius is a check, not a corner rounding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
     /// Whether the cable may round past this corner at its radius, instead of passing
@@ -102,6 +103,10 @@ pub struct CableRoute {
     /// The cable's outside diameter, in mm. `None`: not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od: Option<f64>,
+    /// The minimum bend radius to check, in mm. It changes neither the route's corners nor
+    /// the shape solved from its lengths. `None`: no saved target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bend_radius: Option<f64>,
     /// The cable's length on each span, in mm, one a span in order: what a cable cut to length
     /// and tied at the anchors holds as the parts move (across a sliding anchor, only the sum
     /// of its two spans is held). `None`: the route is a path, not a cable of a set length, and
@@ -185,8 +190,8 @@ pub struct AcceptedSpan {
 
 impl AcceptedInstallation {
     /// The saved installation as the shape solver's seed: its centrelines stood up as a shape.
-    /// `None` where a saved span's points do not make a centreline (two points a segment apart
-    /// coincide): the caller solves cold and says so.
+    /// `None` for a broken centreline: the caller solves cold and says so. Consecutive
+    /// points may coincide only on a zero-length span, where they must all coincide.
     pub fn seed(&self) -> Option<solidcraft_feature_route::shape::Shape> {
         let spans = self
             .spans
@@ -243,22 +248,29 @@ impl Document {
         out
     }
 
+    /// Whether a Cable feature ([`crate::FeatureKind::CableBody`]) of this design follows a route
+    /// that differs in `other` (changed, added or gone). A change to the bend check alone
+    /// cannot move a part or change a cable body.
+    pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
+        // Compare borrowed inputs: copying every installed centreline on every
+        // unrelated command would make this check as costly as saving the routes.
+        fn inputs(r: &CableRoute) -> impl PartialEq + '_ {
+            let CableRoute { id, name, anchors, od, min_bend_radius: _, lengths, section, accepted, support } = r;
+            (id, name, anchors, od, lengths, section, accepted, support)
+        }
+        self.features.iter().chain(&other.features).any(|f| match f.kind {
+            crate::FeatureKind::CableBody { route: id, .. } => {
+                self.cable_routes.iter().find(|r| r.id == id).map(inputs) != other.cable_routes.iter().find(|r| r.id == id).map(inputs)
+            }
+            _ => false,
+        })
+    }
+
     /// Whether `self` and `other` differ only in the saved cable routes and the shared id
     /// counter: a route-only edit, or a net-zero one (a route created and deleted again
     /// leaves the routes as they were and only the counter moved). Motion playback keeps
     /// its pre-study baseline across such an edit (with the edit carried in); any other
     /// difference still discards it.
-    /// Whether a Cable feature ([`crate::FeatureKind::CableBody`]) of this design follows a route
-    /// that differs in `other` (changed, added or gone): its body is built from the route, so
-    /// such a route edit changes the model.
-    pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
-        let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
-        self.features.iter().chain(&other.features).any(|f| match f.kind {
-            crate::FeatureKind::CableBody { route: id, .. } => route(self, id) != route(other, id),
-            _ => false,
-        })
-    }
-
     pub fn differs_only_in_routes(&self, other: &Document) -> bool {
         if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
             return false; // Nothing differs: the pointer check in the caller covers this.

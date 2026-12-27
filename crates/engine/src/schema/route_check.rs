@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::motion::PartRef;
 use super::motion::require;
-use super::motion_play::{ContactStop, LoopStop};
+use super::motion_play::{ContactStop, LoopStop, UnmovedJoint};
 use super::motion_trace::{TraceMotionParams, occurrence_schema, point_schema, some_occurrence, some_point};
 use super::types::present;
 
@@ -177,7 +177,10 @@ pub struct RouteCheckParams {
     #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "route_schema")]
     pub route: Option<Value>,
-    /// The smallest bend radius every anchor without its own allows, in mm (above 0).
+    /// The bend radius for a turn measurement when the anchor has none, in mm (above 0,
+    /// below 1e7). Also the minimum for the solved cable, overriding a saved route's
+    /// `min_bend_radius` for this check only. The saved minimum never supplies a corner
+    /// radius or changes the path; saved rounded corners keep their own radii.
     #[serde(default)]
     pub radius: Option<f64>,
     /// The cable's outside diameter, in mm (above 0). A `wall` or `guide` holds the cable's
@@ -210,8 +213,10 @@ pub struct RouteCheckParams {
     /// compare the sketch clearance with the solved cable's overlap). Poses the motion never
     /// reached, shapes that did not solve and bodies that did not build are reported as not
     /// checked, never as clear. Every body under the parts listed is checked, up to 256 bodies
-    /// in all; a body whose exact box stays apart from the cable's at a pose is cleared without
-    /// a kernel query. Leave `solved_against` out to skip the check.
+    /// in all. A body listed through both a part and its parent is checked once. Parts without
+    /// bodies under them are named in `warnings`; if none have bodies, the call fails. A body
+    /// whose exact box stays apart from the cable's at a pose is cleared without a kernel query.
+    /// Leave `solved_against` out to skip the check.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub solved_against: Option<Vec<PartRef>>,
@@ -466,6 +471,15 @@ pub struct RouteChecked {
     pub stopped_by_loop: Option<LoopStop>,
     /// Where contact stopped the joints, or `null`.
     pub stopped_by_contact: Option<ContactStop>,
+    /// Driven joints that could not move, as in `motion.play`. The check measured the
+    /// placements reached, not the requested motion of these joints. Omitted if empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmoved: Vec<UnmovedJoint>,
+    /// Incomplete coverage: the first request outside each driven value's limits (e.g. sample
+    /// 1 of 3), or a `solved_against` part with no bodies under it. The check still reports the
+    /// poses reached and the bodies found. Omitted if empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// With `cut_length`: the cut minus the anchor polyline length in mm. A positive value
     /// does not mean the cable can reach around a guide: see `shape.samples`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -479,6 +493,11 @@ pub struct RouteChecked {
     /// polyline report above is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rounded: Option<RouteRounded>,
+    /// With a saved minimum and no lengths: the tightest known bend below the target on
+    /// the defined path. Omitted when none was found. Not a verdict on poses never reached,
+    /// corners that could not be laid (`rounded.samples`) or a Cable body's own rounding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_bend_risk: Option<RoutePathBendRisk>,
     /// With `against`: the tube's clearance to the parts listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clearance: Option<RouteClearance>,
@@ -500,6 +519,21 @@ pub struct RouteChecked {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// One bend on the defined path below the design target, not a solved cable's bend.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RoutePathBendRisk {
+    /// The first sample with this tightest bend, 0 first.
+    pub sample: usize,
+    /// The corner's anchor, 0 first.
+    pub anchor: usize,
+    /// The corner's radius in mm, or 0 for a sharp turn.
+    pub radius_mm: f64,
+    /// The minimum checked in mm: the call's `radius` or the saved minimum.
+    pub min_bend_radius_mm: f64,
+    /// Midway along the arc, or the sharp corner itself, in world mm at that sample.
+    pub at: [f64; 3],
 }
 
 /// A flat cable along its route over the motion. Its face is held at the anchors with a
@@ -588,7 +622,14 @@ pub struct RouteShape {
     /// accepted installation is missing or unreadable, or if no pose solved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub displacement: Option<RouteDisplacement>,
-    /// With `radius`: how many poses bend the cable tighter than it.
+    /// With a saved `min_bend_radius`: the target checked in mm, including any override
+    /// from the call's `radius`. It does not change the solved shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_bend_radius_mm: Option<f64>,
+    /// With `radius` or a saved minimum: how many solved poses bend the cable tighter than
+    /// the minimum. Omitted for a saved target when no pose solved. A zero or missing count
+    /// is not a verdict on unsolved or unreached poses: read `samples`, `stopped_at`,
+    /// `unmoved` and `warnings` before interpreting the count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poses_below_radius: Option<usize>,
     /// With an outside diameter (the call's `od` or the saved route's): the nearest the cable
@@ -742,8 +783,8 @@ pub struct RouteSolvedSample {
     /// that did not solve is also in `shape.samples`; the reason here stands on its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unbuilt: Option<String>,
-    /// One entry a checked part, in the order `solved_against` lists them. Empty when `unbuilt`
-    /// says why no body stands.
+    /// One entry per distinct body placement under `solved_against`. Empty when `unbuilt`
+    /// says why no cable body stands.
     pub parts: Vec<RouteSolvedVerdict>,
 }
 
@@ -761,6 +802,7 @@ pub struct RouteSolvedInterference {
     /// How many pose-and-part pairs were decided: an overlap or a certified no-overlap.
     pub decided: usize,
     /// How many were left without a verdict: uncertain or unchecked. A reply with a nonzero
-    /// `undecided` never says the cable stands clear.
+    /// `undecided` never says the cable stands clear. Zero covers only the bodies found and poses
+    /// reached: also check `stopped_at`, `unmoved` and `warnings` on the reply.
     pub undecided: usize,
 }

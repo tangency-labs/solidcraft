@@ -99,6 +99,8 @@ struct DocWork {
     params: Option<crate::params_dialog::ParamsDialog>,
     design_properties: Option<crate::design_properties::DesignProperties>,
     dialog: Option<crate::dialogs::Dialog>,
+    /// An idle cable draft follows the same keep-work preference as a feature dialog.
+    cable_route: Option<crate::cable_route::CableDraft>,
     /// A New Sketch of that dialog (#6383): its checkpoint is in this design's session.
     inline_sketch: Option<crate::command_sketch::InlineSketch>,
     editing_state: Option<crate::dialogs::EditingState>,
@@ -110,11 +112,47 @@ struct DocWork {
 
 impl DocWork {
     fn is_working(&self) -> bool {
-        self.dialog.is_some() || self.editing_state.is_some() || self.tool.is_some()
+        self.dialog.is_some() || self.editing_state.is_some() || self.tool.is_some() || self.cable_route.is_some()
     }
 }
 
+/// Only Apply is a confirmed change not yet in the session. A draft still needs its
+/// original revision, though: Save As can rename the design and invalidate it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CableWork {
+    None,
+    Draft,
+    Applying,
+}
+
+impl CableWork {
+    fn of(draft: Option<&crate::cable_route::CableDraft>) -> Self {
+        match draft {
+            None => Self::None,
+            Some(d) if d.applying => Self::Applying,
+            Some(_) => Self::Draft,
+        }
+    }
+}
+
+/// A detached view can temporarily present a different tab, parking even a pending Apply.
+pub(crate) fn cable_work(app: &SolveApp, i: usize) -> CableWork {
+    if i == app.docs.active { CableWork::of(app.cable_route.as_ref()) } else { app.docs.slot(i).map_or(CableWork::None, DocSlot::cable_work) }
+}
+
+pub(crate) fn cable_applying(app: &SolveApp, i: usize) -> bool {
+    cable_work(app, i) == CableWork::Applying
+}
+
+pub(crate) fn finish_cable_first(app: &mut SolveApp) {
+    app.set_localized_status(tr!(app, "ui.cable.finish_first").to_owned(), true);
+}
+
 impl DocSlot {
+    pub(crate) fn cable_work(&self) -> CableWork {
+        CableWork::of(self.work.cable_route.as_ref())
+    }
+
     pub(crate) fn edit_in_place_assembly(&self) -> Option<&str> {
         self.edit_in_place.as_ref().map(|c| c.assembly.as_str())
     }
@@ -190,6 +228,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         params,
         design_properties,
         dialog: app.dialog.take(),
+        cable_route: app.cable_route.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
         tool: app.tool.take(),
@@ -209,6 +248,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
     // Keep the editor's original source counters paired: restore_editor accepts
     // that view delta while still refusing any changed authoring context.
     app.dialog = work.dialog;
+    app.cable_route = work.cable_route;
     app.inline_sketch = work.inline_sketch;
     app.editing_state = work.editing_state;
     app.tool = work.tool;
@@ -471,6 +511,15 @@ fn save_group_next(app: &mut SolveApp) {
         finish_group(app);
         return;
     };
+    save_to_close(app, i);
+}
+
+/// A close prompt for another design may switch tabs to save it. Don't let that
+/// switch silently cancel an Apply on the tab we are leaving.
+fn save_to_close(app: &mut SolveApp, i: usize) {
+    if cable_applying(app, app.docs.active) || cable_applying(app, i) {
+        return cancel_close_for_cable(app);
+    }
     switch(app, i);
     app.docs.closing = Some(i);
     app.docs.saving = true;
@@ -493,13 +542,7 @@ fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
     if let Some(group) = app.docs.group.as_mut() {
         group.saving_row = Some(previous);
     }
-    switch(app, i);
-    app.docs.closing = Some(i);
-    app.docs.saving = true;
-    crate::toolbar::save(app);
-    if !app.file_picker_busy() {
-        saved_for_close(app);
-    }
+    save_to_close(app, i);
 }
 
 /// Remove an answered tab and adjust every remaining target after the tab strip shifts.
@@ -814,6 +857,13 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        if cable_applying(app, app.docs.active) {
+            // An Apply must never land on a hidden design, even with keep-work enabled.
+            crate::cable_route::cancel(app);
+        } else if let Some(draft) = app.cable_route.as_mut() {
+            draft.cancel_drag();
+            draft.hover_edge(None);
+        }
         crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }
@@ -2411,6 +2461,7 @@ pub(crate) fn edit_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'a m
 pub(crate) fn slot_busy_at(app: &SolveApp, path: &str) -> bool {
     if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
         return app.dialog.is_some()
+            || app.cable_route.is_some()
             || app.applying.is_some()
             || app.editing_state.is_some()
             || app.pending_feature_edit.is_some()
@@ -2426,6 +2477,7 @@ pub(crate) fn slot_busy_at(app: &SolveApp, path: &str) -> bool {
         slot.session.active_sketch.is_some()
             || slot.pending_feature_edit.is_some()
             || slot.work.dialog.is_some()
+            || slot.work.cable_route.is_some()
             || slot.work.editing_state.is_some()
             || slot.work.tool.is_some()
             || slot.work.params.is_some()
@@ -2671,7 +2723,12 @@ pub(crate) fn linked_hierarchy_reserved(
             ));
         }
         let modal_busy = if idx == app.docs.active {
-            app.dialog.is_some() || app.tool.is_some() || app.applying.is_some() || app.editing_state.is_some() || app.pending_feature_edit.is_some()
+            app.dialog.is_some()
+                || app.tool.is_some()
+                || app.cable_route.is_some()
+                || app.applying.is_some()
+                || app.editing_state.is_some()
+                || app.pending_feature_edit.is_some()
         } else {
             app.docs.slot(idx).is_some_and(|s| s.work.is_working() || s.pending_feature_edit.is_some())
         };
@@ -3156,7 +3213,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
                 // A caller kept to some folders is not told where a design outside them lives.
                 path: s.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok()),
                 active: i == active,
-                dirty: s.is_dirty(),
+                dirty: cable_applying(app, i) || s.is_dirty(),
             })
             .collect();
         return reply(serde_json::to_value(DocumentListResult {
@@ -3438,6 +3495,11 @@ pub(crate) fn close_clean_tab(
         return Err("finish the file operation or save prompt before closing a document".into());
     }
     let discard = request.discard.unwrap_or(false);
+    if (!discard && cable_applying(app, at))
+        || (activate_after.is_some_and(|tab| tab != app.docs.current_tab()) && cable_applying(app, app.docs.active))
+    {
+        return Err(tr!(app, "ui.cable.finish_first").to_owned());
+    }
     if !discard && dirty(app, at) {
         return Err(dirty_close_error(slot.session.read_only));
     }
@@ -3509,10 +3571,13 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.file_picker_busy() || app.file_load.busy() || app.saving.is_some() || app.docs.save_prompt_busy() || app.docs.group.is_some() {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
+    let discard = request.discard.unwrap_or(false);
+    if !discard && cable_applying(app, app.docs.active) {
+        return Err(tr!(app, "ui.cable.finish_first").to_owned());
+    }
     if app.docs.count() == 1 && active_is_blank(app) {
         return Err("no open design to close".into());
     }
-    let discard = request.discard.unwrap_or(false);
     if !discard && dirty(app, app.docs.active) {
         return Err(dirty_close_error(app.session.read_only));
     }
@@ -3589,6 +3654,10 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     }
     let n = app.docs.count();
     if i >= n {
+        return;
+    }
+    if !discard && cable_applying(app, i) {
+        finish_cable_first(app);
         return;
     }
     let tab_id = tab_id_mut(app, i);
@@ -3911,6 +3980,11 @@ pub fn close_many(app: &mut SolveApp, mut tabs: Vec<usize>) {
     tabs.sort_unstable();
     tabs.dedup();
     tabs.retain(|i| *i < app.docs.count());
+    // Don't close even a clean tab before discovering another target is still applying.
+    if tabs.iter().any(|&i| cable_applying(app, i)) {
+        finish_cable_first(app);
+        return;
+    }
     app.docs.batch = Some(tabs.clone());
     if !start_group(app, &tabs) {
         batch_step(app);
@@ -3945,6 +4019,10 @@ fn batch_step(app: &mut SolveApp) {
 /// Cancel, or a Save that didn't save, stays open.
 pub fn request_quit(app: &mut SolveApp) {
     if app.file_picker_busy() || app.docs.closing_busy.is_some() {
+        return;
+    }
+    if (0..app.docs.count()).any(|i| cable_applying(app, i)) {
+        finish_cable_first(app);
         return;
     }
     // Someone is here to answer: the background programs at work are asked about.
@@ -4017,17 +4095,17 @@ pub fn any_dirty(app: &SolveApp) -> bool {
     (0..app.docs.count()).any(|i| dirty(app, i))
 }
 
-/// Visit each open tab's session in tab order (`0..count()`), passing `(index, is_active, &mut Session)`.
-pub(crate) fn for_each_session_mut(app: &mut SolveApp, mut f: impl FnMut(usize, bool, &mut Session)) {
+/// Visit the sessions for Save All in tab order, including any uncommitted cable work.
+pub(crate) fn for_each_session_mut(app: &mut SolveApp, mut f: impl FnMut(CableWork, bool, &mut Session)) {
+    let shown = CableWork::of(app.cable_route.as_ref());
     if app.docs.slots.is_empty() {
-        f(0, true, &mut app.session);
+        f(shown, true, &mut app.session);
         return;
     }
-    let active = app.docs.active;
-    for (i, slot) in app.docs.slots.iter_mut().enumerate() {
+    for slot in &mut app.docs.slots {
         match slot.as_mut() {
-            Some(d) => f(i, i == active, &mut d.session),
-            None => f(i, true, &mut app.session),
+            Some(d) => f(d.cable_work(), false, &mut d.session),
+            None => f(shown, true, &mut app.session),
         }
     }
 }
@@ -4054,6 +4132,9 @@ pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {
 /// Closing tab `i` asks to save first: it has changes, and is not a STEP, IGES or mesh file
 /// opened and only looked at (#15111), whose file still holds all of it.
 fn dirty(app: &SolveApp, i: usize) -> bool {
+    if cable_applying(app, i) {
+        return true;
+    }
     let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
     if i == app.docs.active || app.docs.slots.is_empty() {
         // A part drag's release still computing is a change too.
@@ -4079,9 +4160,9 @@ pub(crate) fn tab_index_and_name(app: &SolveApp, tab: u64) -> Option<(usize, Str
     Some((index, name))
 }
 
-/// Whether the design shown is marked unsaved: a part drag's release still computing is a change too.
+/// A part drag's release and a cable Apply still computing are confirmed changes too.
 fn shown_unsaved(app: &SolveApp) -> bool {
-    app.released.is_some() || app.session.is_dirty()
+    cable_applying(app, app.docs.active) || app.released.is_some() || app.session.is_dirty()
 }
 
 /// Tab names (with an unsaved-changes flag), in order.
@@ -4093,7 +4174,7 @@ pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
         .slots
         .iter()
         .map(|s| match s {
-            Some(d) => (tab_name(app, &d.session), d.jobs.has_release() || d.session.is_dirty()),
+            Some(d) => (tab_name(app, &d.session), d.cable_work() == CableWork::Applying || d.jobs.has_release() || d.session.is_dirty()),
             None => (tab_name(app, &app.session), shown_unsaved(app)),
         })
         .collect()
@@ -4361,6 +4442,9 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
     };
     let tabs = tabs_info(app);
     let (name, dirty) = tabs.get(index).ok_or_else(|| format!("no design tab at index {index}"))?;
+    if !force && cable_applying(app, index) {
+        return Err(tr!(app, "ui.cable.finish_first").to_owned());
+    }
     if !force && tab_assistant_busy(app, index) {
         return Err(format!("an assistant is working on `{name}`; stop it or use force: true to close it"));
     }
@@ -4374,6 +4458,9 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
 pub(crate) fn check_quit_without_prompt(app: &SolveApp, force: bool) -> Result<(), String> {
     check_noninteractive_idle(app)?;
     if !force {
+        if (0..app.docs.count()).any(|i| cable_applying(app, i)) {
+            return Err(tr!(app, "ui.cable.finish_first").to_owned());
+        }
         let names: Vec<String> = tabs_info(app).into_iter().filter(|(_, dirty)| *dirty).map(|(name, _)| format!("`{name}`")).collect();
         if !names.is_empty() {
             return Err(format!("designs with unsaved changes: {}; save them first or use force: true to discard them", names.join(", ")));
@@ -5043,6 +5130,10 @@ fn save_tab(app: &mut SolveApp, i: usize, as_new: bool) {
         return;
     }
     let shown = if app.docs.slots.is_empty() { 0 } else { app.docs.active };
+    if cable_applying(app, shown) || cable_applying(app, i) {
+        finish_cable_first(app);
+        return;
+    }
     if i != shown || app.home.open {
         switch(app, i);
     }
@@ -5147,6 +5238,10 @@ pub enum Answer {
 pub fn revert(app: &mut SolveApp) {
     if app.session.path.is_none() {
         return;
+    }
+    // With no committed edits yet, Revert would force-close the tab without asking.
+    if cable_applying(app, app.docs.active) {
+        return finish_cable_first(app);
     }
     if app.session.is_dirty() {
         app.docs.reverting = true;
@@ -5401,7 +5496,11 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if let Some(index) = show_tab {
-        switch(app, index);
+        if cable_applying(app, app.docs.active) {
+            finish_cable_first(app);
+        } else {
+            switch(app, index);
+        }
     }
     answer = match action {
         ui_kit::Action::Ok => Some(Answer::Save),
@@ -5445,14 +5544,7 @@ pub fn answer_prompt(app: &mut SolveApp, answer: Answer) {
         }
     }
     match answer {
-        Answer::Save => {
-            switch(app, i);
-            app.docs.saving = true;
-            crate::toolbar::save(app);
-            if !app.file_picker_busy() {
-                saved_for_close(app);
-            }
-        }
+        Answer::Save => save_to_close(app, i),
         Answer::DontSave => {
             if let Some(skip) = app.docs.quitting.as_mut() {
                 skip.push(i);
@@ -5480,6 +5572,14 @@ pub(crate) fn saving_to_close(app: &SolveApp) -> bool {
     app.docs.saving
 }
 
+/// A refused Save As can also be the answer to a disk conflict during Save and Close.
+/// No picker will call us back; don't leave a later save to close this tab.
+pub(crate) fn cancel_close_for_cable(app: &mut SolveApp) {
+    app.docs.saving = false;
+    answer_prompt(app, Answer::Cancel);
+    finish_cable_first(app);
+}
+
 /// Resume Close/Quit only after Save As has answered and the write succeeded.
 pub(crate) fn saved_for_close(app: &mut SolveApp) {
     // Save asks the Capture Position question first while a move isn't captured (#9736): the
@@ -5489,6 +5589,11 @@ pub(crate) fn saved_for_close(app: &mut SolveApp) {
     }
     if !std::mem::take(&mut app.docs.saving) || app.docs.closing.is_none() {
         return;
+    }
+    // The file may have caught up with the session, but not with a later Apply.
+    // Cancel the whole close rather than switching away to another prompt row.
+    if cable_applying(app, app.docs.active) {
+        return cancel_close_for_cable(app);
     }
     let saved = !app.session.is_dirty();
     let row_save = app.docs.group.as_mut().and_then(|g| g.saving_row.take());
@@ -10109,6 +10214,133 @@ mod tests {
                 (false, None) => {}
                 (keep, d) => panic!("keep: {keep}, dialog: {:?}", d.map(|d| &d.kind)),
             }
+        }
+    }
+
+    #[test]
+    fn a_confirmed_cable_is_unsaved_even_before_the_session_changes() {
+        let mut h = design_open();
+        let path = h.dir.join("Harness.sc");
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let uid = h.app.session.uid;
+        h.app.start("route.create");
+        // A conflict can send a pending Save and Close to Save As instead.
+        h.app.docs.closing = Some(0);
+        h.app.docs.saving = true;
+        h.app.disk_prompt = true;
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::SaveCopy);
+        assert!(!h.app.docs.save_prompt_busy() && !saving_to_close(&h.app) && !h.app.file_picker_busy());
+        let d = h.app.cable_route.as_mut().unwrap();
+        d.flexible = false;
+        d.body = false;
+        for x in [0.0, 50.0] {
+            d.pick_point(Vec::new(), "Root".into(), cad_values::Vec3::new(x, 0.0, 30.0));
+        }
+        crate::cable_route::tick(&mut h.app, &h.ctx);
+        // The synchronous worker has finished, but its result is still in the channel.
+        let mut d = h.app.cable_route.take().unwrap();
+        assert!(d.can_apply(), "{:?}", d.error);
+        d.apply();
+        d.start_if_needed(&h.app, &h.ctx);
+        assert!(d.busy && d.applying);
+        h.app.cable_route = Some(d);
+        assert!(!h.app.session.is_dirty());
+        assert!(any_dirty(&h.app) && tabs_info(&h.app)[0].1);
+        assert_eq!(h.app.run("document.list", json!({})).unwrap()["documents"][0]["dirty"], true);
+        assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["skipped"][0]["reason"], "busy");
+        h.app.start("file.save");
+        h.app.start("file.save_as");
+        assert!(!crate::save_job::start(&mut h.app, "file.save", json!({})));
+        assert!(!h.app.file_picker_busy());
+        assert!(close_clean(&mut h.app, &json!({})).is_err());
+        assert!(check_close_without_prompt(&h.app, None, false).is_err());
+        assert!(check_quit_without_prompt(&h.app, false).is_err());
+        assert!(check_quit_without_prompt(&h.app, true).is_ok());
+        revert(&mut h.app);
+        assert!(!h.app.docs.reverting && !h.app.file_load.busy());
+        close(&mut h.app, 0, false);
+        request_quit(&mut h.app);
+        assert!(!h.app.quit_requested && !h.app.docs.save_prompt_busy());
+        // Nor may a previous save completing now discard this change.
+        h.app.docs.closing = Some(0);
+        h.app.docs.saving = true;
+        saved_for_close(&mut h.app);
+        assert!(!h.app.docs.save_prompt_busy());
+        assert_eq!(h.app.session.uid, uid);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(h.app.session.doc.cable_routes.is_empty());
+        crate::cable_route::tick(&mut h.app, &h.ctx);
+        assert!(h.app.cable_route.is_none() && h.app.session.is_dirty());
+        crate::toolbar::save(&mut h.app);
+        crate::save_job::tick(&mut h.app, true);
+        assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(&path).unwrap()).unwrap().cable_routes.len(), 1);
+        request_quit(&mut h.app);
+        assert!(h.app.quit_requested);
+    }
+
+    #[test]
+    fn closing_other_tabs_does_not_switch_away_from_a_cable_apply() {
+        let mut h = design_open();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let first = h.app.docs.active_tab();
+        new_tab(&mut h.app);
+        let route = h.app.docs.active_tab();
+        new_tab(&mut h.app);
+        switch(&mut h.app, 1);
+        h.app.start("route.create");
+        h.app.cable_route.as_mut().unwrap().applying = true;
+        for single in [false, true] {
+            h.app.preferences.save_prompt_one_at_a_time = single;
+            close_many(&mut h.app, vec![0, 1, 2]);
+            request_quit(&mut h.app);
+            assert_eq!(h.app.docs.count(), 3, "not even the last clean tab closed");
+            assert!(!h.app.docs.save_prompt_busy() && !h.app.quit_requested);
+        }
+        save_tab(&mut h.app, 0, false);
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing, Some(0));
+        answer_prompt(&mut h.app, Answer::Save);
+        assert!(!h.app.docs.save_prompt_busy() && !h.app.file_picker_busy());
+        close(&mut h.app, 2, false);
+        assert_eq!(h.app.docs.count(), 2);
+        assert_eq!(h.app.docs.current_tab(), route);
+        // A detached window can temporarily show another tab without cancelling the job.
+        assert!(select_tab(&mut h.app, first));
+        assert!(tabs_info(&h.app)[1].1);
+        assert!(close_clean_tab(&mut h.app, route, &json!({}), None).is_err());
+        assert!(check_quit_without_prompt(&h.app, false).is_err());
+        assert!(select_tab(&mut h.app, route));
+        assert!(h.app.cable_route.as_ref().unwrap().applying);
+        crate::cable_route::cancel(&mut h.app);
+        close(&mut h.app, 1, false);
+        assert_eq!(h.app.docs.current_tab(), first);
+    }
+
+    #[test]
+    fn a_cable_route_draft_waits_in_its_own_tab_but_not_its_drag_or_apply() {
+        for (keep, applying) in [(true, false), (false, false), (true, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.keep_work_on_tab_switch = keep;
+            h.app.run("solid.box", json!({"length":10, "width":10, "height":10})).unwrap();
+            h.app.start("route.create");
+            let draft = h.app.cable_route.as_mut().unwrap();
+            let point = cad_values::Vec3::new(0.0, 0.0, 20.0);
+            draft.pick_point(Vec::new(), "Root".into(), point);
+            draft.drag_anchor(0, cad_values::Vec3::new(0.0, 10.0, 20.0));
+            draft.applying = applying;
+            new_design(&mut h.app);
+            assert!(h.app.cable_route.is_none(), "the new design did not inherit the draft");
+            switch(&mut h.app, 0);
+            h.frames(2);
+            assert_eq!(h.app.cable_route.is_some(), keep && !applying);
+            if let Some(draft) = &h.app.cable_route {
+                assert!(!draft.dragging);
+                assert_eq!(draft.anchors[0].point, Some(point));
+            }
+            assert!(h.app.session.doc.cable_routes.is_empty());
         }
     }
 

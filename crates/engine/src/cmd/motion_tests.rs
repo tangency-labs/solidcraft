@@ -6333,6 +6333,206 @@ fn editing_a_route_clears_its_accepted_installation() {
     assert!(checked["shape"]["followed_accepted"].is_null(), "{checked}");
 }
 
+/// Reflecting a free bow in z = 0 preserves its length and bending energy. Pulling its
+/// middle to z = −18 selects the lower bow; release must not leave a third tie there.
+#[test]
+fn a_pulled_cable_keeps_its_released_side_through_history_reopening_and_motion() {
+    let mut s = arm();
+    let anchors = json!([{"occurrence": "A:1", "point": [-50, 0, 0]}, {"occurrence": "B:1", "point": [50, 0, 0]}]);
+    run(&mut s, "route.create", json!({"name": "Cable", "anchors": anchors, "cut_length": 110, "od": 4}));
+    let route = json!({"route": "Cable"});
+    let pull = json!({"route": "Cable", "pull": {"span": 0, "fraction": 0.5, "point": [0, 0, -18]}});
+    let preview = |s: &mut Session, params: Value| {
+        let held = params.get("pull").is_some();
+        let shown = run(s, "route.preview", params);
+        assert_eq!(shown["held"], held);
+        assert_eq!(shown["spans"].as_array().unwrap().len(), 1);
+        let span = &shown["spans"][0];
+        assert_eq!(span["length_mm"].as_f64(), Some(110.0));
+        let points: Vec<_> = span["points"].as_array().unwrap().iter().map(|p| crate::params::vec3(p).unwrap()).collect();
+        let length: f64 = points.windows(2).map(|p| p[0].dist(p[1])).sum();
+        assert!((length - 110.0).abs() < 1e-6, "{length}");
+        if !held {
+            let line = &s.shown_routes()[0].1;
+            assert_eq!(line.len(), points.len());
+            assert!(line.iter().zip(&points).all(|(p, q)| p.dist(*q) < 1e-6));
+        }
+        points
+    };
+    let (before, undo) = (s.doc.clone(), s.undo.len());
+    let cold = preview(&mut s, route.clone());
+    let top = cold[cold.len() / 2];
+    assert!(top.z > 0.0);
+    let held = preview(&mut s, pull.clone());
+    let grip = Vec3::new(0.0, 0.0, -18.0);
+    assert!(held[held.len() / 2].dist(grip) < 1e-6);
+    assert_eq!((&*s.doc, s.undo.len()), (&*before, undo));
+
+    run(&mut s, "route.accept", pull);
+    let installed = s.doc.clone();
+    let cable = &installed.cable_routes[0];
+    assert!(s.shown_routes_except(Some(cable.id)).is_empty());
+    assert_eq!(cable.anchors, before.cable_routes[0].anchors);
+    assert_eq!(cable.lengths, before.cable_routes[0].lengths);
+    let accepted = cable.accepted.as_ref().unwrap();
+    assert_eq!(accepted.spans.len(), 1);
+    let points = &accepted.spans[0].points;
+    let bottom = Vec3::new(top.x, top.y, -top.z);
+    assert!(points[points.len() / 2].dist(bottom) < 1e-6);
+    assert!(points[points.len() / 2].dist(grip) > 1e-3);
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(preview(&mut s, route.clone()), cold);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.cable_routes, installed.cable_routes);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let released = preview(&mut reopened, route.clone());
+    assert!(released[released.len() / 2].dist(bottom) < 1e-6);
+    // The moving end circles the origin at R50. At 120° the chord has halved, not the cut.
+    let checked = run(&mut reopened, "route.check", json!({"route": "Cable", "joint": "Turn", "from": 0, "to": 120, "samples": 7}));
+    assert_eq!(checked["shape"]["followed_accepted"], true, "{checked}");
+    assert_eq!(checked["samples"], 7, "{checked}");
+    assert!((checked["lengths_mm"][6].as_f64().unwrap() - 50.0).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["routed_mm"], json!(vec![110.0; 7]), "{checked}");
+    run(&mut reopened, "joint.drive", json!({"joint": "Turn", "value": 90}));
+    let turned = preview(&mut reopened, route);
+    assert!(turned[0].dist(Vec3::new(-50.0, 0.0, 0.0)) < 1e-6);
+    assert!(turned.last().unwrap().dist(Vec3::new(0.0, 50.0, 0.0)) < 1e-6);
+    assert!(turned[turned.len() / 2].z < 0.0);
+}
+
+#[test]
+fn a_refused_cable_pull_leaves_the_installation_and_history_alone() {
+    let mut s = Session::default();
+    let anchors = json!([{"occurrence": "root", "point": [-50, 0, 0]}, {"occurrence": "root", "point": [50, 0, 0]}]);
+    run(&mut s, "route.create", json!({"name": "Cable", "anchors": anchors}));
+    let path = run(&mut s, "route.preview", json!({"route": "Cable"}));
+    assert_eq!(path["spans"][0]["length_mm"].as_f64(), Some(100.0));
+    let grip = json!({"span": 0, "fraction": 0.5, "point": [0, 0, -18]});
+    for cmd in ["route.preview", "route.accept"] {
+        assert!(s.execute(cmd, &json!({"route": "Cable", "pull": grip})).is_err());
+    }
+    run(&mut s, "route.edit", json!({"route": "Cable", "lengths": [110]}));
+    run(&mut s, "route.accept", json!({"route": "Cable"}));
+    let (doc, undo, redo) = (s.doc.clone(), s.undo.len(), s.redo.len());
+    for pull in [
+        // Each half would have to reach √(50² + 30²) > 55 mm.
+        json!({"span": 0, "fraction": 0.5, "point": [0, 0, -30]}),
+        // Within reach of the midpoint, but not the first quarter of the material.
+        json!({"span": 0, "fraction": 0.25, "point": [0, 0, -18]}),
+        json!({"span": 1, "fraction": 0.5, "point": [0, 0, -18]}),
+        json!({"span": 0, "fraction": 0, "point": [-50, 0, 0]}),
+        json!({"span": 0, "fraction": 1, "point": [50, 0, 0]}),
+    ] {
+        for cmd in ["route.preview", "route.accept"] {
+            assert!(s.execute(cmd, &json!({"route": "Cable", "pull": pull})).is_err(), "{cmd}: {pull}");
+            assert_eq!((&*s.doc, s.undo.len(), s.redo.len()), (&*doc, undo, redo));
+        }
+    }
+}
+
+/// R20 at rest: a 10π cut turning through 90° between perpendicular clamps. A check
+/// against R25 must flag the bend and one against R15 must pass, on the same installation.
+#[test]
+fn a_saved_bend_limit_yields_to_a_one_off_check_without_reshaping_the_cable() {
+    let mut s = arm();
+    let anchors = json!([
+        {"occurrence": "A", "point": [-10, 10, 12], "direction": [1, 0, 0]},
+        {"occurrence": "B", "point": [10, 30, 12], "direction": [0, 1, 0]}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Cable", "anchors": anchors, "lengths": [10.0 * std::f64::consts::PI], "min_bend_radius": 25}));
+    run(&mut s, "route.accept", json!({"route": "Cable"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let installed = s.doc.clone();
+    let check = json!({"route": "Cable", "current_pose": true});
+    let saved = run(&mut s, "route.check", check.clone());
+    let once = run(&mut s, "route.check", json!({"route": "Cable", "current_pose": true, "radius": 15}));
+    for (reply, radius, below) in [(&saved, 25.0, 1), (&once, 15.0, 0)] {
+        let shape = &reply["shape"];
+        assert_eq!(shape["samples"][0]["result"], "solved", "{reply}");
+        assert_eq!(shape["min_bend_radius_mm"].as_f64(), Some(radius), "{reply}");
+        assert_eq!(shape["poses_below_radius"], below, "{reply}");
+    }
+    assert_eq!(saved["shape"]["tightest"], once["shape"]["tightest"]);
+    // By −15° the anchors are more than 10π apart. The missed pose is not a second
+    // violation, nor is a motion made up of missed poses a pass.
+    for (from, below) in [(0, Some(1)), (-15, None)] {
+        let swing = run(&mut s, "route.check", json!({"route": "Cable", "joint": "Turn", "from": from, "to": -15, "samples": 2}));
+        assert_eq!(swing["shape"]["samples"][1]["result"], "too_short", "{swing}");
+        assert_eq!(swing["shape"]["poses_below_radius"].as_u64(), below, "{swing}");
+    }
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"][0]["min_bend_radius"].as_f64(), Some(25.0));
+    assert_eq!(s.doc, installed);
+    run(&mut s, "route.edit", json!({"route": "Cable", "min_bend_radius": 15}));
+    assert_eq!(run(&mut s, "route.check", check.clone())["shape"], once["shape"]);
+    run(&mut s, "route.edit", json!({"route": "Cable", "min_bend_radius": null}));
+    let cleared = run(&mut s, "route.check", check);
+    assert!(cleared["shape"]["poses_below_radius"].is_null(), "{cleared}");
+    assert_eq!(s.doc.cable_routes[0].accepted, installed.cable_routes[0].accepted);
+}
+
+#[test]
+fn route_check_reports_joint_limits_even_when_the_anchors_move() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 30], [3, 30], [4, 10]]}]}));
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": 2, "max": 20}));
+    let anchors = json!([{"occurrence": "A", "point": [10, 5, 5]}, {"occurrence": "B", "point": [20, 5, 5]}]);
+    let doc = s.doc.clone();
+    let within = run(&mut s, "route.check", json!({"anchors": anchors, "joint": "Rail", "from": 10, "to": 20, "samples": 2}));
+    assert!(within.get("warnings").is_none(), "{within}");
+    // The gap between the two faces is the slider value. The last request (30 mm)
+    // is held at 20 mm; the study asks twice, then returns to 10 mm.
+    for (call, expected) in [
+        (json!({"anchors": anchors, "joint": "Rail", "from": 10, "to": 30, "samples": 3}), vec![10.0, 20.0, 20.0]),
+        (json!({"anchors": anchors, "study": "Push", "samples": 5}), vec![10.0, 20.0, 20.0, 20.0, 10.0]),
+    ] {
+        let report = run(&mut s, "route.check", call);
+        assert_eq!(report["samples"], expected.len());
+        for (k, gap) in expected.into_iter().enumerate() {
+            assert!((report["lengths_mm"][k].as_f64().unwrap() - gap).abs() < 1e-6, "{report}");
+        }
+        assert!(report["stopped_at"].is_null() && report.get("unmoved").is_none(), "{report}");
+        assert_eq!(report["warnings"].as_array().unwrap().len(), 1, "{report}");
+        let warning = report["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("Rail") && warning.contains("sample 3 of") && warning.contains("30 mm, above its max limit of 20 mm"), "{report}");
+    }
+    assert_eq!(s.doc, doc);
+}
+
+#[test]
+fn route_check_honours_stop_before_driving() {
+    let s = rail();
+    let stop = solidcraft_kernel::Stop::new();
+    let mut copy = s.scratch_until(stop.clone());
+    let drives = super::drives_solved();
+    stop.stop();
+    let call = json!({"joint": "Rail", "from": 10, "to": 20, "samples": 3, "anchors": [
+        {"occurrence": "A", "point": [10, 5, 5]}, {"occurrence": "B", "point": [20, 5, 5]}
+    ]});
+    let error = copy.execute("route.check", &call).unwrap_err();
+    assert!(matches!(&error, crate::EngineError::Other(why) if why.contains("route check was stopped")), "{error}");
+    assert_eq!(super::drives_solved(), drives);
+    assert!(!s.stop_token().is_stopped());
+}
+
+#[test]
+fn route_check_names_the_suppressed_joint_that_left_the_anchors_still() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let params = json!({"study": "Push", "samples": 2, "anchors": [
+        {"occurrence": "A", "point": [10, 5, 5]}, {"occurrence": "B", "point": [20, 5, 5]}
+    ]});
+    let moving = run(&mut s, "route.check", params.clone());
+    assert!(moving.get("unmoved").is_none(), "{moving}");
+    assert!((moving["length"]["swing_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{moving}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let still = run(&mut s, "route.check", params);
+    assert_eq!(still["unmoved"][0]["name"], "Rail", "{still}");
+    assert_eq!(still["unmoved"][0]["reason"], "Rail is suppressed", "{still}");
+    assert_eq!(still["length"]["swing_mm"].as_f64(), Some(0.0), "{still}");
+}
+
 /// `route.accept` refuses what it cannot accept: a route without lengths (no shape to accept),
 /// and a cable too short for where the parts are placed.
 #[test]
@@ -8417,6 +8617,32 @@ fn rounded_bracket() -> Session {
     run(&mut s, "solid.fillet", json!({"edges": [[140, 0, 10]], "radius": 8, "body": "Block"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     s
+}
+
+/// The view follows even an uncaptured move of the guide alone; the command still
+/// previews the design pose. Neither anchor moves and there is no Cable body to rebuild.
+#[test]
+fn a_shown_move_of_the_guide_releases_the_drawn_cable_only() {
+    let mut s = rounded_bracket();
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Bracket:1", "grounded": false}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Wrap", "od": 4, "lengths": [56],
+            "anchors": [{"occurrence": [], "point": [120, -2, 10]}, {"occurrence": [], "point": [160, 25, 10]}]}),
+    );
+    run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [140, 8, 10]}));
+    // The R8 corner holds the axis of the Ø4 cable at least 10 mm from (132, 8).
+    // Free of it, the bow projects onto its chord, 76/√2329 mm from the axis;
+    // even allowing a whole segment (56/160 mm), the nearest point is within 2 mm.
+    let nearest = |s: &Session| s.shown_routes()[0].1.iter().map(|p| p.dist(Vec3::new(132.0, 8.0, p.z))).reduce(f64::min).unwrap();
+    let design = run(&mut s, "route.preview", json!({"route": "Wrap"}));
+    assert!(nearest(&s) >= 10.0 - 1e-6);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Bracket:1", "translate": [-100, 100, 0], "capture": false}));
+    assert!(nearest(&s) < 2.0);
+    assert_eq!(run(&mut s, "route.preview", json!({"route": "Wrap"})), design);
+    run(&mut s, "component.revert_position", json!({}));
+    assert!(nearest(&s) >= 10.0 - 1e-6);
 }
 
 /// With exactly the same eyes, lengths and part frame, the free body is not the body

@@ -5419,6 +5419,150 @@ fn joint_eye_note(folder_shown: bool) -> Option<String> {
     (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
 }
 
+/// A Browser edit and the ribbon's New Cable Route enter the same temporary tool. In
+/// particular, starting a draft must never create a route or rewind a sketch being edited.
+pub(crate) fn can_start_cable_route(app: &SolveApp) -> bool {
+    crate::workspace::current_workspace(app) == "design"
+        && app.session.active_sketch.is_none()
+        && app.session.active_sheet_sketch.is_none()
+        && !crate::forms_prototype::open(app)
+        && app.tree.redefine.is_none()
+        && app.pending_feature_edit.is_none()
+        && app.applying.is_none()
+        && app.saving.is_none()
+        && !crate::save_job::host_pending(app, app.session.uid)
+        && !app.file_load_holds()
+        && app.file_picker.is_none()
+}
+
+pub(crate) fn open_cable_route(app: &mut SolveApp, route: Option<u64>) {
+    if !can_start_cable_route(app) {
+        app.set_status(tr!(app, "ui.edit_in_place_busy").to_owned(), true);
+        return;
+    }
+    if app.cable_route.as_ref().is_some_and(|d| d.route == route) {
+        return;
+    }
+    // Reject a missing or unsupported Browser target before giving up any draft.
+    if let Some(id) = route {
+        let Some(saved) = app.session.doc.cable_routes.iter().find(|r| r.id == id) else {
+            app.set_status(tr!(app, "cable.changed").to_owned(), true);
+            return;
+        };
+        if saved.section.is_some() {
+            app.set_status(tr!(app, "cable.round_only").to_owned(), true);
+            return;
+        }
+    }
+    if app.dialog.is_some() || app.editing_state.is_some() || app.cable_route.is_some() {
+        crate::dialogs::cancel(app);
+    }
+    crate::joint_handles::close(app);
+    app.tool = None;
+    app.view_windows.start_tool_panel(app.docs.current_tab());
+    crate::cable_route::open(app, route);
+}
+
+/// The same dockable, collapsible host and completion controls as a feature dialog. The
+/// route's solver lives outside the host so that folding the card doesn't pause a preview.
+pub(crate) fn cable_card(app: &mut SolveApp, ctx: &egui::Context, corner: Option<crate::ui_kit::Action>, escape: bool) {
+    use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
+    use crate::ui_kit::{Action, ComputeStatus, Panel};
+
+    const KEY: &str = "sc_cable_route";
+    let Some(draft) = app.cable_route.as_ref() else { return };
+    let title = if draft.route.is_some() { tr!("cmd.route_edit") } else { tr!("cmd.route_create") };
+    let valid = draft.can_apply();
+    let applying = draft.applying;
+    let busy = draft.busy || applying;
+    let mut collapsed = draft.collapsed;
+    let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    if !viewport.is_finite() || !viewport.is_positive() {
+        return;
+    }
+    let side = crate::frame::Side::Right;
+    let top = crate::shell::panel_top(app, viewport, viewport.bottom(), side);
+    let docked = egui::pos2(side.anchor_x(viewport), top);
+    let moved = crate::frame::dock_offset(ctx, KEY);
+    let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
+    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    let frame = Panel::feature_frame(ctx, app.ui.layout, side);
+    let t = Tokens::get();
+    let panel = Panel::new(title, egui::Id::unique(KEY), anchor, drag_bounds, side, frame)
+        .width((t.form_card_width + 2.0 * t.space_24).min(drag_bounds.width()));
+    let header = ToolHeader { icon: solidcraft_engine::find_command("route.create").map_or("", |s| s.icon), title };
+    let actions = ToolActions { accept: Some(tr!("ui.apply")), applying, ..ToolActions::confirm(valid) };
+    let host = ToolHost::new(panel, header, actions, KEY, moved, docked);
+    let mut painted = false;
+    let mut cancel = corner == Some(Action::Cancel);
+    let mut apply = corner == Some(Action::Ok);
+    let response = host.panel.window(ctx).show(ctx, |ui| {
+        painted = ui.is_visible() && !ui.is_sizing_pass();
+        let (closed, action) = host.show(ui, Some(&mut collapsed), |ui| {
+            crate::cable_panel::show(app, ui);
+            ComputeStatus { text: None, busy, applying }
+        });
+        // The shared Escape handler gives a drag or a popup first refusal. Don't turn
+        // the same key into another Cancel from the footer.
+        cancel |= closed || (action == Action::Cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        apply |= action == Action::Ok;
+    });
+    app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+    if let Some(rect) = app.viewport.dialog_rect {
+        crate::scenario::publish_rect("dialog:outer", rect);
+        crate::scenario::publish_rect("dialog:card", rect);
+    }
+    app.viewport.corner_ok = valid;
+    if let Some(draft) = app.cable_route.as_mut() {
+        draft.collapsed = collapsed;
+    }
+    if app.issue_report.draft.is_some() {
+        return;
+    }
+    if escape {
+        app.esc_handled = true;
+        crate::cable_route::escape(app);
+    } else if cancel {
+        crate::cable_route::cancel(app);
+    } else if apply
+        && valid
+        && let Some(draft) = app.cable_route.as_mut()
+    {
+        draft.apply();
+        ctx.request_repaint();
+    }
+    // A reply may have arrived just as Cancel was pressed. Let the click (including
+    // its release) win, and run the same stale-input checks as any other preview.
+    if app.cable_route.as_ref().is_some_and(|d| d.applying) && !ctx.input(|i| i.pointer.primary_down()) {
+        crate::cable_route::tick(app, ctx);
+        ctx.request_repaint();
+    }
+}
+
+fn route_menu_items(app: &SolveApp, id: u64) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
+    let mut edit = Item::action("route.edit", tr!("cmd.route_edit"), "edit");
+    let mut delete = Item::action("route.delete", tr!("cmd.route_delete"), "delete");
+    delete.danger = true;
+    let available = can_start_cable_route(app);
+    if !available {
+        edit.enabled = false;
+        edit.tip = Some(tr!("ui.edit_in_place_busy").to_owned());
+    } else if app.session.doc.cable_routes.iter().any(|r| r.id == id && r.section.is_some()) {
+        edit.enabled = false;
+        edit.tip = Some(tr!("cable.round_only").to_owned());
+    }
+    // A suppressed or rolled-back Cable feature still needs its route when rebuilt.
+    if app.session.doc.features.iter().any(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::CableBody { route, .. } if route == id)) {
+        delete.enabled = false;
+        delete.tip = Some(tr!("ui.cable_route_in_use").to_owned());
+    } else if !available || app.dialog.is_some() || app.editing_state.is_some() {
+        delete.enabled = false;
+        delete.tip = Some(tr!("ui.edit_in_place_busy").to_owned());
+    }
+    vec![edit, delete]
+}
+
 /// The Cable routes folder under the Joints folder: a row per saved cable route, each with an eye
 /// that hides its centreline in the view (`browser.visibility` `routes`, an undo step saved with
 /// the design). The folder's own eye hides every centreline without changing each route's eye.
@@ -5467,6 +5611,24 @@ pub fn browser_routes(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         );
         if r.eye {
             let _ = app.run("browser.visibility", json!({ "routes": [id], "visible": !visible }));
+        } else if r.double {
+            open_cable_route(app, Some(id));
+        }
+        if let Some(resp) = &r.resp
+            && crate::ui_kit::Menu::context_active(resp)
+            && let Some(item) = crate::ui_kit::Menu::context_items(resp, &route_menu_items(app, id))
+            && item.enabled
+        {
+            match item.id.as_str() {
+                "route.edit" => open_cable_route(app, Some(id)),
+                "route.delete" => {
+                    if app.cable_route.is_some() {
+                        crate::cable_route::cancel(app);
+                    }
+                    let _ = app.run("route.delete", json!({ "route": id }));
+                }
+                _ => {}
+            }
         }
     }
 }

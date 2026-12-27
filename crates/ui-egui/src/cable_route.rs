@@ -1,0 +1,856 @@
+//! One open assembly route. Neither picking nor letting go writes to the design. The
+//! commands for Apply run on the same starting design as the preview; only the complete
+//! transaction, including any dependent Cable bodies, can enter the undo history.
+
+use crate::SolveApp;
+use cad_values::Vec3;
+use serde_json::{Value, json};
+use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::geom::Vec3Geom as _;
+use solidcraft_engine::schema::route_check::MAX_ANCHORS;
+use solidcraft_engine::{ComputedCommands, Session, kernel::Stop};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    Point,
+    Replace(usize),
+    Guide,
+    None,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Anchor {
+    pub path: Vec<u64>,
+    pub label: String,
+    // A missing point is a broken attachment, never an implicit pin at the origin.
+    pub point: Option<Vec3>,
+    pub direction: Option<[f64; 3]>,
+    pub slides: bool,
+    pub radius: Option<f64>,
+    pub round: bool,
+}
+
+pub(crate) fn point(v: &Value) -> Option<Vec3> {
+    let [x, y, z] = serde_json::from_value::<[f64; 3]>(v.clone()).ok()?;
+    Some(Vec3::new(x, y, z))
+}
+
+fn xyz(p: Vec3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+impl Anchor {
+    fn listed(a: &Value) -> Self {
+        Self {
+            path: serde_json::from_value(a["path"].clone()).unwrap_or_default(),
+            label: a["occurrence"].as_str().unwrap_or_default().to_owned(),
+            point: point(&a["at"]),
+            direction: serde_json::from_value(a["direction"].clone()).ok(),
+            slides: a["slides"] == true,
+            radius: a["radius"].as_f64(),
+            round: a["round"] == true,
+        }
+    }
+
+    fn params(&self, flexible: bool, interior: bool) -> Value {
+        let mut a = json!({"occurrence": self.path, "point": self.point.map(xyz)});
+        if flexible {
+            if let Some(direction) = self.direction {
+                a["direction"] = json!(direction);
+            }
+            a["slides"] = json!(interior && self.slides);
+        } else {
+            a["round"] = json!(interior && self.round);
+            if let Some(radius) = self.radius {
+                a["radius"] = json!(radius);
+            }
+        }
+        a
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pull {
+    pub span: usize,
+    pub fraction: f64,
+    pub point: Vec3,
+}
+
+impl Pull {
+    fn params(self) -> Value {
+        json!({"span":self.span, "fraction":self.fraction, "point":xyz(self.point)})
+    }
+}
+
+/// The values needed to distinguish a real edit from redisplaying an installed route.
+/// Passing the same anchors or cut length again would discard the accepted installation
+/// and, for a cut length, redistribute material between clips.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Layout {
+    anchors: Vec<Anchor>,
+    flexible: bool,
+    cut_length: f64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Guide {
+    #[default]
+    Original,
+    Removed,
+    Edge(Vec3),
+}
+
+pub(crate) struct CableDraft {
+    pub route: Option<u64>,
+    pub name: String,
+    pub od: Option<f64>,
+    pub flexible: bool,
+    pub cut_length: f64,
+    pub min_bend_radius: Option<f64>,
+    pub anchors: Vec<Anchor>,
+    pub pick: Pick,
+    pub virtual_radius: Option<f64>,
+    pub flip: bool,
+    pub body: bool,
+    pub has_body: bool,
+    pub replaced_bodies: Vec<String>,
+    pub collapsed: bool,
+    pub guide: Option<Value>,
+    pub hover: Option<Value>,
+    pub drag: Option<crate::cable_pick::CableDrag>,
+    pub dragging: bool,
+    // Only releases enter the command journal; never a pointer-move or a client polyline.
+    pub pulls: Vec<Pull>,
+    pub spans: Vec<Vec<Vec3>>,
+    pub risks: Vec<Vec3>,
+    pub length_mm: Option<f64>,
+    pub report: Option<Value>,
+    pub error: Option<String>,
+    pub joint: Option<u64>,
+    pub from: f64,
+    pub to: f64,
+    pub samples: usize,
+    pub against: Vec<u64>,
+    pub motion: Option<Value>,
+    pub motion_error: Option<String>,
+    pub busy: bool,
+    pub applying: bool,
+    source: (u64, u64, u64),
+    original: Layout,
+    suggest_length: bool,
+    // Only an explicit pin changes the material split. A later move of that pin
+    // must not let cable pass through a tied clip.
+    split: Option<Vec<f64>>,
+    solved_lengths: Vec<f64>,
+    saved_guide: Option<Value>,
+    guide_choice: Guide,
+    hover_edge: Option<Vec3>,
+    before_drag: Option<Vec<Anchor>>,
+    held: Option<Pull>,
+    pulled_layout: Option<Layout>,
+    check: Option<Value>,
+    wanted: Option<Request>,
+    settled: Option<Settled>,
+    running: Option<Running>,
+}
+
+impl Default for CableDraft {
+    fn default() -> Self {
+        Self {
+            route: None,
+            name: String::new(),
+            od: Some(4.0),
+            flexible: true,
+            cut_length: 100.0,
+            min_bend_radius: None,
+            anchors: Vec::new(),
+            pick: Pick::Point,
+            virtual_radius: None,
+            flip: false,
+            body: true,
+            has_body: false,
+            replaced_bodies: Vec::new(),
+            collapsed: false,
+            guide: None,
+            hover: None,
+            drag: None,
+            dragging: false,
+            pulls: Vec::new(),
+            spans: Vec::new(),
+            risks: Vec::new(),
+            length_mm: None,
+            report: None,
+            error: None,
+            joint: None,
+            from: 0.0,
+            to: 120.0,
+            samples: 13,
+            against: Vec::new(),
+            motion: None,
+            motion_error: None,
+            busy: false,
+            applying: false,
+            source: (0, 0, 0),
+            original: Layout::default(),
+            suggest_length: true,
+            split: None,
+            solved_lengths: Vec::new(),
+            saved_guide: None,
+            guide_choice: Guide::Original,
+            hover_edge: None,
+            before_drag: None,
+            held: None,
+            pulled_layout: None,
+            check: None,
+            wanted: None,
+            settled: None,
+            running: None,
+        }
+    }
+}
+
+fn source(s: &Session) -> (u64, u64, u64) {
+    (s.uid, s.doc_revision(), s.authoring_revision())
+}
+
+// The pick commands take shown points. The installed cable and checks use placed points.
+fn placed(s: &Session) -> bool {
+    s.active_component == 0 && s.pending_moves.is_empty() && s.pending_poses.is_none() && s.exploded.is_empty() && s.drag_preview.is_none()
+}
+
+pub(crate) fn open(app: &mut SolveApp, route: Option<u64>) {
+    if !placed(&app.session) {
+        app.set_status(crate::tr!(app, "cable.placed").to_owned(), true);
+        return;
+    }
+    let mut draft = CableDraft { route, source: source(&app.session), ..Default::default() };
+    if let Some(id) = route {
+        let listed = match app.session.scratch().execute("route.list", &json!({})) {
+            Ok(list) => list,
+            Err(e) => return app.set_status(e.to_string(), true),
+        };
+        let Some(r) = listed["routes"].as_array().and_then(|rows| rows.iter().find(|r| r["route"] == id)) else {
+            return app.set_status(crate::tr!(app, "cable.changed").to_owned(), true);
+        };
+        if !r["section"].is_null() {
+            return app.set_status(crate::tr!(app, "cable.round_only").to_owned(), true);
+        }
+        draft.name = r["name"].as_str().unwrap_or_default().to_owned();
+        draft.od = r["od"].as_f64();
+        draft.anchors = r["anchors"].as_array().into_iter().flatten().map(Anchor::listed).collect();
+        draft.flexible = r["lengths"].is_array();
+        if let Some(lengths) = r["lengths"].as_array() {
+            draft.cut_length = lengths.iter().filter_map(Value::as_f64).sum();
+            draft.suggest_length = false;
+        }
+        draft.min_bend_radius = r["min_bend_radius"].as_f64();
+        draft.saved_guide = r.get("support").filter(|v| !v.is_null()).cloned();
+        draft.guide.clone_from(&draft.saved_guide);
+        let state = app.session.model.state();
+        for f in &app.session.doc.features {
+            if matches!(f.kind, FeatureKind::CableBody { route, .. } if route == id) {
+                draft.has_body = true;
+                draft.replaced_bodies.extend(state.feature_body_names(f.id).into_iter().map(str::to_owned));
+            }
+        }
+        draft.body = draft.has_body;
+        draft.pick = Pick::None;
+    }
+    draft.original = draft.layout();
+    app.cable_route = Some(draft);
+}
+
+pub(crate) fn cancel(app: &mut SolveApp) {
+    app.cable_route = None;
+}
+
+pub(crate) fn escape(app: &mut SolveApp) -> bool {
+    let Some(d) = &mut app.cable_route else { return false };
+    if d.dragging || d.drag.is_some() {
+        d.cancel_drag();
+    } else {
+        cancel(app);
+    }
+    true
+}
+
+impl CableDraft {
+    pub(crate) fn length_edited(&mut self) {
+        self.suggest_length = false;
+        self.split = None;
+        self.solved_lengths.clear();
+        self.reset_pull();
+    }
+
+    fn layout(&self) -> Layout {
+        Layout { anchors: self.anchors.clone(), flexible: self.flexible, cut_length: self.cut_length }
+    }
+
+    pub(crate) fn pick_point(&mut self, path: Vec<u64>, label: String, point: Vec3) {
+        if self.applying || !point.is_finite() {
+            return;
+        }
+        match self.pick {
+            Pick::Replace(i) => {
+                if let Some(a) = self.anchors.get_mut(i) {
+                    a.point = Some(point);
+                    a.path = path;
+                    a.label = label;
+                }
+            }
+            Pick::Point if self.anchors.len() < MAX_ANCHORS => {
+                let n = self.anchors.len();
+                let interior = n >= 2;
+                // Suggest 10% slack just once on the second pick. Subsequent
+                // anchor moves test the chosen stock instead of stretching it.
+                if n == 1
+                    && self.suggest_length
+                    && let Some(start) = self.anchors[0].point
+                {
+                    let reach = start.dist(point);
+                    let cut = reach + reach / 10.0;
+                    if cut.is_finite() && cut > 0.0 && cut < 1e7 {
+                        self.cut_length = cut;
+                        self.suggest_length = false;
+                    }
+                }
+                self.split = None;
+                self.anchors.insert(if interior { n - 1 } else { n }, Anchor { path, label, point: Some(point), ..Default::default() });
+            }
+            _ => return,
+        }
+        self.pick = if self.anchors.len() < 2 { Pick::Point } else { Pick::None };
+        self.reset_pull();
+    }
+
+    pub(crate) fn remove(&mut self, i: usize) {
+        if i < self.anchors.len() && !self.applying {
+            self.split = if self.flexible && i > 0 && i + 1 < self.anchors.len() && self.solved_lengths.len() + 1 == self.anchors.len() {
+                let mut lengths = self.solved_lengths.clone();
+                let after = lengths.remove(i);
+                lengths[i - 1] += after;
+                Some(lengths)
+            } else {
+                None
+            };
+            self.anchors.remove(i);
+            self.pick = if self.anchors.len() < 2 { Pick::Point } else { Pick::None };
+            self.reset_pull();
+        }
+    }
+
+    pub(crate) fn pick_edge(&mut self, edge: Vec3) {
+        if self.pick == Pick::Guide && self.flexible && !self.applying {
+            self.guide_choice = Guide::Edge(edge);
+            self.hover_edge = None;
+            self.hover = None;
+            self.guide = Some(Value::Null);
+            self.pick = Pick::None;
+            self.reset_pull();
+        }
+    }
+
+    pub(crate) fn hover_edge(&mut self, edge: Option<Vec3>) -> bool {
+        let changed = self.hover_edge != edge;
+        self.hover_edge = edge;
+        changed
+    }
+
+    pub(crate) fn clear_guide(&mut self) {
+        self.guide_choice = Guide::Removed;
+        self.guide = None;
+        self.pick = Pick::None;
+        self.reset_pull();
+    }
+
+    pub(crate) fn drag_anchor(&mut self, index: usize, at: Vec3) {
+        if !self.applying && at.is_finite() && self.anchors.get(index).is_some_and(|a| a.point.is_some()) {
+            self.before_drag.get_or_insert_with(|| self.anchors.clone());
+            self.dragging = true;
+            if let Some(anchor) = self.anchors.get_mut(index) {
+                anchor.point = Some(at);
+            }
+        }
+    }
+
+    pub(crate) fn drag_span(&mut self, pull: Pull) {
+        if self.flexible && !self.applying {
+            self.dragging = true;
+            self.held = Some(pull);
+        }
+    }
+
+    pub(crate) fn cancel_drag(&mut self) {
+        if let Some(original) = self.before_drag.take() {
+            self.anchors = original;
+        }
+        self.dragging = false;
+        self.held = None;
+        self.drag = None;
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(pull) = self.held.take() {
+            self.pulls.push(pull);
+            self.pulled_layout = Some(self.layout());
+        } else if self.before_drag.take().is_some() {
+            self.reset_pull();
+        }
+        self.dragging = false;
+        self.drag = None;
+    }
+
+    pub(crate) fn reset_pull(&mut self) {
+        self.pulls.clear();
+        self.settled = None;
+        self.pulled_layout = None;
+    }
+
+    /// Discard only the last release. In particular an unreachable grab must not
+    /// force someone to start again from the original side of the cable.
+    pub(crate) fn undo_pull(&mut self) {
+        self.pulls.pop();
+        if self.pulls.is_empty() {
+            self.reset_pull();
+        }
+    }
+
+    pub(crate) fn pin(&mut self) {
+        if let Some(&pull) = self.pulls.last()
+            && self.can_apply()
+            && self.anchors.len() < MAX_ANCHORS
+            && self.solved_lengths.len() + 1 == self.anchors.len()
+            && let Some(&length) = self.solved_lengths.get(pull.span)
+        {
+            let mut lengths = self.solved_lengths.clone();
+            let before = length * pull.fraction;
+            lengths[pull.span] = before;
+            lengths.insert(pull.span + 1, length - before);
+            self.split = Some(lengths);
+            self.anchors
+                .insert(pull.span + 1, Anchor { point: Some(pull.point), label: crate::tr!("ui.cable.root").to_owned(), ..Default::default() });
+            self.reset_pull();
+            self.pick = Pick::None;
+        }
+    }
+
+    fn check_params(&self) -> Value {
+        let mut p = match self.joint {
+            None => json!({"current_pose":true}),
+            Some(joint) => json!({"joint":joint, "from":self.from, "to":self.to, "samples":self.samples}),
+        };
+        if self.flexible && !self.against.is_empty() {
+            p["solved_against"] = json!(self.against);
+        }
+        p
+    }
+
+    pub(crate) fn check_motion(&mut self) {
+        self.check = Some(self.check_params());
+        if let Some(request) = &mut self.wanted {
+            request.motion = None;
+        }
+        self.motion = None;
+        self.motion_error = None;
+    }
+
+    pub(crate) fn can_apply(&self) -> bool {
+        !self.busy
+            && !self.applying
+            && !self.dragging
+            && self.error.is_none()
+            && self.report.as_ref().is_some_and(|r| !self.flexible || r["shape"]["samples"][0]["result"] == "solved")
+            && self.anchors.len() >= 2
+            && self.anchors.iter().all(|a| a.point.is_some())
+    }
+
+    pub(crate) fn apply(&mut self) {
+        if self.can_apply() {
+            self.pick = Pick::None;
+            self.applying = true;
+        }
+    }
+
+    fn request(&self) -> Request {
+        let mut params = json!({});
+        if let Some(od) = self.od {
+            params["od"] = json!(od);
+        }
+        if !self.name.trim().is_empty() {
+            params["name"] = json!(self.name.trim());
+        }
+        if let Some(id) = self.route {
+            params["route"] = json!(id);
+        }
+        if self.min_bend_radius.is_some() || self.route.is_some() {
+            params["min_bend_radius"] = json!(self.min_bend_radius);
+        }
+        let n = self.anchors.len();
+        let switched = self.flexible != self.original.flexible;
+        if self.route.is_none() || switched || self.anchors != self.original.anchors {
+            params["anchors"] = Value::Array(self.anchors.iter().enumerate().map(|(i, a)| a.params(self.flexible, i > 0 && i + 1 < n)).collect());
+        }
+        if self.flexible {
+            if let Some(lengths) = &self.split {
+                params["lengths"] = json!(lengths);
+            } else if self.route.is_none() || switched || self.cut_length != self.original.cut_length || self.original.anchors.len() != n {
+                params["cut_length"] = json!(self.cut_length);
+            }
+        } else if switched {
+            params["lengths"] = Value::Null;
+        }
+        if self.route.is_some() && (!self.flexible || self.guide_choice != Guide::Original) && self.saved_guide.is_some() {
+            params["guide"] = Value::Null;
+        }
+        let guide = |edge: Vec3| {
+            let mut p = json!({"edge":xyz(edge), "flip":self.flip});
+            if let Some(r) = self.virtual_radius {
+                p["radius"] = json!(r);
+            }
+            p
+        };
+        let edge = match self.guide_choice {
+            Guide::Edge(edge) if self.flexible => Some(guide(edge)),
+            _ => None,
+        };
+        let hovered = if self.flexible && self.pick == Pick::Guide { self.hover_edge.map(guide) } else { None };
+        let pulls = if self.flexible && self.before_drag.is_none() && hovered.is_none() { self.pulls.clone() } else { Vec::new() };
+        Request {
+            params,
+            edge,
+            hovered,
+            pulls,
+            held: self.held,
+            motion: self.check.clone(),
+            add_body: self.body && !self.has_body,
+            apply: self.applying,
+        }
+    }
+}
+
+/// A hover and a grip are preview-only. Apply replays the releases on the source
+/// design, never on a frame that just happened to finish first.
+#[derive(Clone, PartialEq)]
+struct Request {
+    params: Value,
+    edge: Option<Value>,
+    hovered: Option<Value>,
+    pulls: Vec<Pull>,
+    held: Option<Pull>,
+    motion: Option<Value>,
+    add_body: bool,
+    apply: bool,
+}
+
+/// A single solved checkpoint for the next grab. The engine owns the installation.
+/// A hold changes neither this checkpoint nor the design's undo stack.
+struct Settled {
+    request: Request,
+    route: Value,
+    guide: Option<Value>,
+    view: Box<Session>,
+}
+
+impl Settled {
+    fn matches(&self, new: &Request) -> bool {
+        !new.apply
+            && new.hovered.is_none()
+            && self.request.params == new.params
+            && self.request.edge == new.edge
+            && new.pulls.starts_with(&self.request.pulls)
+    }
+}
+
+struct Preview {
+    settled: Option<Settled>,
+    spans: Vec<Vec<Vec3>>,
+    lengths: Vec<f64>,
+    length_mm: Option<f64>,
+    guide: Option<Value>,
+    hover: bool,
+    report: Option<Value>,
+    motion: Option<Result<Value, String>>,
+}
+
+enum Answer {
+    Show(Box<Preview>),
+    Apply(Box<ComputedCommands>),
+}
+
+impl Request {
+    fn compute(self, session: Session, resume: Option<(Value, Option<Value>, usize)>) -> solidcraft_engine::Result<Answer> {
+        let cmd = if self.params.get("route").is_some() { "route.edit" } else { "route.create" };
+        let stop = session.stop_token();
+        let mut batch = session.compute_commands(&[], None)?;
+        let hover = self.hovered.is_some();
+        let (route, guide, done) = if let Some(saved) = resume {
+            saved
+        } else {
+            let route = batch.execute_step(cmd, &self.params)?["route"].clone();
+            let guide = if let Some(mut pick) = self.hovered.as_ref().or(self.edge.as_ref()).cloned() {
+                pick["route"] = route.clone();
+                Some(batch.execute_step("route.guide", &pick)?["guide"].clone())
+            } else {
+                None
+            };
+            (route, guide, 0)
+        };
+        let mut p = json!({"route":route});
+        let installed = batch.computed_doc().cable_routes.iter().find(|r| route == r.id);
+        let accept = installed.is_some_and(|r| r.lengths.is_some() && r.accepted.is_none());
+        for pull in self.pulls.iter().skip(done) {
+            batch.execute_step("route.accept", &json!({"route":route, "pull":pull.params()}))?;
+        }
+        if self.pulls.is_empty() && accept && self.held.is_none() && !hover {
+            batch.execute_step("route.accept", &p)?;
+        }
+        if self.apply {
+            if self.add_body {
+                batch.execute_step("route.body", &p)?;
+            }
+            if let Some(id) = route.as_u64() {
+                batch.check_cable_bodies(id)?;
+            }
+            batch.coalesce_undo(solidcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label));
+            return Ok(Answer::Apply(Box::new(batch)));
+        }
+        if let Some(held) = self.held {
+            p["pull"] = held.params();
+        }
+        // Keep read-only checks out of the mutable transaction. They can neither
+        // grow its history nor change the pose a later pull starts from.
+        let mut view = batch.preview_copy(stop);
+        let shape = view.execute("route.preview", &p)?;
+        let lengths = shape["spans"].as_array().into_iter().flatten().filter_map(|s| s["length_mm"].as_f64()).collect();
+        let spans = shape["spans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| s["points"].as_array().into_iter().flatten().filter_map(point).collect())
+            .collect();
+        let length_mm = shape["length_mm"].as_f64();
+        // Never show the unheld cable's bend report on the held centreline.
+        let report =
+            if self.held.is_some() || hover { None } else { Some(view.execute("route.check", &json!({"route":route,"current_pose":true}))?) };
+        let motion = self.motion.clone().map(|mut params| {
+            params["route"] = route.clone();
+            view.execute("route.check", &params).map_err(|e| e.to_string())
+        });
+        let settled = (self.held.is_none() && !hover && !self.pulls.is_empty()).then(|| Settled {
+            request: self,
+            route,
+            guide: guide.clone(),
+            view: Box::new(view),
+        });
+        Ok(Answer::Show(Box::new(Preview { settled, spans, lengths, length_mm, guide, hover, report, motion })))
+    }
+}
+
+struct Running {
+    stop: Stop,
+    reply: Receiver<Result<Answer, String>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
+
+impl Running {
+    fn start(app: &SolveApp, request: Request, settled: Option<&Settled>, ctx: &egui::Context) -> Result<Self, String> {
+        let (send, reply) = channel();
+        let stop = Stop::default();
+        let (scratch, resume) = match settled.filter(|s| s.matches(&request)) {
+            Some(s) => (s.view.scratch_until(stop.clone()), Some((s.route.clone(), s.guide.clone(), s.request.pulls.len()))),
+            None => (app.session.scratch_until(stop.clone()), None),
+        };
+        let ctx = ctx.clone();
+        let token = stop.clone();
+        let compute = move || {
+            let answer = token.within(|| request.compute(scratch, resume));
+            let _ = send.send(answer.map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.apply_off_thread.is_some() {
+            solidcraft_engine::kernel::kernel_thread("cable route").spawn(compute).map_err(|e| e.to_string())?;
+            return Ok(Self { stop, reply });
+        }
+        compute();
+        Ok(Self { stop, reply })
+    }
+}
+
+fn risks(report: &Value) -> Vec<Vec3> {
+    let shape = &report["shape"];
+    let mut result = Vec::new();
+    if shape["poses_below_radius"].as_u64().is_some_and(|n| n > 0) {
+        result.extend(point(&shape["tightest"]["at"]));
+    }
+    result.extend(point(&shape["self_contact"]["at"]));
+    result.extend(point(&report["path_bend_risk"]["at"]));
+    result
+}
+
+impl CableDraft {
+    fn clear_report(&mut self) {
+        self.report = None;
+        self.motion = None;
+        self.motion_error = None;
+        self.hover = None;
+        self.risks.clear();
+        self.length_mm = None;
+        self.error = None;
+    }
+
+    fn refresh(&mut self, app: &SolveApp) {
+        if self.pick != Pick::Guide {
+            self.hover_edge = None;
+        }
+        if !self.dragging && self.pulled_layout.as_ref().is_some_and(|original| *original != self.layout()) {
+            self.reset_pull();
+        }
+        if self.anchors.len() < 2 || self.anchors.iter().any(|a| a.point.is_none()) {
+            if let Some(job) = &self.running {
+                job.stop.stop();
+            }
+            self.wanted = None;
+            self.busy = false;
+            self.applying = false;
+            self.check = None;
+            self.settled = None;
+            self.spans.clear();
+            self.solved_lengths.clear();
+            self.clear_report();
+            if self.anchors.iter().any(|a| a.point.is_none()) {
+                self.error = Some(crate::tr!(app, "ui.cable.missing").to_owned());
+            }
+            return;
+        }
+        if self.check.as_ref().is_some_and(|check| *check != self.check_params()) || self.dragging || self.applying || self.hover_edge.is_some() {
+            self.check = None;
+        }
+        let mut request = self.request();
+        if self.wanted.as_ref() == Some(&request) {
+            return;
+        }
+        if let Some(previous) = &self.wanted {
+            let mut geometry = previous.clone();
+            geometry.motion.clone_from(&request.motion);
+            geometry.apply = request.apply;
+            if geometry != request {
+                request.motion = None;
+                self.check = None;
+                // Do not turn Apply into permission to save an edit made while it ran.
+                self.applying = false;
+                request.apply = false;
+            }
+        }
+        if let Some(job) = &self.running {
+            job.stop.stop();
+        }
+        self.clear_report();
+        self.solved_lengths.clear();
+        self.busy = true;
+        self.wanted = Some(request);
+    }
+
+    pub(super) fn start_if_needed(&mut self, app: &SolveApp, ctx: &egui::Context) {
+        self.refresh(app);
+        if self.running.is_none()
+            && self.busy
+            && let Some(request) = self.wanted.clone()
+        {
+            match Running::start(app, request, self.settled.as_ref(), ctx) {
+                Ok(job) => self.running = Some(job),
+                Err(e) => {
+                    self.error = Some(e);
+                    self.busy = false;
+                    self.applying = false;
+                    if let Some(request) = &mut self.wanted {
+                        request.apply = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn show(&mut self, preview: Preview) {
+        if preview.settled.is_some() {
+            self.settled = preview.settled;
+        }
+        self.spans = preview.spans;
+        self.solved_lengths = preview.lengths;
+        self.length_mm = preview.length_mm;
+        if preview.hover {
+            self.hover = preview.guide;
+        } else if self.flexible && matches!(self.guide_choice, Guide::Edge(_)) {
+            self.guide = preview.guide;
+        }
+        self.report = preview.report;
+        if let Some(report) = &self.report {
+            self.risks = risks(report);
+        }
+        match preview.motion {
+            Some(Ok(report)) => self.motion = Some(report),
+            Some(Err(e)) => self.motion_error = Some(e),
+            None => {}
+        }
+    }
+}
+
+/// At most one job per open draft. Superseded inputs stop that job, but we also throw
+/// its answer away if it finished just before cancellation. Only the newest request
+/// starts next; a hundred pointer events cannot queue a hundred assembly rebuilds.
+pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut d) = app.cable_route.take() else { return };
+    if d.source != source(&app.session) || !placed(&app.session) {
+        app.set_status(crate::tr!(app, "cable.changed").to_owned(), true);
+        return;
+    }
+    if app.file_load_holds() || app.file_picker.is_some() || app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) {
+        app.cable_route = Some(d);
+        return;
+    }
+    d.start_if_needed(app, ctx);
+    if let Some(job) = &d.running {
+        let result = match job.reply.try_recv() {
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(crate::tr!(app, "cable.failed").to_owned())),
+            Ok(result) => Some(result),
+        };
+        if let Some(answer) = result {
+            let obsolete = job.stop.is_stopped();
+            d.running = None;
+            if obsolete {
+                ctx.request_repaint();
+            } else {
+                d.busy = false;
+                d.applying = false;
+                // On refusal keep the message on this exact input until the next edit.
+                if let Some(request) = &mut d.wanted {
+                    request.apply = false;
+                }
+                match answer {
+                    Ok(Answer::Show(preview)) => d.show(*preview),
+                    Ok(Answer::Apply(batch)) => match app.session.accept_commands(*batch) {
+                        Ok(replies) => {
+                            for (id, reply) in replies {
+                                let _ = app.command_completed(&id, Ok(reply));
+                            }
+                            return;
+                        }
+                        Err(e) => d.error = Some(e.to_string()),
+                    },
+                    Err(e) => {
+                        d.spans.clear();
+                        d.error = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    app.cable_route = Some(d);
+}

@@ -251,7 +251,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
 /// waits for the history to compute first; it opens on a later frame (`ui.inspect` shows it).
 fn started(app: &SolveApp) -> Value {
     json!({
-        "tool": app.tool.as_ref().map(|t| t.cmd),
+        "tool": app.tool.as_ref().map(|t| t.cmd).or(app.cable_route.as_ref().map(|_| "route.create")),
         "dialog": dialog_state(app),
         "windows": open_windows(app),
         "pending": app.pending_feature_edit.is_some() || app.start_after_roll.is_some() || app.sketch_refreshes.contains_key(&app.session.uid),
@@ -1465,6 +1465,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // What is selected, described for an agent (the MCP server adds it to every reply).
         "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
+        "document.export" | "document.saved" if crate::documents::cable_applying(app, app.docs.active) => err(tr!(app, "ui.cable.finish_first")),
         "document.export" => {
             // As a save, it has the part where a release still computing puts it.
             crate::joint_drag::land(app);
@@ -1868,7 +1869,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "visibility": app.session.visibility,
         "viewport": app.viewport.rect.map(|r| json!([r.left(), r.top(), r.width(), r.height()])),
         "camera": app.cam.captured(),
-        "tool": app.tool.as_ref().map(|t| t.cmd),
+        "tool": app.tool.as_ref().map(|t| t.cmd).or(app.cable_route.as_ref().map(|_| "route.create")),
         "dialog": dialog_state(app),
         "windows": open_windows(app),
         "status": app.status.as_ref().map(|(text, _, error)| json!({"text": text, "error": error})),
@@ -2769,6 +2770,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) help_gpu: Option<&'a str>,
     pub(crate) custom_titlebar: bool,
     pub(crate) persist_design_present: bool,
+    /// The target slot's work, refreshed on each request (this context serves several tabs).
+    pub(crate) cable_work: crate::documents::CableWork,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
     /// The design the window shows (`document.list`'s `shown_document_id`).
     pub(crate) shown_document_id: String,
@@ -2851,6 +2854,7 @@ pub(crate) fn handle_background_slot(
     {
         log::warn!("a dragged part went back: {e}");
     }
+    bg.cable_work = slot.cable_work();
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
     let background = session.background_checks();
     session.set_background_checks(false);
@@ -2963,6 +2967,7 @@ fn dispatch_background(
         }),
         "document.inspect" => wrap(session.execute("document.inspect", p).map_err(|e| e.to_string())),
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
+        "document.export" | "document.saved" if bg.cable_work == crate::documents::CableWork::Applying => err(tr!("ui.cable.finish_first")),
         "document.export" => wrap(crate::documents::export(session)),
         "document.saved" => wrap(crate::documents::saved(session, p)),
         "document.selection" => ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(session)})),
@@ -3099,8 +3104,13 @@ fn execute_background(
         let key = if cfg!(target_arch = "wasm32") { "ui.plugins_desktop" } else { "ui.plugin_standalone" };
         return Err(solidcraft_ui_text::Locale::for_language(&bg.preferences.language).text(key).into());
     }
-    if matches!(id, "file.save" | "file.save_as") && bg.persist_design_present {
-        return Err(format!("{} `{id}` requires the design tab to be active", solidcraft_control::NOT_RUN));
+    if matches!(id, "file.save" | "file.save_as") {
+        if bg.persist_design_present {
+            return Err(format!("{} `{id}` requires the design tab to be active", solidcraft_control::NOT_RUN));
+        }
+        if bg.cable_work.blocks_save(session, id, &params) {
+            return Err(tr!("ui.cable.finish_first").to_owned());
+        }
     }
     if matches!(id, "file.move" | "file.trash")
         && params.get("path").and_then(Value::as_str).is_some_and(|path| bg.open_paths.iter().any(|open| crate::documents::same_path(open, path)))

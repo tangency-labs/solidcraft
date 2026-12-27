@@ -60,7 +60,11 @@ pub fn tab_label(tab: &str) -> &str {
 /// Workspace switching has one lifecycle for menus and automation.
 pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
-        return crate::plugin_workspaces::enter(app, workspace);
+        crate::plugin_workspaces::enter(app, workspace)?;
+        if app.cable_route.is_some() {
+            crate::cable_route::cancel(app);
+        }
+        return Ok(());
     }
     if !matches!(workspace, "design" | "render" | "drawing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
@@ -71,9 +75,14 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
         app.messages.push(&reason, true, crate::now_ms());
     }
     if app.preferences.workspace_follows_view {
-        return focus_workspace(app, workspace);
+        focus_workspace(app, workspace)?;
+    } else {
+        enter_legacy(app, workspace)?;
     }
-    enter_legacy(app, workspace)
+    if workspace != "design" && app.cable_route.is_some() {
+        crate::cable_route::cancel(app);
+    }
+    Ok(())
 }
 
 /// The workspace shown, as [`enter`] takes it: `design`, `drawing`, `render`, or a plugin
@@ -2744,6 +2753,9 @@ mod tests {
         let joints = ids("ASSEMBLE", "JOINTS");
         assert_eq!(joints.first().copied(), Some("joint.create"));
         assert!(ids("ASSEMBLE", "MOTION").contains(&"joint.drive"));
+        assert!(ids("ASSEMBLE", "MOTION").contains(&"route.create"));
+        let (motion, promoted) = layout(ASSEMBLE_MODE_TAB, "MOTION", &specs).unwrap();
+        assert!(motion.iter().take(promoted).any(|command| command.id == "route.create"));
         assert!(ids("ASSEMBLE", "COMPONENTS").contains(&"component.create"));
         let sheet = ids("SHEET METAL", "CREATE");
         assert_eq!(sheet.first().copied(), Some("sheet.flange"));

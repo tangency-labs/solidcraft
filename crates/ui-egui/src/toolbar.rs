@@ -90,6 +90,7 @@ fn running_command(app: &SolveApp) -> Option<String> {
         // Create Sketch never lands in last_command (it is not repeatable).
         (None, Some(d)) if matches!(d.kind, crate::dialogs::Kind::Sketch) => Some("sketch.create".to_string()),
         (None, Some(_)) => app.last_command.as_ref().map(|(id, _)| id.clone()),
+        (None, None) if app.cable_route.is_some() => Some("route.create".to_string()),
         _ => None,
     }
 }
@@ -1038,7 +1039,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             if !FileAction::Export("step").enabled(app) {
                 return;
             }
-            if app.dialog.is_some() {
+            if app.dialog.is_some() || app.cable_route.is_some() {
                 crate::dialogs::cancel(app);
             }
             app.dialog = Some(crate::dialogs::Dialog::new(
@@ -1119,6 +1120,9 @@ pub(crate) fn provenance_params(app: &SolveApp) -> Value {
 }
 
 pub fn save(app: &mut SolveApp) {
+    if crate::documents::cable_applying(app, app.docs.active) {
+        return crate::documents::finish_cable_first(app);
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1213,6 +1217,12 @@ fn save_as_with_extension(app: &mut SolveApp, extension: &str) {
 }
 
 pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
+    if app.cable_route.is_some() {
+        if crate::documents::saving_to_close(app) {
+            return crate::documents::cancel_close_for_cable(app);
+        }
+        return crate::documents::finish_cable_first(app);
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1252,6 +1262,9 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
 
 /// File > Download design (browser build): the open design as a `.sc` file download.
 pub(crate) fn download_design(app: &mut SolveApp) {
+    if crate::documents::cable_applying(app, app.docs.active) {
+        return crate::documents::finish_cable_first(app);
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -3507,7 +3520,7 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
         app.tool = None;
         return true;
     }
-    if app.dialog.as_ref().and_then(|d| d.command()) == Some(id) {
+    if app.dialog.as_ref().and_then(|d| d.command()) == Some(id) || (id == "route.create" && app.cable_route.is_some()) {
         crate::dialogs::cancel(app);
         return true;
     }
@@ -3533,6 +3546,7 @@ pub const ESCAPE_TWICE_S: f64 = 0.4;
 /// Whether `cancel_unfinished` has something to cancel.
 pub(crate) fn unfinished(app: &SolveApp) -> bool {
     app.tool.is_some()
+        || app.cable_route.is_some()
         || crate::select_other::is_open(app)
         || app.menu.joint_move_warning.is_some()
         || app.viewport.joint_handles.is_some()
@@ -3582,6 +3596,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         crate::select_other::close(app);
     } else if crate::snap_cycle::release(app) {
         // The tool goes on, with the snap it finds itself.
+    } else if app.cable_route.is_some() {
+        return crate::cable_route::escape(app);
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
         // Escape puts the comb tool down and keeps its combs on; a right click or the button
         // still turns them off. `escape_closes_analyses` brings back Escape turning them off.
@@ -3854,7 +3870,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || (ctx.egui_wants_keyboard_input() && !(crate::viewport_status::enabled(app) && app.viewport_status.owns_focus(ctx)))
     {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            let owner = if app.dialog.is_some() && !popup_owner && !inline_editor { crate::EscapeOwner::Dialog } else { crate::EscapeOwner::Overlay };
+            let owner = if (app.dialog.is_some() || app.cable_route.is_some()) && !popup_owner && !inline_editor {
+                crate::EscapeOwner::Dialog
+            } else {
+                crate::EscapeOwner::Overlay
+            };
             // Reserve first refusal without claiming that cancellation already occurred.
             // A dialog's own late handler must still be able to cancel its focused field.
             app.escape_owner.get_or_insert(owner);
@@ -4226,7 +4246,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             Key::F6 => app.animate_view("fit"),
             // With Preferences open, Delete belongs to it (a saved layout, #17129), never to the
             // design selection behind it.
-            Key::Delete | Key::Backspace if app.prefs_window.shell.open => {}
+            Key::Delete | Key::Backspace if app.prefs_window.shell.open || app.cable_route.is_some() => {}
             Key::Backspace if crate::tools::undo_spline_point(app) => {}
             Key::Delete | Key::Backspace => {
                 if !crate::timeline_left::delete_selected_folders(app) {

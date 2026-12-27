@@ -7,10 +7,10 @@
 //! the corners the route leaves sharp, for its body only
 //! ([`solidcraft_feature_route::body_corners`]).
 //!
-//! Every shape is solved afresh from the anchors where they are, without the pose before: the
-//! body is the same wherever the design was moved from. A motion study that follows a loop from
-//! pose to pose (`route.check`) can find it on the other side of a pose where both sides bend
-//! the cable alike.
+//! The anchors where they are and the accepted installation, if any, determine the shape, not
+//! the pose before: the body is the same wherever the design was moved from. A study that
+//! follows a loop from pose to pose (`route.check`) can find it on the other side of a pose
+//! where both sides bend the cable alike.
 //!
 //! A cable is solved in the frame of its first anchor's part ([`part_frame`]), so where its
 //! anchors sit as before relative to that part, the cable is the one before, moved with it: a
@@ -18,11 +18,11 @@
 //! ([`CABLES_KEPT`]).
 
 use super::*;
-use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection};
+use crate::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor, RouteSection};
 use cad_geom::lean_geom::GuideProfile;
 use cad_geom::ribbon::{Lay, Station};
 use solidcraft_feature_route::shape::{
-    Hold, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, WallError, shape, shape_along_guide,
+    Grip, Hold, MAX_SEGMENTS, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, WallError, equilibrium, grip_shape, hold_shape,
 };
 use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, body_corners, laid_arcs};
 
@@ -46,7 +46,7 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d / 2.0)
         .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let placed = route.placed_anchors(doc)?;
     let frame = first_part_frame(doc, route, &placed);
     // Where the user accepted an installation, the body follows it: a fold with two mirror
     // shapes lays the side the user installed, wherever the design was moved from. That seed
@@ -148,7 +148,7 @@ fn ribbon_tool(
             "cable route `{name}` is a flat cable of set lengths, whose shape is not solved yet: clear its lengths to lay it along its anchors"
         )));
     }
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let placed = route.placed_anchors(doc)?;
     let normals = route.anchors.iter().map(|a| placed_normal(doc, a)).collect::<Vec<_>>();
     let (path, lay) = laid_ribbon(route, &placed, &normals, corner_radius, warning)?;
     let body = swept_ribbon_body(&path, &lay, width, thickness).map_err(|e| invalid(format!("the flat cable of route `{name}`: {e}")))?;
@@ -288,48 +288,47 @@ pub fn solved_shape(
     seed: Option<&Shape>,
     frame: Option<Rigid3>,
 ) -> Result<Shape> {
-    let anchors: Vec<ShapeAnchor> = route
+    let anchors = shape_anchors(route, placed);
+    let options = ShapeOptions { frame, ..ShapeOptions::default() };
+    equilibrium(&anchors, lengths, seed, support_placed(doc, route)?, options).map_err(|e| shape_error(route, e))
+}
+
+fn shape_anchors(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Vec<ShapeAnchor> {
+    route
         .anchors
         .iter()
         .zip(placed)
         .map(|(a, &(point, direction))| ShapeAnchor { point, hold: if a.slides { Hold::Sliding } else { Hold::Tied }, direction })
-        .collect();
-    let options = ShapeOptions { frame, ..ShapeOptions::default() };
-    let free = |e: ShapeError| match e {
-        ShapeError::Invalid(why) => invalid(format!("cable route `{}`: {why}", route.name)),
-        ShapeError::TooShort { first, last, deficit_mm } => invalid(format!(
-            "the cable of route `{}` is {deficit_mm:.1} mm too short to reach from anchor {} to anchor {} where the parts are now",
-            route.name,
-            first + 1,
-            last + 2
-        )),
-        ShapeError::Straightened { span, anchor } => invalid(format!(
-            "the cable of route `{}` is pulled straight from anchor {} to anchor {} where the parts are now, so it cannot leave anchor {} along its direction",
-            route.name,
-            span + 1,
-            span + 2,
-            anchor + 1
-        )),
-        ShapeError::Unsettled { .. } => invalid(format!("the shape of the cable of route `{}` did not settle where the parts are now", route.name)),
-    };
-    // The route's own rounded support, when it carries one: the solve leans the cable on it
-    // where that keeps it out of the material, and leaves it free where the parts have moved
-    // so far that the corner no longer binds (a support pushes, never pulls).
-    if let Some(profile) = support_placed(doc, route)? {
-        return match shape_along_guide(&anchors, lengths, seed, profile, options) {
-            Ok(leaned) => Ok(leaned.shape),
-            Err(WallError::Free(e)) => Err(free(e)),
-            Err(WallError::GuideTooShort { deficit_mm, .. }) => Err(invalid(format!(
-                "the cable of route `{}` is {deficit_mm:.1} mm too short to wrap its rounded guide where the parts are now",
-                route.name
-            ))),
-            Err(WallError::Unsupported(why)) => Err(invalid(format!("cable route `{}` against its rounded guide: {why}", route.name))),
-            Err(WallError::Unsettled { .. }) => {
-                Err(invalid(format!("the shape of the cable of route `{}` did not settle against its rounded guide", route.name)))
+        .collect()
+}
+
+fn shape_error(route: &CableRoute, error: WallError) -> DocError {
+    match error {
+        WallError::Free(e) => match e {
+            ShapeError::Invalid(why) => invalid(format!("cable route `{}`: {why}", route.name)),
+            ShapeError::TooShort { first, last, deficit_mm } => invalid(format!(
+                "the cable of route `{}` is {deficit_mm:.1} mm too short to reach from anchor {} to anchor {} where the parts are now",
+                route.name,
+                first + 1,
+                last + 2
+            )),
+            ShapeError::Straightened { span, anchor } => invalid(format!(
+                "the cable of route `{}` is pulled straight from anchor {} to anchor {} where the parts are now, so it cannot leave anchor {} along its direction",
+                route.name,
+                span + 1,
+                span + 2,
+                anchor + 1
+            )),
+            ShapeError::Unsettled { .. } => {
+                invalid(format!("the shape of the cable of route `{}` did not settle where the parts are now", route.name))
             }
-        };
+        },
+        WallError::GuideTooShort { deficit_mm, .. } => {
+            invalid(format!("the cable of route `{}` is {deficit_mm:.1} mm too short to wrap its rounded guide where the parts are now", route.name))
+        }
+        WallError::Unsupported(why) => invalid(format!("cable route `{}` against its rounded guide: {why}", route.name)),
+        WallError::Unsettled { .. } => invalid(format!("the shape of the cable of route `{}` did not settle against its rounded guide", route.name)),
     }
-    shape(&anchors, lengths, seed, options).map_err(free)
 }
 
 /// The route's rounded support in the world, where its part is placed: the guide profile the
@@ -346,17 +345,21 @@ fn support_placed(doc: &Document, route: &CableRoute) -> Result<Option<GuideProf
     if sources.iter().any(|source| !source.is_known()) || sources != support.sources {
         return Err(broken("is on a linked source that changed or could not be verified: update the link or attach it again"));
     }
+    let point = crate::apply_point(&m, support.point);
+    let along = crate::apply_vector(&m, support.along);
+    let normal = crate::apply_vector(&m, support.normal);
+    guide_at(route, point, along, normal).map(Some)
+}
+
+fn guide_at(route: &CableRoute, point: Vec3, along: Vec3, normal: Vec3) -> Result<GuideProfile> {
+    let broken = |why: &str| invalid(format!("the rounded guide of cable route `{}` {why}", route.name));
+    let support = route.support.as_ref().ok_or_else(|| broken("is missing"))?;
     let radius = route
         .od
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d / 2.0)
         .ok_or_else(|| broken("needs the cable's outside diameter to hold the centreline a cable radius off the surface"))?;
-    let point = crate::apply_point(&m, support.point);
-    let along = crate::apply_vector(&m, support.along);
-    let normal = crate::apply_vector(&m, support.normal);
-    GuideProfile::over_edge(point, along, normal, support.radius, radius)
-        .map(Some)
-        .ok_or_else(|| broken("needs an `along` perpendicular to its `normal`"))
+    GuideProfile::over_edge(point, along, normal, support.radius, radius).ok_or_else(|| broken("needs an `along` perpendicular to its `normal`"))
 }
 
 /// The route's installation where the parts are placed now, for `route.accept` to save: the
@@ -366,10 +369,125 @@ pub fn installation_now(doc: &Document, route: &CableRoute) -> Result<(Shape, Ve
     let lengths = route.lengths.as_deref().ok_or_else(|| {
         invalid(format!("cable route `{}` holds no lengths: there is no cable shape to accept — give it `lengths` or `cut_length`", route.name))
     })?;
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let placed = route.placed_anchors(doc)?;
     let solved = solved_shape(doc, route, &placed, lengths, None, first_part_frame(doc, route, &placed))?;
     Ok((solved, placed))
 }
+
+impl CableRoute {
+    /// Points and directions at the design pose, after checking each anchor's identity.
+    pub fn placed_anchors(&self, doc: &Document) -> Result<Vec<(Vec3, Option<Vec3>)>> {
+        self.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, self, i, a)).collect()
+    }
+
+    /// The preview at the design pose, following the accepted installation if there is one.
+    /// A grip is still held here; these points must not be saved as the installation.
+    pub fn preview_shape(&self, doc: &Document, grip: Option<Grip>) -> Result<Arc<Shape>> {
+        let placed = self.placed_anchors(doc)?;
+        let frame = first_part_frame(doc, self, &placed);
+        let guide = support_placed(doc, self)?;
+        self.follow(&placed, frame, guide, grip.map(Pull::Hold))
+    }
+
+    /// Pull, release, and solve again without the grip. Return the original anchor placements
+    /// alongside the equilibrium, just as [`installation_now`] does for a cold installation.
+    pub fn pulled_installation(&self, doc: &Document, grip: Grip) -> Result<(Shape, Vec<(Vec3, Option<Vec3>)>)> {
+        let placed = self.placed_anchors(doc)?;
+        let frame = first_part_frame(doc, self, &placed);
+        let guide = support_placed(doc, self)?;
+        let solved = self.follow(&placed, frame, guide, Some(Pull::Release(grip)))?;
+        Ok((Arc::unwrap_or_clone(solved), placed))
+    }
+
+    /// As [`Self::preview_shape`], but following placements shown in a view (including a drag).
+    /// The caller resolves the anchor and guide identities before passing their world values.
+    pub fn shown_shape(&self, placed: &[(Vec3, Option<Vec3>)], frame: Option<Rigid3>, support: Option<(Vec3, Vec3, Vec3)>) -> Result<Arc<Shape>> {
+        if support.is_some() != self.support.is_some() {
+            return Err(invalid("the cable's rounded guide could not be placed"));
+        }
+        let guide = support.map(|(point, along, normal)| guide_at(self, point, along, normal)).transpose()?;
+        self.follow(placed, frame, guide, None)
+    }
+
+    fn follow(&self, placed: &[(Vec3, Option<Vec3>)], frame: Option<Rigid3>, guide: Option<GuideProfile>, pull: Option<Pull>) -> Result<Arc<Shape>> {
+        let lengths = self.lengths.as_deref().ok_or_else(|| invalid(format!("cable route `{}` holds no lengths", self.name)))?;
+        let spans = lengths.len();
+        if placed.len() != self.anchors.len() || placed.len().checked_sub(1) != Some(spans) {
+            return Err(invalid("a cable needs one length a span"));
+        }
+        // Even a stored installation is only a seed. Bound it before cloning the points:
+        // the solver allows MAX_SEGMENTS plus one rounding segment and one end per span.
+        let accepted = self.accepted.as_ref();
+        if let Some(a) = accepted
+            && (a.spans.len() != spans || a.spans.iter().fold(0usize, |n, s| n.saturating_add(s.points.len())) > MAX_SEGMENTS + 2 * spans)
+        {
+            return Err(invalid(format!("cable route `{}` has an invalid installation", self.name)));
+        }
+        let options = ShapeOptions { frame, ..ShapeOptions::default() };
+        let error = |e| shape_error(self, e);
+        if let Some(pull) = pull {
+            let anchors = shape_anchors(self, placed);
+            let seed = accepted.and_then(AcceptedInstallation::seed);
+            return match pull {
+                Pull::Hold(grip) => hold_shape(&anchors, lengths, seed.as_ref(), guide, grip, options),
+                Pull::Release(grip) => grip_shape(&anchors, lengths, seed.as_ref(), guide, grip, options),
+            }
+            .map(Arc::new)
+            .map_err(error);
+        }
+
+        // A repaint must not solve again, even for a pose at which the cable cannot reach.
+        // Only the plain preview is cached. Neither a pull nor a save trusts cached points.
+        let profile = guide.map(|g| (g.join, g.along, g.centre, g.radius));
+        let cached = PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| {
+            k.frame == frame
+                && k.guide == profile
+                && k.placed == placed
+                && k.lengths == lengths
+                && k.slides.iter().copied().eq(self.anchors.iter().map(|a| a.slides))
+                && k.seed.as_ref() == accepted.map(|a| &a.spans)
+        });
+        if let Some(cached) = cached {
+            return cached.map_err(error);
+        }
+        // Copy the key only on a miss. Keep the solve outside the lock: the window and an
+        // editor preview on a worker may need different poses at the same time.
+        let key = PreviewKey {
+            placed: placed.to_vec(),
+            slides: self.anchors.iter().map(|a| a.slides).collect(),
+            frame,
+            lengths: lengths.to_vec(),
+            guide: profile,
+            seed: accepted.map(|a| a.spans.clone()),
+        };
+        let anchors = shape_anchors(self, placed);
+        let seed = accepted.and_then(AcceptedInstallation::seed);
+        let solved = equilibrium(&anchors, lengths, seed.as_ref(), guide, options).map(Arc::new);
+        let dropped = PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, solved.clone(), PartialEq::eq);
+        drop(dropped);
+        solved.map_err(error)
+    }
+}
+
+enum Pull {
+    Hold(Grip),
+    Release(Grip),
+}
+
+/// All inputs to the equilibrium, exactly. In particular the guide can move independently of
+/// the anchors and the accepted branch can change with every placement unchanged.
+#[derive(PartialEq)]
+struct PreviewKey {
+    placed: Vec<(Vec3, Option<Vec3>)>,
+    slides: Vec<bool>,
+    frame: Option<Rigid3>,
+    lengths: Vec<f64>,
+    guide: Option<(Vec3, Vec3, Vec3, f64)>,
+    seed: Option<Vec<AcceptedSpan>>,
+}
+
+static PREVIEWS: std::sync::Mutex<crate::end_plate::Recent<PreviewKey, std::result::Result<Arc<Shape>, WallError>>> =
+    std::sync::Mutex::new(crate::end_plate::Recent::new(CABLES_KEPT));
 
 /// The frame a cable is solved in: the part placed by `m` (its first anchor's), at `origin`
 /// (that anchor's point). `None` where the placement does not keep three axes apart.
@@ -571,6 +689,7 @@ mod tests {
             name: "Loop".into(),
             anchors: local.iter().map(|&(p, d)| anchor(p, d)).collect(),
             od: Some(3.0),
+            min_bend_radius: None,
             lengths: Some(vec![30.0, 20.0]),
             section: None,
             support: None,

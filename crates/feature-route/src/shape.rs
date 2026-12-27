@@ -11,8 +11,10 @@
 //! and parts of it that come nearer each other than the cable's diameter (self-contact).
 
 use cad_geom::arc_fit::biarc;
+use cad_geom::chain::even_steps;
 use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
+use cad_geom::polyline::polyline_point_at;
 pub use cad_geom::rigid::Rigid3;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
@@ -45,6 +47,18 @@ pub struct ShapeAnchor {
     pub direction: Option<Vec3>,
 }
 
+/// Pick up the material a fraction of the way along a solved span, not a fraction
+/// of its straight chord. The grip holds position but does not fix a direction.
+#[derive(Clone, Copy, Debug)]
+pub struct Grip {
+    /// Zero-based span number, between anchors `span` and `span + 1`.
+    pub span: usize,
+    /// Strictly between 0 and 1, measured before pulling.
+    pub fraction: f64,
+    /// Where to hold the picked material, in world mm.
+    pub point: Vec3,
+}
+
 /// How finely and how long the shape is solved.
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeOptions {
@@ -53,9 +67,8 @@ pub struct ShapeOptions {
     pub segments: usize,
     /// Newton steps before the solve gives up.
     pub max_iterations: usize,
-    /// Damp a free spin about the chord once the forces balance: a guide check's unclamped
-    /// leg can otherwise wander, because the spin costs nothing. Off for the plain solves a
-    /// saved cable body rebuilds with, so a rebuild lands where it did.
+    /// Damp a free spin about the chord even on the first solve, as needed for a guide.
+    /// When following an installation or a previous pose the seed already sets the side.
     pub chord_spin_damping: bool,
     /// The frame to solve in, usually the first anchor's part: where the solve has to pick a
     /// side the anchors leave open (the first bow of a slack span, a sideways turn), it picks
@@ -117,11 +130,25 @@ pub struct SpanShape {
 
 impl SpanShape {
     /// A span of `length_mm` along `points`, one a segment end, its tangents the segments' unit
-    /// directions: the shape a saved centreline stands up as, to seed a solve from. `None`
-    /// where two points a segment apart coincide, or fewer than two points are given.
+    /// directions: the shape a saved centreline stands up as, to seed a solve from. At least
+    /// two points are needed. Adjacent points may coincide only on a span of no length,
+    /// where every point must coincide.
     pub fn from_points(length_mm: f64, points: Vec<Vec3>) -> Option<SpanShape> {
-        let tangents = points.windows(2).map(|pair| unit_direction(pair[1] - pair[0])).collect::<Option<Vec<_>>>()?;
-        (points.len() >= 2 && points.len() == tangents.len() + 1).then_some(SpanShape { length_mm, points, tangents })
+        let (first, rest) = points.split_first()?;
+        if rest.is_empty() || !length_mm.is_finite() || length_mm < 0.0 {
+            return None;
+        }
+        let tangents = if length_mm == 0.0 {
+            if !first.is_finite() || rest.iter().any(|p| p != first) {
+                return None;
+            }
+            // Keep the seed's station count. As in Problem::start, these directions are
+            // placeholders: the solve takes the direction from a neighbouring span.
+            vec![Vec3::X; rest.len()]
+        } else {
+            points.windows(2).map(|pair| unit_direction(pair[1] - pair[0])).collect::<Option<Vec<_>>>()?
+        };
+        Some(SpanShape { length_mm, points, tangents })
     }
 
     /// Whether the span lies straight between its anchors: its length their distance.
@@ -709,6 +736,126 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     Ok(best)
 }
 
+/// The shape while a material point is held at `grip.point`. The picked span
+/// contains that point, but still counts as one span. For preview only: use
+/// [`grip_shape`] for the shape to install.
+///
+/// # Errors
+/// An invalid or unreachable grip, or a failure of [`shape`] or [`shape_along_guide`].
+pub fn hold_shape(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    guide: Option<GuideProfile>,
+    grip: Grip,
+    options: ShapeOptions,
+) -> Result<Shape, WallError> {
+    held_cable(anchors, lengths, seed, guide, grip, options).map(|(held, _)| held)
+}
+
+/// Pull the cable, let go and settle it again. Only the branch comes from the
+/// held shape: the original anchors, lengths, sliding eyes and guide govern the
+/// final solve. There is no constraint left at the grip.
+///
+/// # Errors
+/// A failure of [`hold_shape`] or of the unheld solve. Never returns the held
+/// preview in place of an installation.
+pub fn grip_shape(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    guide: Option<GuideProfile>,
+    grip: Grip,
+    options: ShapeOptions,
+) -> Result<Shape, WallError> {
+    let (mut merged, count) = held_cable(anchors, lengths, seed, guide, grip, options)?;
+    // The two halves need not have the same step. Restore the original span's
+    // material stations so a release (even near an end) never grows the mesh.
+    let span = merged.spans.get_mut(grip.span).ok_or(BAD_GRIP)?;
+    *span = material_seed(span, 0.0, 1.0, count)?;
+    equilibrium(anchors, lengths, Some(&merged), guide, options)
+}
+
+const BAD_GRIP: WallError = WallError::Free(ShapeError::Invalid("pick a point inside a cable span of positive length"));
+
+/// The installed shape with or without a guide. Use [`shape_along_guide`]
+/// directly when the support's contact interval is needed too.
+///
+/// # Errors
+/// The failure of [`shape`] or [`shape_along_guide`], respectively.
+pub fn equilibrium(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    guide: Option<GuideProfile>,
+    options: ShapeOptions,
+) -> Result<Shape, WallError> {
+    match guide {
+        Some(profile) => shape_along_guide(anchors, lengths, seed, profile, options).map(|leaned| leaned.shape),
+        None => shape(anchors, lengths, seed, options).map_err(WallError::Free),
+    }
+}
+
+/// A seed over part of a solved span, between two fractions of its material.
+/// Keep the material length, not the (shorter) chords of the resampled points.
+fn material_seed(span: &SpanShape, from: f64, to: f64, count: usize) -> Result<SpanShape, WallError> {
+    let points = even_steps(from, to, count).map(|t| polyline_point_at(&span.points, t)).collect::<Option<Vec<_>>>().ok_or(BAD_GRIP)?;
+    SpanShape::from_points(span.length_mm * (to - from), points).ok_or(BAD_GRIP)
+}
+
+/// Return the held shape and the picked span's segment count before splitting.
+fn held_cable(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    guide: Option<GuideProfile>,
+    grip: Grip,
+    options: ShapeOptions,
+) -> Result<(Shape, usize), WallError> {
+    let Grip { span, fraction, point } = grip;
+    if span >= lengths.len() || !(fraction > 0.0 && fraction < 1.0 && point.is_finite()) {
+        return Err(BAD_GRIP);
+    }
+    // A ring may already have paid out some of the nominal span. Pick on the
+    // cable as it lies now, with the same seed and guide as the displayed solve.
+    let mut split = equilibrium(anchors, lengths, seed, guide, options)?;
+    if guide.is_some_and(|profile| profile.clearance(point) < -support_tolerance(lengths)) {
+        return Err(WallError::Unsupported("the pull point is inside the guide"));
+    }
+    let picked = split.spans.get(span).ok_or(BAD_GRIP)?;
+    let count = picked.tangents.len();
+    // Budget four segments for each half from the existing stations first,
+    // including for a pick very near a tie on a full-resolution cable.
+    let steps = count.max(8);
+    let k = ((steps as f64 * fraction).round() as usize).clamp(4, steps - 4);
+    let before = material_seed(picked, 0.0, fraction, k)?;
+    let after = material_seed(picked, fraction, 1.0, steps - k)?;
+    split.spans.splice(span..=span, [before, after]);
+    let shares: Vec<_> = split.spans.iter().map(|s| s.length_mm).collect();
+    let mut pinned = anchors.to_vec();
+    pinned.insert(span + 1, ShapeAnchor { point, hold: Hold::Tied, direction: None });
+    // Keep the temporary anchor out of diagnostics, too: its index does not
+    // exist on the user's route.
+    let original = |s| if s > span { s - 1 } else { s };
+    let mut held = equilibrium(&pinned, &shares, Some(&split), guide, options).map_err(|e| match e {
+        WallError::Free(ShapeError::TooShort { .. }) => {
+            WallError::Free(ShapeError::Invalid("the cable is too short to reach the pull point with that much material on each side"))
+        }
+        WallError::Free(ShapeError::Straightened { .. }) => {
+            WallError::Free(ShapeError::Invalid("pulling the cable straight there would break an anchor's direction"))
+        }
+        WallError::GuideTooShort { first, last, deficit_mm } => WallError::GuideTooShort { first: original(first), last: original(last), deficit_mm },
+        other => other,
+    })?;
+    let right = held.spans.remove(span + 1);
+    let left = held.spans.get_mut(span).ok_or(BAD_GRIP)?;
+    left.length_mm += right.length_mm;
+    *left.points.last_mut().ok_or(BAD_GRIP)? = point;
+    left.points.extend(right.points.into_iter().skip(1));
+    left.tangents.extend(right.tangents);
+    Ok((held, count))
+}
+
 /// The single support at a pose, offset to the cable's centreline.
 #[derive(Clone, Copy, Debug)]
 pub enum Support {
@@ -740,6 +887,10 @@ impl Support {
 const ARC_TOL: f64 = 0.05;
 const NO_STRETCH: &str = "the cable would take the wall along a stretch the hold cannot keep";
 const NO_LANDING: &str = "no resting interval was found on the guide that fits the cable length";
+
+fn support_tolerance(lengths: &[f64]) -> f64 {
+    (1e-9 * cable_scale(lengths)).min(ARC_TOL)
+}
 
 /// The length split at a sliding eye is the only search parameter. Every
 /// evaluation solves the *whole* cable, with the eye at its specified position.
@@ -820,13 +971,11 @@ fn supported(
     surface: Support,
     options: ShapeOptions,
 ) -> Result<WallShape, WallError> {
-    let tol = (1e-9 * cable_scale(lengths)).min(ARC_TOL);
+    let tol = support_tolerance(lengths);
     if anchors.iter().any(|a| surface.clearance(a.point) < -tol) {
         return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
     }
-    // A guide's unclamped leg can spin about its chord at no cost: damp that
-    // spin here only. A plain solve — a saved cable body's rebuild — must
-    // land where it did.
+    // A guide needs a stable free bow even without a previous pose.
     let options = match surface {
         Support::Guide(_) => ShapeOptions { chord_spin_damping: true, ..options },
         Support::Wall(_) => options,
@@ -1366,7 +1515,7 @@ struct Problem {
     constraints: usize,
     scale: f64,
     taut: bool,
-    /// Damp a free chord spin once the forces balance: guide checks only.
+    /// Damp a free chord spin once the forces balance, to keep the seed's side.
     chord_spin_damping: bool,
 }
 
@@ -1532,7 +1681,7 @@ impl Problem {
             constraints: row,
             scale,
             taut,
-            chord_spin_damping: options.chord_spin_damping,
+            chord_spin_damping: options.chord_spin_damping || seed.is_some(),
         })
     }
 
@@ -1945,9 +2094,8 @@ impl Problem {
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             // Rotation about the chord of a free pinned span costs nothing.
             // Round-off can spin an already stationary rod. Damp the next
-            // step as for a singular solve, without relaxing the exit test —
-            // for a guide check only: a plain solve must land a saved cable
-            // body where it did.
+            // step as for a singular solve, without relaxing the exit test.
+            // Leave the first bow of a plain, unseeded solve as it was.
             if self.chord_spin_damping
                 && self.wall.is_none()
                 && spans == 1
@@ -3343,6 +3491,254 @@ mod tests {
         }
         let total: f64 = lengths.iter().sum();
         assert!((sh.length_mm() - total).abs() < 1e-9 * total);
+    }
+
+    #[test]
+    fn grip_flips_a_bow_and_releases_it_without_a_hidden_anchor() {
+        let anchors = [tied(Vec3::ZERO), tied(v(100.0, 0.0, 0.0))];
+        let lengths = [110.0];
+        let options = ShapeOptions::default();
+        // The cold bow points towards +Z. Pull through the chord to a point
+        // within reach of both 55 mm halves, but not at the free solution.
+        let cold = shape(&anchors, &lengths, None, options).unwrap();
+        let grip = Grip { span: 0, fraction: 0.5, point: v(50.0, 0.0, -18.0) };
+        let held = hold_shape(&anchors, &lengths, Some(&cold), None, grip, options).unwrap();
+        let released = grip_shape(&anchors, &lengths, Some(&cold), None, grip, options).unwrap();
+        assert_eq!(held.spans.len(), 1);
+        assert_eq!(released.spans.len(), 1);
+        closes(&held, &anchors, &lengths);
+        closes(&released, &anchors, &lengths);
+        let mid = options.segments / 2;
+        assert_eq!(held.spans[0].points[mid], grip.point);
+        assert!(cold.spans[0].points[mid].z > 0.0);
+        assert!((released.spans[0].points[mid] - grip.point).len() > 1e-3);
+        // Reflection about z=0 preserves the lengths and all turns. With the
+        // grip gone the new equilibrium must be the reflected original.
+        assert!(released.energy < held.energy);
+        assert_eq!(released.points().len(), cold.points().len());
+        for (p, q) in cold.points().into_iter().zip(released.points()) {
+            assert!((v(p.x, p.y, -p.z) - q).len() < 1e-6, "{p:?} -> {q:?}");
+        }
+        let saved = SpanShape::from_points(lengths[0], released.points()).unwrap();
+        let seed = Shape { spans: vec![saved], ..released };
+        let rebuilt = shape(&anchors, &lengths, Some(&seed), options).unwrap();
+        assert!(rebuilt.spans[0].points[mid].z < 0.0);
+    }
+
+    /// Two pins give the bow no preferred rotation around the chord. After a
+    /// pull in XZ, turning the chord in that plane must not spin the bow out
+    /// of it, or exhaust the iteration budget chasing a zero-energy rotation.
+    #[test]
+    fn a_released_cable_follows_a_hinge_without_spinning_about_its_chord() {
+        let a = v(-50.0, 0.0, 0.0);
+        let pose = |degrees: f64| {
+            let r = degrees.to_radians();
+            [tied(a), tied(v(50.0 * r.det_cos(), 0.0, 50.0 * r.det_sin()))]
+        };
+        let options = ShapeOptions { frame: Rigid3::frame(a, Vec3::X, Vec3::Y), ..ShapeOptions::default() };
+        let grip = Grip { span: 0, fraction: 0.5, point: v(0.0, 0.0, -18.0) };
+        let released = grip_shape(&pose(0.0), &[110.0], None, None, grip, options).unwrap();
+        let saved = SpanShape::from_points(110.0, released.points()).unwrap();
+        let mut previous = Shape { spans: vec![saved], ..released };
+        for angle in (0..=120).step_by(10) {
+            let anchors = pose(f64::from(angle));
+            let next = shape(&anchors, &[110.0], Some(&previous), options).unwrap();
+            closes(&next, &anchors, &[110.0]);
+            let mid = next.spans[0].points[options.segments / 2];
+            assert!(mid.y.abs() < 1e-7, "out of plane at {angle}°: {mid:?}");
+            assert!((anchors[1].point - a).cross(mid - a).y > 0.0, "changed side at {angle}°");
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn a_saved_zero_length_span_keeps_the_gripped_branch_of_its_neighbour() {
+        let anchors = [tied(Vec3::ZERO), tied(Vec3::ZERO), tied(v(100.0, 0.0, 0.0))];
+        let lengths = [0.0, 110.0];
+        let options = ShapeOptions { segments: 64, ..ShapeOptions::default() };
+        let grip = Grip { span: 1, fraction: 0.5, point: v(50.0, 0.0, -18.0) };
+        let released = grip_shape(&anchors, &lengths, None, None, grip, options).unwrap();
+        let spans = released.spans.iter().map(|s| SpanShape::from_points(s.length_mm, s.points.clone())).collect::<Option<Vec<_>>>().unwrap();
+        let seed = Shape { spans, ..released };
+        // A cold solve would bow towards +Z and use the default station count.
+        let rebuilt = shape(&anchors, &lengths, Some(&seed), ShapeOptions::default()).unwrap();
+        assert_eq!(rebuilt.spans[1].points.len(), options.segments + 1);
+        assert!(rebuilt.spans[1].points[options.segments / 2].z < 0.0);
+        assert_eq!(rebuilt.spans[0].tangents, vec![rebuilt.spans[1].tangents[0]; 4]);
+    }
+
+    #[test]
+    fn a_saved_span_rejects_inconsistent_zero_lengths() {
+        let p = Vec3::X;
+        assert!(SpanShape::from_points(f64::MIN_POSITIVE, vec![p, p]).is_none());
+        assert!(SpanShape::from_points(1.0, vec![Vec3::ZERO, p, p]).is_none());
+        for length in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(SpanShape::from_points(length, vec![p, Vec3::ZERO, p]).is_none());
+        }
+        assert!(SpanShape::from_points(2.0, vec![p, Vec3::ZERO, p]).is_some());
+        assert!(SpanShape::from_points(0.0, vec![p]).is_none());
+        assert!(SpanShape::from_points(0.0, vec![v(f64::INFINITY, 0.0, 0.0); 2]).is_none());
+    }
+
+    fn walked(points: &[Vec3]) -> f64 {
+        points.windows(2).map(|pair| pair[0].dist(pair[1])).sum()
+    }
+
+    #[test]
+    fn grip_is_in_world_space_and_can_turn_the_bow_again() {
+        let home = [tied(Vec3::ZERO), tied(v(100.0, 0.0, 0.0))];
+        let [x, y, _] = cad_geom::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();
+        let frame = Rigid3::frame(v(8.0, 3.0, 2.0), Vec3::from(x), Vec3::from(y)).unwrap();
+        let anchors = moved_anchors(&home, &frame);
+        let options = ShapeOptions { segments: 64, frame: Some(frame), ..ShapeOptions::default() };
+        let mut seed = None;
+        for out in [Vec3::Y, -Vec3::Z, v(0.0, -0.8, 0.6)].map(|dir| frame.vector(dir)) {
+            let mid = frame.point(v(50.0, 0.0, 0.0));
+            let grip = Grip { span: 0, fraction: 0.5, point: mid + out * 18.0 };
+            let held = hold_shape(&anchors, &[110.0], seed.as_ref(), None, grip, options).unwrap();
+            assert!(held.points().contains(&grip.point));
+            let released = grip_shape(&anchors, &[110.0], seed.as_ref(), None, grip, options).unwrap();
+            closes(&released, &anchors, &[110.0]);
+            let offset = released.points()[options.segments / 2] - mid;
+            assert!(offset.dot(out) > 0.99 * offset.len(), "{offset:?} vs {out:?}");
+            seed = Some(released);
+        }
+    }
+
+    #[test]
+    fn grip_crosses_the_chord_while_the_ends_keep_their_directions() {
+        let anchors = [0.0, 100.0].map(|x| ShapeAnchor { point: v(x, 0.0, 0.0), hold: Hold::Tied, direction: Some(Vec3::X) });
+        let options = ShapeOptions { segments: 60, ..ShapeOptions::default() };
+        for z in [-15.0, -10.0, -5.0, 5.0, 10.0, 15.0] {
+            let grip = Grip { span: 0, fraction: 0.5, point: v(50.0, 0.0, z) };
+            let released = grip_shape(&anchors, &[110.0], None, None, grip, options).unwrap();
+            let at = released.points()[options.segments / 2];
+            assert!(at.z * z > 0.0, "{z}: {at:?}");
+            closes(&released, &anchors, &[110.0]);
+            assert_eq!(released.spans[0].tangents.first(), Some(&Vec3::X));
+            assert_eq!(released.spans[0].tangents.last(), Some(&Vec3::X));
+        }
+    }
+
+    #[test]
+    fn grip_between_stations_keeps_material_and_clamp_directions() {
+        let (anchors, lengths) = r20();
+        let options = ShapeOptions { segments: 63, ..ShapeOptions::default() };
+        // Pull a little way out of the quarter-circle's plane, at a fraction
+        // that is not a node on the original mesh. Both clamps must still hold.
+        let fraction = 0.37;
+        let angle = fraction * std::f64::consts::FRAC_PI_2;
+        let grip = Grip { span: 0, fraction, point: v(-10.0 + 20.0 * angle.det_sin(), 30.0 - 20.0 * angle.det_cos(), 12.3) };
+        let held = hold_shape(&anchors, &lengths, None, None, grip, options).unwrap();
+        let released = grip_shape(&anchors, &lengths, None, None, grip, options).unwrap();
+        let points = held.points();
+        let k = points.iter().position(|&p| p == grip.point).unwrap();
+        assert!((walked(&points[..=k]) - lengths[0] * fraction).abs() < 1e-7);
+        assert!((walked(&points[k..]) - lengths[0] * (1.0 - fraction)).abs() < 1e-7);
+        for sh in [&held, &released] {
+            let sp = &sh.spans[0];
+            assert_eq!(sp.points.first(), Some(&anchors[0].point));
+            assert_eq!(sp.points.last(), Some(&anchors[1].point));
+            assert_eq!(sp.tangents.first(), Some(&Vec3::X));
+            assert_eq!(sp.tangents.last(), Some(&Vec3::Y));
+        }
+        assert_eq!(released.spans[0].tangents.len(), options.segments);
+        assert!(released.points().iter().all(|p| (p.z - 12.0).abs() < 1e-7));
+        closes(&released, &anchors, &lengths);
+    }
+
+    #[test]
+    fn grip_uses_the_material_already_paid_out_through_a_sliding_eye() {
+        let eye = ShapeAnchor { point: v(50.0, 0.0, 0.0), hold: Hold::Sliding, direction: None };
+        let anchors = [tied(Vec3::ZERO), eye, tied(v(100.0, 0.0, 0.0))];
+        let lengths = [62.0, 54.0];
+        let options = ShapeOptions { segments: 36, ..ShapeOptions::default() };
+        let initial = shape(&anchors, &lengths, None, options).unwrap();
+        let grip = Grip { span: 1, fraction: 0.5, point: v(75.0, 0.0, -10.0) };
+        let held = hold_shape(&anchors, &lengths, None, None, grip, options).unwrap();
+        // Only the material from the grip to the last tie is held on its own.
+        // It is half of the span at pick time, not half of the nominal 54 mm.
+        let points = &held.spans[1].points;
+        let k = points.iter().position(|&p| p == grip.point).unwrap();
+        assert!((initial.spans[1].length_mm - lengths[1]).abs() > 1e-3);
+        assert!((walked(&points[k..]) - initial.spans[1].length_mm * 0.5).abs() < 1e-7);
+        assert!((initial.spans[0].length_mm - held.spans[0].length_mm).abs() > 1e-3);
+        let released = grip_shape(&anchors, &lengths, None, None, grip, options).unwrap();
+        for sh in [&held, &released] {
+            assert_eq!(sh.spans.len(), 2);
+            assert_eq!(sh.spans[0].points.last(), Some(&eye.point));
+            assert_eq!(sh.spans[1].points.first(), Some(&eye.point));
+            assert!((walked(&sh.points()) - 116.0).abs() < 1e-7);
+        }
+        closes(&released, &anchors, &lengths);
+    }
+
+    #[test]
+    fn grip_respects_the_support_on_hold_and_release() {
+        let guide = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+        // Over the flat part of the guide the centreline must stay at y >= 2.
+        let anchors = [tied(v(-140.0, 20.0, 0.0)), tied(v(-40.0, 20.0, 0.0))];
+        let lengths = [110.0];
+        let options = ShapeOptions { segments: 48, ..ShapeOptions::default() };
+        let grip = Grip { span: 0, fraction: 0.5, point: v(-90.0, 4.0, 0.0) };
+        let held = hold_shape(&anchors, &lengths, None, Some(guide), grip, options).unwrap();
+        assert!(held.points().contains(&grip.point));
+        let released = grip_shape(&anchors, &lengths, None, Some(guide), grip, options).unwrap();
+        let free = grip_shape(&anchors, &lengths, None, None, grip, options).unwrap();
+        assert!(free.points().iter().any(|p| p.y < 2.0));
+        for sh in [&held, &released] {
+            assert!(sh.points().iter().all(|p| p.y >= 2.0 - 1e-7));
+            assert!((walked(&sh.points()) - 110.0).abs() < 1e-7);
+        }
+        let inside = Grip { point: v(-90.0, 1.0, 0.0), ..grip };
+        assert!(
+            matches!(hold_shape(&anchors, &lengths, None, Some(guide), inside, options), Err(WallError::Unsupported(why)) if why.contains("pull point"))
+        );
+        assert!(
+            matches!(grip_shape(&anchors, &lengths, None, Some(guide), inside, options), Err(WallError::Unsupported(why)) if why.contains("pull point"))
+        );
+    }
+
+    #[test]
+    fn grip_refuses_invalid_and_unreachable_pulls() {
+        let anchors = [tied(Vec3::ZERO), tied(v(100.0, 0.0, 0.0))];
+        let options = ShapeOptions { segments: 24, ..ShapeOptions::default() };
+        let pull = |g| grip_shape(&anchors, &[110.0], None, None, g, options);
+        let grip = Grip { span: 0, fraction: 0.5, point: v(50.0, 0.0, -18.0) };
+        for fraction in [-1.0, 0.0, 1.0, 2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(pull(Grip { fraction, ..grip }).unwrap_err(), BAD_GRIP);
+        }
+        assert_eq!(pull(Grip { span: usize::MAX, ..grip }).unwrap_err(), BAD_GRIP);
+        assert_eq!(pull(Grip { point: v(50.0, f64::NAN, 0.0), ..grip }).unwrap_err(), BAD_GRIP);
+        // The halves are 55 mm each. At x=60 the first cannot reach, even
+        // though the whole 110 mm would reach the last tie via the target.
+        let too_far = Grip { point: v(60.0, 0.0, 0.0), ..grip };
+        assert!(matches!(pull(too_far), Err(WallError::Free(ShapeError::Invalid(why))) if why.contains("too short")));
+        let mut clamped = anchors;
+        clamped[0].direction = Some(Vec3::Z);
+        let straight = Grip { point: v(55.0, 0.0, 0.0), ..grip };
+        let err = hold_shape(&clamped, &[110.0], None, None, straight, options).unwrap_err();
+        assert!(matches!(err, WallError::Free(ShapeError::Invalid(why)) if why.contains("direction")));
+        let no_length = [tied(Vec3::ZERO); 2];
+        assert_eq!(hold_shape(&no_length, &[0.0], None, None, grip, options).unwrap_err(), BAD_GRIP);
+    }
+
+    #[test]
+    fn grip_near_an_end_does_not_add_stations_to_the_installation() {
+        // The split needs at least four steps each way even on a very short
+        // piece. Repeated releases must not exhaust the solver's segment cap.
+        let anchors = [tied(Vec3::ZERO), tied(v(100.0, 0.0, 0.0))];
+        let options = ShapeOptions { segments: MAX_SEGMENTS, ..ShapeOptions::default() };
+        let mut current = shape(&anchors, &[100.0], None, options).unwrap();
+        for x in [0.01, 99.99] {
+            let grip = Grip { span: 0, fraction: x / 100.0, point: v(x, 0.0, 0.0) };
+            let held = hold_shape(&anchors, &[100.0], Some(&current), None, grip, options).unwrap();
+            assert!(held.points().contains(&grip.point));
+            assert_eq!(held.energy, 0.0);
+            current = grip_shape(&anchors, &[100.0], Some(&current), None, grip, options).unwrap();
+            assert_eq!(current.points().len(), options.segments + 1);
+            assert_eq!(current.energy, 0.0);
+        }
     }
 
     #[test]

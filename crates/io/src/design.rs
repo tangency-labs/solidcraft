@@ -8064,6 +8064,7 @@ mod tests {
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
+            min_bend_radius: None,
             lengths: None,
             section: None,
             support: None,
@@ -8073,6 +8074,7 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
         assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        assert!(raw["cable_routes"][0].get("min_bend_radius").is_none());
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
             assert_eq!(reopened.cable_routes, doc.cable_routes);
@@ -8097,6 +8099,35 @@ mod tests {
         let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(edited.cable_routes, doc.cable_routes);
         assert_eq!(edited.assembly.origins[0].name, "First origin");
+
+        // A reader that knows routes but not bend targets keeps the field on the same route
+        // even through a rename. Both containers also preserve a target in a current design.
+        doc.cable_routes[0].min_bend_radius = Some(12.5);
+        let plain = crate::write_design(&doc).unwrap();
+        let newer: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            assert_eq!(crate::read_design(&bytes).unwrap().cable_routes, doc.cable_routes);
+        }
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format,
+            reads_up_to: format - 1,
+            unknown_changes: vec!["route-min-bend-radius".into()],
+        });
+        keep.compare(&newer, &raw, "newer_file_feature", &[]);
+        let mut old = raw;
+        old["cable_routes"][0]["name"] = json!("Renamed");
+        assert!(keep.restore_into(&mut old).is_empty());
+        assert_eq!(old["cable_routes"][0]["min_bend_radius"], 12.5);
+        assert_eq!(old["cable_routes"][0]["name"], "Renamed");
+
+        // The restored minimum is inspection data, not an input to the cable's body.
+        let mut restored = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
+        restored.add_feature(FeatureKind::CableBody { route: id, corner_radius: None }, None).unwrap();
+        let mut edit = restored.clone();
+        edit.cable_routes[0].min_bend_radius = None;
+        assert!(restored.differs_only_in_routes(&edit));
+        edit.cable_routes[0].od = Some(4.0);
+        assert!(restored.cable_body_reads_changed_route(&edit));
     }
 
     #[test]

@@ -77,6 +77,8 @@ mod navigator_controls;
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
+pub(crate) mod exact_pick;
+
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 
@@ -1545,6 +1547,7 @@ fn base_scene_key_with_names(
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    app.cable_route.as_ref().map(|d| &d.replaced_bodies).filter(|names| !names.is_empty()).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
@@ -2489,7 +2492,7 @@ const SS_SETTLE: f64 = 0.25;
 /// click on an existing point takes that point. A press outside the view, or farther from the
 /// release than a click may drift, is not this click's own (one the view never saw): that leaves
 /// the release.
-fn tool_click_at(app: &SolveApp, ctx: &egui::Context, rect: Rect, release: Pos2) -> Pos2 {
+pub(crate) fn tool_click_at(app: &SolveApp, ctx: &egui::Context, rect: Rect, release: Pos2) -> Pos2 {
     // A pen's click may drift further than a mouse's (`PEN_CLICK_DIST`), and the click distance
     // egui uses for it is set only while the pen is down, which this release may already have
     // ended: the larger of the two covers either.
@@ -6597,7 +6600,7 @@ fn primary_first_released_at(ui: &egui::Ui) -> Option<Pos2> {
 
 /// Where Primary was last released this frame, from its release event: egui's pointer position
 /// goes on with any motion later in the same frame. `None` without a release event.
-fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
+pub(crate) fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
     ui.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
@@ -11358,7 +11361,10 @@ fn shown_route_lines(app: &SolveApp) -> std::borrow::Cow<'_, [(String, Vec<Vec3>
     if let Some(routes) = crate::dialogs_motion::preview_routes(app) {
         return std::borrow::Cow::Borrowed(routes);
     }
-    std::borrow::Cow::Owned(app.session.shown_routes())
+    // The draft replaces its saved centreline. Skip it before solving the other
+    // routes, by identity even if several have the same name.
+    let editing = app.cable_route.as_ref().and_then(|draft| draft.route);
+    std::borrow::Cow::Owned(app.session.shown_routes_except(editing))
 }
 
 fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> u64 {
@@ -13658,6 +13664,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // A part dragged in from the parts library lands in the design, not on a face.
             && !design_dragged
     });
+    let cable = app.cable_route.is_some();
+    let cable_snap = if cable && !app.viewport.card && crate::view_windows::shows_tool(app) {
+        let blocked = navigating || primary_nav.is_some() || !ui.is_enabled() || crate::ui_kit::input_blocked() || app.viewport.touch.owned();
+        let pressed_here = primary_pressed && ((picked.is_some() && resp.is_pointer_button_down_on()) || batched_press_on(app, ui, &resp));
+        crate::cable_pick::input(app, ui, &resp, &proj, picked, pressed_here, blocked)
+    } else {
+        None
+    };
+    let picked = picked.filter(|_| !cable);
     let hits = picked
         .map(|p| {
             if primary_down || swatch_released || resp.clicked() || resp.secondary_clicked() {
@@ -13672,7 +13687,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // corner drawn from the origin is the fixed origin, which ends no two curves.
     let corner = hover.filter(|_| inside && !navigating).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
     let corner_hovered = corner.is_some();
-    let (cand, profile_behind) = if brush_pointer {
+    let (cand, profile_behind) = if cable {
+        (cable_snap.as_ref().map(|snap| (snap.hit.clone(), None)), false)
+    } else if brush_pointer {
         let point = hover.filter(|p| inside && !navigating && !joint_handle_pointer && ui.input(|i| i.focused) && !crate::shell::covered(app, *p));
         let point = if primary_pressed && point.is_some() {
             ui.input(|i| i.pointer.press_origin()).or(point).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p))
@@ -13725,7 +13742,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press =
-        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
+        cable || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -13734,7 +13751,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::select_other::hover_override(app);
     crate::cut_face::poll(app, ui.ctx());
     let (canv_pressed, canv_down) =
-        if app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
+        if !cable && app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
     let canvas_dragging = crate::browser_canvas::drag(app, &proj, hover.filter(|_| inside), canv_pressed, canv_down);
     if let Some(icon) = hover.filter(|_| inside && !navigating).and_then(|p| crate::browser_canvas::cursor(app, &proj, p)) {
         ui.ctx().set_cursor_icon(icon);
@@ -13757,7 +13774,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         &proj,
         &resp,
         rotating,
-        app.tool.is_none()
+        !cable && app.tool.is_none()
             && app.dialog.is_none()
             && form.is_none()
             && !joint_handle_pointer
@@ -13776,6 +13793,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.hover = None;
     }
     let still = inside
+        && !cable
         && !navigating
         && !hover_frozen
         && !joint_handle_pointer
@@ -13988,6 +14006,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode };
         crate::forms_prototype::view_post(app, ui, &proj, &input, pre);
         (ui.interact(Rect::NOTHING, ui.scope_id().with("form_mode_inert"), Sense::hover()), None, false, false, false)
+    } else if cable {
+        // Cable picks and pulls already consumed the canvas input before the
+        // highlight pass. Do not also select, move a component or open a menu.
+        (ui.interact(Rect::NOTHING, ui.scope_id().with("cable_inert"), Sense::hover()), None, false, false, false)
     } else {
         (resp, hover, inside, primary_down, secondary_down)
     };
@@ -13999,8 +14021,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
-    let finger_double_tap =
-        app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
+    let finger_double_tap = app
+        .viewport
+        .fingers
+        .double_tap
+        .take()
+        .is_some_and(|p| !cable && app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
     let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
@@ -14071,7 +14097,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app,
         ui.ctx(),
         &proj,
-        ui.is_enabled()
+        !cable
+            && ui.is_enabled()
             && !crate::ui_kit::input_blocked()
             && !held
             && primary_nav.is_none()
@@ -15660,6 +15687,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // after `sketch_dims::show` has dropped the picks whose curve is gone (#28169).
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::number_picks(app, tl, &painter, &proj);
+    }
+    if let Some(draft) = &app.cable_route {
+        crate::cable_pick::paint(draft, &painter, &proj, cable_snap.as_ref());
     }
     if !card {
         crate::select_other::show(app, ui.ctx());
@@ -18281,6 +18311,117 @@ mod tests {
         assert_eq!(rows(&h.app), [ids[2].clone(), ids[1].clone()]);
         h.app.preferences.select_other_hidden = true;
         assert_eq!(rows(&h.app), [ids[2].clone(), ids[1].clone(), ids[0].clone()]);
+    }
+
+    #[test]
+    fn cable_snaps_to_the_front_corner_hole_centre_and_exact_edge() {
+        use exact_pick::{Target, nearest};
+        use solidcraft_engine::snap::SnapKind;
+        use solidcraft_kernel::api::body_values::EdgeCurveKind;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[-20,-10,0],"length":40,"width":20,"height":8,"body_name":"Plate"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":4,"height":10,"base":[0,0,-1],"operation":"cut","targets":["Plate"]})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,0],"distance":120}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let pixel = |x, y| proj.to_screen(Vec3::new(x, y, 8.0)).unwrap();
+        // Cutting the hole can recover its circle centre a few ulps off the
+        // axis. The snap must return the kernel's exact front centre, not a
+        // rounded point or the centre of the far rim at z = 0.
+        let world = h.app.session.world_state().unwrap();
+        let plate = &world.body("Plate").unwrap().body;
+        let front = (0..plate.topology().edge_count())
+            .find_map(|i| match plate.edge_curve_kind(i) {
+                EdgeCurveKind::Circle { center, .. } if center.z == 8.0 => Some(center),
+                _ => None,
+            })
+            .unwrap();
+        assert!(front.dist(Vec3::new(0.0, 0.0, 8.0)) < 32.0 * f64::EPSILON * 4.0);
+        let corner = Vec3::new(-20.0, -10.0, 8.0);
+        for (x, y, kind, expected) in [(-20.0, -10.0, SnapKind::Vertex, corner), (0.0, 0.0, SnapKind::Centre, front)] {
+            let snap = nearest(&h.app, &proj, pixel(x, y) + egui::vec2(2.0, 1.0), Target::Point).unwrap();
+            assert_eq!(snap.kind, Some(kind));
+            assert!(matches!(snap.hit, Hit::Vertex { point, .. } if point == expected), "{:?}", snap.hit);
+        }
+        // The click need not be on the middle. The witness sent to route.guide
+        // stays on this edge and clear of vertices, whichever pixel is hovered.
+        for x in [-12.0, 6.0] {
+            let snap = nearest(&h.app, &proj, pixel(x, -10.0), Target::Edge).unwrap();
+            assert!(matches!(snap.hit, Hit::Edge { mid, .. } if mid == Vec3::new(0.0, -10.0, 8.0)));
+        }
+        h.app.ui.pick_off.push("vertices".into());
+        assert!(nearest(&h.app, &proj, pixel(0.0, 0.0), Target::Point).is_none());
+    }
+
+    #[test]
+    fn cable_click_keeps_the_full_path_and_drag_esc_restores_the_anchor() {
+        let mut h = crate::scenario::Harness::new();
+        let outer = h.app.run("component.create", json!({"name":"Pair"})).unwrap()["occurrence"].as_u64().unwrap();
+        let inner = h.app.run("component.create", json!({"name":"End"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":8})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"occurrence":outer,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[40,0,8],"distance":140}));
+        h.app.session.selection.clear();
+        crate::cable_route::open(&mut h.app, None);
+        h.frames(3);
+        let anchor = Vec3::new(40.0, 0.0, 8.0);
+        let pos = projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(anchor).unwrap();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(pos), button(true)]);
+        h.frame_with(vec![button(false)]);
+        let draft = h.app.cable_route.as_ref().unwrap();
+        assert_eq!(draft.anchors.len(), 1);
+        assert_eq!(draft.anchors[0].path, [copy, inner]);
+        assert_eq!(draft.anchors[0].point, Some(anchor));
+        assert!(h.app.session.selection.is_empty());
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos + egui::vec2(25.0, 12.0))]);
+        let draft = h.app.cable_route.as_ref().unwrap();
+        assert!(draft.dragging);
+        assert_ne!(draft.anchors[0].point, Some(anchor));
+        assert!(crate::cable_route::escape(&mut h.app));
+        h.frame_with(vec![button(false)]);
+        assert_eq!(h.app.cable_route.as_ref().unwrap().anchors[0].point, Some(anchor));
+        assert!(h.app.session.doc.cable_routes.is_empty());
+    }
+
+    #[test]
+    fn cable_control_can_pick_and_drag_in_the_background_but_focus_loss_cancels_a_physical_drag() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":8})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,8],"distance":140}));
+        h.app.session.selection.clear();
+        crate::cable_route::open(&mut h.app, None);
+        h.window_unfocused = true;
+        h.frames(3);
+        let anchor = Vec3::new(0.0, 0.0, 8.0);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let start = proj.to_screen(anchor).unwrap();
+        let end = start + egui::vec2(25.0, 12.0);
+        h.call("ui.click", json!({"x":start.x, "y":start.y}));
+        let point = |h: &crate::scenario::Harness| h.app.cable_route.as_ref().unwrap().anchors[0].point.unwrap();
+        assert_eq!(point(&h), anchor);
+        h.call("ui.drag", json!({"x0":start.x, "y0":start.y, "x1":end.x, "y1":end.y, "steps":6}));
+        let moved = point(&h);
+        assert!(proj.to_screen(moved).unwrap().distance(end) < 0.01);
+        assert!(h.app.cable_route.as_ref().unwrap().drag.is_none());
+
+        h.window_unfocused = false;
+        h.frames(2);
+        let press = egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(end), press]);
+        h.frame_with(vec![egui::Event::PointerMoved(start)]);
+        assert!(h.app.cable_route.as_ref().unwrap().dragging);
+        assert_ne!(point(&h), moved);
+        h.window_unfocused = true;
+        h.frame();
+        assert_eq!(point(&h), moved);
+        assert!(h.app.cable_route.as_ref().unwrap().drag.is_none());
+        assert!(h.app.session.doc.cable_routes.is_empty());
     }
 
     /// The scene's depth range reaches the routes the frame draws: a healthy route far from

@@ -376,6 +376,23 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
     laid_path(pose, corners, false).map(|(path, _)| path)
 }
 
+/// The tightest arc of the laid path: its anchor, specified radius in mm and midpoint.
+/// A marked corner on a straight contributes no arc. A sharp turn or an arc that does not
+/// fit is still a [`LaidError`], not a straight path.
+pub fn tightest_laid_bend(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Option<(usize, f64, Vec3)>, LaidError> {
+    let (path, places) = laid_path(pose, corners, true)?;
+    let tightest = corners
+        .iter()
+        .filter_map(|&(anchor, radius)| match places.get(anchor)? {
+            AnchorPlace::Arc(span) => Some((anchor, radius, *span)),
+            AnchorPlace::Joint(_) => None,
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let Some((anchor, radius, span)) = tightest else { return Ok(None) };
+    let (at, _) = path.get(span).and_then(|arc| arc.along(0.5)).filter(|(at, _)| at.is_finite()).ok_or(LaidError::Invalid)?;
+    Ok(Some((anchor, radius, at)))
+}
+
 /// Where an anchor lies on a path [`laid_path`] split at its anchors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnchorPlace {
@@ -421,14 +438,18 @@ fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Ve
             from = arc.to;
             continue;
         }
-        // Not rounded: the route must pass straight on (or the anchor sit on a neighbour).
-        let turn = angle_between((pose[i] - pose[i - 1]).into(), (pose[i + 1] - pose[i]).into(), EFF_ZERO_SQ);
-        if turn.is_some_and(|t| t > 1e-9) {
+        // Check the turn once, at the first of any coincident anchors. Keep every
+        // anchor's place below: a ribbon can have a hold at any of them.
+        let (before, point) = (pose[i - 1], pose[i]);
+        if point != before
+            && let Some(&after) = pose.iter().skip(i + 1).find(|&&p| p != point)
+            && angle_between((point - before).into(), (after - point).into(), EFF_ZERO_SQ).is_some_and(|t| t > 1e-9)
+        {
             return Err(LaidError::Sharp { corner: i });
         }
         if split {
-            line_to(&mut out, from, pose[i]);
-            from = pose[i];
+            line_to(&mut out, from, point);
+            from = point;
         }
         places.push(AnchorPlace::Joint(out.len()));
     }
@@ -723,6 +744,34 @@ mod tests {
             };
             assert!((*length - (10.0 + 5.0 * PI / 2.0)).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn the_tightest_laid_bend_skips_a_straight_anchor_and_locates_the_arc() {
+        let pose = [Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)];
+        let (anchor, radius, at) = super::tightest_laid_bend(&pose, &[(1, 1.0), (2, 5.0)]).unwrap().unwrap();
+        assert_eq!((anchor, radius), (2, 5.0));
+        // The quarter circle about (5, 5) has halfway spoke (5, -5) / sqrt(2).
+        let offset = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(at.dist(Vec3::new(5.0 + offset, 5.0 - offset, 0.0)) < 1e-12, "{at:?}");
+        assert!(super::tightest_laid_bend(&pose[..3], &[(1, 1.0)]).unwrap().is_none());
+        assert!(matches!(super::tightest_laid_bend(&pose, &[]), Err(super::LaidError::Sharp { corner: 2 })));
+        assert!(matches!(super::tightest_laid_bend(&pose, &[(2, 8.0)]), Err(super::LaidError::Rounding(RoundedOutcome::Short { span: 1, .. }))));
+    }
+
+    #[test]
+    fn coincident_anchors_do_not_hide_a_sharp_laid_bend() {
+        use super::{LaidError, laid_arcs, tightest_laid_bend};
+        let corner = Vec3::new(10.0, 0.0, 0.0);
+        let end = Vec3::new(10.0, 10.0, 0.0);
+        let pose = [Vec3::ZERO, corner, corner, end];
+        assert!(matches!(tightest_laid_bend(&pose, &[]), Err(LaidError::Sharp { corner: 1 })));
+        assert!(matches!(laid_arcs(&pose, &[]), Err(LaidError::Sharp { corner: 1 })));
+        // Repeating the start must not renumber the corner.
+        let repeated = [Vec3::ZERO, Vec3::ZERO, corner, corner, corner, end];
+        assert!(matches!(tightest_laid_bend(&repeated, &[]), Err(LaidError::Sharp { corner: 2 })));
+        let straight = [Vec3::ZERO, corner, corner, Vec3::new(20.0, 0.0, 0.0)];
+        assert!(tightest_laid_bend(&straight, &[]).unwrap().is_none());
     }
 
     /// Two right-angle bends share the middle span: at R4 each takes 4 mm of straight off

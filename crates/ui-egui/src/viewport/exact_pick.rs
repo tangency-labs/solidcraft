@@ -1,0 +1,142 @@
+//! Point and edge inputs that need a model-space witness, not a point on an edge's
+//! drawing. The same hit drives preselection and the click. All coordinates here are
+//! those of the placed bodies, including the session's uncommitted assembly moves.
+
+use super::{Hit, Proj, body_shown, is_bead, ray_segment_closest, screen_box, section_planes, snap_allowed};
+use crate::SolveApp;
+use crate::assemble_snap::REACH;
+use cad_values::Vec3;
+use egui::Pos2;
+use solidcraft_engine::snap::SnapKind;
+use solidcraft_kernel::{self as kernel, Body, api::body_values::EdgeCurveKind};
+
+pub(crate) enum Target {
+    Point,
+    Edge,
+}
+
+pub(crate) struct Snap {
+    pub hit: Hit,
+    pub kind: Option<SnapKind>,
+}
+
+/// A circular edge may be trimmed. A drop on its supporting circle is not enough:
+/// ask the body for a point on this particular edge before testing the screen gap.
+fn on_edge(body: &Body, index: usize, o: Vec3, d: Vec3, proj: &Proj, pos: Pos2) -> Option<Vec3> {
+    match body.edge_curve_kind(index) {
+        EdgeCurveKind::Line => {
+            let line = body.edge_line(index)?;
+            Some(ray_segment_closest(o, d, line.start, line.end))
+        }
+        EdgeCurveKind::Circle { center, radius, .. } => {
+            // Avoid a closest-curve solve for every hole in a perforated plate.
+            let bounds = cad_geom::Aabb3 { min: center, max: center }.inflated(radius);
+            if screen_box(proj, &bounds, REACH).is_some_and(|r| !r.contains(pos)) {
+                return None;
+            }
+            let edge = body.edge_exact(index)?;
+            let near = kernel::curves::closest_to_ray(&edge.curve, o.into(), d.into(), body.tolerance().max(1e-8)).ok()??;
+            kernel::edge_closest_point(body, index, near.point.into()).ok()?
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2, target: Target) -> Option<Snap> {
+    if !pos.is_finite() {
+        return None;
+    }
+    let world = app.session.world_state().ok()?;
+    let section = section_planes(app);
+    let kept = |point| crate::view_pick::section_keeps(&section, point);
+    let (o, d) = proj.ray(pos);
+    let depth = |point: Vec3| cad_geom::affine::distance_along(o.into(), d.into(), point.into());
+    let screen = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    kernel::guard("exact viewport snap", || {
+        let mut candidates = Vec::new();
+        let mut bodies = Vec::new();
+        for b in &world.bodies {
+            let body = &b.body;
+            if !body_shown(app, &b.name)
+                || is_bead(app, &b.name)
+                || app.display_opacity(&b.name) <= 0.0
+                || app.session.body_disabled(&b.name)
+                || body.is_mesh()
+            {
+                continue;
+            }
+            if let Ok((bounds, _)) = body.conservative_bounds()
+                && screen_box(proj, &bounds, REACH).is_some_and(|r| !r.contains(pos))
+            {
+                continue;
+            }
+            bodies.push(body);
+            let topology = body.topology();
+            let mut offer = |at: Vec3, index: Option<usize>, kind: Option<SnapKind>| {
+                let Some(p) = proj.to_screen(at).filter(|p| p.is_finite()) else { return };
+                let gap = cad_geom::dimension::screen_distance(screen(pos), screen(p));
+                if gap <= f64::from(REACH) && kept(at) {
+                    // A Top camera stops a hair short of the pole. Treat sub-pixel
+                    // differences as ties so the back rim of a through hole cannot
+                    // win by a rounding error and move the pin to the far side.
+                    candidates.push(((gap * 64.0).round(), depth(at), p, b, at, index, kind));
+                }
+            };
+            match target {
+                Target::Point => {
+                    for i in 0..topology.vertex_count() {
+                        if let Some(at) = body.vertex_point(i) {
+                            offer(at, None, Some(SnapKind::Vertex));
+                        }
+                    }
+                    // A centre is selectable even where the cursor ray goes straight
+                    // through a hole. Split rims have the same analytic centre.
+                    for i in 0..topology.edge_count() {
+                        if let EdgeCurveKind::Circle { center, .. } = body.edge_curve_kind(i) {
+                            offer(center, None, Some(SnapKind::Centre));
+                        }
+                    }
+                }
+                Target::Edge => {
+                    for i in 0..topology.edge_count() {
+                        if let Some(at) = on_edge(body, i, o, d, proj, pos) {
+                            offer(at, Some(i), None);
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        'candidate: for (_, _, p, b, at, index, kind) in candidates {
+            // Test visibility on the ray through the snap, not through the cursor
+            // (which may be several pixels away). Wireframe sees through faces.
+            if app.ui.visual_style != 2 {
+                let (origin, dir) = proj.ray(p);
+                let distance = cad_geom::affine::distance_along(origin.into(), dir.into(), at.into());
+                for body in &bodies {
+                    if body.ray_meets_exact_bounds(origin, dir)
+                        && let Some(hit) = body.fire_ray(origin, dir)?
+                        && hit.depth + body.ray_tolerance().max(1e-6 * proj.cam.half_height_at(at)) < distance
+                        && kept(hit.point)
+                    {
+                        continue 'candidate;
+                    }
+                }
+            }
+            let hit = if let Some(index) = index {
+                // Use one stable interior witness as the pointer moves. The command
+                // checks uniqueness against *all* placements and validates the round.
+                let Some(mid) = kernel::edge_middle(&b.body, index)? else { continue };
+                Hit::Edge { body: b.name.clone(), index, mid, point: at }
+            } else {
+                Hit::Vertex { body: b.name.clone(), point: at }
+            };
+            if snap_allowed(app, true, &hit) {
+                return Ok(Some(Snap { hit, kind }));
+            }
+        }
+        Ok(None)
+    })
+    .ok()
+    .flatten()
+}
