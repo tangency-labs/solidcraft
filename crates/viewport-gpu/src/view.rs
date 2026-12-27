@@ -7449,6 +7449,7 @@ mod tests {
 
     #[test]
     fn screen_scale_follows_the_frame_that_was_made() {
+        use super::screen_scale;
         assert_eq!(screen_scale([64.0, 64.0], Some([128, 128])), 0.5);
         // A refused frame asked for again at a smaller size.
         assert_eq!(screen_scale([64.0, 64.0], Some([96, 96])), 64.0 / 96.0);
