@@ -2617,8 +2617,23 @@ impl Document {
         out
     }
 
-    /// Remove a stored parameter; refused while something uses it (the error lists the users).
+    /// Remove a stored parameter; refused while something uses it (the error lists the users),
+    /// or while an unread feature input of a newer file may use it.
     pub fn remove_param(&mut self, name: &str) -> Result<()> {
+        // A newer feature input is restored verbatim on save. Deleting a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        let references_name = |field: &serde_json::Value| {
+            let mut used = false;
+            solidcraft_format::newer::strings_in(field, &mut |s| {
+                if !used && s.contains(name) {
+                    used = expr::references(s).iter().any(|n| n == name);
+                }
+            });
+            used
+        };
+        if self.newer_file.as_ref().is_some_and(|f| f.any_unread_field_in("features", references_name)) {
+            return Err(DocError::Invalid(format!("update SolidCraft before deleting `{name}`: an unread input may use it")));
+        }
         if self.text_param(name).is_some() {
             return self.remove_text_param(name);
         }
