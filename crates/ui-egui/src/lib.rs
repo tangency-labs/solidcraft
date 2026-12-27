@@ -48,6 +48,7 @@ mod cage_edit;
 pub mod canvas;
 mod card_resize;
 pub mod cli_link;
+mod close_model;
 #[cfg(test)]
 mod colour_tokens_tests;
 #[cfg(test)]
