@@ -253,6 +253,13 @@ point, its x and y running along the two edges into the face. The edge, the face
 are found again by name, so a bracket set 40 mm in from a panel's corner (a planar joint with
 values `[40, 40, 0]`) stays 40 mm in from that corner when the panel changes size.
 
+In scripts, give a hole as `"circle": [x, y, z]`, with a point on its rim or its centre: a screw
+joined there follows the hole when a parameter moves it. The other forms do something else at a
+hole. `"face"` follows the centre of the whole face. `"edge"` on a round edge is a point on the
+rim, not the centre. `"point"` is fixed in the part and follows nothing. `joint.as_built` without
+`at` is fixed in both parts too. A joint at a fixed point still holds after the hole moves, so it
+shows no error and no conflict, but the screw is beside the hole.
+
 To center a slider in a slot, open **Constrain** and turn on **Center between two faces**.
 Pick the two parallel walls of the slot, then pick the reference on the slider. Pick a plane
 that marks the slider's middle, or turn on **Center the part by two faces** and pick its two
@@ -668,7 +675,8 @@ or corrupt sources keep their previous bodies and are retried next time, without
 other links. The same **Update changed linked designs when a tab comes back** preference controls
 automatic STEP refresh. Use **Break Link** on the
 component to keep an independent copy, or pass `link: false` to `file.insert_step`. Older designs keep their unlinked imports. The web app keeps independent
-copies because uploaded files have no disk source path.
+copies because uploaded files have no disk source path. A packed STEP file (`.stpZ`, `.step.gz`)
+also comes in as an independent copy: unpack it first to link it.
 
 A file that an installed **importer plugin** reads links the same way: **Insert Design** takes it
 (`component.insert_design` with `path`, and `format` and `options` to choose the importer). The
