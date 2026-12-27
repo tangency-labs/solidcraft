@@ -3283,51 +3283,50 @@ pub(crate) fn batch_on(
     }
     let profile = q.profile;
     let timed = profile || q.timings;
-    let mut rows = Vec::new();
     let clock = timing::Clock::start();
-    let mut ahead_ms = 0.0;
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
-    let mut results = Vec::with_capacity(steps.len());
-    let coalesce = q.coalesce_parameters;
-    for run_of in batch_params::plan(steps, coalesce) {
-        let singles = match run_of {
-            batch_params::BatchRun::Step(i) => vec![i],
-            batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(&changes)));
-                match r {
-                    Ok(v) => {
-                        if timed {
-                            rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
-                        }
-                        results.extend(batch_params::step_results(steps, &indices, &v));
-                        continue;
+    let mut state = (&mut *session, &mut run, Vec::new(), 0.0_f64, Vec::with_capacity(steps.len()));
+    let failed = batch_params::run_planned(
+        &mut state,
+        steps,
+        q.coalesce_parameters,
+        |_, _| {},
+        |(session, run, rows, _, _), indices, changes| {
+            let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(changes)));
+            match r {
+                Ok(v) => {
+                    if timed {
+                        rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                     }
-                    Err(_) => indices,
+                    Ok(v)
                 }
+                Err(_) => Err(()),
             }
-        };
-        for i in singles {
-            let Some(step) = steps.get(i) else { continue };
-            let (r, took) = timing::time(profile, || match command(step) {
+        },
+        |(_, _, _, _, results), indices, v| {
+            results.extend(batch_params::step_results(steps, indices, &v));
+        },
+        |(session, run, rows, ahead_ms, _), i, cmd_raw, step| {
+            let (r, took) = timing::time(profile, || match cmd_raw {
                 Some(id) => step_params(step).and_then(|p| run(session, id, p)),
                 None => Err("missing `command`".to_string()),
             });
             let ahead = answers.and_then(crate::control_job::ReadAnswers::took_ahead);
-            ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
+            *ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
-                rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
+                rows.push(crate::control_job::step_timing(took, ahead, profile, i, cmd_raw.unwrap_or_default()));
             }
-            match r {
-                Ok(v) => results.push(v),
-                Err(e) => {
-                    let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
-                    let failed = json!({"index": i, "command": command(step), "error": e});
-                    let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return with_timings(reply, timed, rows, clock.ms() + ahead_ms);
-                }
-            }
-        }
+            r
+        },
+        |(_, _, _, _, results), _, v| results.push(v),
+    );
+    let (_, _, rows, ahead_ms, results) = state;
+    if let Some((i, cmd, e)) = failed {
+        let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
+        let failed = json!({"index": i, "command": cmd, "error": e});
+        let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
+        return with_timings(reply, timed, rows, clock.ms() + ahead_ms);
     }
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));

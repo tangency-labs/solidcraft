@@ -3271,20 +3271,7 @@ impl SolveApp {
             match tapped.try_recv() {
                 Ok(reply) => {
                     let (_, reply_to) = self.agent_replies.remove(i);
-                    // A batch stopped by a failing step answers `ok` with that step in `failed`.
-                    let failed_step = reply["result"]["failed"].as_object().map(|step| {
-                        let (command, error) = (step.get("command").and_then(Value::as_str), step.get("error").and_then(Value::as_str));
-                        error.map_or_else(|| "a step failed".to_string(), |e| command.map_or_else(|| e.to_string(), |c| crate::friendly_error(c, e)))
-                    });
-                    let outcome = if let Some(why) = failed_step {
-                        crate::operations::Outcome::Failed(why)
-                    } else if reply["ok"] == true {
-                        crate::operations::Outcome::Done
-                    } else if reply["stopped"] == true {
-                        crate::operations::Outcome::Cancelled
-                    } else {
-                        crate::operations::Outcome::Failed(reply["error"].as_str().unwrap_or("failed").to_string())
-                    };
+                    let outcome = agent_reply_outcome(&reply);
                     crate::operations::ended(self, "agent", outcome);
                     let _ = reply_to.send(reply);
                 }
@@ -3735,6 +3722,13 @@ fn offload_background_chat_control(
         slot.jobs.chat_jobs.job = Some(job);
         return None;
     }
+    if req.method == "engine.batch"
+        && slot.jobs.chat_jobs.job.is_none()
+        && crate::control::request_scope_for_control(&slot.session, &req).is_ok()
+        && let Err(e) = crate::joint_drag::land_behind(slot)
+    {
+        log::warn!("a dragged part went back: {e}");
+    }
     if let Some((batch, level)) = background_sketch_batch_request(&slot.session, bg.persist_design_present, &req) {
         if slot.jobs.chat_jobs.job.is_some() {
             requeue_held(&mut slot.jobs.chat_jobs.held, req);
@@ -3743,7 +3737,7 @@ fn offload_background_chat_control(
         if crate::control::request_scope_for_control(&slot.session, &req).is_err() {
             return Some(req);
         }
-        sync_background_batch_session(&mut slot.session, bg.preferences, slot.cam.up);
+        sync_background_batch_session(&mut slot.session, bg.preferences, bg.library_places, slot.cam.up);
         let first_cmd = batch.commands.first().and_then(crate::control::command).unwrap_or("sketch.edit").to_string();
         let Some((work, done, steps)) = start_background_sketch_batch_worker(
             &slot.session,
@@ -3909,9 +3903,632 @@ fn finish_background_break_link_job(
     false
 }
 
+/// Maximum step count computed off-thread in one `Work::BackgroundSketchBatch` (matches
+/// `MAX_UNDO = 200` so per-step document snapshots stay bounded in memory; larger batches run on
+/// the existing background path).
+const MAX_BACKGROUND_SKETCH_BATCH_STEPS: usize = 200;
+
+/// Sorted allow-list of commands permitted inside an open sketch in `Work::BackgroundSketchBatch`
+/// (in addition to `sketch.finish` and `sketch.finish_auto_constrain`, handled by the state
+/// machine). Every command here changes or reads only design/sketch state that `Session::scratch`
+/// copies and `Session::accept_computed` carries back; session-only commands (`sketch.auto_project`,
+/// `sketch.copy`/`cut`/`paste`, `sketch.cancel`, file import/export, UI echoes) are omitted so any
+/// newly added command stays on the existing path by default.
+const BACKGROUND_SKETCH_BATCH_IN_SKETCH: &[&str] = &[
+    "sketch.arc.center_point",
+    "sketch.arc.tangent",
+    "sketch.arc.three_point",
+    "sketch.arc3d",
+    "sketch.auto_constrain",
+    "sketch.auto_constrain_from_datum",
+    "sketch.blend_curve",
+    "sketch.blend_curve3d",
+    "sketch.break",
+    "sketch.break_link",
+    "sketch.brush_3d",
+    "sketch.centerline",
+    "sketch.chain",
+    "sketch.chamfer.distance_angle",
+    "sketch.chamfer.equal_distance",
+    "sketch.chamfer.two_distance",
+    "sketch.circle.center",
+    "sketch.circle.three_point",
+    "sketch.circle.three_tangent",
+    "sketch.circle.two_point",
+    "sketch.circle.two_tangent",
+    "sketch.conic",
+    "sketch.constrainer",
+    "sketch.constraint.along_axis",
+    "sketch.constraint.coincident",
+    "sketch.constraint.collinear",
+    "sketch.constraint.concentric",
+    "sketch.constraint.curvature",
+    "sketch.constraint.equal",
+    "sketch.constraint.fix",
+    "sketch.constraint.horizontal",
+    "sketch.constraint.horizontal_vertical",
+    "sketch.constraint.midpoint",
+    "sketch.constraint.on_plane",
+    "sketch.constraint.parallel",
+    "sketch.constraint.perpendicular",
+    "sketch.constraint.pierce",
+    "sketch.constraint.polygon",
+    "sketch.constraint.symmetry",
+    "sketch.constraint.tangent",
+    "sketch.constraint.vertical",
+    "sketch.construction",
+    "sketch.delete",
+    "sketch.detach_point",
+    "sketch.dimension",
+    "sketch.dimension_text",
+    "sketch.dimension_tolerance",
+    "sketch.drag",
+    "sketch.drag_end",
+    "sketch.draw.dimensioned",
+    "sketch.edit_ink",
+    "sketch.edit_text",
+    "sketch.ellipse",
+    "sketch.equation_curve",
+    "sketch.equation_curve.edit",
+    "sketch.erase_ink",
+    "sketch.extend",
+    "sketch.fillet",
+    "sketch.freeze_link",
+    "sketch.glyphs",
+    "sketch.group.close",
+    "sketch.group.make",
+    "sketch.group.open",
+    "sketch.group.properties",
+    "sketch.group.ungroup",
+    "sketch.helix",
+    "sketch.include_3d",
+    "sketch.infinite",
+    "sketch.inspect",
+    "sketch.intersect",
+    "sketch.intersection_curve",
+    "sketch.isoparametric_curve",
+    "sketch.line",
+    "sketch.line.midpoint",
+    "sketch.line3d",
+    "sketch.link_visibility",
+    "sketch.loose_ends",
+    "sketch.loose_ends.tie",
+    "sketch.merge_lines",
+    "sketch.mirror",
+    "sketch.move",
+    "sketch.move3d",
+    "sketch.move_ink",
+    "sketch.move_point",
+    "sketch.move_points",
+    "sketch.offset",
+    "sketch.offset.break",
+    "sketch.options",
+    "sketch.paste_ink",
+    "sketch.pattern.circular",
+    "sketch.pattern.rectangular",
+    "sketch.point",
+    "sketch.point.divide",
+    "sketch.point3d",
+    "sketch.polygon.circumscribed",
+    "sketch.polygon.edge",
+    "sketch.polygon.inscribed",
+    "sketch.project",
+    "sketch.project_to_surface",
+    "sketch.rectangle.center",
+    "sketch.rectangle.edge_center",
+    "sketch.rectangle.rounded",
+    "sketch.rectangle.three_point",
+    "sketch.rectangle.two_point",
+    "sketch.references",
+    "sketch.remove_link",
+    "sketch.repair_link",
+    "sketch.replace",
+    "sketch.resume_link",
+    "sketch.scale",
+    "sketch.scale_ink",
+    "sketch.set_color",
+    "sketch.slot.arc_center",
+    "sketch.slot.arc_three_point",
+    "sketch.slot.center_point",
+    "sketch.slot.center_to_center",
+    "sketch.slot.overall",
+    "sketch.snap",
+    "sketch.solve",
+    "sketch.spline.control_knots",
+    "sketch.spline.control_point",
+    "sketch.spline.control_point_5",
+    "sketch.spline.control_polygon",
+    "sketch.spline.fit_point",
+    "sketch.spline.fit_tolerance",
+    "sketch.spline.handles",
+    "sketch.spline.insert_point",
+    "sketch.spline.remove_point",
+    "sketch.spline.reset_handles",
+    "sketch.spline.reverse",
+    "sketch.spline3d",
+    "sketch.spline3d.control_point",
+    "sketch.spun_profile",
+    "sketch.text",
+    "sketch.toggle_diameter",
+    "sketch.toggle_driven",
+    "sketch.transform",
+    "sketch.trim",
+    "sketch.trim.path",
+    "sketch.unlink_curve_group",
+    "sketch.update_references",
+];
+
+/// Sorted allow-list of commands permitted outside an open sketch in `Work::BackgroundSketchBatch`
+/// (in addition to `sketch.create` and `sketch.edit`, handled by the state machine). Every command
+/// here either changes/reads only state carried over by `Session::scratch` + `Session::accept_computed`
+/// or updates library picks via `library_picks::keep` on adoption (`material.assign`,
+/// `appearance.assign`). Anything omitted — including any command added later — runs on the
+/// existing background path instead.
+const BACKGROUND_SKETCH_BATCH_OUTSIDE_SKETCH: &[&str] = &[
+    "appearance.assign",
+    "appearance.chain",
+    "appearance.library",
+    "appearance.list",
+    "appearance.replace",
+    "assembly.bom.item.set",
+    "assembly.bom.renumber",
+    "assembly.constraint.create",
+    "assembly.constraint.edit",
+    "assembly.intended_contact.add",
+    "assembly.intended_contact.list",
+    "assembly.intended_contact.remove",
+    "assembly.mass_properties",
+    "assembly.stability",
+    "bend_note.delete",
+    "bend_note.list",
+    "bend_note.place",
+    "body.collision",
+    "body.edge_lines",
+    "body.mass",
+    "body.print_face",
+    "body.print_faces",
+    "body.remove_history",
+    "body.rename",
+    "body.repair",
+    "body.triangle_edges",
+    "browser.find",
+    "browser.group",
+    "browser.isolate",
+    "browser.move",
+    "browser.opacity",
+    "browser.order",
+    "browser.rename_group",
+    "browser.reparent",
+    "browser.show_all",
+    "browser.show_hidden_at",
+    "browser.toggle_planes",
+    "browser.toggle_reference",
+    "browser.ungroup",
+    "browser.unisolate",
+    "browser.visibility",
+    "component.activate",
+    "component.activate.parent",
+    "component.capture_position",
+    "component.copies",
+    "component.copy_bodies",
+    "component.create",
+    "component.delete",
+    "component.from_bodies",
+    "component.hide_history",
+    "component.link_mode",
+    "component.list",
+    "component.metadata",
+    "component.metadata.set",
+    "component.mirror",
+    "component.move_bodies",
+    "component.move_features",
+    "component.move_sketches",
+    "component.move_sketches.to_parts",
+    "component.paste_new",
+    "component.physical_override",
+    "component.properties",
+    "component.rename",
+    "component.revert_position",
+    "component.set_color",
+    "component.set_link_parameters",
+    "component.show_history",
+    "component.unlock",
+    "config.activate",
+    "config.column",
+    "config.configure",
+    "config.preview",
+    "config.rebuild_all",
+    "config.row",
+    "config.rule",
+    "config.rules",
+    "config.table",
+    "config.update_from_design",
+    "construct.axis",
+    "construct.axis.edge",
+    "construct.axis.normal_to_face",
+    "construct.axis.through_cylinder",
+    "construct.axis.two_planes",
+    "construct.axis.two_points",
+    "construct.plane",
+    "construct.plane.along_path",
+    "construct.plane.at_angle",
+    "construct.plane.axis_point",
+    "construct.plane.midplane",
+    "construct.plane.offset",
+    "construct.plane.perpendicular",
+    "construct.plane.square_to_line",
+    "construct.plane.tangent",
+    "construct.plane.three_points",
+    "construct.plane.two_edges",
+    "construct.point",
+    "construct.point.along_path",
+    "construct.point.average",
+    "construct.point.center",
+    "construct.point.edge_plane",
+    "construct.point.three_planes",
+    "construct.point.two_edges",
+    "construct.point.vertex",
+    "contact.check",
+    "contact.create",
+    "contact.disable_all",
+    "contact.edit",
+    "contact.enable_all",
+    "contact.enable_sets",
+    "contact.list",
+    "design_notes.clear",
+    "design_notes.list",
+    "design_notes.record",
+    "document.certify_geometry",
+    "document.metadata",
+    "document.metadata.remove",
+    "document.metadata.set",
+    "document.units",
+    "explode.create",
+    "explode.delete",
+    "explode.list",
+    "explode.show",
+    "expr.evaluate",
+    "face.delete",
+    "frame.cope",
+    "frame.end_cap",
+    "frame.end_plate",
+    "frame.end_plate.inspect",
+    "frame.end_plate.split",
+    "frame.gusset",
+    "frame.joint_plate",
+    "frame.joint_plate.check",
+    "frame.member",
+    "frame.multi_trim",
+    "frame.plate",
+    "frame.profile.insert",
+    "frame.profile.list",
+    "frame.profile.properties",
+    "frame.remove_member",
+    "frame.rotate_member",
+    "frame.trim",
+    "gear.edit",
+    "gear.insert",
+    "inspect.center_of_mass",
+    "inspect.check_body",
+    "inspect.classify_points",
+    "inspect.clearance",
+    "inspect.compare",
+    "inspect.control_net_check",
+    "inspect.distance_to_body",
+    "inspect.face_kernel_info",
+    "inspect.fastener_rationalize",
+    "inspect.free_occurrences",
+    "inspect.hole_stacks",
+    "inspect.holes",
+    "inspect.machinability",
+    "inspect.measure",
+    "inspect.minimum_radius",
+    "inspect.parameter_sweep",
+    "inspect.parameter_variants",
+    "inspect.silhouette",
+    "inspect.socket_reach",
+    "inspect.sweep_clearance",
+    "inspect.terminals",
+    "inspect.tolerance_stack",
+    "joint.as_built",
+    "joint.cam",
+    "joint.create",
+    "joint.delete",
+    "joint.drive",
+    "joint.dynamics",
+    "joint.edit",
+    "joint.find_limits",
+    "joint.gear",
+    "joint.inspect",
+    "joint.limits",
+    "joint.list",
+    "joint.motion_link",
+    "joint.origin",
+    "joint.origin_frame",
+    "joint.rack_pinion",
+    "joint.reach",
+    "joint.rigid_group",
+    "joint.screw",
+    "joint.solve",
+    "joint.sweep",
+    "material.assign",
+    "material.contact",
+    "material.delete",
+    "material.edit",
+    "material.inspect",
+    "material.list",
+    "material.properties.directional",
+    "material.properties.validate",
+    "mesh.convert",
+    "mesh.reduce",
+    "mesh.section_stack",
+    "model.body_features",
+    "model.control_net",
+    "model.edges",
+    "model.faces",
+    "model.mesh",
+    "model.select",
+    "model.threads",
+    "named_selection.apply",
+    "named_selection.delete",
+    "named_selection.list",
+    "named_selection.rename",
+    "named_selection.save",
+    "named_selection.update",
+    "note.add",
+    "note.delete",
+    "note.list",
+    "note.update",
+    "occurrence.align",
+    "occurrence.bom_type",
+    "occurrence.copy",
+    "occurrence.drag",
+    "occurrence.enable",
+    "occurrence.ground",
+    "occurrence.move",
+    "occurrence.properties",
+    "occurrence.reparent",
+    "parameters.add",
+    "parameters.change",
+    "parameters.comment",
+    "parameters.complete",
+    "parameters.delete",
+    "parameters.favorite",
+    "parameters.graph",
+    "parameters.group.assign",
+    "parameters.group.create",
+    "parameters.group.delete",
+    "parameters.group.rename",
+    "parameters.list",
+    "parameters.move",
+    "parameters.name_driven",
+    "parameters.rename",
+    "parameters.users",
+    "parts.fastener",
+    "parts.hole_size",
+    "parts.insert",
+    "parts.library",
+    "parts.resize",
+    "parts.seats",
+    "plastic.assign_rule",
+    "plastic.boss",
+    "plastic.lip",
+    "plastic.manage_rules",
+    "plastic.rest",
+    "plastic.rules",
+    "plastic.snap_fit",
+    "pulley.insert",
+    "route.accept",
+    "route.body",
+    "route.check",
+    "route.create",
+    "route.delete",
+    "route.edit",
+    "route.list",
+    "select.all",
+    "select.boundary",
+    "select.clear",
+    "select.edge_loop",
+    "select.invert",
+    "select.parallel_edges",
+    "select.same_look",
+    "select.set",
+    "select.sharp_edges",
+    "selection.delete",
+    "selection.get",
+    "shaft_spline.insert",
+    "sheet.bead",
+    "sheet.bend_notes.add",
+    "sheet.convert",
+    "sheet.corner_join",
+    "sheet.flange",
+    "sheet.flat_pattern",
+    "sheet.fold",
+    "sheet.hardware",
+    "sheet.hem",
+    "sheet.jog",
+    "sheet.manage_rules",
+    "sheet.measure_body",
+    "sheet.path_flange",
+    "sheet.perforate",
+    "sheet.recognize",
+    "sheet.refold",
+    "sheet.rule_library",
+    "sheet.rules",
+    "sheet.tab",
+    "sheet.unfold",
+    "sketch.break_link",
+    "sketch.chain",
+    "sketch.freeze_link",
+    "sketch.glyphs",
+    "sketch.inspect",
+    "sketch.link_visibility",
+    "sketch.loose_ends",
+    "sketch.loose_ends.tie",
+    "sketch.options",
+    "sketch.redefine",
+    "sketch.references",
+    "sketch.remove_link",
+    "sketch.repair_link",
+    "sketch.replace",
+    "sketch.resume_link",
+    "sketch.set_color",
+    "sketch.snap",
+    "sketch.solve",
+    "sketch.update_references",
+    "solid.align",
+    "solid.boundary_fill",
+    "solid.bounding_solid",
+    "solid.box",
+    "solid.cell_grid",
+    "solid.chamfer",
+    "solid.coil",
+    "solid.combine",
+    "solid.cone",
+    "solid.convert_blend",
+    "solid.cylinder",
+    "solid.dogbone",
+    "solid.dome",
+    "solid.draft",
+    "solid.emboss",
+    "solid.extrude",
+    "solid.fillet",
+    "solid.finger_joint",
+    "solid.hole",
+    "solid.living_hinge",
+    "solid.loft",
+    "solid.loft.handles",
+    "solid.mirror",
+    "solid.move",
+    "solid.offset_face",
+    "solid.parting_draft",
+    "solid.pattern.circular",
+    "solid.pattern.path",
+    "solid.pattern.rectangular",
+    "solid.pipe",
+    "solid.press_pull",
+    "solid.remove",
+    "solid.replace_face",
+    "solid.revolve",
+    "solid.rib",
+    "solid.scale",
+    "solid.shell",
+    "solid.solid_sweep",
+    "solid.sphere",
+    "solid.split_body",
+    "solid.split_face",
+    "solid.sweep",
+    "solid.tab_slot",
+    "solid.thread",
+    "solid.torus",
+    "solid.transform_face",
+    "solid.vertex_chamfer",
+    "solid.web",
+    "solid.wedge",
+    "surface.blend",
+    "surface.boundary",
+    "surface.chamfer",
+    "surface.edit_face",
+    "surface.extend",
+    "surface.extrude",
+    "surface.fair",
+    "surface.fillet",
+    "surface.from_net",
+    "surface.inset",
+    "surface.loft",
+    "surface.loft.handles",
+    "surface.match",
+    "surface.midsurface",
+    "surface.midsurface_analyze",
+    "surface.morph",
+    "surface.offset",
+    "surface.offset_curve",
+    "surface.patch",
+    "surface.rebuild",
+    "surface.reverse_normal",
+    "surface.revolve",
+    "surface.ruled",
+    "surface.stitch",
+    "surface.sweep",
+    "surface.thicken",
+    "surface.trim",
+    "surface.tspline",
+    "surface.tspline.attach",
+    "surface.tspline.band",
+    "surface.tspline.continue",
+    "surface.tspline.detach",
+    "surface.tspline.edge_order",
+    "surface.tspline.fill",
+    "surface.tspline.join",
+    "surface.tspline.mark",
+    "surface.tspline.merge",
+    "surface.tspline.move_points",
+    "surface.tspline.net",
+    "surface.tspline.replace",
+    "surface.tspline.split",
+    "surface.tspline.weight",
+    "surface.tspline.weight_range",
+    "surface.unstitch",
+    "surface.untrim",
+    "timeline.add",
+    "timeline.compute_all",
+    "timeline.delete",
+    "timeline.dependents",
+    "timeline.edit",
+    "timeline.group",
+    "timeline.inspect",
+    "timeline.move_many",
+    "timeline.move_to_group",
+    "timeline.redefine",
+    "timeline.rename",
+    "timeline.rename_group",
+    "timeline.reorder",
+    "timeline.reorder_many",
+    "timeline.roll_to",
+    "timeline.roll_to_end",
+    "timeline.roll_to_start",
+    "timeline.rollback",
+    "timeline.step_back",
+    "timeline.step_forward",
+    "timeline.suppress",
+    "timeline.ungroup",
+    "weld.copy",
+    "weld.create",
+    "weld.delete",
+    "weld.edit",
+    "weld.execution_class",
+    "weld.sequence",
+    "weld.size_up_to",
+    "weld.standard",
+    "weld.status",
+    "weld.suppress",
+    "weld.symbol.delete",
+    "weld.symbol.look",
+    "weld.symbol.place",
+    "weld.symbol.visibility",
+    "weld.to_bodies",
+];
+
+fn agent_reply_outcome(reply: &Value) -> crate::operations::Outcome {
+    // A batch stopped by a failing step answers `ok` with that step in `failed`.
+    let failed_step = reply["result"]["failed"].as_object().map(|step| {
+        let (command, error) = (step.get("command").and_then(Value::as_str), step.get("error").and_then(Value::as_str));
+        error.map_or_else(|| "a step failed".to_string(), |e| command.map_or_else(|| e.to_string(), |c| crate::friendly_error(c, e)))
+    });
+    if let Some(why) = failed_step {
+        crate::operations::Outcome::Failed(why)
+    } else if reply["ok"] == true {
+        crate::operations::Outcome::Done
+    } else if reply["stopped"] == true {
+        crate::operations::Outcome::Cancelled
+    } else {
+        crate::operations::Outcome::Failed(reply["error"].as_str().unwrap_or("failed").to_string())
+    }
+}
+
 /// Whether `req` is a background-tab `engine.batch` that opens a sketch, new or not, and finishes
-/// it (`sketch.create` or `sketch.edit ... sketch.finish`) with no interactive/file/plugin steps, eligible to compute
-/// whole off the window thread and adopt on completion.
+/// it (`sketch.create` or `sketch.edit ... sketch.finish`) using only commands known to carry over
+/// through `Session::scratch` and `Session::accept_computed`.
 fn background_sketch_batch_request(
     session: &solidcraft_engine::Session,
     persist_design_present: bool,
@@ -3934,6 +4551,7 @@ fn background_sketch_batch_request(
     }
     let batch = crate::control_params::parse::<crate::control_params::Batch>(&raw).ok()?;
     if batch.commands.is_empty()
+        || batch.commands.len() > MAX_BACKGROUND_SKETCH_BATCH_STEPS
         || batch.commands.len() > crate::control::MAX_BATCH
         || (persist_design_present && batch.commands.iter().any(|step| crate::control::save_command(step).is_some()))
         || crate::control::batch_refusal(&batch.commands).is_some()
@@ -3954,30 +4572,13 @@ fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, step
     let mut finished = false;
     for step in steps {
         let Some(raw) = crate::control::command(step) else { return false };
-        let id = solidcraft_engine::find_command(raw).map_or(raw, |spec| spec.id);
+        let Some(spec) = solidcraft_engine::find_command(raw) else { return false };
+        let id = spec.id;
         let Ok(params) = crate::control::step_params(step) else { return false };
         if crate::control::background_only_refusal(id).is_some()
-            || id.eq_ignore_ascii_case("plugin.run")
             || solidcraft_engine::plugin::resolve_call(session, id, &params).ok().flatten().is_some()
             || names_a_file(&params)
             || solidcraft_engine::control_pending::command_effect(id, &params) == solidcraft_control::Effect::WritesFile
-            || matches!(
-                id,
-                "document.list"
-                    | "engine.commands"
-                    | "drawing.create"
-                    | "component.break_link"
-                    | "component.update_links"
-                    | "component.relink"
-                    | "component.insert_design"
-                    | "timeline.play"
-                    | "sketch.cancel"
-            )
-            || id.starts_with("file.")
-            || id.starts_with("view.")
-            || id.starts_with("edit.")
-            || id.starts_with("drawing.")
-            || id.starts_with("plugin.")
         {
             return false;
         }
@@ -3993,8 +4594,8 @@ fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, step
                 }
                 finished = true;
                 open = None;
-            } else if id.starts_with("sketch.") && !matches!(id, "sketch.edit" | "sketch.create") && !given(&params, &["view", "live"]) {
-                // Keep drawing, constraint, fillet, delete and solve inside the open sketch.
+            } else if BACKGROUND_SKETCH_BATCH_IN_SKETCH.binary_search(&id).is_ok() && !given(&params, &["view", "live"]) {
+                // Allowed in-sketch command whose effects carry over through `accept_computed`.
             } else {
                 return false;
             }
@@ -4008,17 +4609,28 @@ fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, step
                 return false;
             }
             open = Some(false);
+        } else if BACKGROUND_SKETCH_BATCH_OUTSIDE_SKETCH.binary_search(&id).is_ok() && !given(&params, &["view", "live"]) {
+            // Allowed outside-sketch command whose effects carry over through `accept_computed`.
+        } else {
+            return false;
         }
     }
     finished && open.is_none()
 }
 
-fn sync_background_batch_session(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs, cam_up: solidcraft_viewport::UpAxis) {
+fn sync_background_batch_session(
+    session: &mut solidcraft_engine::Session,
+    preferences: &crate::prefs::Prefs,
+    library_places: &crate::library_places::Places,
+    cam_up: solidcraft_viewport::UpAxis,
+) {
     crate::plugins::apply_policy(session, preferences);
     session.set_validation(preferences.validation);
     session.view_up_axis = cam_up;
     crate::print_face_ui::sync(session, preferences);
     crate::dialogs_library::sync(session, preferences);
+    crate::library_picks::sync(session, preferences);
+    crate::library_places::give(session, library_places);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4033,6 +4645,9 @@ fn start_background_sketch_batch_worker(
     #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
     let scope = crate::control::request_scope_for_control(session, req).ok()?;
+    // `takes_computed_context` already excludes sessions with an active Section Analysis, so
+    // `copy` never drops section state and does not call `cut_as` (which advances `revision` on
+    // the source snapshot and would break `is_current`).
     let mut copy = session.scratch();
     copy.path.clone_from(&session.path);
     copy.set_background_checks(false);
@@ -4139,7 +4754,7 @@ fn finalize_computed_batch(
     timed: bool,
     accept: impl FnOnce(solidcraft_engine::ComputedCommands) -> solidcraft_engine::Result<Vec<(String, Value)>>,
     step_notes: &mut Vec<(String, Result<Value, String>)>,
-) -> Result<(Value, bool), String> {
+) -> Result<(Value, bool, bool), String> {
     match (computed.failed, rollback) {
         (Some((idx, cmd, error)), true) => {
             for (step_id, step_reply) in computed.prepared.replies() {
@@ -4150,6 +4765,7 @@ fn finalize_computed_batch(
             }
             Ok((
                 crate::control::with_timings(failed_batch_body(idx, cmd, error, computed.results, true), timed, computed.timings, computed.total_ms),
+                false,
                 false,
             ))
         }
@@ -4167,7 +4783,7 @@ fn finalize_computed_batch(
                     }
                     None => (json!({"completed": computed.completed, "results": computed.results, "undone": 0}), true),
                 };
-                Ok((crate::control::with_timings(body, timed, computed.timings, computed.total_ms), check_failing))
+                Ok((crate::control::with_timings(body, timed, computed.timings, computed.total_ms), check_failing, true))
             }
             Err(e) => Err(e.to_string()),
         },
@@ -4177,9 +4793,12 @@ fn finalize_computed_batch(
 fn finish_batch_timings_and_failing(
     session: &solidcraft_engine::Session,
     failing_before: &solidcraft_engine::batch_failing::Before,
-    computed_res: Result<(Value, bool), String>,
-) -> Result<Value, String> {
-    computed_res.map(|(body, check_failing)| if check_failing { failing_before.add_to(session, body) } else { body })
+    computed_res: Result<(Value, bool, bool), String>,
+) -> (Result<Value, String>, bool) {
+    match computed_res {
+        Ok((body, check_failing, adopted)) => (Ok(if check_failing { failing_before.add_to(session, body) } else { body }), adopted),
+        Err(err) => (Err(err), false),
+    }
 }
 
 /// Apply a completed background-tab `Work::BackgroundSketchBatch` job via `accept_commands`, or
@@ -4211,7 +4830,7 @@ fn finish_background_sketch_batch_slot(
     let stale = is_computed_batch_stale(&slot.session, &doc, revision, undo_len, &path, batch.rollback, &worker);
     if stale {
         if tries < MAX_TRIES && slot.session.takes_computed_context() && !slot.session.provisional {
-            sync_background_batch_session(&mut slot.session, bg.preferences, slot.cam.up);
+            sync_background_batch_session(&mut slot.session, bg.preferences, bg.library_places, slot.cam.up);
             if let Some((work, done, steps)) = start_background_sketch_batch_worker(
                 &slot.session,
                 &bg.preferences.language,
@@ -4267,7 +4886,20 @@ fn finish_background_sketch_batch_slot(
         },
         &mut step_notes,
     );
-    let result = finish_batch_timings_and_failing(&slot.session, &failing_before, batch_res);
+    let (result, adopted) = finish_batch_timings_and_failing(&slot.session, &failing_before, batch_res);
+    if adopted {
+        for (step_id, step_res) in &step_notes {
+            if let Ok(v) = step_res {
+                if crate::library_places::writes(step_id) {
+                    crate::library_places::adopt(&slot.session, bg.library_places);
+                } else if crate::library_picks::takes(step_id)
+                    && let Ok(starred_look) = crate::library_picks::keep(bg.preferences, step_id, v)
+                {
+                    bg.starred_look |= starred_look;
+                }
+            }
+        }
+    }
     for (step_id, step_res) in &step_notes {
         crate::control::note_background_command(&mut slot.session, &mut slot.sketch_last_views, &bg.preferences.language, step_id, step_res);
     }
@@ -4308,6 +4940,7 @@ impl SolveApp {
             return;
         }
         if !job.req.ticket.back() {
+            crate::operations::ended(self, "agent", crate::operations::Outcome::Cancelled);
             let _ = job.req.reply.send(stopped_reply(&job.label, false));
             return;
         }
@@ -4316,7 +4949,9 @@ impl SolveApp {
             return;
         };
         if !shows_design(&self.session, &doc) {
-            let _ = req.reply.send(design_replaced(&label));
+            let reply = design_replaced(&label);
+            crate::operations::ended(self, "agent", agent_reply_outcome(&reply));
+            let _ = req.reply.send(reply);
             return;
         }
         let worker = prepared.try_recv();
@@ -4324,7 +4959,7 @@ impl SolveApp {
         if stale {
             if tries < MAX_TRIES && self.session.takes_computed_context() && !self.session.provisional {
                 let cam_up = self.cam.up;
-                sync_background_batch_session(&mut self.session, &self.preferences, cam_up);
+                sync_background_batch_session(&mut self.session, &self.preferences, &self.library_places, cam_up);
                 let quality = crate::prefs::drawn_quality(self);
                 #[cfg(test)]
                 let gate = self.apply_gate.clone();
@@ -4358,7 +4993,9 @@ impl SolveApp {
             return;
         }
         let Ok(mut computed) = worker else {
-            let _ = req.reply.send(json!({"ok": false, "error": format!("`{label}` ended without a result")}));
+            let error = format!("`{label}` ended without a result");
+            crate::operations::ended(self, "agent", crate::operations::Outcome::Failed(error.clone()));
+            let _ = req.reply.send(json!({"ok": false, "error": error}));
             return;
         };
         #[cfg(feature = "usage-stats")]
@@ -4379,13 +5016,57 @@ impl SolveApp {
             |prepared| crate::agent_chat::with_tool_request(self, chat_turn.as_ref(), |app| app.session.accept_commands(prepared)),
             &mut step_notes,
         );
-        let result = finish_batch_timings_and_failing(&self.session, &failing_before, batch_res);
+        let (result, adopted) = finish_batch_timings_and_failing(&self.session, &failing_before, batch_res);
+        if adopted {
+            for (step_id, step_res) in &step_notes {
+                if let Ok(v) = step_res {
+                    if crate::library_places::writes(step_id) {
+                        crate::library_places::adopt(&self.session, &mut self.library_places);
+                    } else if crate::library_picks::takes(step_id)
+                        && let Ok(starred_look) = crate::library_picks::keep(&mut self.preferences, step_id, v)
+                    {
+                        if starred_look {
+                            crate::render_workspace::library::favorites_changed(self);
+                        }
+                        crate::library_picks::sync(&mut self.session, &self.preferences);
+                    }
+                }
+            }
+        }
         let language = self.preferences.language.clone();
         for (step_id, step_res) in &step_notes {
             crate::control::note_background_command(&mut self.session, &mut self.sketch_last_views, &language, step_id, step_res);
         }
         self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
-        let _ = self.after_command("engine.batch", &req.params, revision_before, selected_before, result.clone());
+        // Sync foreground view/workspace state without calling `after_command("engine.batch", ...)`,
+        // which would echo an extra "Batch done" line into the design log (including after a failed
+        // rolled-back batch).
+        self.drop_stale_undo(revision_before);
+        if self.session.revision != revision_before {
+            crate::timeline::stop_playback(self);
+        }
+        if self.session.selection != selected_before {
+            self.tree.clear_folder_pick();
+            let selection = crate::render_workspace::object_selection(self);
+            if crate::render_workspace::active(self) {
+                crate::render_workspace::selection_editor(self, &selection);
+            } else {
+                self.render_workspace.view.selection = selection;
+            }
+        }
+        crate::sketch_view::consume_finishes(self);
+        crate::brush_3d::forget_picks(self);
+        let _ = crate::sketch_view::sync(self);
+        crate::sketch_view::project(self);
+        if crate::workspace::sheet_scope(self) {
+            crate::workspace::sync_context(self);
+        }
+        crate::sheet_views::drop_deleted(self);
+        crate::drawing_sheet_page::retire_closed(self);
+        if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
+            self.tool = None;
+        }
+        crate::workspace::sync_context(self);
         if result.is_ok()
             && was_empty
             && self.session.forms_prototype.is_none()
@@ -4396,7 +5077,9 @@ impl SolveApp {
         {
             self.fit_view();
         }
-        let _ = req.reply.send(format_batch_reply(&result, level));
+        let reply = format_batch_reply(&result, level);
+        crate::operations::ended(self, "agent", agent_reply_outcome(&reply));
+        let _ = req.reply.send(reply);
         ctx.request_repaint();
     }
 }
@@ -6372,5 +7055,511 @@ mod tests {
         let closed = reply2.try_recv().expect("tab close sent cancellation reply");
         assert_eq!(closed["ok"], false, "{closed}");
         assert!(closed["error"].as_str().is_some_and(|e| e.contains("closed")), "{closed}");
+    }
+
+    /// The explicit allow-lists for `Work::BackgroundSketchBatch` stay honest: every listed id is
+    /// a real canonical registered command, strictly sorted with no duplicates, has no window-only
+    /// or file-writing refusal, and any unknown or session-only command is refused by default.
+    #[test]
+    fn background_sketch_batch_allow_list_is_honest() {
+        let session = solidcraft_engine_app::session();
+        let registered: std::collections::BTreeSet<&str> = solidcraft_engine_app::command_specs().iter().map(|c| c.id).collect();
+        for (name, list) in [
+            ("BACKGROUND_SKETCH_BATCH_IN_SKETCH", BACKGROUND_SKETCH_BATCH_IN_SKETCH),
+            ("BACKGROUND_SKETCH_BATCH_OUTSIDE_SKETCH", BACKGROUND_SKETCH_BATCH_OUTSIDE_SKETCH),
+        ] {
+            for pair in list.windows(2) {
+                assert!(pair[0] < pair[1], "{name} must be strictly sorted with no duplicates: {:?} >= {:?}", pair[0], pair[1]);
+            }
+            for &id in list {
+                assert!(registered.contains(id), "{name}: `{id}` is not a registered command");
+                assert_eq!(solidcraft_engine::find_command(id).map(|s| s.id), Some(id), "{name}: `{id}` is not canonical");
+                assert!(crate::control::background_only_refusal(id).is_none(), "{name}: `{id}` requires the foreground tab");
+                assert_ne!(
+                    solidcraft_engine::control_pending::command_effect(id, &json!({})),
+                    solidcraft_control::Effect::WritesFile,
+                    "{name}: `{id}` writes a file"
+                );
+                assert!(
+                    !id.starts_with("file.")
+                        && !id.starts_with("view.")
+                        && !id.starts_with("edit.")
+                        && !id.starts_with("drawing.")
+                        && !id.starts_with("plugin.")
+                        && !id.starts_with("library.")
+                        && !id.starts_with("render.")
+                        && !id.starts_with("form.")
+                        && !id.starts_with("motion."),
+                    "{name}: `{id}` belongs to an excluded namespace"
+                );
+            }
+        }
+        // Any future/unknown command is refused by default, both inside and outside the open sketch.
+        let unknown_in = vec![
+            json!({"command": "sketch.create", "params": {"plane": "XY"}}),
+            json!({"command": "future.sketch_op", "params": {}}),
+            json!({"command": "sketch.finish", "params": {}}),
+        ];
+        assert!(!batch_finishes_a_sketch_for_worker(&session, &unknown_in));
+        let unknown_out = vec![
+            json!({"command": "sketch.create", "params": {"plane": "XY"}}),
+            json!({"command": "sketch.finish", "params": {}}),
+            json!({"command": "future.command", "params": {}}),
+        ];
+        assert!(!batch_finishes_a_sketch_for_worker(&session, &unknown_out));
+
+        // Session-only, clipboard, analysis, and history-reading commands stay off the worker.
+        for cmd in ["sketch.auto_project", "sketch.copy", "sketch.cut", "sketch.paste", "sketch.cancel", "sketch.snap.next", "sketch.snap.previous"] {
+            let steps = vec![
+                json!({"command": "sketch.create", "params": {"plane": "XY"}}),
+                json!({"command": cmd, "params": {}}),
+                json!({"command": "sketch.finish", "params": {}}),
+            ];
+            assert!(!batch_finishes_a_sketch_for_worker(&session, &steps), "in-sketch `{cmd}` must not offload");
+        }
+        for cmd in [
+            "sketch.auto_project",
+            "sketch.copy",
+            "sketch.cut",
+            "sketch.paste",
+            "timeline.copy",
+            "timeline.paste",
+            "appearance.copy",
+            "appearance.paste",
+            "appearance.favorite",
+            "appearance.identification_color",
+            "component.cycle_color",
+            "browser.swap_visibility",
+            "inspect.section",
+            "inspect.section.save",
+            "inspect.colored_components",
+            "inspect.surface_types",
+            "inspect.zebra",
+            "inspect.draft",
+            "inspect.curvature_map",
+            "inspect.curvature_comb",
+            "inspect.isocurve",
+            "inspect.interference",
+            "document.inspect",
+            "document.revision",
+            "select.mode",
+            "select.filter",
+            "material.create",
+            "library.entry.favorite",
+        ] {
+            let steps = vec![
+                json!({"command": "sketch.create", "params": {"plane": "XY"}}),
+                json!({"command": "sketch.finish", "params": {}}),
+                json!({"command": cmd, "params": {}}),
+            ];
+            assert!(!batch_finishes_a_sketch_for_worker(&session, &steps), "outside-sketch `{cmd}` must not offload");
+        }
+
+        // Batches exceeding MAX_BACKGROUND_SKETCH_BATCH_STEPS stay on the existing path.
+        let mut oversized = vec![json!({"command": "sketch.create", "params": {"plane": "XY"}})];
+        for i in 0..MAX_BACKGROUND_SKETCH_BATCH_STEPS {
+            oversized.push(json!({"command": "sketch.point", "params": {"x": i, "y": 0}}));
+        }
+        oversized.push(json!({"command": "sketch.finish", "params": {}}));
+        assert!(oversized.len() > MAX_BACKGROUND_SKETCH_BATCH_STEPS);
+        let (req, _reply) = ControlRequest::new("engine.batch", json!({"commands": oversized}));
+        assert!(background_sketch_batch_request(&session, false, &req).is_none());
+    }
+
+    /// Background sketch batches containing commands that keep state on the session (settings,
+    /// clipboards, analyses, `document.inspect`, or an already-active section) keep that state
+    /// for the next request instead of dropping it through a scratch copy (#40974).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_batch_keeps_session_only_steps_for_next_request() {
+        let send_bg = |h: &mut crate::scenario::Harness, bg_tab: u64, method: &str, params: Value| -> Value {
+            let (req, reply) = ControlRequest::new(method, params);
+            h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+            for _ in 0..8 {
+                h.app.drain_background_chat_jobs(&h.ctx);
+                if let Some(job) = h.app.docs.slot_for_tab_mut(bg_tab).and_then(|s| s.jobs.chat_jobs.job.as_mut()) {
+                    let res = job.done.recv().expect("worker finished");
+                    let (tx, done) = std::sync::mpsc::channel();
+                    tx.send(res).unwrap();
+                    job.done = done;
+                }
+                h.app.poll_control_jobs(&h.ctx);
+                if let Ok(got) = reply.try_recv() {
+                    return got;
+                }
+            }
+            panic!("background request `{method}` did not finish");
+        };
+
+        // 1) sketch.auto_project {"value": false} -> next request toggles from off -> true.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SAuto"}},
+                    {"command": "sketch.auto_project", "params": {"value": false}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let next = send_bg(&mut h, bg_tab, "engine.execute", json!({"command": "sketch.auto_project", "params": {}}));
+            assert_eq!(next["ok"], true, "{next}");
+            assert_eq!(next["result"]["auto_project"], true, "auto_project was turned off in the batch, so toggling turns it back on: {next}");
+        }
+
+        // 2) sketch.copy -> next request sketch.paste pastes.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SCopy"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "ids": ["c1"], "infer": false}},
+                    {"command": "sketch.copy", "params": {"entities": ["c1"]}},
+                    {"command": "sketch.finish", "params": {}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let next = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.edit", "params": {"sketch": "SCopy"}},
+                    {"command": "sketch.paste", "params": {"translate": [20, 0]}},
+                    {"command": "sketch.finish", "params": {}},
+                ]}),
+            );
+            assert_eq!(next["ok"], true, "{next}");
+            assert!(next["result"]["failed"].is_null(), "sketch.paste must find what sketch.copy stored: {next}");
+        }
+
+        // 3) sketch.cut -> next request sketch.paste pastes.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SCut"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "ids": ["k1"], "infer": false}},
+                    {"command": "sketch.cut", "params": {"entities": ["k1"]}},
+                    {"command": "sketch.finish", "params": {}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let next = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.edit", "params": {"sketch": "SCut"}},
+                    {"command": "sketch.paste", "params": {"translate": [20, 0]}},
+                    {"command": "sketch.finish", "params": {}},
+                ]}),
+            );
+            assert_eq!(next["ok"], true, "{next}");
+            assert!(next["result"]["failed"].is_null(), "sketch.paste must find what sketch.cut stored: {next}");
+        }
+
+        // 4) timeline.copy -> next request timeline.paste pastes.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "STl"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "timeline.copy", "params": {"features": ["Base"]}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let next = send_bg(&mut h, bg_tab, "engine.execute", json!({"command": "timeline.paste", "params": {}}));
+            assert_eq!(next["ok"], true, "timeline.paste must find what timeline.copy stored: {next}");
+        }
+
+        // 5) appearance.copy -> next request appearance.paste pastes.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let assign = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.execute",
+                json!({"command": "appearance.assign", "params": {"bodies": ["Base"], "color": "#cc3333"}}),
+            );
+            assert_eq!(assign["ok"], true, "{assign}");
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SApp"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "appearance.copy", "params": {"target": {"body": "Base"}}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let next = send_bg(&mut h, bg_tab, "engine.execute", json!({"command": "appearance.paste", "params": {"bodies": ["Keep"]}}));
+            assert_eq!(next["ok"], true, "appearance.paste must find what appearance.copy stored: {next}");
+        }
+
+        // 6) inspect.section -> next request inspect.section.save saves it;
+        //    and an already-active section is known to a subsequent sketch batch.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SSec"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "inspect.section", "params": {"plane": "XY", "offset": 5}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let saved = send_bg(&mut h, bg_tab, "engine.execute", json!({"command": "inspect.section.save", "params": {"name": "Cut1"}}));
+            assert_eq!(saved["ok"], true, "inspect.section.save must see the section created by the batch: {saved}");
+
+            // Already-active section must stay visible to a following sketch batch (takes_computed_context is false).
+            let slot_session = &h.app.docs.slot_for_tab(bg_tab).unwrap().session;
+            assert!(!slot_session.takes_computed_context(), "active section must keep batches off the scratch worker");
+            let saved_in_batch = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SSec2"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "inspect.section.save", "params": {"name": "Cut2"}},
+                ]}),
+            );
+            assert_eq!(saved_in_batch["ok"], true, "{saved_in_batch}");
+            assert!(saved_in_batch["result"]["failed"].is_null(), "existing section must stay visible inside batch: {saved_in_batch}");
+        }
+
+        // 7) inspect.colored_components, inspect.surface_types, and document.inspect.
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let live_undo_before = h.app.docs.slot_for_tab(bg_tab).unwrap().session.undo.len();
+            assert!(live_undo_before > 0);
+            let got = send_bg(
+                &mut h,
+                bg_tab,
+                "engine.batch",
+                json!({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "SInsp"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "inspect.colored_components", "params": {"enabled": true}},
+                    {"command": "inspect.surface_types", "params": {"enabled": true}},
+                    {"command": "document.inspect", "params": {}},
+                ]}),
+            );
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let inspect_res = &got["result"]["results"][5];
+            assert!(
+                inspect_res["undo"].as_u64().is_some_and(|u| u as usize >= live_undo_before),
+                "document.inspect in batch must see live undo depth (>= {live_undo_before}), got {inspect_res}"
+            );
+            let toggle_cc = send_bg(&mut h, bg_tab, "engine.execute", json!({"command": "inspect.colored_components", "params": {}}));
+            assert_eq!(toggle_cc["result"]["enabled"], false, "colored_components was on after batch, so toggling turns it off: {toggle_cc}");
+            let toggle_st = send_bg(&mut h, bg_tab, "engine.execute", json!({"command": "inspect.surface_types", "params": {}}));
+            assert_eq!(toggle_st["result"]["enabled"], false, "surface_types was on after batch, so toggling turns it off: {toggle_st}");
+        }
+    }
+
+    /// When a tab is shown while its `Work::BackgroundSketchBatch` computes, finishing reports the
+    /// operation outcome to `ui.operations` (`done` on success, `failed` on a failing step) and
+    /// never appends an extra `"Batch done"` line to the design's log.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_batch_foreground_records_operation_and_skips_batch_done_echo() {
+        let batch_done_line = |h: &crate::scenario::Harness| {
+            let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+            let label = crate::agent_label::name_in(language, "engine.batch");
+            crate::tr!(language, "ui.command_done", command = label.as_str())
+        };
+
+        // Case A: Successful batch shown while computing -> ui.operations finished: done, no "Batch done".
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+            let (req, reply) = ControlRequest::new("engine.batch", sketch_edit_batch_payload());
+            h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+            h.app.drain_background_chat_jobs(&h.ctx);
+            assert!(crate::documents::select_tab(&mut h.app, bg_tab));
+            assert!(matches!(h.app.chat_jobs.job.as_ref().map(|j| &j.work), Some(Work::BackgroundSketchBatch { .. })));
+            // Seeing the operation under way registers its row label for `operations::ended`.
+            let running = crate::operations::control(&mut h.app, &json!({})).unwrap();
+            assert!(running["operations"].as_array().unwrap().iter().any(|r| r["key"] == "agent"), "{running}");
+            h.app.apply_gate = None;
+            let _ = gate_tx.send(());
+            let job = h.app.chat_jobs.job.as_mut().unwrap();
+            let r = job.done.recv().unwrap();
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(r).unwrap();
+            job.done = done;
+            h.app.poll_control_jobs(&h.ctx);
+
+            let got = reply.try_recv().expect("foreground batch answered");
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(got["result"]["failed"].is_null(), "{got}");
+            let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
+            let ended = listed["finished"].as_array().unwrap().iter().find(|f| f["key"] == "agent").expect("agent listed in finished");
+            assert_eq!(ended["outcome"], "done", "{ended}");
+            let unwanted = batch_done_line(&h);
+            assert!(!h.app.session.log.iter().any(|line| line == &unwanted), "unexpected `{unwanted}` in log: {:?}", h.app.session.log);
+        }
+
+        // Case B: Failing step with rollback shown while computing -> ui.operations finished: failed, no "Batch done".
+        {
+            let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+            let failing_payload = json!({
+                "commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "WillFail"}},
+                    {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "solid.extrude", "params": {"sketch": "NoSuchSketch", "distance": 10}}
+                ]
+            });
+            let (req, reply) = ControlRequest::new("engine.batch", failing_payload);
+            h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+            h.app.drain_background_chat_jobs(&h.ctx);
+            assert!(crate::documents::select_tab(&mut h.app, bg_tab));
+            assert!(matches!(h.app.chat_jobs.job.as_ref().map(|j| &j.work), Some(Work::BackgroundSketchBatch { .. })));
+            let running = crate::operations::control(&mut h.app, &json!({})).unwrap();
+            assert!(running["operations"].as_array().unwrap().iter().any(|r| r["key"] == "agent"), "{running}");
+            h.app.apply_gate = None;
+            let _ = gate_tx.send(());
+            let job = h.app.chat_jobs.job.as_mut().unwrap();
+            let r = job.done.recv().unwrap();
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(r).unwrap();
+            job.done = done;
+            h.app.poll_control_jobs(&h.ctx);
+
+            let got = reply.try_recv().expect("foreground failed batch answered");
+            assert_eq!(got["ok"], true, "{got}");
+            assert_eq!(got["result"]["rolled_back"], true, "{got}");
+            let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
+            let ended = listed["finished"].as_array().unwrap().iter().find(|f| f["key"] == "agent").expect("agent listed in finished");
+            assert_eq!(ended["outcome"], "failed", "{ended}");
+            let unwanted = batch_done_line(&h);
+            assert!(
+                !h.app.session.log.iter().any(|line| line == &unwanted),
+                "unexpected `{unwanted}` in log after rollback: {:?}",
+                h.app.session.log
+            );
+        }
+    }
+
+    /// Quitting while a `Work::BackgroundSketchBatch` is running on a background tab cancels its
+    /// worker progress and replies with `closing()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_batch_quitting_cancels_worker_and_answers_closing() {
+        let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let (req, reply) = ControlRequest::new("engine.batch", sketch_edit_batch_payload());
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        let progress = match &h.app.docs.slot_for_tab(bg_tab).unwrap().jobs.chat_jobs.job.as_ref().unwrap().work {
+            Work::BackgroundSketchBatch { progress, .. } => progress.clone(),
+            _ => panic!("expected Work::BackgroundSketchBatch"),
+        };
+        assert!(!progress.is_cancelled());
+        h.app.quit_requested = true;
+        h.app.docs.quit_chosen = true;
+        h.app.poll_control_jobs(&h.ctx);
+        let _ = gate_tx.send(());
+        assert!(progress.is_cancelled(), "worker progress must be cancelled when quitting");
+        let got = reply.try_recv().expect("closing reply sent");
+        assert_eq!(got, closing(), "{got}");
+    }
+
+    /// A background sketch batch that assigns a library material keeps the entry in
+    /// `preferences.library_recent` on adoption, and leaves `library_recent` untouched on rollback.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_batch_keeps_library_picks_on_adoption_only() {
+        let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+        crate::library_places::sync(&mut h.app, &h.ctx);
+        let listed = h.app.session.execute("library.entry.list", &json!({"library": "solidcraft.builtin"})).unwrap();
+        let entry = listed["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["kind"] == "material")
+            .and_then(|e| e["id"].as_str())
+            .expect("at least one built-in material entry")
+            .to_string();
+        h.app.preferences.library_recent.clear();
+
+        // Rolled-back batch must NOT add the entry to library_recent.
+        let (req_fail, reply_fail) = ControlRequest::new(
+            "engine.batch",
+            json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "SMatFail"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "material.assign", "params": {"bodies": ["Base"], "entry": entry}},
+                {"command": "solid.extrude", "params": {"sketch": "NoSuchSketch", "distance": 10}},
+            ]}),
+        );
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req_fail);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        finish_slot_worker_for_test(&mut h.app, bg_tab);
+        h.app.poll_control_jobs(&h.ctx);
+        let got_fail = reply_fail.try_recv().expect("failed batch answered");
+        assert_eq!(got_fail["result"]["rolled_back"], true, "{got_fail}");
+        assert!(h.app.preferences.library_recent.is_empty(), "rolled-back batch must not keep library_recent");
+
+        // Successful batch MUST record the library entry in library_recent.
+        let (req_ok, reply_ok) = ControlRequest::new(
+            "engine.batch",
+            json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "SMatOk"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "material.assign", "params": {"bodies": ["Base"], "entry": entry}},
+            ]}),
+        );
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req_ok);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        finish_slot_worker_for_test(&mut h.app, bg_tab);
+        h.app.poll_control_jobs(&h.ctx);
+        let got_ok = reply_ok.try_recv().expect("ok batch answered");
+        assert_eq!(got_ok["ok"], true, "{got_ok}");
+        assert!(got_ok["result"]["failed"].is_null(), "{got_ok}");
+        assert_eq!(
+            h.app.preferences.library_recent.front().map(String::as_str),
+            Some(entry.as_str()),
+            "adopted background sketch batch must record material.assign entry in library_recent"
+        );
     }
 }

@@ -88,6 +88,49 @@ pub fn combined_params(changes: &Map<String, Value>) -> Value {
     json!({"changes": changes})
 }
 
+/// Walk `steps` under [`plan`] with one shared loop for both in-place batches and off-thread
+/// computed batches: a coalesced `parameters.change` run falls back to its individual steps on
+/// error so the failing step is named. Returns the first failing `(index, raw_command, error)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_planned<C, T>(
+    ctx: &mut C,
+    steps: &[Value],
+    coalesce: bool,
+    mut on_step_start: impl FnMut(&mut C, usize),
+    mut run_combined: impl FnMut(&mut C, &[usize], &Map<String, Value>) -> Result<T, ()>,
+    mut on_combined: impl FnMut(&mut C, &[usize], T),
+    mut run_step: impl FnMut(&mut C, usize, Option<&str>, &Value) -> Result<T, String>,
+    mut on_step: impl FnMut(&mut C, usize, T),
+) -> Option<(usize, Option<String>, String)> {
+    for run_of in plan(steps, coalesce) {
+        let singles = match run_of {
+            BatchRun::Step(i) => vec![i],
+            BatchRun::Params { steps: indices, changes } => {
+                if let Some(&first) = indices.first() {
+                    on_step_start(ctx, first);
+                }
+                match run_combined(ctx, &indices, &changes) {
+                    Ok(done) => {
+                        on_combined(ctx, &indices, done);
+                        continue;
+                    }
+                    Err(()) => indices,
+                }
+            }
+        };
+        for i in singles {
+            on_step_start(ctx, i);
+            let Some(step) = steps.get(i) else { continue };
+            let cmd_raw = command(step);
+            match run_step(ctx, i, cmd_raw, step) {
+                Ok(done) => on_step(ctx, i, done),
+                Err(err) => return Some((i, cmd_raw.map(str::to_owned), err)),
+            }
+        }
+    }
+    None
+}
+
 /// Each step's result from the combined step's `result`: what it set, the value now, and what
 /// the one rebuild did (`coalesced`: how many steps it took). In the steps' order.
 pub fn step_results(steps: &[Value], indices: &[usize], result: &Value) -> Vec<Value> {

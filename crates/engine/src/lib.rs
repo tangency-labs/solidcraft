@@ -8227,7 +8227,8 @@ impl Session {
     }
 
     /// Whether this session is free of interactive/window-only state that a scratch copy cannot
-    /// replicate when adopting off-thread computed batches (`active_sketch`, live previews, etc.).
+    /// replicate when adopting off-thread computed batches (`active_sketch`, live previews, active
+    /// section analysis, etc.).
     pub fn takes_computed_context(&self) -> bool {
         self.active_sketch.is_none()
             && self.forms_prototype.is_none()
@@ -8240,6 +8241,7 @@ impl Session {
             && self.pending_poses.is_none()
             && self.drag_preview.is_none()
             && self.play_preview.is_none()
+            && self.study_model_baseline.is_none()
             && self.live_links.is_none()
             && !self.live_drag
             && !self.defer_edit_refresh
@@ -8248,6 +8250,10 @@ impl Session {
             && !self.model.has_pending_import_checks()
             && self.doc.assembly.traces.is_empty()
             && self.thickness_limits.iter().all(Option::is_none)
+            && self.section.is_empty()
+            && self.section_hidden.is_empty()
+            && self.section_slices.is_empty()
+            && self.section_sources.is_empty()
     }
 
     /// Evaluate a multi-step `engine.batch` payload (`commands`) on a scratch copy, returning both
@@ -8269,66 +8275,55 @@ impl Session {
             computed.plugin_state.defer_user_settings();
             self.plugin_state.user.dialog_folders = None;
             let clock = timing::Clock::start();
-            let mut prepared_steps = Vec::with_capacity(steps.len());
-            let mut results = Vec::with_capacity(steps.len());
-            let mut timings = Vec::new();
-            let mut failed = None;
-            let mut completed = 0usize;
+            let mut state = (computed, Vec::with_capacity(steps.len()), Vec::with_capacity(steps.len()), Vec::new(), 0usize);
 
-            'batch: for run_of in batch_params::plan(steps, coalesce) {
-                let singles = match run_of {
-                    batch_params::BatchRun::Step(i) => vec![i],
-                    batch_params::BatchRun::Params { steps: indices, changes } => {
-                        if let Some(&first) = indices.first() {
-                            progress.store(first + 1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let combined = batch_params::combined_params(&changes);
-                        let (r, took) = timing::time(profile, || ComputedCommand::run(&mut computed, "parameters.change", &combined));
-                        match r {
-                            Ok(step) => {
-                                let reply = step.reply.clone();
-                                if timed {
-                                    timings.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
-                                }
-                                prepared_steps.push(step);
-                                results.extend(batch_params::step_results(steps, &indices, &reply));
-                                completed += indices.len();
-                                continue;
+            let failed = batch_params::run_planned(
+                &mut state,
+                steps,
+                coalesce,
+                |_, idx| progress.store(idx + 1, std::sync::atomic::Ordering::Relaxed),
+                |(computed, _, _, timings, _), indices, changes| {
+                    let combined = batch_params::combined_params(changes);
+                    let (r, took) = timing::time(profile, || ComputedCommand::run(computed, "parameters.change", &combined));
+                    match r {
+                        Ok(step) => {
+                            if timed {
+                                timings.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                             }
-                            Err(_) => indices,
+                            Ok(step)
                         }
+                        Err(_) => Err(()),
                     }
-                };
-                for i in singles {
-                    progress.store(i + 1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(step) = steps.get(i) else { continue };
-                    let cmd_raw = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
+                },
+                |(_, prepared_steps, results, _, completed), indices, step| {
+                    let reply = step.reply.clone();
+                    prepared_steps.push(step);
+                    results.extend(batch_params::step_results(steps, indices, &reply));
+                    *completed += indices.len();
+                },
+                |(computed, _, _, timings, _), i, cmd_raw, step| {
                     let (r, took) = timing::time(profile, || match cmd_raw {
                         Some(raw) => {
                             let id = find_command(raw).map_or(raw, |spec| spec.id);
                             let params = step_params(step).map_err(|e| e.to_string())?;
                             let params = if params.is_null() { serde_json::json!({}) } else { params };
-                            ComputedCommand::run(&mut computed, id, &params).map_err(|e| e.to_string())
+                            ComputedCommand::run(computed, id, &params).map_err(|e| e.to_string())
                         }
                         None => Err("missing `command`".to_string()),
                     });
                     if timed {
                         timings.push(took.to_json(i, cmd_raw.unwrap_or_default()));
                     }
-                    match r {
-                        Ok(done_step) => {
-                            results.push(done_step.reply.clone());
-                            prepared_steps.push(done_step);
-                            completed += 1;
-                        }
-                        Err(err) => {
-                            failed = Some((i, cmd_raw.map(str::to_owned), err));
-                            break 'batch;
-                        }
-                    }
-                }
-            }
+                    r
+                },
+                |(_, prepared_steps, results, _, completed), _, done_step| {
+                    results.push(done_step.reply.clone());
+                    prepared_steps.push(done_step);
+                    *completed += 1;
+                },
+            );
 
+            let (mut computed, prepared_steps, results, timings, completed) = state;
             computed.unprime();
             let total_ms = clock.ms();
             ComputedBatch {

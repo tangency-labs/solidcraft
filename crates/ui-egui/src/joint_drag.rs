@@ -2066,6 +2066,45 @@ mod tests {
         assert!((top - shown_y).abs() < 1e-3, "{top} for {shown_y}");
     }
 
+    /// A background sketch batch computed off the window thread lands a slow drag release first so
+    /// the worker builds on the landed part position, not the pre-drag design (#40974).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_background_sketch_batch_lands_a_slow_release_first() {
+        let (mut h, end, _, shown_y, _gate) = computing_release();
+        let arm = occurrence(&h, "Arm");
+        put_behind(&mut h);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let bg_tab = h.app.docs.background_mut().next().expect("background slot").tab;
+        let payload = json!({
+            "commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "AfterLand"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                {"command": "sketch.finish", "params": {}}
+            ]
+        });
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", payload);
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        assert!(!h.app.docs.slot_for_tab(bg_tab).unwrap().jobs.has_release(), "slow release landed before offloading the sketch batch");
+        if let Some(job) = h.app.docs.slot_for_tab_mut(bg_tab).and_then(|s| s.jobs.chat_jobs.job.as_mut()) {
+            let res = job.done.recv().expect("worker finished");
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(res).unwrap();
+            job.done = done;
+        }
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("background sketch batch finished");
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(got["result"]["failed"].is_null(), "{got}");
+        let slot = h.app.docs.slot_for_tab(bg_tab).unwrap();
+        assert!(slot.session.doc.features.iter().any(|f| f.name == "AfterLand"), "sketch created");
+        let top = slot.session.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds().max.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - shown_y).abs() < 1e-3, "{top} for {shown_y}");
+        assert!(apply_point(&joints::occurrence_world(&slot.session.doc, arm), end).dist(end) > 1.0);
+    }
+
     /// What an agent or a host takes of the shown design has the part where it was let go too: an
     /// export computed off the window thread, and the design's own text.
     #[test]
