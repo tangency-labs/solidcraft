@@ -100,7 +100,7 @@ pub(super) struct CentreDraft {
 #[derive(Clone)]
 enum CentrePicked {
     Centre(CentreHit),
-    Model(Picked),
+    Model(Box<Picked>),
 }
 
 impl CentrePicked {
@@ -327,7 +327,7 @@ fn second_end(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draft: &Ce
     if let Some(hit) = centre_at(app, sheet, point, band, stroke).filter(|hit| hit.view == draft.view && Some(hit.object) != first) {
         return Some(CentrePicked::Centre(hit));
     }
-    let model = line.filter(|(view, _)| *view == draft.view).map(|(_, picked)| CentrePicked::Model(picked))?;
+    let model = line.filter(|(view, _)| *view == draft.view).map(|(_, picked)| CentrePicked::Model(Box::new(picked)))?;
     model.end(app, draft.view).is_some().then_some(model)
 }
 
@@ -1169,7 +1169,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         {
             let view = hit.view;
             let (first, second) = match first {
-                Some((_, line)) => (CentrePicked::Model(line), Some(CentrePicked::Centre(hit))),
+                Some((_, line)) => (CentrePicked::Model(Box::new(line)), Some(CentrePicked::Centre(hit))),
                 None => (CentrePicked::Centre(hit), None),
             };
             // A line with no one point or line to measure from (an outline) keeps its picks.
