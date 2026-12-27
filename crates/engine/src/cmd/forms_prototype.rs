@@ -14,9 +14,9 @@ mod cage_check_tests;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
+mod import_mesh;
 #[cfg(test)]
 mod interpolate_tests;
-mod mesh;
 mod pipe;
 mod pull;
 mod refined_weld;
@@ -74,7 +74,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.blend.import","Import Blender Forms",crate::checked!("form.blend.import",blend::import)).icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&BLEND_IMPORT).output(output_schema_for::<params::BlendReply>)
         .params("path: .blend file; objects?: exact names (default all supported mesh objects, maximum 16). Open editable cages with units, transforms and creases; Finish saves staged Forms, Cancel discards the import. Unsupported objects are reported."),
-    CommandSpec::new("form.mesh.import","Import Mesh as Form",crate::checked!("form.mesh.import",mesh::import)).icon("edit").at("SURFACE","FORMS")
+    CommandSpec::new("form.mesh.import","Import Mesh as Form",crate::checked!("form.mesh.import",import_mesh::import)).icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&MESH_IMPORT).output(output_schema_for::<params::BlendReply>)
         .params("path: .obj, .stl or .3mf file; objects?: exact mesh names (default all, maximum 16); units?: mm|cm|m|in|ft for STL and OBJ (mm). Open each mesh as an editable cage: OBJ faces keep their corners, each STL or 3MF triangle is a face, corners within the export weld distance are merged; for OBJ and 3MF the joins are reported, and so is every face that loses a corner that way. Meshes of one name are numbered (`Clip (2)`). A mesh that is not a manifold, consistently wound cage within budget is reported by name and left out. Finish saves staged Forms, Cancel discards the import."),
     CommandSpec::new("form.blend.export","Export Blender Forms",crate::checked!("form.blend.export",blend::export)).icon("edit").at("SURFACE","FORMS")
