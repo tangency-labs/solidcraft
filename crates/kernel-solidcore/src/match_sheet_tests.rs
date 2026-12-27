@@ -249,10 +249,10 @@ fn wavy_wall(k: f64, h: f64, z0: f64, z1: f64) -> Body {
     crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Cubic { p0, p1, p2, p3 }]], z0, z1).unwrap()
 }
 
-/// A floor from y = −20 up to [`wave`], and the wall standing on that side from z = 0 to 10.
+/// A floor from y = −20 `k` up to [`wave`], and the wall standing on that side from z = 0 to 10.
 fn wall_on_a_wavy_floor(k: f64, h: f64) -> Body {
     let [p0, p1, p2, p3] = wave(k, h);
-    let (left, right) = (Vec2::new(0.0, -20.0), Vec2::new(k * 20.0, -20.0));
+    let (left, right) = (Vec2::new(0.0, k * -20.0), Vec2::new(k * 20.0, k * -20.0));
     let back = Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 };
     let outer = Loop2 { segs: vec![Seg2::Line { a: left, b: right }, Seg2::Line { a: right, b: p3 }, back, Seg2::Line { a: p0, b: left }] };
     let floor = crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
@@ -535,11 +535,12 @@ fn a_match_saved_before_gives_the_rebuilt_face_alone() {
     assert!((area(&out) - 250.0).abs() < 1e-6, "{}", area(&out));
 }
 
-/// The quarter (100, 0) to (0, 60) of an ellipse about the origin: a conic with its apex at (100, 60)
-/// and weight cos 45°. solidcore needs about 1420 halvings (counted by its rule) to prove it to lie on
-/// itself within 1e-4 mm, and allows itself 1024.
+/// The quarter (300, 0) to (0, 180) of an ellipse about the origin: a conic with its apex at (300, 180)
+/// and weight cos 45°. solidcore needs about 1910 halvings (counted by its rule) to prove it to lie on
+/// itself within 2e-4 mm, ten times the tolerance a sheet with an extruded curved wall has, and allows
+/// itself 1024.
 const QUARTER: Seg2 =
-    Seg2::Conic { a: Vec2::new(100.0, 0.0), apex: Vec2::new(100.0, 60.0), b: Vec2::new(0.0, 60.0), w: std::f64::consts::FRAC_1_SQRT_2 };
+    Seg2::Conic { a: Vec2::new(300.0, 0.0), apex: Vec2::new(300.0, 180.0), b: Vec2::new(0.0, 180.0), w: std::f64::consts::FRAC_1_SQRT_2 };
 
 /// The wall over [`QUARTER`] from `z0` to `z1`.
 fn quarter_wall(z0: f64, z1: f64) -> Body {
@@ -548,7 +549,7 @@ fn quarter_wall(z0: f64, z1: f64) -> Body {
 
 /// The floor inside [`QUARTER`], and the wall standing on that arc from z = 0 to 25.
 fn wall_on_a_quarter() -> Body {
-    let (o, a, b) = (Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(0.0, 60.0));
+    let (o, a, b) = (Vec2::new(0.0, 0.0), Vec2::new(300.0, 0.0), Vec2::new(0.0, 180.0));
     let outer = Loop2 { segs: vec![Seg2::Line { a: o, b: a }, QUARTER, Seg2::Line { a: b, b: o }] };
     let floor = crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
     let sheet = crate::stitch(&[&floor, &quarter_wall(0.0, 25.0)], 1e-6).unwrap();
@@ -556,26 +557,26 @@ fn wall_on_a_quarter() -> Body {
     sheet
 }
 
-/// The wall of [`wall_on_a_wavy_floor`] at twice its width (40 mm), matched at its foot to an edge
-/// 4 mm higher: it is rebuilt over z ∈ [4, 10], 6 · 73.6033 = 441.620 mm² (the cubic's length,
-/// integrated; the new foot, through 33 stations, takes 0.054 mm² off that in 0.74.0, measured), and
-/// leaves the floor, which is said. solidcore can't prove so long a curve to lie on
-/// itself within the sewing distance in the 1024 halvings it allows (about 1290 are needed, counted
-/// by its rule), which was read as a curve elsewhere, so nothing was said.
+/// The wall of [`wall_on_a_wavy_floor`] at four times its width (80 mm), matched at its foot to an edge
+/// 4 mm higher: it is rebuilt over z ∈ [4, 10], 6 · 147.2067 = 883.240 mm² (the cubic's length,
+/// integrated; the new foot, through 33 stations, takes 0.108 mm² off that in 0.74.0, measured), and
+/// leaves the floor, which is said. solidcore can't prove so long a curve to lie on itself within the
+/// sewing distance, 2e-4 mm, in the 1024 halvings it allows (about 1340 are needed, counted by its
+/// rule; at half the size 841 are enough): told by that proof alone, nothing would be said.
 #[test]
 fn a_face_left_along_a_long_curved_edge_is_said() {
-    let sheet = wall_on_a_wavy_floor(2.0, 25.0);
+    let sheet = wall_on_a_wavy_floor(4.0, 25.0);
     assert_eq!(shared_count(&sheet), 1);
-    let (out, rebuilt, warning) = matched(&sheet, v(20.0, 0.0, 7.0), &wavy_wall(2.0, 25.0, -10.0, 4.0), v(20.0, 0.0, 4.0));
+    let (out, rebuilt, warning) = matched(&sheet, v(40.0, 0.0, 7.0), &wavy_wall(4.0, 25.0, -10.0, 4.0), v(40.0, 0.0, 4.0));
     assert_eq!(warning, Some(came_apart(1)));
-    assert!((rebuilt - 441.620).abs() < 0.1, "{rebuilt}");
+    assert!((rebuilt - 883.240).abs() < 0.2, "{rebuilt}");
     assert_eq!(shared_count(&out), 0);
 }
 
 /// How an edge runs against the long arc of [`wall_on_a_quarter`]: on it for the arc itself and for
 /// a part of it; off it for the arcs 1 and 2 mm higher, no point of them nearer than that, and for the
 /// floor's straight sides, which only end on it. The same arc with its parameter doubled is another
-/// record of the same curve: whatever is proved of it, it is not said to be off.
+/// record of the same curve, too long to prove: that is not said to be off, but left open.
 #[test]
 fn an_edge_on_a_long_arc_is_told_from_one_off_it() {
     let sheet = wall_on_a_quarter();
@@ -607,7 +608,7 @@ fn an_edge_on_a_long_arc_is_told_from_one_off_it() {
         other => panic!("the arc is a spline: {other:?}"),
     }
     let again = b::Edge { curve, nurbs: None, interval: [2.0 * t0, 2.0 * t1], ..whole };
-    assert_ne!(on(&again), RunsOn::Off);
+    assert_eq!(on(&again), RunsOn::Unproved);
 }
 
 /// An edge of many waves: the foot of a strip 10 high whose foot and top run through 161 stations 1 mm
