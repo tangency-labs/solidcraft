@@ -386,6 +386,57 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    grazes: Grazes,
+}
+
+/// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
+/// both, by how far apart the edge's angles to the face show them to be, or only where the points
+/// are within half of that (not upstream, tangency-labs/solidcraft#37299 and #39190). Either can be
+/// the way that builds: kept apart they can leave an edge shorter than its tolerance, and one
+/// vertex for both can swallow the piece of the edge between them. So an operation that is refused
+/// with them apart, and kept some apart, is done again with them shared. A clone notes into the
+/// same record.
+#[derive(Clone, Debug, Default)]
+pub struct Grazes {
+    shared: bool,
+    kept_apart: Arc<AtomicBool>,
+}
+
+impl Grazes {
+    /// The two crossings share a vertex wherever one can hold both.
+    #[must_use]
+    pub fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::shared`].
+    #[must_use]
+    pub const fn are_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Whether two crossings that one vertex can hold are to share it; notes that they were kept
+    /// apart where they are not.
+    pub(crate) fn share_a_vertex(&self) -> bool {
+        if !self.shared {
+            self.note_kept_apart();
+        }
+        self.shared
+    }
+
+    /// Notes that two crossings one vertex could hold were kept apart.
+    pub fn note_kept_apart(&self) {
+        self.kept_apart.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether two crossings one vertex could hold were kept apart.
+    #[must_use]
+    pub fn kept_apart(&self) -> bool {
+        self.kept_apart.load(Ordering::Relaxed)
+    }
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -550,6 +601,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_grazes(self, grazes: &Grazes) -> Self {
+        Self {
+            grazes: grazes.clone(),
+            ..self
+        }
+    }
+
+    /// How an edge's two crossings of a face it grazes are held.
+    pub(crate) const fn grazes(&self) -> &Grazes {
+        &self.grazes
     }
 
     /// What these do with the crossings a curve's solve left out.
