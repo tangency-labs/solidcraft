@@ -3074,6 +3074,8 @@ impl OffsetExecutive {
                 }
             }
 
+            // Separate surviving walls before closing gaps or extracting solids.
+            self.remove_empty_attachments(kernel, original, notifications)?;
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
