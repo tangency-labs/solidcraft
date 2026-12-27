@@ -5,6 +5,7 @@ SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its o
 - **Open**: File → Open (`doc.open`) accepts `.step`/`.stp` in any case and starts a new design; `solidcraft part.step`; `solidcraft-cli eval part.step`, `solidcraft-cli run script.json --in part.step`; the MCP `open` tool.
 - **Insert** into the current design: File → Insert STEP… or SOLID → INSERT (`file.insert_step {path}`).
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
+- **Packed files**: `.stpZ`, `.stepZ`, `.step.gz` and `.stp.gz` open, insert and drop the same way. `crates/io/src/step_package.rs` unpacks them in memory before either reader sees them, so the import is the one the unpacked file gives. The first bytes say whether a file is a ZIP archive, GZip or plain text, not its name. A ZIP archive holds exactly one STEP file (a `.step`, `.stp` or `.p21` name, or contents that start as a STEP file does; other files beside it are ignored); none, several, an encrypted entry or an unsafe path is refused, as is a file that unpacks to more than the limit for STEP files (512 MB unless raised), counted while it unpacks. A packed file is never linked: `file.insert_step` brings it in as a copy. `.stpA`, `.stpx` and `.stpxZ` are refused, with a message that says what they are.
 
 ## Inspect one body from a script
 
@@ -89,7 +90,7 @@ Files from different systems differ in which way is up and in what they call the
 
 - **`split_to_files`**: `true` writes each leaf product once as a `.sc` part file and each assembly
   (including nested ones) as a `.sc` that links its children with `component.insert_design`, under
-  **`split_folder`** (default: the STEP file's directory). STEP (`.step` / `.stp`) only. A multi-body
+  **`split_folder`** (default: the STEP file's directory). STEP (`.step` / `.stp`, packed or not) only. A multi-body
   part that is not an assembly stays one file. Open then opens the top assembly; Insert links it
   into the current design. Mutually exclusive with `flatten`. An existing target file is refused
   unless **`overwrite`: true**. The reply names `split_root` and `split_files`.
