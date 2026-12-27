@@ -273,7 +273,14 @@ fn dropped_distances_leave_the_tolerance_its_name() {
     if let FeatureKind::SurfaceOffset { tolerance, .. } = &mut d.features[0].kind {
         *tolerance = Some("0.02".into());
     }
-    d.features[0].param_names = ["dist", "tol", "one", "two"].map(String::from).to_vec();
+    let mut faces = ["one", "two"].into_iter();
+    let names = d.features[0].kind.inputs().into_iter().map(|(label, _, _)| match label {
+        "Distance" => "dist".to_string(),
+        "Tolerance" => "tol".to_string(),
+        _ => faces.next().unwrap().to_string(),
+    });
+    let names = names.collect();
+    d.features[0].param_names = names;
     let mut file = saved(&d);
     file["features"][0]["distance"] = json!("7");
     let opened = Document::from_json(&file.to_string()).unwrap();
