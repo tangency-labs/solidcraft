@@ -894,10 +894,12 @@ splits a self-loop longer than twice its tolerance into two definitions, one at 
 the same two edges, and the merge refused the vertex for both ends (`MergedVertexReaches`). The
 piece's ends are one place along the round's edge, and it is absorbed into the corner's definition,
 as a piece grazing a face is (`grazing_self_loop_absorbable`, `proto_topology/p2.rs`;
-`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A stretch
-whose ends lie apart along both edges still splits: a boss's arc that crosses a block's edge twice,
-2.8e-3 apart, keeps the sliver between the crossings
-(`a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid`).
+`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A
+straight piece crosses an edge once, so its two ends are two crossings and it still splits: two boxes'
+edges that cross askew, 1.09e-5 deep, are refused with one corner there
+(`edges_that_cross_askew_or_near_an_end_still_join`). A stretch whose ends lie apart along both edges
+still splits: a boss's arc that crosses a block's edge twice, 2.8e-3 apart, keeps the sliver between
+the crossings (`a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid`).
 
 A corner whose own tolerance is wider than the gap beside it takes the other operand's edge for its
 own. Each blend widens the corners it touches: a post's corner stands at 3.2e-4 once a round and a

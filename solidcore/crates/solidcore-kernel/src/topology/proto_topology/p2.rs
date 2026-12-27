@@ -3585,8 +3585,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Absorbs only when:
     /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
     ///   would have no other edge on the face); or `vd0` lies on an edge in each operand,
-    ///   one end of the stretch at `vd0`, and either neither edge is a seam and the ends are
-    ///   one place along a line edge of the two ([`one_place_along_line_edge`]), or a trim
+    ///   one end of the stretch at `vd0`, and either neither edge is a seam, the stretch is
+    ///   curved and the ends are one place along a line edge of the two
+    ///   ([`one_place_along_line_edge`]), or a trim
     ///   meets a straight seam at `vd0`, the whole analytic stretch lies in the trim's
     ///   tolerance tube, and the stretch projects to one point on the seam within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
@@ -3642,6 +3643,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let a = seam_curve(brep, v0.brep_point_classif(1))?;
             let b = seam_curve(brep, v0.brep_point_classif(2))?;
             if a.is_none() && b.is_none() {
+                // A curve can leave an edge along it and meet it again at the same contact. A
+                // straight piece crosses an edge once: its two ends are two crossings.
+                for &ed in eds {
+                    let curve = curve_of(brep, self.ed_ref(ed)?.xsect_curve_3d())?;
+                    if matches!(curve.kind(), CurveKind::Line(_)) {
+                        return Ok(None);
+                    }
+                }
                 let edges = [v0.src_topo(1), v0.src_topo(2)];
                 if !edges
                     .into_iter()
@@ -6611,7 +6620,8 @@ mod tests {
     /// into that vertex definition instead of splitting into a dangling degree-1 spur; when
     /// two or more other proto edges meet the vertex, or without overlapping grazing regions,
     /// it stays split into two vertex definitions. On an `(Edge, Edge)` definition it is
-    /// absorbed when it starts there and its ends are one place along one of the two edges.
+    /// absorbed when it starts there, is curved and its ends are one place along one of the two
+    /// edges.
     #[test]
     fn grazing_self_loop_absorbs_only_when_unproved_apart_on_face_without_closed_loop() {
         use super::super::p1::DeclaredContact;
@@ -6622,7 +6632,17 @@ mod tests {
         let p0 = Point3::new(-0.000525, 16.1, 12.5);
         let p1 = Point3::new(0.000525, 16.1, 12.5);
         let chord = line([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]);
-        let ivl = chord.natural_interval();
+        // through the same two points, 1.4e-8 off the chord
+        let (radius, half) = (10.0, (0.000525f64 / 10.0).to_degrees());
+        let arc = Curve::from(
+            crate::primitive::api_curves::create_arc(
+                Point3::new(0.0, 16.1 - radius, 12.5),
+                radius,
+                90.0 - half,
+                90.0 + half,
+            )
+            .unwrap(),
+        );
         let edge_pc = |e: H| {
             let mut pc = PointClassification::new(1e-5);
             pc.set_class_object(PointClassType::Edge, Some(e));
@@ -6631,16 +6651,19 @@ mod tests {
         };
 
         let mid = Point3::new(0.0, 16.1, 12.5);
-        let run_case = |at: Point3,
+        let run_case = |piece: &Curve,
+                        at: Point3,
                         pc1: PointClassification<H>,
                         pc2: PointClassification<H>,
                         other_edges: usize,
                         with_grazing: bool|
          -> (bool, usize, bool) {
+            let ivl = piece.natural_interval();
             let mut geo = Geo {
                 curves: vec![
                     line([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]),
                     line([p0.x, p0.y, p0.z], [p0.x, p0.y + 1.0, p0.z]),
+                    piece.clone(),
                 ],
                 edge_ivl: vec![
                     (e0.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
@@ -6681,7 +6704,7 @@ mod tests {
             m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
             let ed = m
                 .insert_edge_definition(EdgeDefinition::new(
-                    Some(H(0, ClassObjectKind::Curve)),
+                    Some(H(2, ClassObjectKind::Curve)),
                     ivl,
                     R0,
                     R1,
@@ -6728,37 +6751,43 @@ mod tests {
 
         // (Face, Edge) + 1 other proto edge + grazing uncertainty region: absorbed.
         assert_eq!(
-            run_case(mid, face_pc(F0), edge_pc(e0), 1, true),
+            run_case(&chord, mid, face_pc(F0), edge_pc(e0), 1, true),
             (true, 0, true),
             "grazing face self-loop with one other proto edge must absorb"
         );
         // (Face, Edge) + 2 other proto edges: stays split so a closed loop keeps both ends.
         assert_eq!(
-            run_case(mid, face_pc(F0), edge_pc(e0), 2, true),
+            run_case(&chord, mid, face_pc(F0), edge_pc(e0), 2, true),
             (false, 1, false),
             "vertex with two other proto edges must keep both ends"
         );
         // (Face, Edge) without grazing uncertainty region: stays split.
         assert_eq!(
-            run_case(mid, face_pc(F0), edge_pc(e0), 1, false),
+            run_case(&chord, mid, face_pc(F0), edge_pc(e0), 1, false),
             (false, 1, false),
             "unmarked sharp crossing must keep both ends"
         );
         // (Edge, Edge), the ends one place along the edge square to the piece: absorbed.
         assert_eq!(
-            run_case(p0, edge_pc(e0), edge_pc(e1), 1, true),
+            run_case(&arc, p0, edge_pc(e0), edge_pc(e1), 1, true),
             (true, 0, true),
             "a self-loop from an edge crossing, one place along one edge, must absorb"
         );
+        // The same with a straight piece, which crosses each edge once: stays split.
+        assert_eq!(
+            run_case(&chord, p0, edge_pc(e0), edge_pc(e1), 1, true),
+            (false, 1, false),
+            "the ends of a straight piece are two crossings"
+        );
         // (Edge, Edge), the ends apart along both edges: stays split.
         assert_eq!(
-            run_case(p0, edge_pc(e0), edge_pc(e0), 1, true),
+            run_case(&arc, p0, edge_pc(e0), edge_pc(e0), 1, true),
             (false, 1, false),
             "ends apart along both edges must stay two"
         );
         // (Edge, Edge) with neither end at the definition: stays split.
         assert_eq!(
-            run_case(mid, edge_pc(e0), edge_pc(e1), 1, true),
+            run_case(&arc, mid, edge_pc(e0), edge_pc(e1), 1, true),
             (false, 1, false),
             "a self-loop with no end at its definition must keep both ends"
         );
