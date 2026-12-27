@@ -12153,6 +12153,220 @@ fn splits_across_the_seam_of_a_thickened_closed_loft_pass_the_full_check() {
     }
 }
 
+/// The report's loft through three ellipses (30 x 20 at x = 0, 20 x 12 at x = 100, 11.18 x 6
+/// about (200, 0, 5) with its long axis leaning), as SolidCraft built it: one closed wall whose
+/// seam lies in no plane, and two flat ends.
+fn loft_through_three_ellipses() -> Body {
+    use solidcore_record::brep::Brep as Record;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let record: Record = serde_json::from_str(include_str!(
+        "../../tests/data/issue_35613_loft_through_three_ellipses.record.json"
+    ))
+    .unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// `body` written to its record and read back from it, as a body goes from one operation of
+/// SolidCraft to the next.
+fn through_its_record(body: &Body) -> Body {
+    let (record, _) = body.to_record().unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// [`loft_through_three_ellipses`] grown by 3 with sharp edges and cut from the report's block
+/// x -20..220, y and z -60..60, the grown loft read back from its record first. The seam of the
+/// wall's offset is not the seam of the net the grown loft is written with: left as the offset
+/// built it, the seam edge ended 2.4e-7 beside the net's seam, and test #36 ("Face Near missing
+/// Seam") refused the grown loft read back. The grown loft and the cut block pass SMLib's full
+/// check.
+///
+/// The volumes are computed without the kernel's offset: the wall's own net, as the record
+/// holds it, moved 3 along its exact normal and carried on past its ends by its last spans'
+/// own polynomials, between the planes x = -3 and x = 203, the area inside each section
+/// x = const summed by Gauss quadrature. That gives 247 004.70 for the grown loft (the same
+/// sum at distance 0 gives the loft's own 170 463.316 to 1e-5), and 240 x 120 x 120 less it
+/// for the block (0.28 less with the kernel's extension of the base past the ends). The grown
+/// loft states its wall within 3e-4 (a ten-thousandth of the distance) over a wall of 25 000:
+/// 7.5 at most.
+#[test]
+fn a_loft_through_three_ellipses_grown_sharp_cuts_a_block() {
+    let tool = loft_through_three_ellipses();
+    offset_solid(&tool, 3.0, false).unwrap();
+    let tool = through_its_record(&tool);
+    let report = tool.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the grown loft: {}", report.text);
+    let grown = volume(&tool);
+    assert!((grown - 247_004.70).abs() < 7.5, "{grown}");
+    let block = make_box([-20.0, -60.0, -60.0], [240.0, 120.0, 120.0]).unwrap();
+    let cut = crate::boolean::boolean(block, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(cut.is_manifold_solid().unwrap());
+    let report = cut.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the cut block: {}", report.text);
+    let left = volume(&cut);
+    assert!((left - 3_208_995.30).abs() < 7.5, "{left}");
+}
+
+/// A grown solid grown again: the prism of height 7.4 over #38184's first closed spline (its
+/// wall one closed face with a seam) grown by 0.2 and, read back from its record, by 0.3, with
+/// sharp edges. The second step offsets the net the first was written with, its seam edge on
+/// that net's seam, and its result passes SMLib's full check read back.
+///
+/// The wall is smooth and the ends are flat, so each step moves every face along its normal
+/// and meets them again: the two steps give the prism grown by 0.5, by Steiner's formula
+/// `(A + P d + pi d^2) (h + 2 d)` with the spline's area `A` = 968.306 600 and perimeter `P` =
+/// 112.032 681 (five-point Gauss sums of its own six cubic pieces, the same to nine decimals
+/// from 8 parts a piece on): 7 165.468 841 for the prism and 8 610.910 046 grown, each met to
+/// the body's tolerance over its area.
+#[test]
+fn a_grown_closed_prism_is_grown_again() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let section = [
+        [21.77, 10.46],
+        [0.0, 18.81],
+        [-21.3, 10.23],
+        [-20.78, -8.72],
+        [0.0, -17.28],
+        [20.3, -8.52],
+    ];
+    let prism = closed_spline_loft([(&section, 0.0), (&section, 7.4)], 0);
+    let within = |body: &Body, want: f64| {
+        let bound = body.tolerance().unwrap() * body.area(1e-8).unwrap();
+        let got = volume(body);
+        assert!((got - want).abs() < bound, "{got} {want} {bound}");
+    };
+    within(&prism, 7_165.468_841);
+    offset_solid(&prism, 0.2, false).unwrap();
+    let prism = through_its_record(&prism);
+    offset_solid(&prism, 0.3, false).unwrap();
+    let prism = through_its_record(&prism);
+    assert!(prism.is_manifold_solid().unwrap());
+    let report = prism.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    within(&prism, 8_610.910_046);
+}
+
+/// #38184's first loft (a solid through two closed splines at z = 0 and z = 7.4, its wall one
+/// closed face with a seam) grown by 0.5 with sharp edges: the wall of the grown solid is the
+/// net its record was written with before, and the solid read back from its record passes
+/// SMLib's full check, whose test #36 asks that the seam edge lies on the wall's seam.
+///
+/// The net written before is made here as it was then: the kernel's offset as it leaves the
+/// body, the wall an implicit offset, and of that wall the record writer's choice
+/// ([`written_net::written_face_surface`], at the tolerances the body states). The grown
+/// solid's wall has that net's knots and control points, bit for bit, and keeps no definition:
+/// [`Body::to_record`] writes a spline the body holds as it is.
+#[test]
+fn a_grown_closed_lofts_wall_is_its_written_net() {
+    use super::written_net;
+    use solidcore::offset::offset_executive::p1::seamed_implicit_offset_faces;
+    use solidcore::offset::offset_executive::p2::OffsetOptions;
+    use solidcore::surface::surface::SurfaceKind;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let loft = || {
+        closed_spline_loft(
+            [
+                (
+                    &[
+                        [21.77, 10.46],
+                        [0.0, 18.81],
+                        [-21.3, 10.23],
+                        [-20.78, -8.72],
+                        [0.0, -17.28],
+                        [20.3, -8.52],
+                    ],
+                    0.0,
+                ),
+                (
+                    &[
+                        [14.08, 6.49],
+                        [0.0, 13.74],
+                        [-15.34, 7.07],
+                        [-14.05, -3.7],
+                        [0.0, -7.86],
+                        [15.31, -4.03],
+                    ],
+                    7.4,
+                ),
+            ],
+            0,
+        )
+    };
+    type Net = (Vec<u64>, Vec<u64>, Vec<[u64; 4]>);
+    let bits = |nurb: &solidcore::nurbs::srf_basic::Surface| -> Net {
+        let knots = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect();
+        let points = nurb
+            .cpts()
+            .iter()
+            .flatten()
+            .map(|p| [p.x, p.y, p.z, p.w].map(f64::to_bits))
+            .collect();
+        (knots(nurb.u_knots()), knots(nurb.v_knots()), points)
+    };
+
+    // the net written before: the writer's, of the body the kernel's offset leaves
+    let left = loft();
+    let written = session::with_body("the offset as the kernel leaves it", &left, |k, b| {
+        let options = OffsetOptions {
+            extend_convex_edges: true,
+            ..super::offset_options(0.5)
+        };
+        let mut made = match super::offset_by_shell(k, b, options)? {
+            Some(made) => made,
+            None => super::offset_brep_simple(k, b, options)?,
+        };
+        solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
+        let seamed = seamed_implicit_offset_faces(&made)?;
+        let [f] = seamed.as_slice() else {
+            panic!("{} implicit offset faces with a seam", seamed.len());
+        };
+        let record = written_net::record_tolerance(
+            &made,
+            written_net::max_zone_tol(&made).map_err(|(_, e)| e)?,
+        );
+        let surface = made.face(*f)?.surface.as_ref().unwrap();
+        let net = written_net::written_face_surface(k, &made, *f, surface, record)
+            .map_err(|(_, e)| e)?
+            .unwrap();
+        let part = written_net::bspline_surface_part(k, &net)?.unwrap();
+        Ok(Some(bits(part.gw_nurb().unwrap())))
+    })
+    .unwrap()
+    .unwrap();
+
+    let grown = loft();
+    offset_solid(&grown, 0.5, false).unwrap();
+    let held = session::with_body("the grown solid's wall", &grown, |_, b| {
+        let mut walls = Vec::new();
+        for &f in b.face_list() {
+            if let Some(SurfaceKind::BSpline(wall)) = b.face(f)?.surface.as_ref().map(|s| s.kind())
+            {
+                assert!(b
+                    .face(f)?
+                    .surface
+                    .as_ref()
+                    .unwrap()
+                    .offset_definition()
+                    .is_none());
+                walls.push(bits(wall.gw_nurb().unwrap()));
+            }
+        }
+        Ok(Some(walls))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(held.len(), 1, "one spline wall");
+    assert!(held[0] == written, "the wall is not the net written before");
+    let report = through_its_record(&grown)
+        .check(crate::CheckLevel::All)
+        .unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
 /// The rounded rectangle `x` in [x0, x1], `z` in [z0, z1] with corners of radius 8 on the plane
 /// y = `y`, counter-clockwise about -y from its bottom side's start, as SolidCraft places a
 /// sketch on x = (1, 0, 0), y = (0, 0, 1).

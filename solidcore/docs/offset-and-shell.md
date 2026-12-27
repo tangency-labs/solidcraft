@@ -152,6 +152,23 @@ so it moves onto the seam first, when certified bounds keep it within τ_v / 2 o
 of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
 old one (`closed_rims_on_seam`, #17608).
 
+A solid grown or shrunk as a whole (`offset_solid`, `solidcore-ops/src/offset.rs`) keeps its
+implicit offsets: the body's record writes each as a net, the certified one within half the
+tolerance the record states for the face, or a fit where that net has a joint not proved smooth
+(`written_face_surface`, `solidcore-ops/src/offset/written_net.rs`), and the body read back
+from the record holds that net. A seam edge of such a face lay on the implicit offset's seam,
+beside the written net's (2.4e-7 on a loft through three ellipses grown by 3), and the body read
+back was refused by the seam test. So where a face that stayed implicit has a seam edge,
+`offset_solid` puts that same net in the body, plain, without the offset as its definition, as
+the record holds it, and the seam edge on the net's seam as above (`seamed_faces_onto_nets`,
+`p1.rs`). The net is the one the writer would have written, made by the same function at the
+same tolerances, so the record holds the same surface as before. What changes on such a face
+is what the swap and the seam bring: the seam edge's curve, a rim vertex moved onto the seam
+with its tolerance, the face's domain (the net's own) and the UV trims made again on the net.
+The face's and the body's tolerances stay, and nothing is shrunk. A net the writer cannot make
+within the face's tolerance fails the offset, where it failed the writing of the body before.
+A face with no seam edge stays implicit and is written as before.
+
 ## 4. Folds, collapses and the largest wall
 
 ![Left: a parabolic face whose least radius of curvature is 10 at its apex, its offset by 10 towards the centre of curvature with a cusp on the focal curve, and the wall between them. Right: the same face offset by 14, a curve that crosses itself between two cusps.](offset-and-shell/fold.svg)
@@ -1360,8 +1377,9 @@ its chart. The outer operand of the difference keeps its own chart in either cas
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
 `symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
-`offset_sheet` is `offset_brep_simple` alone. A result is put in place only once it meets the
-expectation (`finish`, a closed solid for a thicken).
+`offset_sheet` is `offset_brep_simple` alone. `offset_solid` is `offset_brep_simple` on a solid,
+then the written nets of §3.2 for the faces with a seam whose offset stayed implicit. A result is
+put in place only once it meets the expectation (`finish`, a closed solid for a thicken).
 
 **The body tolerance is the input's.** The executive's approximation tolerance is the input's
 B-rep tolerance (`configured_executive`, `p2.rs`), the offset body is allocated with it
@@ -1423,6 +1441,7 @@ local operation.
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`, `a_cavity_is_kept_from_the_resolution_on`, `a_block_has_room_down_to_its_tolerance_whatever_its_size`, `a_ball_has_room_down_to_its_tolerance_whatever_its_size`, `a_feature_the_wall_fills_keeps_its_margin_of_a_thousandth_of_the_wall`, `a_sphere_face_is_bounded_by_its_sphere_or_its_patches`); ops `a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance`, `a_ball_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance` |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
+| a grown solid's seam on its written net's seam | `crates/solidcore-ops/src/offset/tests.rs` (`a_loft_through_three_ellipses_grown_sharp_cuts_a_block`, `a_grown_closed_lofts_wall_is_its_written_net`, `a_grown_closed_prism_is_grown_again`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
 
 **Open work**, to be filed as issues before it is claimed:

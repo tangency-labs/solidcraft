@@ -1848,75 +1848,18 @@ impl OffsetExecutive {
         let mut state = NotifyState::from_kernel_stores(notifications);
         for (f, new_surface, bound) in fix {
             state.with_kernel_env(kernel, |kernel, env| {
-                let face_ref = (env.key_of)(EntityRef::Face(f));
-                // SM_NO_GET_BREP is NULL in the pinned reference
-                ignore_status(face3::notify(
-                    brep,
-                    f,
-                    env,
-                    None,
-                    NotifyOperation::PreEdit,
-                    [Some(face_ref), None, None],
-                ))?;
-                let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
-                crate::topology::face::p2::set_uv_domain(brep, f, &domain)?;
-                // Not upstream: the net is the offset surface's own parametrisation (the base's,
-                // `certified_offset`), so the UV trims the face's uses hold on the offset surface
-                // are its trims on the net too; they are kept across the swap, as a record's
-                // blend keeps its trims when its definition is adopted. Dropping the edges' curves
-                // onto the net again (upstream) turned exact trims (an iso line of two points) into
-                // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
-                // (solidcore#3551, T-5010 and T-5017's thinner walls).
-                let kept = held_uv_trims(brep, f)?;
-                // swap the approx surface for the exact offset surface
-                crate::topology::brep::p2::replace_surface(
-                    kernel,
-                    brep,
-                    env,
-                    f,
-                    new_surface,
-                    face_ref,
-                    crate::topology::brep::p2::OldSurface::AddToDeletedList,
-                    false,
-                )?;
-                let kept = {
-                    let net = brep.face(f)?.surface.as_ref();
-                    kept.into_iter()
-                        .filter(|(_, trim)| keeps_trim_on_net(kernel, trim, net))
-                        .collect::<Vec<_>>()
-                };
-                for (eu, trim) in kept {
-                    brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
-                    if let Some(e) = eu::edge(brep, eu)? {
-                        let tolerance = brep.edge(e)?.tolerance;
-                        let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
+                net_onto_face(kernel, brep, env, f, new_surface, &mut |brep, e| {
+                    let tolerance = brep.edge(e)?.tolerance;
+                    let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
+                    entry.1 = entry.1.max(bound);
+                    let (v0, v1) = edge::start_end_vertices(brep, e)?;
+                    for v in [v0, v1].into_iter().flatten() {
+                        let tolerance = brep.vertex(v)?.tolerance;
+                        let entry = kept_vertices.entry(v).or_insert((tolerance, 0.0));
                         entry.1 = entry.1.max(bound);
-                        let (v0, v1) = edge::start_end_vertices(brep, e)?;
-                        for v in [v0, v1].into_iter().flatten() {
-                            let tolerance = brep.vertex(v)?.tolerance;
-                            let entry = kept_vertices.entry(v).or_insert((tolerance, 0.0));
-                            entry.1 = entry.1.max(bound);
-                        }
                     }
-                }
-                // the uses without a trim get one, and the vertices their gaps (upstream's
-                // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
-                crate::topology::face::p3::create_uv_trim_curves_notified(
-                    kernel,
-                    brep,
-                    f,
-                    true,
-                    None,
-                    Some(env),
-                )?;
-                ignore_status(face3::notify(
-                    brep,
-                    f,
-                    env,
-                    None,
-                    NotifyOperation::PostEdit,
-                    [Some(face_ref), None, None],
-                ))
+                    Ok(())
+                })
             })?;
             // (not upstream) the face holds its net, within the net's bound of the exact offset:
             // its tolerance, and its edges' (which lie on the exact offset), cover that bound
@@ -5838,6 +5781,148 @@ fn clear_offset_roles(b: &mut Brep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The faces of `brep` that hold an implicit offset surface and have a seam edge (an edge with
+/// the face on both of its sides), in face order.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub fn seamed_implicit_offset_faces(brep: &Brep) -> Result<Vec<FaceId>> {
+    let mut seamed = Vec::new();
+    for f in bp1::faces(brep, None)? {
+        if !matches!(
+            brep.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::OffsetSurface(_))
+        ) {
+            continue;
+        }
+        for e in face_edges(brep, f)? {
+            if edge::face_on_both_sides(brep, e, f)? {
+                seamed.push(f);
+                break;
+            }
+        }
+    }
+    Ok(seamed)
+}
+
+/// Not upstream: each face of `nets` given its net in place of the implicit offset it holds
+/// ([`net_onto_face`]), then its seam edges put on the net's seam ([`seams_onto_iso_curves`]).
+/// For a body whose implicit offset faces are written as nets later (a grown solid's, by the
+/// record's writer): the net of a face with a seam is put in the body here, so that the seam
+/// edge is the seam of the surface the body is written with. The net must be the one the writer
+/// writes for the face, within the tolerance the face already states, as no tolerance is raised
+/// here and nothing is shrunk; then the faces not in `nets` are written as before. `notifications`
+/// must be keyed by `brep`'s identities.
+///
+/// # Errors
+///
+/// Those of [`net_onto_face`] and of [`seams_onto_iso_curves`].
+pub fn seamed_faces_onto_nets(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    nets: Vec<(FaceId, Surface)>,
+    notifications: &mut NotificationStores<'_>,
+) -> Result<()> {
+    let mut replaced = Vec::new();
+    let mut state = NotifyState::from_kernel_stores(notifications);
+    for (f, net) in nets {
+        kernel.check_cancelled(OP)?;
+        state.with_kernel_env(kernel, |kernel, env| {
+            net_onto_face(kernel, brep, env, f, net, &mut |_, _| Ok(()))
+        })?;
+        replaced.push(f);
+    }
+    for f in replaced {
+        kernel.check_cancelled(OP)?;
+        seams_onto_iso_curves(kernel, brep, f, notifications)?;
+    }
+    Ok(())
+}
+
+/// Face `f` of `brep`, which holds an implicit offset, given the net `new_surface` in its place:
+/// the face is notified (`PRE_EDIT`), given the net's natural domain and the net
+/// (`SmBrep::ReplaceSurface`, the old surface to the deleted list), its uses' UV trims kept where
+/// they are trims on the net too ([`keeps_trim_on_net`]; `kept_on` is called with the edge of
+/// each use whose trim is kept, before the other uses get theirs), the uses without one given a
+/// new drop, and the face notified again (`POST_EDIT`). The swap of
+/// [`OffsetExecutive::replace_implicit_offsets`] and of [`seamed_faces_onto_nets`].
+///
+/// # Errors
+///
+/// Those of the net's domain, of `ReplaceSurface`, of `kept_on` and of the UV trims' creation.
+/// The notifications' statuses are not checked.
+fn net_onto_face(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    new_surface: Surface,
+    kept_on: &mut dyn FnMut(&Brep, EdgeId) -> Result<()>,
+) -> Result<()> {
+    let face_ref = (env.key_of)(EntityRef::Face(f));
+    // SM_NO_GET_BREP is NULL in the pinned reference
+    ignore_status(face3::notify(
+        brep,
+        f,
+        env,
+        None,
+        NotifyOperation::PreEdit,
+        [Some(face_ref), None, None],
+    ))?;
+    let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
+    crate::topology::face::p2::set_uv_domain(brep, f, &domain)?;
+    // Not upstream: the net is the offset surface's own parametrisation (the base's,
+    // `certified_offset`), so the UV trims the face's uses hold on the offset surface
+    // are its trims on the net too; they are kept across the swap, as a record's
+    // blend keeps its trims when its definition is adopted. Dropping the edges' curves
+    // onto the net again (upstream) turned exact trims (an iso line of two points) into
+    // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
+    // (solidcore#3551, T-5010 and T-5017's thinner walls).
+    let kept = held_uv_trims(brep, f)?;
+    // swap the approx surface for the exact offset surface
+    crate::topology::brep::p2::replace_surface(
+        kernel,
+        brep,
+        env,
+        f,
+        new_surface,
+        face_ref,
+        crate::topology::brep::p2::OldSurface::AddToDeletedList,
+        false,
+    )?;
+    let kept = {
+        let net = brep.face(f)?.surface.as_ref();
+        kept.into_iter()
+            .filter(|(_, trim)| keeps_trim_on_net(kernel, trim, net))
+            .collect::<Vec<_>>()
+    };
+    for (eu, trim) in kept {
+        brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
+        if let Some(e) = eu::edge(brep, eu)? {
+            kept_on(brep, e)?;
+        }
+    }
+    // the uses without a trim get one, and the vertices their gaps (upstream's
+    // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
+    crate::topology::face::p3::create_uv_trim_curves_notified(
+        kernel,
+        brep,
+        f,
+        true,
+        None,
+        Some(env),
+    )?;
+    ignore_status(face3::notify(
+        brep,
+        f,
+        env,
+        None,
+        NotifyOperation::PostEdit,
+        [Some(face_ref), None, None],
+    ))
 }
 
 /// Not upstream: each seam edge of face `f` (the face on both of its sides) whose UV trim

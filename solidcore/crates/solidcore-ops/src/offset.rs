@@ -41,9 +41,11 @@ use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
 use solidcore::offset::offset_executive::closed_thicken::{
-    orient_closed_sheet_outward, thicken_closed_symmetric,
+    orient_closed_sheet_outward, seamed_faces_onto_nets_simple, thicken_closed_symmetric,
 };
-use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
+use solidcore::offset::offset_executive::p1::{
+    certified_offset_surface_with_joints, seamed_implicit_offset_faces,
+};
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
     shell_brep_simple, OffsetOptions, ShellOptions,
@@ -2223,11 +2225,59 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
                         reason: "the grown body does not contain the body it was grown from",
                     }));
                 }
-                replace_closed(k, b, made, Expect::SOLID)
+                // (a runaway offset fit raises the body's tolerance: its other faces are stated
+                // at it, as [`replace_closed`] states them)
+                solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
+                if let Err(e) = seams_onto_written_nets(k, &mut made) {
+                    return Ok(Err(status(e, &|_| None)));
+                }
+                Ok(finish_closed(k, made, Expect::SOLID)?.map(|r| *b = r))
             }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// The faces of the grown body `made` that hold an implicit offset and have a seam edge, each
+/// given the net its record is written with ([`written_net::written_face_surface`]) as a plain
+/// net, and its seam edge put on that net's seam. Such a face's seam edge was lifted from the
+/// exact offset, so it lies within the face's tolerance of the written net but not on the net's
+/// seam, and the check of the body read back from its record refuses a vertex an edge leaves
+/// beside the seam (`SmFace` test #36, "Face Near missing Seam"). A face with no seam edge has
+/// no such edge: it stays the implicit offset, written as before. `made`'s faces must state the
+/// tolerances the record states ([`solidcore::topology::face::p3::raise_faces_to_body_tolerance`]).
+///
+/// # Errors
+/// The kernel's: a net the writer cannot make within the face's tolerance (the body could not be
+/// written either), and those of the swap and of the seam's curve.
+fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result<()> {
+    let seamed = seamed_implicit_offset_faces(made)?;
+    if seamed.is_empty() {
+        return Ok(());
+    }
+    let record =
+        written_net::record_tolerance(made, written_net::max_zone_tol(made).map_err(|(_, e)| e)?);
+    let mut nets = Vec::with_capacity(seamed.len());
+    for f in seamed {
+        let Some(surface) = made.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let mut net = written_net::written_face_surface(k, made, f, surface, record)
+            .map_err(|(_, e)| e)?
+            .ok_or_else(|| {
+                solidcore::error::Failure::new(
+                    "offset_solid",
+                    OffsetFailure::Defect {
+                        why: "the fit of a face's offset surface gave no surface",
+                    },
+                )
+                .into_error()
+            })?;
+        // (the record holds the net alone, not the offset it was certified against)
+        net.clear_definition();
+        nets.push((f, net));
+    }
+    seamed_faces_onto_nets_simple(k, made, nets)
 }
 
 /// Where each vertex of `b` lies.
@@ -2576,6 +2626,7 @@ pub fn draft_with(
 
 mod run_out;
 mod surface;
+pub mod written_net;
 pub use surface::offset_surface;
 
 #[cfg(test)]

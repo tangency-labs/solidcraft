@@ -1,0 +1,1 @@
+offset: a solid grown or shrunk as a whole whose face has a seam and an offset with no closed form (the wall of a closed loft or sweep) holds the net it was saved with before, and that face's seam edge lies on the net's seam, so the edge and its ends move by up to the net's fit
