@@ -670,4 +670,43 @@ fn a_tab_tip_flange_saved_with_a_bend_role_name_opens_on_the_tab() {
     );
     assert!((volume(&mut reopened) - want).abs() < 0.1, "volume {}", volume(&mut reopened));
     assert!(contains(&reopened, [100.0, y0 + 1.0, tip_z]), "tip flange should stay on the tab");
+    run(&mut reopened, "sketch.edit", json!({"sketch": "Tab"}));
+    run(&mut reopened, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4"], "translate": [-60, 0]}));
+    run(&mut reopened, "sketch.finish", json!({}));
+    assert!(
+        reopened.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        reopened.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>()
+    );
+    assert!((volume(&mut reopened) - want).abs() < 0.1, "after moving the tab: {}", volume(&mut reopened));
+    assert!(contains(&reopened, [40.0, y0 + 1.0, tip_z]), "the legacy-named tip flange should follow the tab");
+}
+
+/// An edge flange keeps its edge when the base sketch moves; the saved name must decide, not the pick point.
+#[test]
+fn an_edge_flange_on_a_base_plate_stays_on_its_edge_when_the_sketch_moves() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.4", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [0, 0], "p1": [300, 200] }));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({ "sketch": "Base" }));
+    run(&mut s, "sheet.flange", json!({ "type": "edge", "edges": [[150, 200, 0]], "height": 20 }));
+    let before = volume(&mut s);
+    run(&mut s, "sketch.edit", json!({ "sketch": "Base" }));
+    run(
+        &mut s,
+        "sketch.move",
+        json!({ "entities": ["l1", "l2", "l3", "l4"], "translate": [150, 100] }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    let after = volume(&mut s);
+    assert!(
+        (after - before).abs() < 0.1,
+        "moving the base sketch must not jump the back-edge flange: before {before} mm³, after {after} mm³"
+    );
 }

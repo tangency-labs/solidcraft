@@ -98,7 +98,7 @@ impl SurfaceSheet {
     }
 
     /// Records a tab sketch's lines on the panel it joined, in that panel's chart (see
-    /// [`crate::sheet_face_names::sketch_line`]), so rims on a bend-made panel keep the sketch
+    /// sketch-line rim naming in `sheet_face_names`), so rims on a bend-made panel keep the sketch
     /// curve's name when the tab moves (#40861). Each line is stored as `F<tab_feature>/<curve>` so
     /// this tab's rebuild does not displace another sketch's `l1` on the same panel.
     pub(crate) fn merge_tab_sketch_curves(

@@ -652,7 +652,79 @@ fn edge_of_bend(
     (s0 < lo - small || s1 > hi + small).then_some(RimEdge::Past { at_origin: s0 < lo - small })
 }
 
+/// Tab sketch curve ids (`F<feature>/<curve>`), distinct from contour keys that use a sketch name.
+pub(crate) fn is_tab_sketch_curve_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix('F') else { return false };
+    let Some((digits, curve)) = rest.split_once('/') else { return false };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) && !curve.is_empty()
+}
+
+fn sketch_curves_without_tabs(curves: &[(String, String, Vec2, Vec2)]) -> Vec<(String, String, Vec2, Vec2)> {
+    curves.iter().filter(|(_, id, _, _)| !is_tab_sketch_curve_id(id)).cloned().collect()
+}
+
+fn rim_edge_at_segment(
+    sheet: &Sheet,
+    recipes: &[(String, PanelMade)],
+    panel: usize,
+    curves: &[(String, String, Vec2, Vec2)],
+    a: Vec2,
+    b: Vec2,
+) -> Option<RimEdge> {
+    let r = root(sheet, recipes, panel);
+    let outline_lines: Vec<(Vec2, Vec2)> = sheet
+        .panels
+        .get(panel)?
+        .region
+        .outer
+        .segs
+        .iter()
+        .filter_map(|s| match *s {
+            Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((a, b)),
+            _ => None,
+        })
+        .collect();
+    match bend_making(sheet, r).or_else(|| contour_bend(sheet, recipes, r)) {
+        None => sketch_line(sheet, curves, r, a, b),
+        Some((an, span)) => {
+            sketch_line(sheet, curves, r, a, b).or_else(|| edge_of_bend(sheet, &outline_lines, an, span, a, b))
+        }
+    }
+}
+
 impl SurfaceSheet {
+    /// The model edge name saved before tab sketch curves renamed rims: tab `side:F<feature>/`
+    /// roles are the bend roles from [`rim_edge_at_segment`] without those curves (#40861).
+    pub(crate) fn legacy_tab_flange_edge_name(&self, body: &crate::ModelBody, edge: usize, modern: &str) -> Option<String> {
+        if !modern.contains("side:F") {
+            return Some(modern.to_string());
+        }
+        let mid = solidcraft_kernel::edge_middle(&body.body, edge).ok().flatten()?;
+        let free = self.free_edge_at(mid).ok().flatten()?;
+        let curves = sketch_curves_without_tabs(&self.sketch_curves);
+        let bend = rim_edge_at_segment(&self.sheet, &self.recipes, free.panel, &curves, free.a, free.b)?;
+        let role = match bend {
+            RimEdge::Far | RimEdge::End { .. } | RimEdge::Past { .. } => bend.role(),
+            _ => return Some(modern.to_string()),
+        };
+        let mut out = String::with_capacity(modern.len());
+        let mut rest = modern;
+        while let Some(i) = rest.find("side:F") {
+            out.push_str(&rest[..i]);
+            rest = &rest[i + 5..];
+            let Some(slash) = rest.find('/') else {
+                out.push_str("side:F");
+                out.push_str(rest);
+                return Some(out);
+            };
+            let end = rest[slash..].find(['|', ':']).map(|j| slash + j).unwrap_or(rest.len());
+            out.push_str(&role);
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
     /// The rim of panel `panel` along the line through `origin` along the unit `dir` (its chart),
     /// or beside it within `band` (a bend's anchor lies inside the edge its flange was drawn on,
     /// by its position's setback), as the sheet reports it ([`SheetPart::Rim`]): the nearest
