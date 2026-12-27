@@ -159,7 +159,7 @@ pub fn settled(
     b: &Body,
     op: solidcore_ops::boolean::BooleanOp,
 ) -> solidcore_ops::Result<Option<Body>> {
-    solidcore_ops::session::settling_contacts(
+    session::settling_contacts(
         || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
         |made| match made {
             Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),

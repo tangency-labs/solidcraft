@@ -1,4 +1,4 @@
-//! Designs saved by 0.70.0 and 0.71.0 in which an edge crosses a face twice a few thousandths of a
+//! Designs saved by 0.70.0, 0.71.0 and 0.73.0 in which an edge crosses a face twice a few thousandths of a
 //! millimetre apart: a box side in a chamfered bore, a ball's trim, a bar past a grooved block.
 
 use super::*;
