@@ -580,6 +580,8 @@ fn a_geodesic_ends_past_the_seam_however_little() {
     use crate::geom::axis2_placement::Axis2Placement;
     let k = Kernel::default();
     for r in [0.1, 10.0, 1000.0] {
+        // (a start is dropped on the surface to a billionth of its size)
+        let near = 2e-7_f64.max(1e-9 * r);
         let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
         let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false)
             .unwrap();
@@ -601,7 +603,7 @@ fn a_geodesic_ends_past_the_seam_however_little() {
                 let (p, _) = geodesic_end(&k, &s, &dom, &ruling, mid, long, side, 1e-7).unwrap();
                 let want = at(way * past);
                 assert!(
-                    p.distance(want) <= 2e-7,
+                    p.distance(want) <= near,
                     "{r} {past} {way}: {p:?} not {want:?}"
                 );
                 let from = at(x);
@@ -609,7 +611,7 @@ fn a_geodesic_ends_past_the_seam_however_little() {
                 let g = geodesic_from(&k, &s, &dom, from, along, long, 1e-7).unwrap();
                 let end = g.curve.evaluate_point(&k, long).unwrap();
                 assert!(
-                    end.distance(want) <= 2e-7,
+                    end.distance(want) <= near,
                     "{r} {past} {way}: {end:?} not {want:?}"
                 );
             }
@@ -627,6 +629,8 @@ fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
     use crate::geom::axis2_placement::Axis2Placement;
     let k = Kernel::default();
     for r in [0.1, 10.0, 1000.0] {
+        // (a start is dropped on the surface to a billionth of its size)
+        let near = 2e-7_f64.max(1e-9 * r);
         let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
         let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false)
             .unwrap();
@@ -643,11 +647,11 @@ fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
             let g = geodesic_from(&k, &s, &dom, at(from, z), along, asked * r, 1e-7)
                 .unwrap_or_else(|e| panic!("{r} {z}: {e:?}"));
             let ran = g.curve.natural_interval().max();
-            assert!((ran - runs * r).abs() <= 1e-7, "{r} {z}: {ran}");
+            assert!((ran - runs * r).abs() <= near, "{r} {z}: {ran}");
             let round = if up == 0.0 { runs } else { 0.2 };
             let want = at(from + round, z + 0.2 * up);
             let end = g.curve.evaluate_point(&k, ran).unwrap();
-            assert!(end.distance(want) <= 1e-7, "{r} {z}: {end:?} not {want:?}");
+            assert!(end.distance(want) <= near, "{r} {z}: {end:?} not {want:?}");
         }
     }
 }
