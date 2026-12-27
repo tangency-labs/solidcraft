@@ -1746,6 +1746,45 @@ fn faces_loops_apart(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
     Ok(())
 }
 
+/// Not upstream (#37969): no face of the difference or intersection `b` is left between two edges
+/// that coincide (`SmFace::Test #33`). Two boxes whose corner edges lie 2e-5 apart came back with
+/// such a face, or as two of them alone, once the stretch of their crossing outside a face was
+/// left out ([`crate::kernel::WorkCounters::crossings_outside_a_face`]): only then is it asked,
+/// and only of a face with one loop of two edges. The application's booleans collapse such a face where the two edges are proved one
+/// (`collapse_proved_coincident_two_edge_faces`) and check the rest themselves, so they call the
+/// merge without this.
+///
+/// # Errors
+///
+/// [`crate::error::boolean::BooleanFailure::Defect`]; cancellation and unported calls of the
+/// test. A test that cannot be run proves nothing and passes.
+fn no_coincident_two_edge_face(k: &Kernel, b: &mut Brep) -> Result<()> {
+    for f in b.face_list().to_vec() {
+        let [l] = crate::topology::face::p2::loops(b, f, false, None)?[..] else {
+            continue;
+        };
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
+        if crate::topology::loopuse::edgeuses(b, lu, None, None)?.len() != 2 {
+            continue;
+        }
+        match crate::topology::face::assert_tests::assert_test_face33(k, b, f) {
+            Ok(false) => {
+                return Err(SolidError::boolean_defect(
+                    OP_BOOLEAN,
+                    BooleanStage::Merge,
+                    "the result has a face between two edges that coincide: the solids meet in a \
+                     strip too thin for the merge to close",
+                ));
+            }
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(true) | Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
     crate::topology::brep::p2::is_manifold_solid(brep)
 }
@@ -2519,7 +2558,12 @@ where
 /// The merge's error ([`SolidError::Unported`] until `SmMerge` is ported).
 pub fn boolean_difference(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Brep> {
     validate_boolean_operands(BooleanOperation::Difference)?;
-    merge_boolean(k, brep1, brep2, BooleanOperation::Difference, None).map(|o| o.result)
+    let left_out = k.work_counters.crossings_outside_a_face();
+    let mut result = merge_boolean(k, brep1, brep2, BooleanOperation::Difference, None)?.result;
+    if k.work_counters.crossings_outside_a_face() > left_out {
+        no_coincident_two_edge_face(k, &mut result)?;
+    }
+    Ok(result)
 }
 
 /// Intersects two B-reps (`SmApiBooleanIntersection`); `brep2` is consumed.
@@ -2529,7 +2573,12 @@ pub fn boolean_difference(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Br
 /// The merge's error ([`SolidError::Unported`] until `SmMerge` is ported).
 pub fn boolean_intersection(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Brep> {
     validate_boolean_operands(BooleanOperation::Intersection)?;
-    merge_boolean(k, brep1, brep2, BooleanOperation::Intersection, None).map(|o| o.result)
+    let left_out = k.work_counters.crossings_outside_a_face();
+    let mut result = merge_boolean(k, brep1, brep2, BooleanOperation::Intersection, None)?.result;
+    if k.work_counters.crossings_outside_a_face() > left_out {
+        no_coincident_two_edge_face(k, &mut result)?;
+    }
+    Ok(result)
 }
 
 /// Merges `brep2` into `brep1` (`SmApiBooleanMerge`); `brep2` is consumed.

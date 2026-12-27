@@ -2432,6 +2432,7 @@ fn classify_face_interval_on<O: ClassObject>(
         && runs_outside_face(k, access, ctx, &ivl.interval)?
         && !starts_inside_face(k, access, ctx, &ivl.interval, did_min)?
     {
+        k.work_counters.add_crossing_outside_a_face();
         return Ok(());
     }
 

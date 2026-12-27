@@ -26,7 +26,6 @@
 )] // test helpers
 
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
-use solidcore::error::boolean::BooleanFailure;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
@@ -560,34 +559,35 @@ fn wr_614_union_below_the_collapse_offsets_is_two_touching_solids() {
 
 /// The narrow strip at d = 1e-6, on the collapse boundary (B's corner P0 and A's corner C
 /// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). The
-/// imprint still makes one vertex of the two, whose tolerance would have to cover twice their
-/// gap (4.0e-5), and a ball that size reaches a vertex it does not bound: each Boolean is
-/// refused with `MergedVertexReaches`. Before #37969 each was refused a stage earlier, by
-/// `SetPointClassParameters` (WR-658): an edge 4 mm long had been imprinted on a face it runs
-/// up to 4 mm outside of, read as inside from one end alone, and a point of it had no nearest
-/// point on that face's surface. That crossing is no longer drawn on the face. No valid body is
-/// returned either way.
+/// imprint makes one vertex of the two. The union is one valid solid: by hand its volume is
+/// 64 + 64 less the wedge the cubes share, 20.2 d^2 = 2e-11, and P0 with C, above and below, leave
+/// 14 of the cubes' 16 vertices. The intersection and the difference would each keep a face
+/// between two edges that coincide, so they are refused. Before #37969 all three were refused: an
+/// edge 4 mm long had been imprinted on a face it runs up to 4 mm outside of, read as inside from
+/// one end alone. That crossing is no longer drawn on the face.
 #[test]
-fn wr_614_strip_at_its_collapse_boundary_is_refused() {
-    use solidcore::SolidError;
-    for op in ["union", "intersection", "difference"] {
+fn wr_614_strip_at_its_collapse_boundary_unites_and_the_rest_is_refused() {
+    let mut k = Kernel::default();
+    let (a, b) = strip_cubes(&mut k, 1e-6);
+    let mut u = boolean_union(&mut k, a, b).unwrap();
+    assert_eq!(shape(&u), (12, 24, 14, 1, true));
+    assert_valid(&mut k, &mut u, "union");
+    let v = volume(&k, &mut u);
+    assert!((v - 128.0).abs() <= ACCURACY * 128.0, "union volume {v}");
+    for op in ["intersection", "difference"] {
         let mut k = Kernel::default();
         let (a, b) = strip_cubes(&mut k, 1e-6);
-        let r = match op {
-            "union" => boolean_union(&mut k, a, b),
-            "intersection" => boolean_intersection(&mut k, a, b),
-            _ => boolean_difference(&mut k, a, b),
+        let r = if op == "intersection" {
+            boolean_intersection(&mut k, a, b)
+        } else {
+            boolean_difference(&mut k, a, b)
         };
-        let Err(e @ SolidError::Failed(_)) = &r else {
+        let Err(e) = &r else {
             panic!("{op}: a refusal, got {:?}", r.map(|b| shape(&b)));
         };
-        let Some(BooleanFailure::MergedVertexReaches { needed, fits_below }) = e.boolean_failure()
-        else {
-            panic!("{op}: {e:?}");
-        };
         assert!(
-            (needed - 2.0 * 20.02e-6).abs() < 2e-7 && fits_below.is_some_and(|fits| fits < *needed),
-            "{op}: {e:?}"
+            e.to_string().contains("two edges that coincide"),
+            "{op}: {e}"
         );
     }
 }
