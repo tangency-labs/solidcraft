@@ -776,8 +776,13 @@ pub fn is_read_only_on_disk(path: &Path) -> bool {
 /// since, even while `bytes` were being made or written, nothing is replaced and the error is one
 /// [`is_changed_on_disk`] knows. `None` replaces whatever is there.
 pub fn write_design_atomic(path: &Path, bytes: &[u8], expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
+    write_expected_atomic(path, bytes, true, expected)
+}
+
+/// [`write_design_atomic`], with a `backup` or without.
+pub fn write_expected_atomic(path: &Path, bytes: &[u8], backup: bool, expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
-    write_atomic_with(path, bytes, true, expected, |file| stamp = FileStamp::from_file(file))?;
+    write_atomic_with(path, bytes, backup, expected, |file| stamp = FileStamp::from_file(file))?;
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 

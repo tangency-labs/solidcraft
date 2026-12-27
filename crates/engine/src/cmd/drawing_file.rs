@@ -17,6 +17,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
+use solidcraft_io::design_lock::{FileStamp, changed_since};
 
 use super::CommandSpec;
 use super::design_link::{absolute, resolve, same_file, stored};
@@ -197,8 +198,9 @@ pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std:
 
 /// What each drawing file held before a save wrote to it (`None`: there was no file), to put back
 /// when the save goes no further: a drawing file already written names the design where it was
-/// being saved, which may not be there.
-pub(crate) struct Written<'a>(Vec<(&'a str, Option<Vec<u8>>)>);
+/// being saved, which may not be there. Last, the stamp of the file the save wrote (`None`: that
+/// write failed, or the browser), as another program may have written it since.
+pub(crate) struct Written<'a>(Vec<(&'a str, Option<Vec<u8>>, Option<FileStamp>)>);
 
 impl Written<'_> {
     /// Put the files back as they were. Returns what to add to the save's error: the files that
@@ -207,8 +209,8 @@ impl Written<'_> {
         let mut left = String::new();
         // Also after a cancelled save, whose watch would stop these writes too.
         solidcraft_kernel::watch::scoped(None, || {
-            for (file, before) in self.0 {
-                if let Err(e) = restore(file, before) {
+            for (file, before, ours) in self.0 {
+                if let Err(e) = restore(file, before, ours.as_ref()) {
                     left.push_str(&format!("; {file} was written and could not be put back: {e}"));
                 }
             }
@@ -218,9 +220,12 @@ impl Written<'_> {
 }
 
 /// `file` as it was before the save: its earlier bytes, or nothing there. A file the save did not
-/// get to change is left alone.
-fn restore(file: &str, before: Option<Vec<u8>>) -> std::io::Result<()> {
+/// get to change is left alone, and so is one that is no longer `ours`: another program's work.
+fn restore(file: &str, before: Option<Vec<u8>>, ours: Option<&FileStamp>) -> std::io::Result<()> {
     let Some(before) = before else {
+        if ours.is_some_and(|ours| changed_since(file, ours)) {
+            return Ok(());
+        }
         // The file the write made: where a link at `file` leads, not the link. When the link
         // can't be followed, the write could not follow it either.
         let Ok(made) = solidcraft_io::safe_write::atomic_write_path(Path::new(file)) else { return Ok(()) };
@@ -232,7 +237,10 @@ fn restore(file: &str, before: Option<Vec<u8>>) -> std::io::Result<()> {
     if solidcraft_io::vfs::read(file, solidcraft_io::MAX_DESIGN_BYTES).is_ok_and(|now| now == before) {
         return Ok(());
     }
-    solidcraft_io::write_atomic(Path::new(file), &before, false)
+    match solidcraft_io::safe_write::write_expected_atomic(Path::new(file), &before, false, ours) {
+        Err(e) if !solidcraft_io::safe_write::is_changed_on_disk(&e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Write each of the design's drawings kept in a file of its own ([`Session::drawing_files`]) to
@@ -271,8 +279,12 @@ fn write_one<'a>(s: &Session, id: u64, design: &str, file: &'a str, written: &mu
         Err(e) => return Err(format!("{file}: {e}")),
     };
     // Kept before the write: one made in place (a document portal) can fail part way.
-    written.0.push((file, before));
-    solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| format!("{file}: {e}"))
+    written.0.push((file, before, None));
+    let ours = solidcraft_io::safe_write::write_expected_atomic(Path::new(file), &bytes, false, None).map_err(|e| format!("{file}: {e}"))?;
+    if let Some(last) = written.0.last_mut() {
+        last.2 = ours;
+    }
+    Ok(())
 }
 
 impl Session {
