@@ -14618,7 +14618,11 @@ fn or_with_corners_after_the_trim<T>(
 /// [`law_corners_or_as_before`]: of 500 fillets on such rims (2026-12-26) the 313 that build with
 /// them split build without too, and five more.
 ///
-/// The straight attempt has a limit on its work ([`FilletLaw::with_past_fit`]). Its result passes
+/// The straight attempt has a limit on its work ([`FilletLaw::with_past_fit`]). Where it failed and
+/// not for the proof of its surfaces alone ([`PastFit::only_unproved`]), it is not made again when
+/// the operation is done a second time ([`crate::session::settling_crossings`]): of 1,000 such
+/// fillets 60 built straight, 11 of them at a later attempt, each after one whose surfaces were all
+/// unproved. Its result passes
 /// the checks every blend's does, and where it does not build the first refusal stands. A
 /// cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn fitted_or_straight_past<T>(
@@ -14632,22 +14636,26 @@ fn fitted_or_straight_past<T>(
     let edits = body.edits_now();
     let refused = match run(&fitted) {
         Err(e @ (Error::BlendFailed { .. } | Error::BlendNotCertified { .. }))
-            if fitted.ran_away() =>
+            if fitted.ran_away() && crate::session::straight_try_may_help() =>
         {
             e
         }
         made => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let straight = PastFit::straight();
     let again = crate::body::expecting_unchanged(body, edits, || {
         crate::attempts::run("ops.blend.law_straight_past_its_fit", || {
-            with_law_corners_as_before(|| again(&PastFit::straight()))
+            with_law_corners_as_before(|| again(&straight))
         })
     });
     match again {
         Ok(made) => Ok(made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => {
+            if !straight.only_unproved() {
+                crate::session::no_more_straight_tries();
+            }
             crate::session::note_back(note);
             crate::session::failure_back(failed);
             Err(refused)

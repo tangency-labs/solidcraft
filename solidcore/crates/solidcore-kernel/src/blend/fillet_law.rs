@@ -137,6 +137,8 @@ impl RoundingLetBy {
 pub struct PastFit {
     straight: bool,
     ran_away: Arc<AtomicBool>,
+    proved: Arc<AtomicBool>,
+    unproved: Arc<AtomicBool>,
 }
 
 impl PastFit {
@@ -145,7 +147,7 @@ impl PastFit {
     pub fn straight() -> Self {
         Self {
             straight: true,
-            ran_away: Arc::default(),
+            ..Self::default()
         }
     }
 
@@ -153,6 +155,13 @@ impl PastFit {
     #[must_use]
     pub fn ran_away(&self) -> bool {
         self.ran_away.load(Ordering::Relaxed)
+    }
+
+    /// Whether a round's surface was built by one of the laws and none of them was proved: the
+    /// proof alone refused the fillet, and not what is done with the round after it.
+    #[must_use]
+    pub fn only_unproved(&self) -> bool {
+        self.unproved.load(Ordering::Relaxed) && !self.proved.load(Ordering::Relaxed)
     }
 }
 
@@ -287,6 +296,16 @@ impl FilletLaw {
         self.proof_work
             .as_ref()
             .map_or(most, |work| work.left(most))
+    }
+
+    /// Notes whether a short proof of this law's round held ([`PastFit::only_unproved`]).
+    pub fn note_proof(&self, held: bool) {
+        let note = if held {
+            &self.past_fit.proved
+        } else {
+            &self.past_fit.unproved
+        };
+        note.store(true, Ordering::Relaxed);
     }
 
     /// Counts the pieces a short proof of this law's round enclosed.

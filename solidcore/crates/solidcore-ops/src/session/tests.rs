@@ -1583,3 +1583,27 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
     assert_eq!(run(false, &[1, 2], true, true), (1, 1));
     assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
 }
+
+/// (solidcraft#38863) A straight try that is said not to help is not made again in the same
+/// operation, is made in the next one and in an operation inside it, and outside any operation
+/// nothing is remembered.
+#[test]
+fn a_straight_try_is_given_up_for_one_operation_only() {
+    no_more_straight_tries();
+    assert!(straight_try_may_help(), "outside an operation");
+    for _ in 0..2 {
+        settling_crossings(|| {
+            assert!(straight_try_may_help());
+            no_more_straight_tries();
+            assert!(!straight_try_may_help());
+            settling_crossings(|| {
+                assert!(straight_try_may_help(), "an operation of its own");
+                Ok(())
+            })?;
+            assert!(!straight_try_may_help(), "put back after it");
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert!(straight_try_may_help());
+}

@@ -538,6 +538,44 @@ fn settling<T>(
     (first, Some(false))
 }
 
+/// The tries of one operation at a variable round whose law goes on straight past its fit
+/// (`fitted_or_straight_past` in `blend`, tangency-labs/solidcraft#38863): the operation may be
+/// done again ([`settling_crossings`]), and its second time makes that try again only where it can
+/// come out otherwise. Holds the thread's earlier state and puts it back.
+struct StraightTries(Option<bool>);
+
+thread_local! {
+    /// Whether such a try is worth making in the operation under way; `None` outside one.
+    static STRAIGHT_TRIES: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+impl StraightTries {
+    fn of_one_operation() -> Self {
+        Self(STRAIGHT_TRIES.with(|c| c.replace(Some(true))))
+    }
+}
+
+impl Drop for StraightTries {
+    fn drop(&mut self) {
+        STRAIGHT_TRIES.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether a straight try is worth making ([`StraightTries`]): not again in one operation once
+/// [`no_more_straight_tries`] was said there.
+pub(crate) fn straight_try_may_help() -> bool {
+    STRAIGHT_TRIES.with(Cell::get).unwrap_or(true)
+}
+
+/// No further straight try in the operation under way ([`StraightTries`]).
+pub(crate) fn no_more_straight_tries() {
+    STRAIGHT_TRIES.with(|c| {
+        if c.get().is_some() {
+            c.set(Some(false));
+        }
+    });
+}
+
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
 /// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862) where it was refused after some were added; what it answers then
@@ -547,6 +585,7 @@ fn settling<T>(
 /// # Errors
 /// Those of `attempt`.
 pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let _tries = StraightTries::of_one_operation();
     let own = CONTACTS.with(|c| c.borrow().clone());
     let crossings = own.crossings().watched();
     let first = reading_contacts(own.clone().with_crossings(&crossings), &mut attempt);
