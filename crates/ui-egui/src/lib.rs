@@ -4532,11 +4532,15 @@ impl SolveApp {
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
+            let open = self.session.doc.sketch(sketch).ok();
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
-                    // A point kept from a sketch finished before names that sketch, not this one.
+                    // A point kept from a sketch finished before names that sketch, not this one,
+                    // unless this one has a point of that whole id.
                     let id = id.as_str();
-                    let (sketch, id) = solidcraft_engine::Sel::point_sketch(id).unwrap_or((sketch, id));
+                    let own = open.is_some_and(|open| open.resolve_point(id).is_some());
+                    let named = solidcraft_engine::Sel::point_sketch(id).filter(|_| !own);
+                    let (sketch, id) = named.unwrap_or((sketch, id));
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.to_string() };
                 }
             }
