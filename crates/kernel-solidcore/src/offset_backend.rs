@@ -583,10 +583,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let first_built = |walls: &[f64]| {
         let found = crate::par::first_beside(walls, |&wall| match attempt(wall, false) {
             Ok(_) => Some(Ok(wall)),
-            Err(refusal) if ends_the_search(&refusal.0) => Some(Err(refusal.0)),
+            // its code is kept by the thread the try ran on, so it goes along
+            Err(refusal) if ends_the_search(&refusal.0) => {
+                let code = crate::failure::code_for(&refusal.0);
+                Some(Err((refusal.0, code)))
+            }
             Err(_) => None,
         });
-        found.transpose()
+        found.transpose().map_err(|(error, code)| crate::failure::remember(error, code))
     };
     let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,

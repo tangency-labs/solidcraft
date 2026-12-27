@@ -163,7 +163,7 @@ impl OneBranch<'_> {
     /// The widest gap, of `least` and four times that again and again up to `most`, for which
     /// [`Self::over`] proves the one curve as its `apart`: so it is proved wherever the surfaces are
     /// shown to be no farther than that from each other at the traces. `None` where it is not
-    /// proved for `least`.
+    /// proved for `least`, or `least` is not more than zero: four times nothing is nothing.
     ///
     /// # Errors
     ///
@@ -174,7 +174,7 @@ impl OneBranch<'_> {
         along: (Vec3, [[f64; 2]; 2]),
         [least, most]: [f64; 2],
     ) -> Result<Option<f64>> {
-        if !self.over(boxes, along, least)? {
+        if !(least > 0.0 && self.over(boxes, along, least)?) {
             return Ok(None);
         }
         let mut widest = least;

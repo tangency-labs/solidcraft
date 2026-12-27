@@ -3357,7 +3357,10 @@ fn heal_curve_cusps_halves_the_edge_spans_until_a_smooth_trim_fits() {
     let mut points: Vec<[f64; 2]> = (0..SPANS + DEGREE)
         .map(|i| {
             let x = knots[i + 1..=i + DEGREE].iter().sum::<f64>() / DEGREE as f64;
-            [10.0 * x, 5.0 + 0.3 * (9.0 * std::f64::consts::PI * x).sin()]
+            [
+                10.0 * x,
+                5.0 + 0.3 * det::sin(9.0 * std::f64::consts::PI * x),
+            ]
         })
         .collect();
     let flat = |p: &[[f64; 2]]| -> Vec<[f64; 3]> { p.iter().map(|p| [p[0], p[1], 0.0]).collect() };
