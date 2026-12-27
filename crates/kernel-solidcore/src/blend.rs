@@ -1478,10 +1478,9 @@ fn round_near_wall(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn, w: &S
     let (c, top) = solidcore_ops::wall_carried_face_ordered(&form.0, &form.1, *e, radius, &w.wall).ok()??;
     let faces = Faces::of(&local).ok()?;
     let steps = CarryOn { body: &local, faces: Some((&faces, *e)), beside: None };
-    let round = |b: &Body| crate::blend_smlib::fillet(b, &[pick], radius, turn);
-    let blend = |carried: &Traced| carried.blended(&[pick], &[*e], round);
-    let fill = solidcore_ops::carried_wall_fill(&steps, &Traced::asked(&local), &c, &top, w.wall.near.fill_reach, blend).ok()??;
-    Some(fill.body)
+    // (what it adds is joined to the body as a body of its own: no history of it is read)
+    let blend = |carried: &Traced| crate::blend_smlib::fillet(&carried.body, &[pick], radius, turn).map(Traced::made);
+    solidcore_ops::carried_wall_fill(&steps, &Traced::asked(&local), &c, &top, w.wall.near.fill_reach, blend).ok()?.map(|b| b.body)
 }
 
 /// A failed step of the kernel's carried-on recipe as this adapter words it: what the step
