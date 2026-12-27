@@ -1,1 +1,0 @@
-offset: a fillet whose larger round takes another picked edge whole that it runs on into rounds both where one pass over them builds (#37198)

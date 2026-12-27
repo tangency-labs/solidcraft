@@ -14,6 +14,7 @@
 //! | [`tolerance`], [`set_tolerance`], [`refresh_tolerance`] | `SmVertex::GetTolerance`, `SetTolerance`, `RefreshTolerance` (`SM_USE_OLDTOL`) |
 //! | `edge_end_reach` (crate)                    | none (not upstream: a bound on the vertex's distance to its edge ends) |
 //! | `cover_merged_ends` (crate)                 | none (not upstream: a point merge's vertex covers its edge ends, #21340) |
+//! | [`cover_ends_and_faces`]                    | none (not upstream: a fillet's vertex covers its edge ends and faces, #33644) |
 //! | [`is_exact`], [`set_exact`]                 | `SmVertex::IsExact`, `SetExact` (without `SM_TOLERANT_WATCH`) |
 //! | [`poly_vertex`], [`set_poly_vertex`]        | `SmVertex::GetPolyVertex`, `SetPolyVertex`       |
 //! | [`primary_vertexuse`], [`vertexuses`], [`vertexuses_with_attribute`] | `SmVertex::GetPrimaryVertexuse`, `GetVertexuses` |
@@ -1524,6 +1525,56 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
         set_tolerance(b, v, cover, true, true)?;
     }
     Ok(())
+}
+
+/// Not upstream (#33644): grows `v` to twice its largest distance from the ends of its edges
+/// and from its faces' surfaces, where that distance is within the tolerance it has. `v` then
+/// covers them as `AssertValid` asks (each within half the tolerance).
+///
+/// An edge joined at `v` is given twice its own distance from a face, measured where its curve
+/// ends, and `v` takes that tolerance from it. The curve can end a hair short of `v`, where the
+/// face is a hair nearer: the end of a fillet's rail 4.473234e-5 from the round beside it had an
+/// edge ending 1.2e-7 short of it, and so a tolerance made for 4.473203e-5. The vertex's own
+/// distance is measured here instead, once its point, its edges, and its faces are final, and
+/// rounded up: by 4 ulps for each step, and by the rounding of the point's coordinates.
+///
+/// Without `grow` nothing is changed. Gives whether `v` was grown, or would be: a corner's larger
+/// tolerance changes how later features end there, by up to a few 1e-4 mm, so a round that builds
+/// without it is left without (#36057).
+///
+/// Grow-only, and at most doubles the tolerance. A distance past the tolerance is no rounding,
+/// and is left for the check to report; so is a tolerance the check would refuse as too wide.
+/// (Measuring a face's gap can itself grow the vertex, to cover a face it does not reach; that
+/// is undone, or such a distance would go unreported.)
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the face gaps that are not swallowed
+/// (unported, cancelled).
+pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId, grow: bool) -> Result<bool> {
+    let up = |x: f64| x * (1.0 + 4.0 * f64::EPSILON);
+    let own = tolerance(b, v)?;
+    let at = b.vertex(v)?.point;
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let rounding = crate::nurbs::math::gamma(64) * size;
+    let mut reach = edge_end_reach(k, b, v)?;
+    for vu in vertexuses(b, v)? {
+        let gap = crate::error::ignored(vertexuse::vertex_face_gap(k, b, vu, true))?.flatten();
+        if let Some(gap) = gap {
+            let far = up(gap.gap_3d + rounding);
+            if far.is_finite() {
+                reach = reach.max(far);
+            }
+        }
+    }
+    set_tolerance(b, v, own, false, true)?;
+    let cover = up(2.0 * reach);
+    let limit = tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    let grows = reach <= own && cover > own && cover < limit;
+    if grows && grow {
+        set_tolerance(b, v, cover, true, true)?;
+    }
+    Ok(grows)
 }
 
 /// A certified upper bound on the distance from `at` to `curve`'s point at `t`: the
@@ -3335,6 +3386,33 @@ mod tests {
         assert!(tol > 0.6 && tol < 0.62, "{tol}");
     }
 
+    /// #33644: a box's corner vertex 3e-4 off along z, so 3e-4 from its three edges' ends and
+    /// from the face square to z: with a tolerance of 5e-4 it grows to twice that distance,
+    /// 6e-4, rounded up; at 2e-4 the distance is no rounding, and at 7e-4 it is covered
+    /// already, so both stay.
+    #[test]
+    fn issue_33644_a_vertex_covers_its_own_distance_from_ends_and_faces() {
+        for (tol, grows) in [(5e-4, true), (2e-4, false), (7e-4, false)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            let v = b.vertex_list()[0];
+            let r = b.vertex_mut(v).unwrap();
+            r.point += Vec3::new(0.0, 0.0, 3e-4);
+            r.tolerance = tol;
+            assert_eq!(cover_ends_and_faces(&k, &mut b, v, false).unwrap(), grows);
+            assert_eq!(b.vertex(v).unwrap().tolerance, tol, "asked only whether");
+            assert_eq!(cover_ends_and_faces(&k, &mut b, v, true).unwrap(), grows);
+            let now = b.vertex(v).unwrap().tolerance;
+            if grows {
+                assert!((6e-4..6.000_001e-4).contains(&now), "{tol}: {now}");
+            } else {
+                assert_eq!(now, tol);
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Ent(EntityRef);
 
@@ -3524,6 +3602,132 @@ mod tests {
         .unwrap();
         assert_eq!(b.vertex(v[1]).unwrap().point, at);
         assert_eq!(tolerance(&b, v[1]).unwrap(), ZONE_TOL_3D);
+    }
+
+    /// The chain's first edge, the line from the origin to `(2 x, 0, 0)`, split at its middle
+    /// by a merge of the source point `gap` beside the middle, across the edge, with
+    /// `on_seam` as `PointClassification::set_src_on_seam`: the new vertex's point and
+    /// tolerance.
+    fn split_beside(x: f64, gap: f64, on_seam: bool) -> (Point3, f64) {
+        split_beside_at(x, gap, on_seam, None, false).0
+    }
+
+    /// [`split_beside`] of an edge at `edge_tol`, the vertex left on the edge where that covers
+    /// the seam point (`ContactReadings::on_loose_edges`) if `keeps`; and whether one was moved
+    /// off such an edge.
+    fn split_beside_at(
+        x: f64,
+        gap: f64,
+        on_seam: bool,
+        edge_tol: Option<f64>,
+        keeps: bool,
+    ) -> ((Point3, f64), bool) {
+        use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
+        let mut k = Kernel::default();
+        let (mut b, _, e) = chain(true, Vec3::new(2.0 * x, 0.0, 0.0), Vec3::Y);
+        b.set_editing_enabled(true); // a closed body's edge is not split
+        if keeps {
+            let readings = k.contact_readings().on_loose_edges();
+            k.set_contact_readings(readings);
+        }
+        if let Some(tol) = edge_tol {
+            b.edge_mut(e[0]).unwrap().tolerance = tol;
+        }
+        let mut pc = PointClassification::new(ZONE_TOL_3D);
+        pc.set_class_object(PointClassType::Edge, Some(Ent(EntityRef::Edge(e[0]))));
+        pc.set_t_param(0.5, false);
+        pc.set_src_on_seam(on_seam);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        pc.merge_into_brep(
+            &mut k,
+            Vec3::new(x, 0.0, gap),
+            BrepMerge {
+                brep: &mut b,
+                target: EntityRef::Edge(e[0]),
+                handle: &Ent,
+                notifications: &mut env,
+                curve_ref: &|x, kind| ObjectRef {
+                    key: ObjectKey(((kind as u64) << 32) | u64::from(x.index())),
+                    type_code: kind,
+                },
+            },
+        )
+        .unwrap();
+        let Some(Ent(EntityRef::Vertex(v))) = pc.object() else {
+            panic!("the split made no vertex: {:?}", pc.object());
+        };
+        let made = (b.vertex(v).unwrap().point, tolerance(&b, v).unwrap());
+        (made, k.contact_readings().left_a_loose_edge())
+    }
+
+    /// solidcraft#38173: a source point on a seam of the other object holds the vertex an edge
+    /// split makes only where the two are two points. The scaled zero at `(x, 0, 0)` is
+    /// `1e-12 (1 + x)`, and the seam test takes a vertex to be on the seam under 1e-9:
+    /// - `x = 46`, gap 1.6e-14, two roundings of a coordinate there (one is 7.1e-15), under
+    ///   4.7e-11: one point, so the vertex stays on the edge, as it does without the seam;
+    /// - `x = 46`, gap 1e-8, a spline edge beside its sphere (#36678): on the seam point;
+    /// - `x = 2000`, gap 1.5e-9, under the scaled zero there, 2.001e-9, but past 1e-9: on the
+    ///   seam point, since the seam test would refuse the vertex beside it.
+    #[test]
+    fn a_split_vertex_moves_onto_a_seam_only_from_another_point() {
+        let (at, tol) = split_beside(46.0, 1.6e-14, true);
+        let (plain, plain_tol) = split_beside(46.0, 1.6e-14, false);
+        assert_eq!(at, plain);
+        assert_eq!(at.z.to_bits(), 0.0_f64.to_bits(), "on the edge: {at:?}");
+        assert_eq!(tol.to_bits(), plain_tol.to_bits());
+        for (x, gap) in [(46.0, 1e-8), (2000.0, 1.5e-9)] {
+            let (at, _) = split_beside(x, gap, true);
+            assert_eq!(at, Vec3::new(x, 0.0, gap));
+        }
+        let (beside, _) = split_beside(2000.0, 1.5e-9, false);
+        assert_eq!(beside.z.to_bits(), 0.0_f64.to_bits(), "{beside:?}");
+    }
+
+    /// An edge at tolerance 0.04, as one read from a file that lies 0.02 beside its face, split
+    /// 0.0199 beside a seam point of the other object. Its tolerance covers the seam point's
+    /// neighbourhood: the vertex goes to the seam, which is noted, or stays on the edge where that
+    /// is asked for, as it does without the seam.
+    #[test]
+    fn a_split_vertex_beside_a_seam_stays_on_a_loose_edge_where_asked() {
+        let split = |gap, on_seam, keeps| split_beside_at(46.0, gap, on_seam, Some(0.04), keeps);
+        let ((at, _), left) = split(0.0199, true, false);
+        assert_eq!((at, left), (Vec3::new(46.0, 0.0, 0.0199), true));
+        let kept = split(0.0199, true, true);
+        assert_eq!(kept, split(0.0199, false, false));
+        assert_eq!((kept.0 .0, kept.1), (Vec3::new(46.0, 0.0, 0.0), false));
+    }
+
+    /// A split point whose tolerance does not cover the seam point is moved to the seam with
+    /// nothing noted up to a tenth of its tolerance: a spline edge at 1e-5 lies 1e-8 beside its
+    /// sphere. Farther, the move is noted, and where asked the vertex is the one made without the
+    /// seam: between the two points, with a smaller tolerance than on the seam. 1.9e-5 at 1e-5 is a
+    /// screwed groove's wall beside that of a disc a hair narrower; 0.05 at 0.04 a loose edge.
+    #[test]
+    fn a_split_vertex_far_from_a_seam_goes_between_where_asked() {
+        let split =
+            |tol, gap, on_seam, keeps| split_beside_at(46.0, gap, on_seam, Some(tol), keeps);
+        for keeps in [false, true] {
+            let ((at, _), left) = split(1e-5, 1e-8, true, keeps);
+            assert_eq!((at.z, left), (1e-8, false));
+        }
+        for (tol, gap) in [(1e-5, 1.9e-5), (0.04, 0.05)] {
+            let ((at, on_seam), left) = split(tol, gap, true, false);
+            assert_eq!((at.z, left), (gap, true), "{tol}");
+            let between = split(tol, gap, true, true);
+            assert_eq!(between, split(tol, gap, false, false), "{tol}");
+            let ((at, grown), _) = between;
+            assert!(
+                at.z > 0.0 && at.z < gap && grown < on_seam,
+                "{at:?} {grown} {on_seam}"
+            );
+        }
     }
 
     #[test]

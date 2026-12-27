@@ -42,7 +42,10 @@
 //! whose final gate refuses a body that is not sound, a face whose loops cross is rebuilt
 //! where at every crossing the walls of the two loops leave it on opposite sides
 //! (solidcraft#18374: a boss whose foot the drafted side now runs inside): they meet only
-//! at the crossing, and each is split there before the stitch. Where they leave it on one
+//! at the crossing, and each is split there before the stitch. A round tangent to the face
+//! where the face's moved outer edge meets it is on neither side (solidcraft#38858): kept as
+//! a boss is, it would thin to nothing along its rail, so it is refused unless its wall can be
+//! cut (`round_at_crossing`). Where they leave it on one
 //! side (solidcraft#18301: a hole's wall carried up with a moved top, out through the side
 //! that narrows as it goes up), the two walls pass through each other between two
 //! crossings, round a lens the loops wind the other way: each wall is cut along the curve
@@ -726,6 +729,98 @@ fn side_left_at_crossing(
     Ok(Some(if other == 0 { left } else { !left }))
 }
 
+/// (not upstream, solidcraft#32232) `contacts` with those of two edge uses whose walls meet
+/// only beyond offset face `f` made one, and which of the result are such touches.
+///
+/// A side drafted until its top edge touches a hole's rim meets the hole's wall in a curve
+/// that touches the top from beyond. In the top's plane the edge and the rim then lie within
+/// rounding of tangent: the intersection finds them touching at one point, or crossing at
+/// two points far apart for the hair between them (`2 sqrt(2 r d)` for a rim of radius `r`
+/// and a hair `d`: 7e-4 at radius 5000 for one rounding of its coordinates). Which of the
+/// two it finds is not the body's doing, and the walls are the same in both: under the face
+/// they stay apart. So where the walls are not proved to meet under the face
+/// ([`OffsetExecutive::walls_meet_beyond`], asked through `inp.wall_context`), the contacts
+/// of their two edge uses are one touch, at the middle of them along each edge, as the
+/// boolean takes a line a hair inside a circle for one touching point at the chord's middle.
+/// The two edges must pass within the face's tolerance of each other there (`inp.zone_tol`,
+/// within which the face rebuilt from the loops' stretches joins their ends), inside both:
+/// a touch at a vertex of a loop is left as found, and refused as before. Where the
+/// intersection finds no contact, there is none to join, and the loops stay two.
+///
+/// The question is asked of every contact, most of which are crossings the routine cuts as
+/// before. So it never fails one: an error of its evaluations (a cancellation or spent work
+/// budget apart, which pass through) reads as walls that are not such, and the contacts
+/// stay as found.
+///
+/// # Errors
+///
+/// Those of the contacts' own evaluations; a cancellation or spent work budget
+/// ([`SolidError::is_cancelled`]).
+fn touches_of_parting_walls(
+    kernel: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    inp: &CrossingInputs<'_>,
+    contacts: &[LoopContact],
+) -> Result<(Vec<LoopContact>, Vec<bool>)> {
+    let Some((executive, original)) = inp.wall_context else {
+        return Ok((contacts.to_vec(), vec![false; contacts.len()]));
+    };
+    let mut merged: Vec<LoopContact> = Vec::new();
+    let mut touching: Vec<bool> = Vec::new();
+    for (first, c) in contacts.iter().enumerate() {
+        kernel.check_cancelled(OP)?;
+        let same = |other: &&LoopContact| other.a == c.a && other.b == c.b;
+        if contacts.iter().take(first).any(|other| same(&other)) {
+            continue;
+        }
+        let (mut t_a, mut t_b, mut count) = (0.0, 0.0, 0.0);
+        for other in contacts.iter().filter(same) {
+            t_a += other.t_a;
+            t_b += other.t_b;
+            count += 1.0;
+        }
+        let middle = LoopContact {
+            a: c.a,
+            b: c.b,
+            t_a: t_a / count,
+            t_b: t_b / count,
+        };
+        let edgeuses = [*at(inp.edgeuses, c.a)?, *at(inp.edgeuses, c.b)?];
+        let edges = [edge_of(b, edgeuses[0])?, edge_of(b, edgeuses[1])?];
+        let p_a = edge_curve(b, edges[0])?.evaluate_point(kernel, middle.t_a)?;
+        let p_b = edge_curve(b, edges[1])?.evaluate_point(kernel, middle.t_b)?;
+        let mut inside = p_a.distance(p_b) <= inp.zone_tol;
+        for (p, e) in [(p_a, edges[0]), (p_b, edges[1])] {
+            for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?] {
+                inside = inside && p.distance(vertex_point(b, v)?) > inp.tol_3d;
+            }
+        }
+        let uv = at(inp.uvs, c.a)?.evaluate_point(kernel, middle.t_a)?;
+        let touch = Crossing {
+            point: p_a,
+            uv: Point2::new(uv.x, uv.y),
+            edgeuses,
+        };
+        let parting = inside
+            && match executive.walls_meet_beyond(kernel, original, b, f, &touch, inp.tol_3d) {
+                Ok(parting) => parting,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => false,
+            };
+        if parting {
+            merged.push(middle);
+            touching.push(true);
+        } else {
+            for other in contacts.iter().filter(same) {
+                merged.push(*other);
+                touching.push(false);
+            }
+        }
+    }
+    Ok((merged, touching))
+}
+
 /// The crossings of the loops of offset face `f` as fork a759622 finds them, cutting each
 /// edge use's `cuts` there and returning their nodes: every contact of edge uses of
 /// different loops is found first (in UV space, as `SmFace` test #38 finds them), loops
@@ -733,12 +828,19 @@ fn side_left_at_crossing(
 /// at a loop vertex is refused (`SM_ERR_BAD_INTERSECTIONS`) and the rest cut the loops.
 /// (not upstream, solidcraft#19551) Two holes that run along one another the same way are
 /// joined there instead ([`SharedRuns::join`]).
+///
+/// (not upstream, solidcraft#32232) With `touches` given (a local operation's face of more
+/// than one loop), the contacts of two edge uses whose walls are not proved to meet under
+/// the face are one touch that is not refused ([`touches_of_parting_walls`]): it cuts both
+/// edge uses as a crossing does, and its node is added to `touches`, for the caller to
+/// join the two loops there.
 fn cut_at_crossings_refusing_touch(
     kernel: &Kernel,
     b: &mut Brep,
     f: FaceId,
     inp: &CrossingInputs<'_>,
     cuts: &mut [Vec<(f64, i64)>],
+    mut touches: Option<&mut Vec<i64>>,
 ) -> Result<LoopCuts> {
     let (edgeuses, uvs, loop_of, tol_3d) = (inp.edgeuses, inp.uvs, inp.loop_of, inp.tol_3d);
     // Where edge uses of different loops meet, in UV space; of a face of one loop, where
@@ -750,13 +852,19 @@ fn cut_at_crossings_refusing_touch(
         cuts: LoopCuts::default(),
         ends: Vec::new(),
     };
-    for aa in 0..edgeuses.len() {
+    // (of one loop taken alone, solidcraft#37404, its own edge uses, the first)
+    let past = if inp.one_loop {
+        *at(inp.first_of_loop, 1)?
+    } else {
+        edgeuses.len()
+    };
+    for aa in 0..past {
         let first_b = if inp.one_loop {
             aa + 1
         } else {
             *at(inp.first_of_loop, *at(loop_of, aa)? + 1)?
         };
-        for bb in first_b..edgeuses.len() {
+        for bb in first_b..past {
             let (uv_a, uv_b) = (at(uvs, aa)?, at(uvs, bb)?);
             let solutions = uv_a.global_curve_intersect(
                 kernel,
@@ -842,7 +950,7 @@ fn cut_at_crossings_refusing_touch(
             apart.push(c);
         }
     }
-    let contacts = apart;
+    let mut contacts = apart;
     let run_ends = index_i64(runs.ends.len())?;
     let mut found = runs.cuts;
     found.run_ends = run_ends;
@@ -850,10 +958,17 @@ fn cut_at_crossings_refusing_touch(
     if contacts.is_empty() && run_ends == 0 {
         return Ok(LoopCuts::default());
     }
+    let mut touching = vec![false; contacts.len()];
+    if touches.is_some() {
+        (contacts, touching) = touches_of_parting_walls(kernel, b, f, inp, &contacts)?;
+    }
 
     // Loops that touch without crossing bound no face there, however the rest of it is
     // resolved.
-    for c in &contacts {
+    for (c, &touch) in contacts.iter().zip(&touching) {
+        if touch {
+            continue;
+        }
         let (e_a, e_b) = (
             edge_of(b, *at(edgeuses, c.a)?)?,
             edge_of(b, *at(edgeuses, c.b)?)?,
@@ -899,7 +1014,7 @@ fn cut_at_crossings_refusing_touch(
     }
 
     // The crossings: where each edge use is cut.
-    for c in &contacts {
+    for (c, &touch) in contacts.iter().zip(&touching) {
         let (e_a, e_b) = (
             edge_of(b, *at(edgeuses, c.a)?)?,
             edge_of(b, *at(edgeuses, c.b)?)?,
@@ -918,6 +1033,9 @@ fn cut_at_crossings_refusing_touch(
         }
         at_mut(cuts, c.a)?.push((c.t_a, found.nodes));
         at_mut(cuts, c.b)?.push((c.t_b, found.nodes));
+        if let (true, Some(touch_nodes)) = (touch, touches.as_deref_mut()) {
+            touch_nodes.push(found.nodes);
+        }
         found.nodes += 1;
     }
     Ok(found)
@@ -1455,8 +1573,28 @@ fn loop_crosses_itself(
     Ok(false)
 }
 
+/// (not upstream, solidcraft#32440) Whether edge `e` of face `f` bounds no other face: a lamina
+/// edge, or a seam of `f`, whose two uses both bound `f`.
+fn bounds_only(b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    Ok(edge::faces(b, e, None)?.iter().all(|&g| g == f))
+}
+
 fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
+}
+
+/// Whether `e` is a seam of the face with these `edgeuses` alone: both its uses there are the
+/// face's (each one of two on the edge, the other its mate's), and it bounds no other face.
+///
+/// # Errors
+///
+/// Those of the lookups of the edge uses' edges.
+fn own_seam(b: &Brep, e: EdgeId, edgeuses: &[EdgeuseId]) -> Result<bool> {
+    let mut uses = 0_usize;
+    for &edgeuse in edgeuses {
+        uses += usize::from(edge_of(b, edgeuse)? == e);
+    }
+    Ok(uses == 2 && edge::edgeuses(b, e, None, None)?.len() == 4)
 }
 
 #[track_caller]
@@ -1543,6 +1681,41 @@ fn edge_through(
         }
     }
     Ok(None)
+}
+
+/// (not in the fork, solidcraft#18374) How far wall edge `wall`'s first face leaves the
+/// surface with unit normal `normal` at `p`: its binormal there (into the wall, square to its
+/// edge) along the normal. `None` where the wall does not pass `p` within `tol_3d`.
+///
+/// # Errors
+///
+/// Those of the closest point and the binormal.
+fn wall_rise(
+    kernel: &Kernel,
+    b: &mut Brep,
+    wall: EdgeId,
+    p: Point3,
+    normal: Vec3,
+    tol_3d: f64,
+) -> Result<Option<f64>> {
+    let Some(cp) = closest_point(kernel, b, wall, p)? else {
+        return Ok(None);
+    };
+    if !(cp.distance.is_finite() && cp.distance <= tol_3d) {
+        return Ok(None);
+    }
+    let wall_use = present(b.edge(wall)?.edgeuses.first().copied(), EDGE_NO_EU)?;
+    let into = eu3::evaluate_binormal(
+        kernel,
+        b,
+        wall_use,
+        cp.parameter,
+        false,
+        &eu3::BinormalOptions::default(),
+    )?
+    .binormal
+    .dot(normal);
+    Ok(Some(into))
 }
 
 /// (not in the fork, solidcraft#18301) A curve where two walls meet, over `ivl`, from
@@ -1672,8 +1845,24 @@ impl OffsetExecutive {
                 if self.is_kept_offset_face(f) {
                     return Ok(());
                 }
-                self.resolve_crossing_loops_of_face(kernel, original, &mut offset, f, notifications)
+                let mut faces = self
+                    .cut_outer_loop_crossing_itself(kernel, original, &mut offset, f, notifications)
+                    .map_err(|e| self.on_input_face(original, f, e))?;
+                if faces.is_empty() {
+                    faces.push(f);
+                }
+                faces.into_iter().try_for_each(|f| {
+                    self.resolve_crossing_loops_of_face(
+                        kernel,
+                        original,
+                        &mut offset,
+                        f,
+                        None,
+                        notifications,
+                    )
+                    .map(|_| ())
                     .map_err(|e| self.on_input_face(original, f, e))
+                })
             })
         });
         // (solidcraft#32075) the two far ends of every meeting walked through to another face
@@ -1715,6 +1904,49 @@ impl OffsetExecutive {
         SolidError::Failed(failure)
     }
 
+    /// (not upstream, solidcraft#37404) The faces that replace offset face `f`, where it has
+    /// inner loops and its outer loop crosses itself: the same face with its outer loop cut
+    /// there, as a face of one loop is. A slot's wall beside a leg thinner than two walls is
+    /// one, with another slot as its hole. The routine below cuts different loops where they
+    /// cross one another, so the part turned inside out stayed on the wall, joined at one
+    /// corner; the merge took it off as a face with an open edge, the wall with it, and the
+    /// hollow behind stayed solid.
+    ///
+    /// Empty where nothing was replaced: no such face, unmerged results, or an outer loop that
+    /// cannot be cut into one region (left to the routine below, as before).
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; those of the new face's construction.
+    fn cut_outer_loop_crossing_itself(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        b: &mut Brep,
+        f: FaceId,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<Vec<FaceId>> {
+        if !self.merge_results() || self.operation() == OffsetOperation::LocalOperation {
+            return Ok(Vec::new());
+        }
+        let mut building = false;
+        let cut = self.resolve_crossing_loops_of_face(
+            kernel,
+            original,
+            b,
+            f,
+            Some(&mut building),
+            notifications,
+        );
+        match cut {
+            Err(e) if !building && !e.is_cancelled() => Ok(Vec::new()),
+            cut => {
+                self.outer_loop_cut |= cut.as_ref().is_ok_and(|faces| !faces.is_empty());
+                cut
+            }
+        }
+    }
+
     /// `ResolveCrossingLoopsOfFace` (fork, not upstream): when the loops of offset face
     /// `f` cross one another, replaces it with the face(s) of its surface inside the
     /// outer loop and outside every inner one, bounded by the stretches of the loops
@@ -1731,6 +1963,10 @@ impl OffsetExecutive {
     /// from outside. The face is rebuilt from each stretch's edge curve and UV trim
     /// curve trimmed to it, on a copy of its surface; the new faces, edges and vertices
     /// take the attributes and offset-map places of those they come from.
+    ///
+    /// Returns the new faces, none where `f` stays. `outer_alone` (solidcraft#37404,
+    /// [`Self::cut_outer_loop_crossing_itself`]) is given to cut only the outer loop of a face
+    /// of several loops, where it crosses itself, and is set once the new face is being built.
     #[allow(clippy::too_many_lines)] // one fork routine
     pub(super) fn resolve_crossing_loops_of_face(
         &mut self,
@@ -1738,8 +1974,9 @@ impl OffsetExecutive {
         original: &mut Brep,
         b: &mut Brep,
         f: FaceId,
+        outer_alone: Option<&mut bool>,
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<()> {
+    ) -> Result<Vec<FaceId>> {
         // (the face's tolerance model: SmTol::GetZoneTol3d reads the surface's face)
         let (zone_tol, uv_tol, orig_uv_tol) = {
             let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?;
@@ -1777,9 +2014,11 @@ impl OffsetExecutive {
         }
         // (not upstream, solidcraft#16983) a face of one loop: the loop crosses itself, or
         // winds round the other way, where the face turned inside out
-        let one_loop = loops.len() == 1;
-        if loops.is_empty() {
-            return Ok(());
+        // (#37404) or the outer one of several, taken alone
+        let alone = outer_alone.is_some();
+        let one_loop = loops.len() == 1 || alone;
+        if loops.is_empty() || alone && loops.len() == 1 {
+            return Ok(Vec::new());
         }
         // (not upstream) only a face with an edge whose offset is inverted turns inside
         // out as a whole (`TrimmedEdge`). (#25013) A face of one loop whose loop crosses
@@ -1797,19 +2036,41 @@ impl OffsetExecutive {
         // through a round under an open top makes one: the notch wall's offset runs on past
         // the round's offset into the step, so the round's offset loop crosses itself at its
         // step edge. An unmerged offset has no merge to resolve it and goes on to its refusal.
-        let inverted_edge = self.inverted_faces.contains(&f);
+        //
+        // (#36539) A seam is no such edge: both its uses are this face's, so the merge has
+        // no other face to cut it with. The offset of a cone's band between a hole and a wall
+        // that cuts it at a slant crosses itself at its two rims, on either side of the seam.
+        //
+        // (#32440) The seam of a closed wall is no such edge: both its uses bound this face.
+        // Where a blind hole breaks into a through hole, the blind floor's inset can lie below
+        // the cavity's floor. The notch in the through hole's inset then reaches below that
+        // inset's own foot and crosses it twice. The merge does not cut a loop against itself,
+        // so the pieces of the cavity's floor ended on the uncut foot and a part of the cavity
+        // stayed open. Only an inset's face of one loop with no inverted edge is rebuilt with
+        // its seam: other faces with a seam are still refused below, as rebuilding them can
+        // lose a part of the cavity.
+        // The outer loop of several, taken alone, keeps to edges that bound it alone.
+        let inverted_edge = !alone && self.inverted_faces.contains(&f);
+        let with_seam =
+            one_loop && !alone && !inverted_edge && self.inset() && self.merge_results();
         if one_loop && !inverted_edge {
             if self.merge_results() {
-                for &edgeuse in loop_edgeuses.iter().flatten() {
-                    if !eu::edge_is_lamina(b, edge_of(b, edgeuse)?)? {
-                        return Ok(());
+                for list in &loop_edgeuses {
+                    for &edgeuse in list {
+                        let e = edge_of(b, edgeuse)?;
+                        if !(eu::edge_is_lamina(b, e)?
+                            || !alone && own_seam(b, e, list)?
+                            || with_seam && bounds_only(b, e, f)?)
+                        {
+                            return Ok(Vec::new());
+                        }
                     }
                 }
             }
             let tol = self.approximation_tol_3d();
             let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
             if !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
 
@@ -1854,6 +2115,12 @@ impl OffsetExecutive {
         let mut cuts: Vec<Vec<(f64, i64)>> = vec![Vec::new(); edgeuses.len()];
         // Fork a759622: every contact is looked at before any crossing is resolved
         // or refused.
+        // (not upstream, solidcraft#32232) loops of a local operation's face that touch
+        // where the walls behind the two edges meet only beyond the face (a hole's wall and
+        // a side drafted until its top edge touches the hole's rim): solid remains on both
+        // sides of the touch, and the two loops are joined there (below)
+        let joins_touches = !one_loop && self.operation() == OffsetOperation::LocalOperation;
+        let mut touches: Vec<i64> = Vec::new();
         let joined = cut_at_crossings_refusing_touch(
             kernel,
             b,
@@ -1878,6 +2145,7 @@ impl OffsetExecutive {
                 wall_context: Some((self, original)),
             },
             &mut cuts,
+            joins_touches.then_some(&mut touches),
         )?;
         if joined.nodes == 0 {
             // (not upstream, solidcraft#25317) in a local operation the offset face moves
@@ -1911,6 +2179,7 @@ impl OffsetExecutive {
                             wall_context: None,
                         },
                         &mut orig_cuts,
+                        None,
                     )?;
                     if orig_crossings.nodes != 0 {
                         return Err(walls_touch(WallContact::Touch));
@@ -1924,7 +2193,7 @@ impl OffsetExecutive {
                 && face3::compute_loop_orientation(kernel, b, f, *at(&loops, 0)?, None, false)?
                     == OrientType::Opposite;
             if !inverted {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
 
@@ -1949,6 +2218,8 @@ impl OffsetExecutive {
         // before they are moved into the body. `passing` holds the crossings whose walls
         // are to be cut.
         let mut passing: Option<Vec<Crossing>> = None;
+        // (solidcraft#38858) whether a round is tangent to the face at one of them
+        let mut past_round = false;
         if !self.merge_results() {
             // (a face turned inside out whole, crossing nowhere, comes of walls that
             // passed each other; only the local operation's final gate holds the stitched
@@ -1961,9 +2232,26 @@ impl OffsetExecutive {
             // (solidcraft#18301) walls that do not part at the crossings pass through each
             // other there: a hole's wall, carried up with a moved top, leaving through the
             // side that narrows as it is carried up. The stitch alone cannot close them;
-            // each is cut where the two meet once the face's stretches are sorted
-            let parted =
-                self.walls_part_at_crossings(kernel, original, b, f, &crossings, tol_3d)?;
+            // each is cut where the two meet once the face's stretches are sorted.
+            // (solidcraft#32232) The walls at a touch meet only there, on their edges, as far
+            // as their enclosed meeting tells, as walls that part do: each is split at it and
+            // neither is cut
+            let outer = loop_edgeuses.first().map_or(&[][..], Vec::as_slice);
+            let mut parted = true;
+            for (node, crossing) in crossings.iter().enumerate() {
+                if touches.contains(&index_i64(node)?) {
+                    continue;
+                }
+                let one = core::slice::from_ref(crossing);
+                if self.round_at_crossing(kernel, original, b, f, one, outer, tol_3d)? {
+                    past_round = true;
+                    parted = false;
+                    break;
+                }
+                if parted && !self.walls_part_at_crossings(kernel, original, b, f, one, tol_3d)? {
+                    parted = false;
+                }
+            }
             self.split_walls_at_crossings(
                 kernel,
                 original,
@@ -1996,28 +2284,32 @@ impl OffsetExecutive {
         }
 
         // Until the merge every offset face is a sheet of its own: its edges bound it
-        // alone. (not in the fork) A seam does too, of a wall that closes round its axis:
-        // both its uses are this face's, and where no loop crosses it each is a stretch of
-        // its own, which the rebuilt face joins at one edge again.
+        // alone, as does the seam of a face rebuilt with it (above, #32440). (not in the
+        // fork) A seam does too, of a wall that closes round its axis: both its uses are this
+        // face's, and where no loop crosses it each is a stretch of its own, which the rebuilt
+        // face joins at one edge again.
         for (gg, &edgeuse) in edgeuses.iter().enumerate() {
             let e = edge_of(b, edgeuse)?;
             if eu::edge_is_lamina(b, e)? {
                 continue;
             }
-            let mut uses = 0_usize;
+            if with_seam && bounds_only(b, e, f)? {
+                self.rebuilt_with_seam = true;
+                continue;
+            }
             for (hh, &other) in edgeuses.iter().enumerate() {
-                if edge_of(b, other)? == e {
-                    uses += 1;
-                    if !at(&cuts, hh)?.is_empty() {
-                        return Err(unresolved(LoopCrossing::SharesEdge));
-                    }
+                if edge_of(b, other)? == e && !at(&cuts, hh)?.is_empty() {
+                    return Err(unresolved(LoopCrossing::SharesEdge));
                 }
             }
-            // (each use of the face is one of two on the edge, the other its mate's)
-            let own = uses == 2 && edge::edgeuses(b, e, None, None)?.len() == 4;
-            if !(own && at(&cuts, gg)?.is_empty()) {
+            if !(own_seam(b, e, &edgeuses)? && at(&cuts, gg)?.is_empty()) {
                 return Err(unresolved(LoopCrossing::SharesEdge));
             }
+            // (solidcraft#38155) Where the seam runs through a hole in the wall, the hole's rim
+            // is part of the seam's loop. That loop can cross itself (the rim's offset reaching
+            // past the wall's foot), which is not looked for in a face of several loops: the
+            // cavity then stays open there, so the shell is tried for a lost pocket.
+            self.rebuilt_beside_seam = true;
         }
 
         // Cut every edge use at its crossings into stretches, in the loop's direction.
@@ -2089,7 +2381,15 @@ impl OffsetExecutive {
         // inner ones. (not upstream) Of a face of one loop, those of the loops it closes
         // into that wind round the right way (`classify_one_loop`).
         if one_loop {
-            classify_one_loop(kernel, &mut stretches, &uvs)?;
+            // (the outer loop's stretches come first; the inner loops stay whole)
+            let outer = stretches.iter().take_while(|s| s.loop_index == 0).count();
+            let own = stretches
+                .get_mut(..outer)
+                .ok_or_else(|| defect("a face has more outer stretches than stretches"))?;
+            classify_one_loop(kernel, own, &uvs)?;
+            for stretch in stretches.iter_mut().skip(outer) {
+                stretch.keep = true;
+            }
         } else {
             for ss in 0..stretches.len() {
                 let stretch = at(&stretches, ss)?;
@@ -2238,11 +2538,36 @@ impl OffsetExecutive {
                 f,
                 &stretches,
                 &floor_loops,
-                crossings,
+                (crossings, past_round),
                 tol_3d,
                 notifications,
             )?;
             floor_loops.clear();
+        }
+
+        // (not upstream, solidcraft#32232) At a touch all four stretches bound the face:
+        // each that ends there goes on along the other loop, so that the two loops close
+        // into one through the touch twice. A stretch there that does not bound the face is
+        // of loops that touch from the other side (a hole outside the outer loop): refused
+        // as before.
+        for &node in &touches {
+            for ss in 0..stretches.len() {
+                let stretch = at(&stretches, ss)?;
+                if stretch.start == node && !stretch.keep {
+                    return Err(walls_touch(WallContact::Touch));
+                }
+                if stretch.end != node {
+                    continue;
+                }
+                let own = stretch.loop_index;
+                let onward = stretches
+                    .iter()
+                    .position(|t| t.start == node && t.loop_index != own);
+                if !stretch.keep || onward.is_none() {
+                    return Err(walls_touch(WallContact::Touch));
+                }
+                at_mut(&mut stretches, ss)?.follows = onward;
+            }
         }
 
         // Close the kept stretches into loops: each goes on to the one kept stretch that
@@ -2330,7 +2655,7 @@ impl OffsetExecutive {
         // comes apart is made one face per outer loop, and only without holes; an island
         // is made first, a face of its one loop, and the holes go to the face around it
         // only where none lies inside an island)
-        if outer_loops.len() > 1 && !hole_loops.is_empty() {
+        if (outer_loops.len() > 1 || alone && outer_loops.is_empty()) && !hole_loops.is_empty() {
             return Err(unresolved(LoopCrossing::ComesApartAroundHole));
         }
         let mut face_loops: Vec<(Vec<usize>, bool)> =
@@ -2346,6 +2671,9 @@ impl OffsetExecutive {
 
         // The face(s) the old one becomes; none when no stretch of its outer loop bounds
         // it.
+        if let Some(building) = outer_alone {
+            *building = true;
+        }
         let uv_domain = b.face(f)?.uv_domain;
         let mut new_faces: Vec<FaceId> = Vec::new();
         let mut island_faces: Vec<FaceId> = Vec::new();
@@ -2732,7 +3060,7 @@ impl OffsetExecutive {
                 body,
             )
         })?;
-        Ok(())
+        Ok(new_faces)
     }
 
     /// (not in the fork, solidcraft#18374) The edges of the other offset faces across the
@@ -2791,6 +3119,66 @@ impl OffsetExecutive {
             }
         }
         Ok(true)
+    }
+
+    /// (not in the fork, solidcraft#32232) Whether the walls across the two edge uses that
+    /// touch at `crossing` hang from offset face `f` on one side of it and are not proved to
+    /// meet on that side, under the face ([`super::reach::walls_meet_beyond_face`]): they
+    /// stay apart there, so solid remains on both sides of the touch. One wall face across
+    /// each edge use is asked for; `false` where that, the side or the decision fails.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::wall_sides_at`], the normal and the proof.
+    fn walls_meet_beyond(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        crossing: &Crossing,
+        tol_3d: f64,
+    ) -> Result<bool> {
+        let Some([s, t]) = self.wall_sides_at(kernel, original, b, f, crossing, tol_3d)? else {
+            return Ok(false);
+        };
+        if s * t <= 0.0 {
+            return Ok(false);
+        }
+        let mut walls = Vec::new();
+        for &edgeuse in &crossing.edgeuses {
+            // the one face its walls are of (`split_walls_at_crossings` reads them so)
+            let mut wall_faces: Vec<FaceId> = Vec::new();
+            for wall in self.walls_across(original, b, f, edgeuse)? {
+                for wall_face in edge::faces(b, wall, None)? {
+                    if !wall_faces.contains(&wall_face) {
+                        wall_faces.push(wall_face);
+                    }
+                }
+            }
+            let [wall_face] = wall_faces.as_slice() else {
+                return Ok(false);
+            };
+            walls.push(present(
+                b.face(*wall_face)?.surface.as_ref(),
+                FACE_NO_SURFACE,
+            )?);
+        }
+        let [first, second] = walls.as_slice() else {
+            return Ok(false);
+        };
+        let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?;
+        let normal = surface.evaluate_normal(kernel, crossing.uv, Side::Left, Side::Left)?;
+        // the walls hang on the side their binormals point to: beyond the face is the other
+        let beyond = if s < 0.0 { normal } else { normal * -1.0 };
+        super::reach::walls_meet_beyond_face(
+            kernel,
+            surface,
+            beyond,
+            [*first, *second],
+            crossing.point,
+            tol_3d,
+        )
     }
 
     /// (not in the fork, solidcraft#31742) Whether the walls across the region `chain` of
@@ -2866,23 +3254,9 @@ impl OffsetExecutive {
                 return Ok(None);
             }
             for wall in walls {
-                let Some(cp) = closest_point(kernel, b, wall, crossing.point)? else {
+                let Some(into) = wall_rise(kernel, b, wall, crossing.point, normal, tol_3d)? else {
                     return Ok(None);
                 };
-                if !(cp.distance.is_finite() && cp.distance <= tol_3d) {
-                    return Ok(None);
-                }
-                let wall_use = present(b.edge(wall)?.edgeuses.first().copied(), EDGE_NO_EU)?;
-                let into = eu3::evaluate_binormal(
-                    kernel,
-                    b,
-                    wall_use,
-                    cp.parameter,
-                    false,
-                    &eu3::BinormalOptions::default(),
-                )?
-                .binormal
-                .dot(normal);
                 // every wall across one edge use leaves the face the same way
                 if !(into.is_finite() && into != 0.0 && *side * into >= 0.0) {
                     return Ok(None);
@@ -2891,6 +3265,54 @@ impl OffsetExecutive {
             }
         }
         Ok(Some(sides))
+    }
+
+    /// (not in the fork, solidcraft#38858) Whether, at a crossing of the outer loop of offset
+    /// face `f` (its edge uses `outer`) with an inner one, the inner loop's wall leaves `f`
+    /// within the angle tolerance of its surface: a round `f` meets, whose rail the moved outer
+    /// loop crosses. Which side of `f` such a wall is on there ([`Self::wall_sides_at`]) is
+    /// rounding only. What it bounds past the outer loop, kept with an underside on `f`'s surface
+    /// as a boss is, would thin to nothing along the rail. A tangent wall across the outer loop
+    /// (a hole's wall moved out under the round at the foot of a wall) is not asked about, nor a
+    /// crossing of two inner loops (a hole's wall under the foot round of a boss), nor a round the outer loop passes only between crossings with walls that rise from `f` (a square
+    /// boss's rounded top edge, the outer loop crossing its sides).
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest points, binormals and normals.
+    #[allow(clippy::too_many_arguments)] // the crossing routine's state
+    fn round_at_crossing(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        crossings: &[Crossing],
+        outer: &[EdgeuseId],
+        tol_3d: f64,
+    ) -> Result<bool> {
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        for crossing in crossings {
+            let [x, y] = crossing.edgeuses;
+            let inner = match (outer.contains(&x), outer.contains(&y)) {
+                (true, false) => y,
+                (false, true) => x,
+                _ => continue,
+            };
+            let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
+                .evaluate_normal(kernel, crossing.uv, Side::Left, Side::Left)?
+                .unitize()
+            else {
+                continue;
+            };
+            for wall in self.walls_across(original, b, f, inner)? {
+                let into = wall_rise(kernel, b, wall, crossing.point, normal, tol_3d)?;
+                if into.is_some_and(|into| into.abs() <= sine) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept
@@ -3106,12 +3528,13 @@ impl OffsetExecutive {
     /// them beyond the other wall goes, and the region of the face where the two end, whose
     /// walls are these, is left as cut (`walls_cut_through`). A region that
     /// is the cavity's floor ([`Self::floor_is_cavity`]), or any other shape, is not this
-    /// case and is refused as before ([`LoopCrossing::Unmerged`]).
+    /// case and is refused as before ([`LoopCrossing::Unmerged`]), a floor under a round the
+    /// moved edge crosses (`past_round`, [`Self::round_at_crossing`]) by its own reason.
     ///
     /// # Errors
     ///
-    /// [`LoopCrossing::Unmerged`] where the regions or the walls are not as above; those
-    /// of the intersection, the splits and the deletions.
+    /// [`LoopCrossing::Unmerged`] or [`LoopCrossing::RoundPastEdge`] where the regions or the
+    /// walls are not as above; those of the intersection, the splits and the deletions.
     #[allow(clippy::too_many_arguments)] // the crossing routine's state
     fn cut_passing_walls(
         &mut self,
@@ -3121,7 +3544,7 @@ impl OffsetExecutive {
         f: FaceId,
         stretches: &[LoopStretch],
         floor_loops: &[Vec<usize>],
-        crossings: &[Crossing],
+        (crossings, past_round): (&[Crossing], bool),
         tol_3d: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
@@ -3193,7 +3616,11 @@ impl OffsetExecutive {
                 return Err(unresolved(LoopCrossing::Unmerged));
             }
             if self.floor_is_cavity(kernel, original, b, f, stretches, chain)? {
-                return Err(unresolved(LoopCrossing::Unmerged));
+                return Err(unresolved(if past_round {
+                    LoopCrossing::RoundPastEdge
+                } else {
+                    LoopCrossing::Unmerged
+                }));
             }
             let (from, to) = (crossing_at(s.start)?.point, crossing_at(s_last.end)?.point);
             // the curves where the walls meet, joined from crossing to crossing (more than
@@ -4507,6 +4934,7 @@ mod tests {
                 &mut original,
                 &mut offset,
                 face_id,
+                None,
                 &mut notifications,
             )
             .is_err());

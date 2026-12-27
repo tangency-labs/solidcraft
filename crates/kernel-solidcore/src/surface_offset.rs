@@ -371,6 +371,29 @@ mod tests {
         assert!(note.to_string().contains("a face closes to nothing there"), "{note}");
     }
 
+    /// A hole's wall and the ring round its mouth, offset by d, join in one sheet wherever the part
+    /// stands: a wall of radius r - d and height h + d and a ring from there to the outside,
+    /// 2π (r - d) (h + d) + π (R² - (r - d)²). They were left apart at the last two places, a few
+    /// hundred millimetres out: the proof that the moved rim lies on both faces ran out of steps.
+    #[test]
+    fn a_holes_wall_and_mouth_join_wherever_it_stands() {
+        let (outer, hole, h) = (16.0, 10.0, 25.0);
+        for (o, axis) in [(Vec3::ZERO, Vec3::X), (Vec3::new(300.0, 400.0, 0.0), Vec3::X), (Vec3::new(700.0, 900.0, -200.0), Vec3::X)] {
+            let tool = cylinder(o - axis, axis, hole, h + 2.0).unwrap();
+            let part = crate::boolean(&cylinder(o, axis, outer, h).unwrap(), &tool, crate::BoolOp::Cut).unwrap().unwrap();
+            let faces = [face_at(&part, o + Vec3::Z * hole + axis * (h / 2.0)), face_at(&part, o + Vec3::Z * 13.0 + axis * h)];
+            for d in [2.0, -2.0] {
+                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                assert!(kept_apart.is_empty(), "{o:?} by {d}: {kept_apart:?}");
+                let r = hole - d;
+                let want = std::f64::consts::PI * (2.0 * r * (h + d) + outer * outer - r * r);
+                let area = measure(&out).unwrap().area;
+                assert!(rel(area, want) < 1e-9, "{o:?} by {d}: {area} vs {want}");
+                assert_eq!(out.face_count(), 2, "{o:?} by {d}");
+            }
+        }
+    }
+
     /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of
     /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body. So do
     /// several components none of which turns (the block's top and bottom; three faces apart),

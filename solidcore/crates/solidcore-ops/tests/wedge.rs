@@ -17,7 +17,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_taper_extrude;
 use solidcore::Vec3;
-use solidcore_ops::{make_wedge, Body, CheckLevel, Error};
+use solidcore_ops::{make_tetrahedron, make_wedge, Body, CheckLevel, Error};
 
 /// The wedge's volume by the prismatoid formula, for the box `dims` and the spans `wx`, `wz`.
 fn prismatoid_volume(dims: [f64; 3], wx: f64, wz: f64) -> f64 {
@@ -151,4 +151,32 @@ fn a_degenerate_wedge_is_refused() {
 fn a_wedge_passes_the_full_check() {
     let b = make_wedge([0.0; 3], [40.0, 20.0, 15.0], [10.0, 30.0], [3.0, 12.0]).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// Legs 2, 3 and 4 square to each other: `2 * 3 * 4 / 6 = 4`, whichever way round its corners
+/// are given. Corners in one plane and a corner that is not finite are refused.
+#[test]
+fn a_tetrahedron_is_solid_whichever_way_round_its_corners_are() {
+    let (o, x, y, z) = (
+        [1.0, 1.0, 1.0],
+        [3.0, 1.0, 1.0],
+        [1.0, 4.0, 1.0],
+        [1.0, 1.0, 5.0],
+    );
+    for corners in [[o, x, y, z], [o, y, x, z]] {
+        let b = make_tetrahedron(corners).unwrap();
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - 4.0).abs() < 1e-9, "{corners:?}: {v}");
+        assert_eq!(b.counts().unwrap(), [4, 6, 4]);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        b.check_solid().unwrap();
+    }
+    assert!(matches!(
+        make_tetrahedron([o, x, y, [3.0, 4.0, 1.0]]),
+        Err(Error::Refused { .. })
+    ));
+    assert!(matches!(
+        make_tetrahedron([o, x, y, [f64::NAN, 0.0, 0.0]]),
+        Err(Error::Argument)
+    ));
 }

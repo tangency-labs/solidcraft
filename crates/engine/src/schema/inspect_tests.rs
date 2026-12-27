@@ -488,7 +488,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(issues("inspect.measure", json!({"names_only": "yes"})), ["`names_only` must be true or false"]);
     assert_eq!(issues("inspect.measure", json!({"items": null})), ["`items` must be a list of selections"]);
     assert_eq!(issues("inspect.measure", json!({"items": "x", "bodies": 5})), ["`items` must be a list of selections"]);
-    assert_eq!(issues("inspect.measure", json!({"items": []})), ["measure one or two items, or three or more round edges or holes"]);
+    assert_eq!(
+        issues("inspect.measure", json!({"items": []})),
+        ["measure one or two items, three or more round edges or holes, or the edges of one closed flat loop"]
+    );
     // Three or more are taken (round ones measure as a row or a bolt circle, #10170), up to 64.
     assert_eq!(issues("inspect.measure", json!({"items": vec![pick[0].clone(); 64]})), none);
     assert_eq!(issues("inspect.measure", json!({"items": vec![json!({}); 65]})), ["measure at most 64 items"]);
@@ -1309,6 +1312,23 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+/// `model.faces` lists a flat face's normal with plain zeros in the axes it does not run along.
+#[test]
+fn model_faces_plane_normals_have_no_negative_zero() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius":2, "height":10, "base":[5,5,0], "operation":"cut", "targets":["Block"]}));
+    let r = run(&mut s, "model.faces", json!({"body":"Block"}));
+    let mut signed = Vec::new();
+    for face in r["faces"].as_array().unwrap() {
+        let Some(n) = face["plane_normal"].as_array() else { continue };
+        if n.iter().any(|c| c.as_f64().is_some_and(|x| x == 0.0 && x.is_sign_negative())) {
+            signed.push(format!("{}: {}", face["name"], face["plane_normal"]));
+        }
+    }
+    assert!(signed.is_empty(), "negative zero in plane_normal: {signed:?}");
+}
+
 /// A flat face's outward normal has plain zeros in its other two slots: the reply never
 /// reads `-0.0`, which prints as a signed zero a client has to special-case.
 #[test]
@@ -1796,6 +1816,57 @@ fn measure_and_document_inspect_count_and_page() {
         ("document.inspect", json!({"limit": 0})),
         ("document.inspect", json!({"offset": 1.5})),
     ]);
+}
+
+/// A reader asks `document.inspect` which bodies are hidden, instead of working it out from the
+/// hidden lists or by casting rays: `visible` takes in the body's own eye, the placements above it,
+/// its Browser folder and an Isolate, for each placed copy, and reading changes nothing.
+#[test]
+fn document_inspect_says_which_bodies_are_hidden_whatever_hides_them() {
+    let mut s = Session::default();
+    let id = |r: &Value, key: &str| r[key].as_u64().unwrap();
+    let assembly = run(&mut s, "component.create", json!({"name": "Asm"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 4, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Root", "operation": "new"}));
+    let (asm, first) = (id(&assembly, "occurrence"), id(&part, "occurrence"));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [20, 0, 0], "parent": assembly["component"]}));
+    let second = id(&copy, "occurrence");
+    run(&mut s, "occurrence.copy", json!({"component": assembly["component"], "translate": [0, 30, 0]}));
+
+    // The hidden bodies' names, sorted; what is read, twice, is the same design with the same history.
+    let hidden = |s: &mut Session| -> Vec<String> {
+        let r = run(s, "document.inspect", json!({"timeline": false}));
+        matches::<DocumentInspectResult>("document.inspect", &r, false);
+        assert_eq!(run(s, "document.inspect", json!({"timeline": false})), r, "a read changes nothing");
+        let bodies = r["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 5, "{r}");
+        let mut names: Vec<String> = bodies.iter().filter(|b| b["visible"] == false).map(|b| b["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(hidden(&mut s), none);
+    let copies = ["Box (Asm:1/Part:2)", "Box (Asm:2/Part:1)", "Box (Asm:2/Part:2)"];
+    let show_all = json!({"visible": true, "unisolate": true});
+    for (what, hide, show, expected) in [
+        ("a body", json!({"items": ["Root"], "visible": false}), json!({"items": ["Root"], "visible": true}), vec!["Root"]),
+        (
+            "one of two copies",
+            json!({"paths": [[asm, second]], "visible": false}),
+            json!({"paths": [[asm, second]], "visible": true}),
+            vec![copies[0]],
+        ),
+        ("a parent", json!({"paths": [[asm]], "visible": false}), json!({"paths": [[asm]], "visible": true}), vec!["Box", copies[0]]),
+        ("an Isolate", json!({"paths": [[asm, first]], "visible": true, "isolate": true}), show_all, vec![copies[0], copies[1], copies[2], "Root"]),
+        ("a folder", json!({"tree_folders": ["c0/bodies"], "visible": false}), json!({"tree_folders": ["c0/bodies"], "visible": true}), vec!["Root"]),
+    ] {
+        run(&mut s, "browser.visibility", hide);
+        assert_eq!(hidden(&mut s), expected, "{what}");
+        run(&mut s, "browser.visibility", show);
+        assert_eq!(hidden(&mut s), none, "{what}, shown again");
+    }
 }
 
 /// The JSON paths of every negative zero in a reply.

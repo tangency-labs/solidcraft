@@ -498,6 +498,15 @@ pub fn placed(q: Vec2, p: &Place) -> Vec2 {
     placement(p).map_or(q, |m| m.apply(q))
 }
 
+/// A point of a Keep Z drawing, as the preview has it (placed at the origin, at scale 1), where
+/// [`Place`] puts it: scaled, turned about Z and moved by X, Y and the Z box, as the import does.
+pub fn placed_3d(q: cad_values::Vec3, p: &Place) -> cad_values::Vec3 {
+    // The import's own placement (solidcore's `place_points`), with the drawing's anchor at the origin.
+    let mut at = q;
+    cad_geom::placement3::place_points([&mut at], [0.0; 3], p.scale, p.angle.to_radians(), [p.x, p.y, p.z]);
+    at
+}
+
 /// A piece of the drawing, as the preview has it, where [`Place`] puts it: the similarity keeps
 /// every piece's own kind, so lines stay lines and arcs keep their sweep (exactly).
 pub fn placed_seg(seg: Seg2, place: &Place) -> Seg2 {
@@ -520,14 +529,19 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         // placed mm) cannot be reproduced exactly there: at another scale it joins a different
         // file-unit gap. The preview keeps every end as drawn instead, rather than showing a
         // join the confirmed sketch may not make; the gaps it shows are at most the tolerance.
+        // A Keep Z import does not read `tolerance` at all: the engine joins its ends at a fixed
+        // 1e-9 mm, in file units here and in placed mm there, so the two differ only for gaps
+        // far below any DXF's precision (a Place scale of 1e5 or more, or well under 1).
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
         // The preview is the drawing alone: a group's axis takes its length from the placed size.
-        // and a flat view of it: the preview draws 2D curves, so a 3D import is shown flattened.
+        // A Keep Z import stays a 3D import: its lines and points are drawn with their heights,
+        // at the height the file has (or its middle at 0) and moved by the Z box like X and Y
+        // ([`placed_3d`]).
+        if params.get("three_d").is_some() {
+            params["at_z"] = json!(0.0);
+        }
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
-            map.remove("three_d");
-            // Only a 3D import reads it, and the preview is flat: Z alone must not start another run.
-            map.remove("at_z");
         }
     }
 }
@@ -1122,8 +1136,15 @@ mod tests {
         let mut shown = commands(&p).unwrap();
         assert_eq!(shown[0].1["three_d"], json!(true));
         preview_placement(&p, &mut shown);
-        assert!(shown[0].1.get("three_d").is_none(), "the preview is a flat view: {}", shown[0].1);
-        assert!(shown[0].1.get("at_z").is_none(), "and Z alone does not change it: {}", shown[0].1);
+        assert_eq!(shown[0].1["three_d"], json!(true), "the preview is the 3D import: {}", shown[0].1);
+        assert_eq!(shown[0].1["at_z"], json!(0.0), "imported where the drawing is, moved by the Z box: {}", shown[0].1);
+        // The preview draws the 3D line with its height, then puts it where the window has it.
+        h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 1}}})).unwrap();
+        assert!(h.app.preview.sketches.iter().any(|s| s.wires.len() == 1), "the 3D line is previewed");
+        let mut moved = p.clone();
+        (moved.x, moved.y, moved.z, moved.scale) = (5.0, -3.0, -100.0, 2.0);
+        let end = placed_3d(cad_values::Vec3::new(10.0, 0.0, 7.0), &moved);
+        assert!((end.x - 25.0).abs() < 1e-9 && (end.y + 3.0).abs() < 1e-9 && (end.z + 86.0).abs() < 1e-9, "{end:?}");
         // An SVG has no Z: no box.
         h.step(&json!({"key": "Escape"})).unwrap();
         open(&mut h.app, "sketch.insert_svg", svg_file("no-keep-z.svg"));

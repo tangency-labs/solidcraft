@@ -1,7 +1,19 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
+use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
+
+mod fit;
+
+pub use fit::{CylinderFit, fit_along};
+
+/// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
+/// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
+/// normal may have any length; a zero or non-finite normal is not transverse.
+#[must_use]
+pub fn plane_is_transverse(normal: [f64; 3], axis: [f64; 3]) -> bool {
+    length_and_unit(normal).is_some_and(|(_, n)| dot(n, axis).abs() >= 1.0 - 1e-8)
+}
 
 /// Enclose distances from the line `origin + t axis` over an axis-aligned box.
 /// Every operation rounds outward. Component dependencies may widen the enclosure,
@@ -133,6 +145,24 @@ pub fn circle_extreme(
     Some(add(centre, scaled(way, radius)))
 }
 
+/// How far apart the ends of two unit axes may be for circles round them to be one circle.
+const SAME_CIRCLE_AXIS: f64 = 1e-5;
+
+/// Whether two circles, each its centre, its unit axis and its radius, are one: centres and radii
+/// within `tol`, and one axis, whichever way each runs. The pieces of a round edge a body splits
+/// lie on one circle so. `false` where a number isn't finite.
+#[must_use]
+pub fn circles_coincide(
+    (centre_a, axis_a, radius_a): ([f64; 3], [f64; 3], f64),
+    (centre_b, axis_b, radius_b): ([f64; 3], [f64; 3], f64),
+    tol: f64,
+) -> bool {
+    length(sub(centre_a, centre_b)) <= tol
+        && (radius_a - radius_b).abs() <= tol
+        && (length(sub(axis_a, axis_b)) <= SAME_CIRCLE_AXIS
+            || length(add(axis_a, axis_b)) <= SAME_CIRCLE_AXIS)
+}
+
 /// The vector from `point` square towards the line through `origin` along unit `axis`.
 #[must_use]
 pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
@@ -221,6 +251,25 @@ pub fn region_half_width(
     }
 }
 
+/// Whether profiles laid on a cylinder's wall would lose how far apart they are: the sketch plane
+/// is square to the axis (`rise`, the parts of its unit x and y along the axis, both zero), so no
+/// direction of it moves a point along the wall, and two of the profiles' `centres` (`[x, y]` on
+/// the sketch) differ by more than `tol` square to `round`, the parts of x and y that move a
+/// point round it. Such profiles would all be laid at one height.
+#[must_use]
+pub fn stacks_at_one_height(
+    rise: [f64; 2],
+    [tx, ty]: [f64; 2],
+    centres: &[[f64; 2]],
+    tol: f64,
+) -> bool {
+    let lost = |[x, y]: [f64; 2]| y * tx - x * ty;
+    rise.iter().all(|k| k.abs() <= 1e-8)
+        && centres
+            .first()
+            .is_some_and(|&first| centres.iter().any(|&c| (lost(c) - lost(first)).abs() > tol))
+}
+
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
 /// of the region's tangent plane, so it covers the ring under a region `w` wide at its widest (see
 /// [`region_half_width`]), for an emboss `reach` deep (its depth and overlap) and overlapping the
@@ -276,69 +325,177 @@ pub fn hull_round_axis(
 /// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
 /// the turn about the angle `near`: within a half turn of it.
 fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
-    let tau = std::f64::consts::TAU;
-    let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
-    near + (a - tau * (a / tau).round())
+    on_turn_about(dot(off, tangent).det_atan2(dot(off, radial)), near)
 }
 
-/// Where the three corners `points` of a triangle on the wall round the unit `axis` through
-/// `axis_point` lie on a schematic helical hatch: the height along the axis past `start` in
-/// units of `spacing`, less `turns` times the part of a turn round the axis (the angle from the
-/// unit `radial`, square to the axis, towards `axis × radial`, over 2π). The points where this is
-/// one whole number make one stroke, a helix rising `turns × spacing` a turn: right-handed for a
-/// positive `turns`, left-handed for a negative one, whichever way `axis` points. The corners'
-/// angles are taken on the turn about the first corner's, so a triangle across the seam at the
-/// half turn keeps its phases together; with a whole number of `turns`, a stroke leaving one
-/// triangle across the seam goes on into the next. `None` when a corner is on the axis or a
-/// number is not finite.
-#[must_use]
-pub fn helix_phases(
-    points: [[f64; 3]; 3],
-    axis_point: [f64; 3],
-    axis: [f64; 3],
-    radial: [f64; 3],
-    start: f64,
-    spacing: f64,
-    turns: f64,
-) -> Option<[f64; 3]> {
-    // These two can be infinite and still give finite phases, so the check on the phase below
-    // would miss them.
-    if !spacing.is_finite() || !radial.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let tangent = cross(axis, radial);
-    let mut near = 0.0;
-    let mut phases = [0.0; 3];
-    for (k, p) in points.into_iter().enumerate() {
-        let v = sub(p, axis_point);
-        let h = dot(v, axis);
-        let off = sub(v, scaled(axis, h));
-        // On the axis (or not a number): no angle.
-        let across = length_squared(off);
-        if across.is_nan() || across <= 0.0 {
-            return None;
-        }
-        let a = angle_near(off, radial, tangent, near);
-        if k == 0 {
-            near = a;
-        }
-        let phase = (h - start) / spacing - turns * a / std::f64::consts::TAU;
-        if !phase.is_finite() {
-            return None;
-        }
-        if let Some(slot) = phases.get_mut(k) {
-            *slot = phase;
-        }
-    }
-    Some(phases)
+/// The angle `a` on the turn about the angle `near`: whole turns added, within a half turn of it.
+pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let a = a - near;
+    near + (a - tau * (a / tau).round())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn section(radius: f64, height: f64, step: f64) -> Vec<[f64; 3]> {
+        (0..24)
+            .map(|i| {
+                let (s, c) = crate::det::sin_cos(f64::from(i) * step);
+                [12.0 + radius * c, 12.0 + radius * s, height]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_rings_keep_the_error_of_a_single_radius() {
+        let pitch = std::f64::consts::TAU / 24.0;
+        let mut points = section(3.02, 2.0, pitch);
+        points.extend(section(3.04, 8.0, pitch));
+        let fit = fit_along(&points, Z).unwrap();
+        assert_eq!(fit.count, 48);
+        assert!(length(sub(fit.origin, [12.0, 12.0, 2.0])) < 1e-11);
+        assert!((fit.radius - 3.03).abs() < 1e-11);
+        assert!((fit.rms - 0.01).abs() < 1e-11);
+        let [lo, hi] = fit.residual_range;
+        assert!((lo + 0.01).abs() < 1e-11 && (hi - 0.01).abs() < 1e-11);
+        assert!((fit.span - 23.0 * pitch).abs() < 1e-11);
+        assert!((fit.radius_noise_factor - 1.0 / 48.0_f64.sqrt()).abs() < 1e-11);
+    }
+
+    #[test]
+    fn a_short_arc_amplifies_noise_even_on_an_exact_circle() {
+        let span = std::f64::consts::FRAC_PI_6;
+        let points = section(3.04, 8.0, span / 23.0);
+        let fit = fit_along(&points, Z).unwrap();
+        assert!((fit.radius - 3.04).abs() < 1e-10);
+        assert!(fit.rms < 1e-11);
+        assert!((fit.span - span).abs() < 1e-10);
+        // For a symmetric arc, eliminating the centre leaves the constant
+        // column minus its projection on the cosine column (sine is odd).
+        let cosines = (0..24).map(|i| crate::det::cos(span * (f64::from(i) / 23.0 - 0.5)));
+        let sum = cosines.clone().sum::<f64>();
+        let squares = cosines.map(|c| c * c).sum::<f64>();
+        let expected = 1.0 / (24.0 - sum * sum / squares).sqrt();
+        assert!(fit.radius_noise_factor > 18.0);
+        assert!((fit.radius_noise_factor - expected).abs() < 1e-8);
+    }
+
+    #[test]
+    fn fit_uses_the_supplied_direction_in_a_translated_frame() {
+        let base = [1e6, -2e6, 3e6];
+        let axis = [0.6, 0.0, 0.8];
+        let mut points = Vec::new();
+        for height in [-2.0, 2.0] {
+            for radial in [
+                [4.0, 0.0, -3.0],
+                [-4.0, 0.0, 3.0],
+                [0.0, 5.0, 0.0],
+                [0.0, -5.0, 0.0],
+            ] {
+                points.push(add(base, add(scaled(axis, height), radial)));
+            }
+        }
+        let fit = fit_along(&points, [3.0, 0.0, 4.0]).unwrap();
+        assert!(length(sub(fit.axis, axis)) < 1e-12);
+        assert!(length(sub(fit.origin, add(base, scaled(axis, -2.0)))) < 1e-8);
+        assert!((fit.radius - 5.0).abs() < 1e-8 && fit.rms < 1e-8);
+    }
+
+    #[test]
+    fn fit_refuses_a_missing_direction_or_singular_projection() {
+        let points = section(2.0, 0.0, 0.1);
+        assert!(fit_along(&points, [0.0; 3]).is_none());
+        assert!(fit_along(&points, [1.0, f64::INFINITY, 0.0]).is_none());
+        assert!(fit_along(&[], Z).is_none());
+        assert!(fit_along(&points[..2], Z).is_none());
+        assert!(fit_along(&[[1.0; 3]; 4], Z).is_none());
+        let line = [[0.0; 3], [1.0, 0.0, 2.0], [2.0, 0.0, 7.0]];
+        assert!(fit_along(&line, Z).is_none());
+        let mut invalid = points;
+        invalid[0][2] = f64::NAN;
+        assert!(fit_along(&invalid, Z).is_none());
+    }
+
+    #[test]
+    fn asymmetric_noise_moves_the_algebraic_seed_but_not_the_radial_fit() {
+        // Only the two +X distances vary. Their errors cancel at the true
+        // centre, whereas their squared distances have a positive bias.
+        let points = [
+            [4.5, 0.0, 0.0],
+            [5.5, 0.0, 1.0],
+            [-5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [0.0, -5.0, 0.0],
+        ];
+        let fit = fit_along(&points, Z).unwrap();
+        assert!(length(fit.origin) < 1e-10);
+        assert!((fit.radius - 5.0).abs() < 1e-10);
+        assert!((fit.rms - 0.1_f64.sqrt()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn a_fit_is_a_minimum_of_the_radial_error_not_a_saddle() {
+        // By hand, for (±1, 0) and (0, ±b): the centre of symmetry has no first derivative,
+        // the radius (1 + b) / 2 and the errors ±(b - 1) / 2. Along y, half the second
+        // derivative of the squared error is 2 - (b - 1) = 3 - b: a minimum below b = 3 and
+        // a saddle above it.
+        let pairs = |b: f64| {
+            [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 1.0],
+                [0.0, b, 0.0],
+                [0.0, -b, 1.0],
+            ]
+        };
+        for b in [1.0, 2.5, 2.9] {
+            let fit = fit_along(&pairs(b), Z).unwrap();
+            assert!(length(fit.origin) < 1e-12, "{b}: {:?}", fit.origin);
+            assert!((fit.radius - 0.5 * (1.0 + b)).abs() < 1e-12, "{b}");
+            assert!((fit.rms - 0.5 * (b - 1.0)).abs() < 1e-12, "{b}");
+        }
+        for b in [3.1, 5.0] {
+            assert!(fit_along(&pairs(b), Z).is_none(), "{b}");
+        }
+        // Two short arcs across from each other: the errors are small, 0.0156 at a radius of 1.
+        let (x, y) = (0.984375, 0.0009765625);
+        let arcs = [
+            [1.015625, 0.0, 0.0],
+            [-1.015625, 0.0, 0.0],
+            [x, y, 0.0],
+            [-x, -y, 0.0],
+        ];
+        assert!(fit_along(&arcs, Z).is_none());
+    }
+
+    #[test]
+    fn a_fit_far_from_the_origin_is_told_for_the_axis_it_returns_or_refused() {
+        let square = |at: f64, side: f64| {
+            [
+                [at, at, 0.0],
+                [at + side, at, 0.0],
+                [at, at + side, 0.0],
+                [at + side, at + side, 0.0],
+            ]
+        };
+        for at in [0.0, 1e6] {
+            let fit = fit_along(&square(at, 2.0), Z).unwrap();
+            assert!(length(sub(fit.origin, [at + 1.0, at + 1.0, 0.0])) < 1e-9);
+            assert!((fit.radius - 2.0_f64.sqrt()).abs() < 1e-9 && fit.rms < 1e-9);
+        }
+        // Coordinates at 2^53 are 2 apart: the centre would be rounded onto the first corner.
+        assert!(fit_along(&square(9007199254740992.0, 2.0), Z).is_none());
+        // At 2^20 they are 2^-32 apart, and a side of 1 + 2^-32 has its middle halfway between
+        // two of them. Each coordinate of the centre is 2^-33 off, along one diagonal: two
+        // corners are 2^-33 √2 nearer or farther, the others as far, and the RMS is 2^-33.
+        let grid = 1.0 / 4294967296.0;
+        let fit = fit_along(&square(1048576.0, 1.0 + grid), Z).unwrap();
+        assert!((fit.rms - 0.5 * grid).abs() < 1e-14, "{}", fit.rms);
+        assert!((fit.radius - 0.5_f64.sqrt()).abs() < 1e-9);
+    }
 
     fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
         RadiusBand {
@@ -416,6 +573,53 @@ mod tests {
             circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
             None
         );
+    }
+
+    #[test]
+    fn two_circles_are_one_with_one_centre_radius_and_axis_whichever_way_it_runs() {
+        let (centre, tol) = ([10.0, 0.0, 5.0], 1e-6);
+        let circle = (centre, Z, 50.0);
+        assert!(circles_coincide(circle, circle, tol));
+        assert!(circles_coincide(
+            circle,
+            (centre, [0.0, 0.0, -1.0], 50.0),
+            tol
+        ));
+        assert!(circles_coincide(
+            circle,
+            ([10.0, 0.0, 5.0 + 5e-7], Z, 50.0 - 5e-7),
+            tol
+        ));
+        // Another radius, a centre moved across the axis or along it, and another axis.
+        assert!(!circles_coincide(circle, (centre, Z, 50.0 + 2e-6), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([10.0 + 2e-6, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, ([10.0, 0.0, 6.0], Z, 50.0), tol));
+        assert!(!circles_coincide(
+            circle,
+            (centre, [1.0, 0.0, 0.0], 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, (centre, Z, f64::NAN), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([f64::NAN, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+    }
+
+    #[test]
+    fn a_plane_transverse_to_the_axis_has_no_axial_extent() {
+        assert!(plane_is_transverse(Z, Z));
+        assert!(plane_is_transverse([0.0, 0.0, -1.0], Z));
+        assert!(!plane_is_transverse([0.0, 1.0, 0.0], Z));
+        assert!(!plane_is_transverse([0.0, 0.6, 0.8], Z));
+        assert!(plane_is_transverse([0.0, 0.0, 2.5], Z));
+        assert!(!plane_is_transverse([0.0, 1.2, 1.6], Z));
+        assert!(!plane_is_transverse([0.0, 0.0, 0.0], Z));
     }
 
     #[test]
@@ -528,6 +732,23 @@ mod tests {
     }
 
     #[test]
+    fn profiles_stack_only_where_the_plane_is_square_to_the_axis() {
+        // x runs round the wall: what differs in y is lost.
+        let apart = [[0.0, 8.0], [0.0, -10.0]];
+        let level = [[-5.0, 8.0], [5.0, 8.0]];
+        let stacks =
+            |rise, centres: &[[f64; 2]]| stacks_at_one_height(rise, [1.0, 0.0], centres, 1e-6);
+        assert!(stacks([0.0, 0.0], &apart));
+        assert!(!stacks([0.0, 0.0], &level));
+        assert!(!stacks([0.0, 0.0], &[[0.0, 8.0]]));
+        assert!(!stacks([0.0, 0.0], &[]));
+        // y runs along the axis, as on an upright sketch.
+        assert!(!stacks([0.0, 1.0], &apart));
+        // x is turned a quarter: now it is x that is lost.
+        assert!(stacks_at_one_height([0.0, 0.0], [0.0, 1.0], &level, 1e-6));
+    }
+
+    #[test]
     fn the_ring_pad_covers_the_sag_and_stops_short_of_the_far_side() {
         // r 30, r_in 28, a region 20 wide: the inside falls 30 - sqrt(784 - 400) from the tangent plane.
         let sag = 30.0 - 384.0_f64.sqrt();
@@ -571,75 +792,5 @@ mod tests {
         assert!(hull_round_axis(&[], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&[[f64::NAN, 1.0, 0.0]], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&pts, o, Z, x, y, f64::INFINITY).is_none());
-    }
-
-    #[test]
-    fn helix_phases_rise_with_the_turn_for_a_right_hand_and_stay_together_across_the_seam() {
-        let tau = std::f64::consts::TAU;
-        let (x, o) = ([1.0, 0.0, 0.0], [0.0; 3]);
-        let at = |turn: f64, h: f64| {
-            [
-                2.0 * (tau * turn).det_cos(),
-                2.0 * (tau * turn).det_sin(),
-                h,
-            ]
-        };
-        // radius 2 round z, from height 1 in steps of 0.5: a quarter turn anticlockwise seen
-        // from +z takes a quarter of `turns` off the phase, so the stroke through a point rises
-        // there for a right hand (3) and falls for a left hand (-3); a step up adds 2
-        for turns in [3.0, -3.0] {
-            let got = helix_phases(
-                [at(0.0, 1.0), at(0.25, 1.0), at(0.0, 2.0)],
-                o,
-                Z,
-                x,
-                1.0,
-                0.5,
-                turns,
-            )
-            .unwrap();
-            let want = [0.0, -turns / 4.0, 2.0];
-            assert!(
-                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12),
-                "{turns}: {got:?}"
-            );
-        }
-        // the hand does not depend on which way the axis points: about -z, heights measured
-        // down from -1, every phase is the negative of the one about +z, so the strokes (whole
-        // numbers) are the same helices
-        let pts = [at(0.1, 1.3), at(0.35, 1.1), at(-0.2, 2.4)];
-        let up = helix_phases(pts, o, Z, x, 1.0, 0.5, 3.0).unwrap();
-        let down = helix_phases(pts, o, [0.0, 0.0, -1.0], x, -1.0, 0.5, 3.0).unwrap();
-        assert!(
-            up.iter().zip(down).all(|(u, d)| (u + d).abs() < 1e-12),
-            "{up:?} {down:?}"
-        );
-        // a triangle across the half turn: the corners keep together, not a whole turn apart
-        let seam = helix_phases(
-            [at(0.49, 1.0), at(0.51, 1.0), at(0.5, 1.5)],
-            o,
-            Z,
-            x,
-            1.0,
-            0.5,
-            1.0,
-        )
-        .unwrap();
-        assert!(
-            (seam[1] - seam[0] + 0.02).abs() < 1e-9 && (seam[2] - seam[0] - 0.99).abs() < 1e-9,
-            "{seam:?}"
-        );
-        // a corner on the axis or a number not finite: none
-        assert!(helix_phases([o, at(0.0, 1.0), at(0.1, 1.0)], o, Z, x, 0.0, 1.0, 1.0).is_none());
-        let nan = [at(0.0, f64::NAN), at(0.0, 1.0), at(0.1, 1.0)];
-        assert!(helix_phases(nan, o, Z, x, 0.0, 1.0, 1.0).is_none());
-        let flat = [at(0.0, 1.0), at(0.0, 1.0), at(0.1, 1.0)];
-        assert!(helix_phases(flat, o, Z, x, 0.0, 0.0, 1.0).is_none());
-        // nor for an infinite spacing or direction, though the phases would come out finite
-        let inf = f64::INFINITY;
-        assert!(helix_phases(pts, o, Z, x, 0.0, inf, 1.0).is_none());
-        assert!(helix_phases(pts, o, Z, x, 0.0, -inf, 1.0).is_none());
-        let (tilted, off) = ([0.6, 0.48, 0.64], [[-2.0; 3]; 3]);
-        assert!(helix_phases(off, o, tilted, [inf, 0.0, 0.0], 0.0, 1.0, 1.0).is_none());
     }
 }
