@@ -40178,32 +40178,26 @@ mod round_into_wall {
         ]
     }
 
-    /// Both top front edges of [`stepped_fronts`] blended at once, the step 0.0001 wide and the
-    /// second front leaning back 10 degrees. The blend is refused beside the step and built
+    /// Both top front edges of [`stepped_fronts`] blended at once, the step 0.0001 or 0.0003 wide
+    /// and the second front leaning out 10 degrees. The blend is refused beside the step and built
     /// into the walls, the step a leaning wall on the second front: its column, the slab under
     /// that front behind the step's plane, holds the end of the first block's edge too, and
     /// the material given back there left that edge sharp at its end, the blend reported as
     /// built. It is refused as too large at the first block's edge instead, the part left as
     /// it was. A build that blends both edges whole is as right: its section along each edge,
     /// `(1 - pi / 4) r^2` for a round and `s^2 / 2` for a chamfer, times
-    /// `20 + 20 / cos(10 deg)`. With the step 0.001 wide and a lean of 2 degrees, rounded 1,
+    /// `20 + 20 / cos(10 deg)`. With the step 0.001 wide and a lean of 5 degrees, rounded 0.5,
     /// the blend's first try builds a body that is not valid and only its try at a looser
     /// tolerance comes to the walls, which left the edge sharp as well: there the first try's
     /// refusal stands, which names no edge.
     #[test]
     fn an_edge_left_sharp_by_a_leaning_step_s_column_is_refused_at_that_edge() {
         all_fixes();
+        let round = (1.0 - PI / 4.0) * 0.25;
         for (d, lean, kind, size, section, named) in [
-            (
-                1e-4,
-                10.0_f64,
-                Blend::Round,
-                2.0,
-                (1.0 - PI / 4.0) * 4.0,
-                true,
-            ),
-            (1e-4, 10.0, Blend::Chamfer, 0.5, 0.125, true),
-            (1e-3, 2.0, Blend::Round, 1.0, 1.0 - PI / 4.0, false),
+            (1e-4, -10.0_f64, Blend::Round, 0.5, round, true),
+            (3e-4, -10.0, Blend::Chamfer, 0.5, 0.125, true),
+            (1e-3, -5.0, Blend::Round, 0.5, round, false),
         ] {
             let back = d + 20.0 * det::tan(lean.to_radians());
             let length = 20.0 + (400.0 + (back - d) * (back - d)).sqrt();
