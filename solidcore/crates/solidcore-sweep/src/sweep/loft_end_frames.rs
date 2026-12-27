@@ -72,8 +72,9 @@ struct EndPatch<'a> {
 /// measures against (the kernel's `skin_leaving`). `at[0]` is on the first profile, `at[1]` on the last.
 /// The given point is found on the skin's end iso-line (the nearest point, by a sampled
 /// golden-section search on each knot span of each side face's NURB there), and the frame is
-/// the skin's exact evaluation there. With `homogeneous_spacing` the sections are spaced as before
-/// #33625 ([`SkinStarts::homogeneous_spacing`]).
+/// the skin's exact evaluation there. The sections are spaced as
+/// `starts` says ([`SkinStarts::homogeneous_spacing`], [`SkinStarts::section_params`]) and
+/// matched, whatever `starts` says of it.
 ///
 /// # Errors
 ///
@@ -88,7 +89,7 @@ pub fn loft_end_frames(
     degree: usize,
     cap_ends: bool,
     at: [EndAt; 2],
-    homogeneous_spacing: bool,
+    starts: SkinStarts,
 ) -> Result<[EndFrame; 2]> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP_FRAMES, reason);
     let last = curves_in_each_profile
@@ -135,8 +136,8 @@ pub fn loft_end_frames(
         cap_ends,
         [SkinEnd::Free; 2],
         SkinStarts {
-            homogeneous_spacing,
-            ..SkinStarts::MATCHED
+            matched: true,
+            ..starts
         },
     )?;
     let kernel: &Kernel = k;

@@ -3320,6 +3320,264 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// `bezier` (a cubic's four points, on [0, 1]) with each of `cuts` inserted as a knot: the same
+/// cubic, cut into spans that are each one piece of it.
+fn cut_cubic(bezier: [[f64; 3]; 4], cuts: &[f64]) -> Curve {
+    use solidcore::nurbs::crv_basic::Curve as Nurb;
+    use solidcore::nurbs::math::{CPoint, NOW};
+    let pw = bezier
+        .iter()
+        .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+        .collect();
+    let mut c = Nurb::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+    for &t in cuts {
+        c = c.insert_knot(t, 1).unwrap();
+    }
+    Curve::Nurbs {
+        degree: 3,
+        points: c.cpts().iter().map(|p| [p.x, p.y, p.z, 1.0]).collect(),
+        knots: c.knots().to_vec(),
+    }
+}
+
+/// tangency-labs/solidcraft#34057: a ruled sheet between two cubics, one cut at 0.25, 0.5 and
+/// 0.75 and the other at 0.3 and 0.6, is skinned on the knots its sections need, not the union
+/// of theirs. Each section is one cubic over [0, 1], so every knot of the union (0.25, 0.3, 0.5,
+/// 0.6, 0.75) goes with an error of rounding only, but the first and the last, which keep each
+/// section's ends and end tangents (the kernel's `common_knots_within`): the face's net is
+/// 2 × 6 on v knots 0⁴, 0.25, 0.75, 1⁴, where the exact union gave 2 × 9. The net's corners are
+/// the sections' ends, bit for bit.
+#[test]
+fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
+    let low = [
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [2.0, -2.0, 0.0],
+        [3.0, 0.0, 0.0],
+    ];
+    let high = [
+        [0.0, 0.0, 5.0],
+        [1.0, -1.0, 5.0],
+        [2.0, 3.0, 5.0],
+        [3.0, 1.0, 5.0],
+    ];
+    let sections = [
+        vec![cut_cubic(low, &[0.25, 0.5, 0.75])],
+        vec![cut_cubic(high, &[0.3, 0.6])],
+    ];
+    let (b, _) = loft_sheet(&sections, 1).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let net = solidcore_ops::surface_cvs::face_net(&record, 0).unwrap();
+    assert_eq!([net.rows, net.cols], [2, 6]);
+    assert_eq!(
+        net.knots[1],
+        [0.0, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0]
+    );
+    let corners = [net.points[0], net.points[5], net.points[6], net.points[11]];
+    let mut ends = vec![low[0], low[3], high[0], high[3]];
+    let mut got = corners.to_vec();
+    let key = |p: &[f64; 3]| (p[2].to_bits(), p[0].to_bits());
+    ends.sort_by_key(key);
+    got.sort_by_key(key);
+    assert_eq!(got, ends);
+}
+
+/// A sheet loft whose wall runs through itself is made again (tangency-labs/solidcraft#38194) on the
+/// rows as given, not on the common knots of tangency-labs/solidcraft#34057: the wall made again leans
+/// by how far the sections' control points move, which fewer knots change. Round sections of
+/// four cubics, each cut at places of its own: with the radii and heights of
+/// `a_loft_between_close_circles_of_very_different_size_does_not_fold_back` the net is the exact
+/// union's, point for point; with radii that change little it is lighter than the union's.
+/// The end frames stand on the rows the sheet does (`CodeRabbit` on #35144): the first loft's are
+/// the union's, to the bit, with no sheet on common knots beside them, and the second's come with
+/// that lighter sheet. The same through a loft that leaves at an angle.
+#[test]
+fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
+    use solidcore_ops::sweep::{loft_sheet_end_frames, loft_sheet_leaving};
+    rig_fixes();
+    let section = |i: usize, z: f64, r: f64| -> Vec<Curve> {
+        let handle = r * 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        let cuts = [[0.25, 0.75], [0.3, 0.6], [0.35, 0.7], [0.2, 0.55]][i];
+        [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+            .map(|[c, s]| {
+                let at = |x: f64, y: f64| [c * x - s * y, s * x + c * y, z];
+                let quarter = [at(r, 0.0), at(r, handle), at(handle, r), at(0.0, r)];
+                cut_cubic(quarter, &cuts)
+            })
+            .to_vec()
+    };
+    let sections = |z: [f64; 4], r: [f64; 4]| -> Vec<Vec<Curve>> {
+        (0..4).map(|i| section(i, z[i], r[i])).collect()
+    };
+    let net_of = |b: &Body| {
+        let (record, _) = b.to_record().unwrap();
+        (0..record.faces.len())
+            .map(|f| {
+                let net = solidcore_ops::surface_cvs::face_net(&record, f).unwrap();
+                (net.rows, net.cols, net.points)
+            })
+            .collect::<Vec<_>>()
+    };
+    let leaves = [LoftLeave::default(); 2];
+    let nets = |z: [f64; 4], r: [f64; 4], united: bool| {
+        net_of(
+            &loft_sheet_leaving(&sections(z, r), 3, leaves, false, united)
+                .unwrap()
+                .0,
+        )
+    };
+    let frames = |z: [f64; 4], r: [f64; 4], leaves: [LoftLeave; 2], united: bool| {
+        let middle = LoftEndAt {
+            curve: 0,
+            fraction: 0.5,
+        };
+        loft_sheet_end_frames(&sections(z, r), 3, leaves, [middle; 2], false, united).unwrap()
+    };
+    let (z, r) = (
+        [0.0, 1.184637, 2.395514, 5.098547],
+        [8.471436, 26.839209, 4.137695, 7.776229],
+    );
+    assert_eq!(nets(z, r, false), nets(z, r, true));
+    let ((own, sheet), (united, _)) = (frames(z, r, leaves, false), frames(z, r, leaves, true));
+    assert!(sheet.is_none());
+    assert_eq!(own, united);
+    let (z, r) = ([0.0, 10.0, 20.0, 30.0], [10.0, 9.0, 8.5, 9.0]);
+    let points = |united| nets(z, r, united).iter().map(|n| n.2.len()).sum::<usize>();
+    assert!(points(false) < points(true), "{}", points(false));
+    let turned = [LoftLeave {
+        angle: 0.2,
+        ..LoftLeave::default()
+    }; 2];
+    for leaves in [leaves, turned] {
+        let built = loft_sheet_leaving(&sections(z, r), 3, leaves, false, false).unwrap();
+        let (_, sheet) = frames(z, r, leaves, false);
+        assert_eq!(net_of(&sheet.unwrap()), net_of(&built.0));
+        assert!(frames(z, r, leaves, true).1.is_none());
+    }
+}
+
+/// tangency-labs/solidcraft#34057: sections whose joints nearly agree, which a loft has moved
+/// onto one knot, make one face. Two C2 cubics with x = 10 t, one with inner knots 0.2, 0.5 and
+/// 0.8, the other with 0.4, 0.5 + 8e-7 and 0.6, are given as `loft_runs` hands them on: Bezier
+/// pieces, every inner knot full, the middle joint of both at 0.5 + 4e-7. The pieces beside it,
+/// 0.3 and 0.1 wide, keep their points on widths 4e-7 longer and shorter, so the speed 10 jumps
+/// there by 10 · 8e-7 / 0.3 = 2.7e-5 in one section and by 8e-5 the other way in the other. Each
+/// section is as smooth as it was, but halfway between them the speed jumps by 2.7e-5 and the
+/// curvature by 4e-6, past the 1.1e-5 and 1e-7 within which a skin takes a knot as smooth: it cuts
+/// its faces there. So the sheet on the exact union of the knots, which a loft saved before keeps
+/// (`united_knots`), has several faces. On the knots the sections need there is no full knot
+/// left to cut at.
+#[test]
+fn a_loft_sheet_between_joints_moved_onto_one_knot_is_one_face() {
+    use solidcore::nurbs::crv_basic::Curve as Nurb;
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore_ops::sweep::{loft_sheet_end_frames, loft_sheet_leaving};
+    let shared = 0.5 + 4e-7;
+    let section = |inner: [f64; 3], y: [f64; 7], z: f64| {
+        let mut u = vec![0.0; 4];
+        u.extend(inner);
+        u.extend([1.0; 4]);
+        let pw = y
+            .iter()
+            .zip(u.windows(5))
+            .map(|(&y, w)| CPoint::new(10.0 * (w[1] + w[2] + w[3]) / 3.0, y, z, NOW))
+            .collect();
+        let mut c = Nurb::new(pw, 3, u).unwrap();
+        for t in inner {
+            c = c.insert_knot(t, 2).unwrap();
+        }
+        let knots = c.knots().iter();
+        vec![Curve::Nurbs {
+            degree: 3,
+            points: c.cpts().iter().map(|p| [p.x, p.y, p.z, 1.0]).collect(),
+            knots: knots
+                .map(|&t| if t == inner[1] { shared } else { t })
+                .collect(),
+        }]
+    };
+    let sections = [
+        section([0.2, 0.5, 0.8], [0.0, 0.5, -0.5, 0.5, -0.5, 0.5, 0.0], 0.0),
+        section(
+            [0.4, 0.5 + 8e-7, 0.6],
+            [0.5, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5],
+            5.0,
+        ),
+    ];
+    let faces = |b: &Body| b.to_record().unwrap().0.faces.len();
+    let (sheet, _) = loft_sheet(&sections, 1).unwrap();
+    assert_eq!(faces(&sheet), 1);
+    let leaving = |united_knots: bool| {
+        let leaves = [LoftLeave::default(); 2];
+        loft_sheet_leaving(&sections, 1, leaves, false, united_knots)
+            .unwrap()
+            .0
+    };
+    assert_eq!(faces(&leaving(false)), 1);
+    let united = leaving(true);
+    assert!(faces(&united) > 1, "{}", faces(&united));
+
+    // The frames are read off the rows each is skinned on. At t = 0.5 the rows are at x = 5 on
+    // their own knots. As given, the lower has 0.3 of its piece's 0.3 + 4e-7 behind it and the
+    // upper 0.1 of its 0.1 + 4e-7, whose end is at 5 + 8e-6: 4e-6 short of 5 and 4e-6 past it.
+    let feet = |united_knots: bool| {
+        let middle = LoftEndAt {
+            curve: 0,
+            fraction: 0.5,
+        };
+        let leaves = [LoftLeave::default(); 2];
+        loft_sheet_end_frames(&sections, 1, leaves, [middle; 2], false, united_knots)
+            .unwrap()
+            .0
+            .map(|f| f.foot[0])
+    };
+    for (x, want) in feet(false).into_iter().zip([5.0, 5.0]) {
+        assert!((x - want).abs() < 1e-7, "{x}");
+    }
+    for (x, want) in feet(true).into_iter().zip([5.0 - 4e-6, 5.0 + 4e-6]) {
+        assert!((x - want).abs() < 1e-7, "{x}");
+    }
+}
+
+/// A section whose knot vector is not its curve's is refused as before #34057 (`CodeRabbit` on
+/// #35144): a cubic of seven points on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros, not four) is
+/// not clamped. Moved onto [0, 1] it would read as the clamped `0⁴, 0.25, 0.5, 0.75, 1⁴` of a
+/// cubic cut at 0.25, 0.5 and 0.75, a different curve, so the common knots leave its column to
+/// the parse, which refuses it; the same points on that clamped vector loft.
+#[test]
+fn a_loft_sheet_section_whose_knots_are_not_its_curves_is_refused() {
+    let low = [
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [2.0, -2.0, 0.0],
+        [3.0, 0.0, 0.0],
+    ];
+    let high = [
+        [0.0, 0.0, 5.0],
+        [1.0, -1.0, 5.0],
+        [2.0, 3.0, 5.0],
+        [3.0, 1.0, 5.0],
+    ];
+    let Curve::Nurbs { points, knots, .. } = cut_cubic(low, &[0.25, 0.5, 0.75]) else {
+        panic!("a NURBS curve")
+    };
+    let bad = Curve::Nurbs {
+        degree: 3,
+        points: points.clone(),
+        knots: vec![0.0, 0.0, 0.0, 0.125, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0],
+    };
+    let good = Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    };
+    let high = cut_cubic(high, &[0.3, 0.6]);
+    assert!(matches!(
+        loft_sheet(&[vec![bad], vec![high.clone()]], 1),
+        Err(Error::Argument)
+    ));
+    assert!(loft_sheet(&[vec![good], vec![high]], 1).is_ok());
+}
+
 /// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
 /// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
 /// corner, so where each is drawn from (its reference direction) or which way round it runs
@@ -4051,7 +4309,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         [order(1.0, 2), order(1.0, 2)],
         [LoftEnd::Free, order(0.5, 3)],
     ] {
-        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         assert!(rel(b.area(1e-8).unwrap(), 280.0) < 1e-9, "{ends:?}");
         let mut sides: Vec<Vec<usize>> = sources.expect("traced");
@@ -4066,7 +4324,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
     let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
     let mut areas = Vec::new();
     for o in 1..=3 {
-        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2], false).unwrap();
+        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2], false, false).unwrap();
         let solid = lofted(&flare, [order(1.0, o); 2]);
         let caps = 10.0 * 10.0 + 20.0 * 20.0;
         let area = sheet.area(1e-9).unwrap();
@@ -4081,7 +4339,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         "{areas:?}"
     );
     assert!(matches!(
-        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2], false),
+        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2], false, false),
         Err(Error::Argument)
     ));
     for bad in [
@@ -4091,7 +4349,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         order(1.0, 4),
     ] {
         assert!(matches!(
-            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free], false),
+            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free], false, false),
             Err(Error::Argument)
         ));
     }
@@ -4136,7 +4394,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         [sq(1.0, 2), sq(1.0, 2)],
         [sq(1.0, 3), LoftEnd::Free],
     ] {
-        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         assert!(rel(b.area(1e-8).unwrap(), want_area) < 1e-9, "{ends:?}");
         let (rec, _) = b.to_record().unwrap();
@@ -4185,7 +4443,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         ([sq(1.0, 3), LoftEnd::Free], Some(3), None),
         ([LoftEnd::Free, sq(1.0, 3)], None, Some(3)),
     ] {
-        let (b, sources) = loft_sheet_with_ends(&pair, ends, false).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&pair, ends, false, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         let (rec, _) = b.to_record().unwrap();
         assert_eq!(
@@ -4263,8 +4521,13 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         ],
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
     }];
-    let (spline_pair, spline_sources) =
-        loft_sheet_with_ends(&[spline_z0, spline_z50], [sq(1.0, 1), LoftEnd::Free], false).unwrap();
+    let (spline_pair, spline_sources) = loft_sheet_with_ends(
+        &[spline_z0, spline_z50],
+        [sq(1.0, 1), LoftEnd::Free],
+        false,
+        false,
+    )
+    .unwrap();
     assert!(spline_pair.check(CheckLevel::All).unwrap().is_valid());
     let (srec, _) = spline_pair.to_record().unwrap();
     assert_eq!(
@@ -4302,6 +4565,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         &[quarter(0.0), tilted_wide_arc],
         [sq(1.0, 1), LoftEnd::Free],
         false,
+        false,
     )
     .unwrap();
     assert!(tilted.check(CheckLevel::All).unwrap().is_valid());
@@ -4337,6 +4601,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         refusal_reason(loft_sheet_with_ends(
             &[straight, arc_z50.clone()],
             [sq(1.0, 1), LoftEnd::Free],
+            false,
             false
         )),
         "an end square to its section needs planar sections"
@@ -4355,6 +4620,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         refusal_reason(loft_sheet_with_ends(
             &[non_planar, arc_z50],
             [sq(1.0, 1), LoftEnd::Free],
+            false,
             false
         )),
         "an end square to its section needs planar sections"
@@ -4371,6 +4637,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         refusal_reason(loft_sheet_with_ends(
             &[quarter(0.0), shifted_arc_z0],
             [sq(1.0, 1), LoftEnd::Free],
+            false,
             false
         )),
         "the next section's centre lies in the end section's plane: no side to leave to"
@@ -4384,6 +4651,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         refusal_reason(loft_sheet_with_ends(
             &stacked,
             [drafted, LoftEnd::Free],
+            false,
             false
         )),
         "a drafted end needs a closed section"

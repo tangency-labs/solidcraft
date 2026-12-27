@@ -379,11 +379,27 @@ pub struct LoftShape {
     /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
     /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
     pub control_point_ends: bool,
+    /// Which columns of a Surface Loft's sections are skinned on the exact union of their knots.
+    /// No effect on a solid loft.
+    pub united_knots: UnitedKnots,
     /// Where an open section has fewer curves than another, its longest is cut in half, and of two
     /// equally long ones always the last. Off, the rounding of their lengths says which, as before
     /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
     /// Closed sections are matched the old way whatever it says.
     pub steady_halves: bool,
+}
+
+/// Which columns of a Surface Loft's sections (the curves that make one strip of it) are skinned
+/// on the exact union of their knots, through the sections exactly, instead of on the knots their
+/// curves need, within the kernel's approximation tolerance of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnitedKnots {
+    /// None, as in a new loft.
+    #[default]
+    No,
+    /// Every one: as before #34057, so what was made on the net of a loft made then (an Edit Face)
+    /// still finds it, and for a loft that is cut along its sections afterwards.
+    Every,
 }
 
 impl Default for LoftShape {
@@ -395,16 +411,18 @@ impl Default for LoftShape {
             draft: [0.0; 2],
             homogeneous_spacing: false,
             control_point_ends: false,
+            united_knots: UnitedKnots::No,
             steady_halves: false,
         }
     }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
-    /// sections spaced as a new loft's.
-    pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
+    /// Whether it needs the sections' runs of one curve: a connector, or an end that leaves other
+    /// than the loft without it (an angle or strength, or above `g0`). How the sections are spaced
+    /// and put on knots needs none.
+    pub fn needs_runs(&self) -> bool {
+        !(self.connectors.is_empty() && self.leaves_default() && self.free_ends())
     }
 
     /// Whether both ends only pass through their sections (`g0`).

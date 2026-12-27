@@ -458,6 +458,15 @@ impl Curve {
     /// [`NurbsFailure::Parameter`] when `x[0]` or its last knot is on or outside the ends
     /// of the knot vector.
     pub fn refine(&self, x: &[f64]) -> Result<Curve> {
+        self.refine_with_poll(x, || Ok(()))
+    }
+
+    /// Also spends caller work or stops for cancellation, once for each knot it puts in.
+    pub(crate) fn refine_with_poll(
+        &self,
+        x: &[f64],
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<Curve> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::refine";
         let pw = self.cpts();
         let up = self.knots();
@@ -507,6 +516,7 @@ impl Curve {
         let mut k = b + p + r;
         let mut j = r;
         while j >= 0 {
+            poll()?;
             let xj = get(x, j, OP)?;
             while xj <= get(up, i, OP)? && i > a {
                 set(&mut qw, k - p - 1, get(pw, i - p - 1, OP)?, OP)?;

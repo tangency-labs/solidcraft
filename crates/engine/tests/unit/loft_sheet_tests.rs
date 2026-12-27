@@ -483,6 +483,64 @@ fn a_surface_loft_that_runs_out_and_back_is_kept_by_the_sections_order() {
     }
 }
 
+/// The points of the wave y = 3 sin(2πx/19) over its first period, `n` steps along x, `y` across.
+fn wave(n: u32, y: f64) -> Vec<[f64; 2]> {
+    (0..=n)
+        .map(|i| {
+            let turn = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            [19.0 * f64::from(i) / f64::from(n), y + 3.0 * turn.det_sin()]
+        })
+        .collect()
+}
+
+/// How many control points body `b`'s first face has along its sections.
+fn points_along(s: &mut Session, b: &str) -> u64 {
+    run(s, "model.control_net", json!({"body": b, "face": {"index": 0}}))["count"]["v"].as_u64().unwrap()
+}
+
+/// A narrow strip through three waves on knots of their own (splines through 96, 77 and 86
+/// points), each the one before moved by d = (0, `dy`, `dz`), is kept to either side of the middle
+/// one. A whole loft is skinned on fewer knots than the sections have together
+/// (tangency-labs/solidcraft#34057), so it passes up to 5e-6 mm beside them. Across a strip 1 mm or
+/// 0.2 mm wide, at a low slope, that is more than a millionth of the wall's width, and there no
+/// section would lie along one line of the wall. A loft that is cut at a section is skinned
+/// through its sections exactly.
+///
+/// The strip is the wave c(x) moved along d, whatever the parameters across it, so each part has the
+/// area ∫ |c′ × d| dx = ∫₀¹⁹ √(dz² (1 + c′y²) + dy²) dx, c′y = (6π/19) cos(2πx/19). The integrand is
+/// periodic, so 200 equal steps give it to rounding. At a whole period's ends the wave has no
+/// curvature, as the splines have none, so they miss it by about (5/384) h⁴ · 3 (2π/19)⁴, 2e-6 mm at
+/// their widest step h = 0.25, to either side in turn.
+#[test]
+fn a_narrow_strip_through_waves_on_knots_of_their_own_is_kept_between_two_of_them() {
+    for (dy, dz) in [(0.5, 0.1), (0.1, 0.02)] {
+        let mut s = crate::session();
+        for (name, n, k) in [("A", 95, 0.0), ("B", 76, 1.0), ("C", 85, 2.0)] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, k * dz], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": wave(n, k * dy), "periodic": false}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "A", "curves": ["s1"]}, {"sketch": "B", "curves": ["s1"]}, {"sketch": "C", "curves": ["s1"]}]);
+        let steps = 200;
+        let part = (0..steps)
+            .map(|i| {
+                let slope = 6.0 * std::f64::consts::PI / 19.0 * (std::f64::consts::TAU * f64::from(i) / f64::from(steps)).det_cos();
+                (dz * dz * (1.0 + slope * slope) + dy * dy).sqrt() * 19.0 / f64::from(steps)
+            })
+            .sum::<f64>();
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Whole"}));
+        let whole = points_along(&mut s, "Whole");
+        for (name, keep) in [("First", [0, 1]), ("Second", [1, 2])] {
+            let made = s.execute("surface.loft", &json!({"sections": sections, "keep_between": keep, "body_name": name}));
+            assert!(made.is_ok(), "{name}, {dy} across: {:?}", made.err().map(|e| e.to_string()));
+            let got = measure(&s, name).area;
+            assert!((got - part).abs() < 1e-6 * part, "{name}, {dy} across: {got} vs {part}");
+            let exact = points_along(&mut s, name);
+            assert!(whole < exact, "{name}, {dy} across: the whole loft has fewer points along it, {whole} and {exact}");
+        }
+    }
+}
+
 /// A closed section on the plane `z` up: a circle of radius `r`, or a square `r` to each side.
 fn closed_section(s: &mut Session, name: &str, z: f64, r: f64, square: bool) {
     run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));

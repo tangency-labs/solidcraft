@@ -1401,6 +1401,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             keep_between,
             rails_leaning,
             measured_spacing,
+            union_knots,
             omit_construction,
             measured_ends,
             steady_halves,
@@ -1409,6 +1410,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let homogeneous_spacing = !*measured_spacing;
             use kernel::Continuity::{G0, G1};
             let keep_between = loft_keep_between(*keep_between, sections.len())?;
+            // A loft saved before #34057 keeps the exact union of its sections' knots, so an Edit
+            // Face made on its net still finds it. One cut at its sections below has it too: they
+            // are lines of its walls only when it is skinned through them exactly.
+            let united_knots = super::loft_shape::united_knots(*union_knots, keep_between.is_some());
             // Kept between two sections: only where the walls are skinned through the sections
             // exactly, each section a line of its walls' surfaces.
             let blended = |why: &str| -> Result<()> {
@@ -1482,7 +1487,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if space_connected && !connectors.is_empty() {
                 let (secs, joins) = space_loft_sections(doc, st, f, sections, *omit_construction)?;
                 let points = space_connector_points(doc, st, f, sections, connectors, *omit_construction)?;
-                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced, homogeneous_spacing, *steady_halves)
+                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced, homogeneous_spacing, united_knots, *steady_halves)
                     .map_err(space_connected_failure)?;
                 let body = loft_kept_between(body, keep_between, &secs)?;
                 let name = new_name(st, f, 0);
@@ -1514,6 +1519,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         *continuity,
                         *crown,
                         homogeneous_spacing,
+                        united_knots,
                         !*measured_ends,
                         *steady_halves,
                     )?;
@@ -1574,9 +1580,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
-                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
+                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing, united_knots, *steady_halves)?
                     } else {
-                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
+                        kernel::loft_sheet_space_with_rails_legacy_sides(
+                            &secs,
+                            &joins,
+                            &rails,
+                            fit,
+                            homogeneous_spacing,
+                            united_knots,
+                            *steady_halves,
+                        )?
                     })
                 });
                 let body = match made {
@@ -1663,6 +1677,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
                 let shape = kernel::LoftShape {
                     homogeneous_spacing,
+                    united_knots,
                     steady_halves: *steady_halves,
                     ..super::loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
@@ -1910,7 +1925,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 
 /// A Surface Loft's `keep_between` checked against its `count` sections: `None` for none, or
 /// for the first and the last section (the whole loft, nothing to cut).
-fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[usize; 2]>> {
+pub(super) fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[usize; 2]>> {
     match keep {
         None => Ok(None),
         Some([a, b]) if a < b && b < count => Ok(((a, b) != (0, count - 1)).then_some([a, b])),
