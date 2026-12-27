@@ -1365,6 +1365,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     let mut mouths: Vec<Mouth> = Vec::new();
     // the outlines of those not told by their walls to run at an angle
     let mut plain: Vec<Loop2> = Vec::new();
+    // and of those that something beside them covers in part, however they run
+    let mut in_part: Vec<Loop2> = Vec::new();
     for &face in &faces {
         let loops = face_get_boundary_loops(b, face)?;
         let mut uses = loops.edges.into_iter().zip(loops.orientations);
@@ -1412,12 +1414,19 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 continue;
             }
             let mouth = foot_outline(k, b, c, &rim)?;
+            let covered = falls.len() < rim.len();
             mouths.push(Mouth {
                 piece: CarriedFace { face, ..*c },
                 rim: rim.clone(),
                 falls,
                 outline: mouth.clone(),
             });
+            // (one covered in part is never cut along its own way: the blend stays open straight
+            // over the hole and what covers it)
+            if covered {
+                in_part.push(mouth);
+                continue;
+            }
             match hole_way(k, b, c, &faces, &rim)? {
                 Some((d, bore)) if !is_square(d, up) => {
                     let known = if bore.is_some() {
@@ -1646,7 +1655,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             }
         }
         if square(&hole) {
-            if !plain.iter().any(|m| m.holds(at) == Some(true)) {
+            let mut open = plain.iter().chain(&in_part);
+            if !open.any(|m| m.holds(at) == Some(true)) {
                 continue;
             }
             out.open_wider.push(Region2 {
