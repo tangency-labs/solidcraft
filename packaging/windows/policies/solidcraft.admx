@@ -519,6 +519,16 @@
               <string>blueprint</string>
             </value>
           </item>
+          <item displayName="$(string.Theme_cadmium-dark)">
+            <value>
+              <string>cadmium-dark</string>
+            </value>
+          </item>
+          <item displayName="$(string.Theme_cadmium-light)">
+            <value>
+              <string>cadmium-light</string>
+            </value>
+          </item>
           <item displayName="$(string.Theme_catppuccin-mocha)">
             <value>
               <string>catppuccin-mocha</string>
