@@ -58,9 +58,10 @@ pub(crate) fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) ->
     call::ops_on("holds_all_round", &operands(bodies), || ops::holds_all_round(bodies, operation(op), result))
 }
 
-/// The first of `points` that shows `result` is not `a` op `b` ([`ops::refuting_point`]).
-pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&Body>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
-    call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
+/// The first of `points` that shows `result` is not `a` op `b`, whose walls may lie `reach` off
+/// ([`ops::refuting_point`]).
+pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&Body>, points: &[[f64; 3]], reach: f64) -> Result<Option<[f64; 3]>> {
+    call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points, reach))
 }
 
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged

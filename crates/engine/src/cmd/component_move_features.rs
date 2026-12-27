@@ -88,14 +88,6 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let from = s.doc.feature(*origin)?.component;
         Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
     };
-    let picks_on_bodies = |k: &FeatureKind| {
-        matches!(
-            k,
-            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
-        )
-    };
 
     // How far the bodies a Scale works on move: its point and directions are in their frame. Read
     // from the model before the Scale, where a body a later feature uses up is still there. A
@@ -136,7 +128,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             f.kind.transform_geometry_with_bodies(&delta, &body_delta);
-        } else if picks_on_bodies(&f.kind) {
+        } else if f.kind.keeps_picks_on_bodies() {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
@@ -169,7 +161,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         if moving.contains(&f.id) {
             continue;
         }
-        if picks_on_bodies(&f.kind) {
+        if f.kind.keeps_picks_on_bodies() {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(bodies) = scaled_delta(f) {
