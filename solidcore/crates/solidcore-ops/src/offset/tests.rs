@@ -25830,6 +25830,32 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         let b = cut(b, make_box([-20.0, -20.0, h], [80.0, 80.0, 40.0]).unwrap());
         cut(b, x_cylinder(22.0, 16.0, 9.3, 0.8, 20.0))
     };
+    // a post that goes on over the top and leans over a step's wall at x = 10, where `nose` stands
+    // out of it: gone under the post at the old plane, and clear of it before the wall is
+    let high = |h: f64, nose: Option<Body>| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([-1.0, -1.0, 5.0], [11.0, 22.0, 60.0]).unwrap());
+        let b = match nose {
+            Some(nose) => join(b, nose),
+            None => b,
+        };
+        let b = join(
+            b,
+            leaning([9.6, 3.0, 0.0], [3.0, 5.0, 14.0], [9.6, 10.0], 45.0),
+        );
+        cut(b, x_cylinder(22.0, 16.0, 9.3, 0.8, 20.0))
+    };
+    let nosed = |h: f64| {
+        high(
+            h,
+            Some(make_cylinder([10.0, 6.0, 2.0], 0.35, h - 2.0).unwrap()),
+        )
+    };
+    let coned = |h: f64| {
+        let end = 0.5 - 0.02 * (h - 2.0);
+        let cone = crate::make_cone([10.0, 6.0, 2.0], 0.5, end, h - 2.0).unwrap();
+        high(h, Some(cone))
+    };
     // the edge between the hole and the wall below it rounded
     let rounded = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -25855,14 +25881,14 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
             (0..o.faces.len())
                 .filter(|&i| {
                     let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
-                    extent.min().z > 9.99
+                    extent.min().z > 9.99 && extent.max().z < 10.01
                 })
                 .collect()
         };
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 21] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 24] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -25898,6 +25924,9 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         ("a pin past the hole", &|h| pin(h, 0.9), &[0.6], false),
         ("a post past a wall", &|h| post(h, 0.05), &[0.3, 0.6], true),
         ("a post at a wall", &|h| post(h, 0.0), &[0.3, 0.6], false),
+        ("a high post", &|h| high(h, None), &[0.15, 0.3], true),
+        ("a nose under a high post", &nosed, &[0.15, 0.3], false),
+        ("a cone under a high post", &coned, &[0.15, 0.3], false),
         (
             "tilted, a short way",
             &|h| tilted(h, 31.5, 5.7),

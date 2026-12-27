@@ -45,7 +45,7 @@ use crate::topology::vertex;
 use crate::topology::{Brep, EdgeId, FaceId, LoopId, RegionId, VertexId};
 
 mod event;
-use event::convex;
+use event::{convex, heights};
 pub use event::{flat_event, FlatEvent};
 
 /// What [`offset_flat_past_neighbours`] did.
@@ -1390,8 +1390,11 @@ struct Deck {
     bounds: Vec<(Bound, bool)>,
     /// Whether every face of it has one there.
     whole: bool,
-    /// The surfaces of those beside the moved faces: over the old plane it goes on between these.
+    /// The surfaces of those beside the moved faces, and of those that are over the old plane as it
+    /// is: there it goes on between these.
     above: Vec<Bound>,
+    /// Whether it is a post that stands out over the old plane.
+    high: bool,
     /// The edges of the moved faces, each with whether it is one of the deck's.
     rim: Vec<(EdgeId, bool)>,
 }
@@ -1403,11 +1406,14 @@ impl Deck {
     fn of(k: &Kernel, b: &mut Brep, m: &Moved<'_>, side: FaceId, solid: bool) -> Result<Self> {
         let (mut faces, mut next) = (vec![side], vec![side]);
         let (mut bounds, mut whole, mut above) = (Vec::new(), true, Vec::new());
+        let mut high = false;
         while let Some(g) = next.pop() {
+            let out = solid && stands_out(k, b, m, g)?;
+            high = high || out;
             match filled(k, b, g)? {
                 Some(known) => {
                     bounds.push(known);
-                    above.extend(m.beside.contains(&g).then_some(known.0));
+                    above.extend((out || m.beside.contains(&g)).then_some(known.0));
                 }
                 None => whole = false,
             }
@@ -1447,6 +1453,7 @@ impl Deck {
             bounds,
             whole,
             above,
+            high,
             rim,
         })
     }
@@ -1487,7 +1494,8 @@ impl Deck {
     }
 
     /// Whether nothing of the `wall`, an upright cone, comes out from under it: a hole still covers
-    /// all of it at the new plane, `depth` over the old one, or a post none of it at the old one.
+    /// all of it at the new plane, `depth` over the old one, or a post, no higher than the moved
+    /// faces, none of it at the old one.
     /// Told by the square about its circle there.
     fn hides(
         &self,
@@ -1522,7 +1530,7 @@ impl Deck {
         let middle = p - out + m.n * up;
         let (x, y) = (placement.x_axis() * radius, placement.y_axis() * radius);
         if self.solid {
-            return Ok(!moved_in(k, b, m, middle, [x, y])?);
+            return Ok(!self.high && !moved_in(k, b, m, middle, [x, y])?);
         }
         let square = [x + y, x - y, y - x, (x + y) * -1.0].map(|corner| middle + corner);
         Ok(self.holds(&square, m.tol))
@@ -1577,6 +1585,40 @@ fn moved_in(
         }
     }
     Ok(false)
+}
+
+/// Whether the face `f` has a part over the old plane, or one that may be.
+fn stands_out(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId) -> Result<bool> {
+    match face_ops::surface(b, f)?.and_then(AnalyticSupport::of) {
+        Some(AnalyticSupport::Sphere { placement, radius }) => {
+            return Ok((placement.origin() - m.origin).dot(m.n) + radius > m.tol);
+        }
+        // (farthest at their edges)
+        Some(
+            AnalyticSupport::Plane { .. }
+            | AnalyticSupport::Cylinder { .. }
+            | AnalyticSupport::Cone { .. },
+        ) => {}
+        _ => return Ok(true),
+    }
+    for e in face4::edges(b, f, None, false, None)? {
+        if heights(k, b, e, m.origin, m.n)?.is_none_or(|[_, high, ..]| high > m.tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the face beside the moved ones at their edge `e` goes up over the old plane from there;
+/// `None` where it runs out level.
+fn rises(k: &Kernel, b: &mut Brep, m: &Moved<'_>, e: EdgeId) -> Result<Option<bool>> {
+    for g in edge::faces(b, e, None)? {
+        if !m.picked.contains(&g) {
+            let rise = edge_inward(k, b, e, g)?.dot(m.n);
+            return Ok((rise.abs() > 1e-9).then_some(rise > 0.0));
+        }
+    }
+    Ok(None)
 }
 
 /// The surface of the face `f`, and whether the solid is on its inside.
@@ -1776,15 +1818,15 @@ fn loses_a_wall(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck, depth: f64
 /// Whether on the side `way` of `from`, a point of the old plane under the `deck`, there can be
 /// the void, and whether there can be the solid, were the deck not there.
 ///
-/// Up to the first edge of the moved faces that way it is as at `from` if that edge is not one of
-/// the deck's, and the opposite if it is. From there back, each of the `walls` under the deck has
+/// At the first edge of the moved faces that way it is as they are just before it (the solid, if one
+/// of them is there) if that edge is not one of the deck's. If it is, there is the solid past a hole
+/// and past the foot of a post, and the void past the end of a post that goes no higher than the
+/// moved faces; it can be either where the post runs out level. Where there is no such edge there
+/// is the void. From there back, each of the `walls` under the deck has
 /// the void before it and the solid behind: for certain one that is beside the moved faces
 /// elsewhere and ends no lower than the wall asked about, at `height` over the old plane (one that
 /// ends lower may have ended at a step before that wall); any other may, or may have ended under
 /// the deck.
-///
-/// Where `from` is at the very edge of a post, the post is on one side of it only. On the other
-/// there is the void, if none of the moved faces is there.
 fn can_be(
     k: &Kernel,
     b: &mut Brep,
@@ -1794,7 +1836,7 @@ fn can_be(
     (from, way, height): (Point3, Vec3, f64),
 ) -> Result<[bool; 2]> {
     let line = way.cross(m.n);
-    let (mut far, mut ours) = (f64::INFINITY, false);
+    let (mut far, mut first) = (f64::INFINITY, None);
     for &(e, own) in &deck.rim {
         for hit in edge_plane_crossings(k, b, e, from, line)? {
             let ends = match hit {
@@ -1803,21 +1845,25 @@ fn can_be(
             };
             for t in ends.map(|p| (p - from).dot(way)) {
                 if t > m.tol && t < far {
-                    (far, ours) = (t, own);
+                    (far, first) = (t, Some((e, own)));
                 }
             }
         }
     }
-    if deck.solid {
-        let mut under = false;
-        for &f in m.picked.iter().filter(|_| far < f64::INFINITY) {
-            under = under || point_on_face(k, b, f, from + way * (0.5 * far), m.tol)?.is_some();
+    let mut solid = false;
+    match first {
+        Some((e, true)) if deck.solid => match rises(k, b, m, e)? {
+            Some(up) => solid = up,
+            None => return Ok([true; 2]),
+        },
+        Some((_, true)) => solid = true,
+        Some((_, false)) if deck.solid => {
+            for &f in m.picked {
+                solid = solid || point_on_face(k, b, f, from + way * (0.5 * far), m.tol)?.is_some();
+            }
         }
-        if !under {
-            return Ok([true, false]);
-        }
+        _ => {}
     }
-    let mut solid = deck.solid != ours;
     let mut void = !solid;
     // where the walls under the deck cross that way: how far, whether they face along it, and
     // whether they are there for certain
@@ -1998,7 +2044,8 @@ fn comes_back(
             let Some(start) = at(half, 0.0)? else {
                 continue;
             };
-            let mut solid = false;
+            // (what a post that stands out has in the old plane is told by its surfaces alone)
+            let mut solid = deck.high;
             for &f in m.picked {
                 solid = solid || point_on_face(k, b, f, start, m.tol)?.is_some();
             }
@@ -2018,7 +2065,8 @@ fn comes_back(
             for (cell, _) in cells.iter_mut().filter(|(_, sides)| *sides == new) {
                 here = here || holds(k, cell, over, m.tol)?;
             }
-            if !here {
+            // (a post that stands out may lean over a place where there is no layer)
+            if !here && !deck.high {
                 continue;
             }
             let [_, behind] = can_be(k, b, m, deck, walls, (start, out * -1.0, height))?;
