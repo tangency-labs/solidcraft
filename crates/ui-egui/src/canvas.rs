@@ -5381,16 +5381,12 @@ fn facing_arrow(ui: &egui::Ui, painter: &egui::Painter, (a, tip): (Pos2, Pos2), 
     arrow_wide(painter, a, tip, ink, 3.0);
     turn_mark(painter, a, tip, ink);
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    // Said while pointing, not while a button is down: the press is busy. Beside the arrow and its
-    // turn-around mark, not over them.
-    if !ui.input(|i| i.pointer.any_down()) {
-        r.clone().backing_on_hover_text_beside(arrow_grab(a, tip).expand(16.0), solidcraft_ui_text::tr_label("Double-click to reverse"));
-    }
     r.double_clicked()
 }
 
-/// A small U-turn beside the tip of the arrow from `a` to `tip`: a half circle that leaves the
-/// tip and comes back pointing the other way, the way a double-click turns the arrow.
+/// A small U-turn over the tip of the arrow from `a` to `tip`: a half circle that leaves the
+/// arrow's line just past its point and comes back down beside it pointing the other way, the way
+/// a double-click turns the arrow.
 fn turn_mark(painter: &egui::Painter, a: Pos2, tip: Pos2, col: Color32) {
     let v = tip - a;
     let l = v.length();
@@ -5399,22 +5395,20 @@ fn turn_mark(painter: &egui::Painter, a: Pos2, tip: Pos2, col: Color32) {
     }
     let u = v / l;
     let side = vec2(-u.y, u.x);
-    let radius = 6.0;
-    // The half circle starts a little past the tip and ends one diameter to its side.
-    let centre = tip + u * 3.0 + side * (radius + 4.0);
-    let points: Vec<Pos2> = (0..=12)
+    let radius = 4.0;
+    // The arc starts on the arrow's own line, a little past its point.
+    let centre = tip + u * 3.0 + side * radius;
+    let mut line: Vec<Pos2> = (0..=12)
         .map(|i| {
             let angle = std::f32::consts::PI * i as f32 / 12.0;
             centre + (-side * angle.det_cos() + u * angle.det_sin()) * radius
         })
         .collect();
-    let Some(&end) = points.last() else { return };
-    let back = end - u * 4.0;
-    let mut line = points;
-    line.push(back);
+    let end = centre + side * radius - u * 2.0;
+    line.push(end);
     painter.add(egui::Shape::line(line, Stroke::new(1.8, col)));
-    let head = 5.0;
-    painter.add(egui::Shape::convex_polygon(vec![back - u * head, back + side * head * 0.55, back - side * head * 0.55], col, Stroke::NONE));
+    let head = 4.5;
+    painter.add(egui::Shape::convex_polygon(vec![end - u * head, end + side * head * 0.55, end - side * head * 0.55], col, Stroke::NONE));
 }
 
 fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {

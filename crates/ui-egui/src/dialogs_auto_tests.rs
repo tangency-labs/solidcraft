@@ -600,19 +600,6 @@ fn edit_feature_of_a_reversed_axis_shows_reverse_direction() {
     assert_eq!(h.app.session.doc.feature(spine).unwrap().kind, saved, "an unchanged OK keeps the axis as saved");
 }
 
-/// The texts painted in the last frame.
-fn painted(h: &crate::scenario::Harness) -> Vec<String> {
-    let mut texts = Vec::new();
-    for clipped in &h.shapes {
-        crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
-            if let egui::Shape::Text(text) = shape {
-                texts.push(text.galley.job.text.clone());
-            }
-        });
-    }
-    texts
-}
-
 /// #42266: a double-click on a plane's facing arrow in the view is the Reverse normal tick: the
 /// tick, the arrow and OK follow it, a second one turns it back, and the offset plane built on
 /// the plane goes to the other side.
@@ -655,13 +642,11 @@ fn double_clicking_a_planes_arrow_reverses_it_as_reverse_normal_does() {
 }
 
 /// #42266: a single click on the facing arrow neither reverses the plane nor picks what lies
-/// behind it. Pointing at the arrow lights it with a pointing hand and says what a double-click
-/// does.
+/// behind it. Pointing at the arrow, and only there, gives a pointing hand.
 #[test]
-fn a_single_click_on_a_planes_arrow_neither_reverses_nor_picks_and_pointing_says_why() {
+fn a_single_click_on_a_planes_arrow_neither_reverses_nor_picks_and_pointing_shows_a_hand() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
     let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
     h.app.edit_feature(datum);
@@ -675,11 +660,10 @@ fn a_single_click_on_a_planes_arrow_neither_reverses_nor_picks_and_pointing_says
     assert_eq!(inputs(&h), before, "nor picks what is behind the arrow");
     h.step(&json!({"move": [5, 5]})).unwrap();
     h.frames(3);
-    assert!(!painted(&h).iter().any(|t| t == "Double-click to reverse"), "nothing said away from the arrow");
+    assert_ne!(h.output.cursor_icon, egui::CursorIcon::PointingHand, "no hand away from the arrow");
     h.step(&json!({"move": {"handle": "reverse_arrow"}})).unwrap();
     h.frames(6);
     assert_eq!(h.output.cursor_icon, egui::CursorIcon::PointingHand, "a pointing hand on the arrow");
-    assert!(painted(&h).iter().any(|t| t == "Double-click to reverse"), "{:?}", painted(&h));
 }
 
 /// #42266: Offset Plane's Distance arrow still drags beside the facing arrow, and dragging it
