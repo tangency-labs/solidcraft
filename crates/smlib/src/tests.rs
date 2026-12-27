@@ -238,6 +238,7 @@ const ANSWERING: &[&str] = &[
     "offset_faces",
     "transform_face",
     "thicken",
+    "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
     "has_rim_joints",
@@ -456,6 +457,7 @@ fn every_entry_point_answers() {
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
     says("has_rim_joints", a.has_rim_joints());
+    says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
@@ -501,7 +503,7 @@ fn every_entry_point_answers() {
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says(
         "refuting_point",
-        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
+        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]], 0.0),
     );
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());

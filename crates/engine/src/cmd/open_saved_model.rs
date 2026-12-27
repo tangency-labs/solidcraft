@@ -6,6 +6,9 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
 //! saved copy in front of it would stop its component following the file through Update Links.
+//! Where such a body shows what a step does that failed when the design was saved and builds now,
+//! everything that step changed is shown as rebuilt with it, and that is said: a Combine would else
+//! have cut the body and its tool would still be there.
 //! A design whose rebuild matches is left exactly as it opened.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
@@ -598,6 +601,8 @@ thread_local! {
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many pairs of bodies had their volumes measured with every corner, edge and face in place.
     static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points of a face's rim were measured against another face's ([`folded`]).
+    static RIM_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many features the last rebuild taken on this thread evaluated here (tests read it).
     static TAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -676,19 +681,30 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
 
 /// Points inside face `face` of `body`, exactly: up to 13 points spread between its centre and
 /// its edges' points (a quarter, half and three quarters along each), put on its surface and
-/// kept when they lie on the face itself; its edges' points when none does.
-fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    let inside = inside_points(body, face, edges_of, tol);
+/// kept when they lie on the face itself; its edges' points when none does. `query` is `body` made
+/// ready for exact queries.
+fn face_points(
+    body: &solidcraft_kernel::Body,
+    query: &solidcraft_kernel::query::Query,
+    face: usize,
+    edges_of: &[Vec<usize>],
+    tol: f64,
+) -> Vec<[f64; 3]> {
+    let inside = inside_points(body, query, face, edges_of, tol);
     if inside.is_empty() { edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect() } else { inside }
 }
 
 /// [`face_points`], none when none of the points spread over the face lies on it.
-fn inside_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    on_surface(body, face, edges_of, true)
-        .into_iter()
-        .filter_map(|p| body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).ok().flatten())
-        .map(|p| [p.x, p.y, p.z])
-        .collect()
+///
+/// Asked of `query`: `Body::point_lies_on_face` copies the whole body for each point (#41830).
+fn inside_points(
+    body: &solidcraft_kernel::Body,
+    query: &solidcraft_kernel::query::Query,
+    face: usize,
+    edges_of: &[Vec<usize>],
+    tol: f64,
+) -> Vec<[f64; 3]> {
+    on_surface(body, face, edges_of, true).into_iter().filter(|p| query.face_contains(face, (*p).into(), tol)).collect()
 }
 
 /// Points spread over face `face`'s surface, exactly: the centre of its edges' points and points
@@ -895,7 +911,7 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
             if elsewhere {
                 continue;
             }
-            if let Some(p) = face_points(from, i, from_edges, tol).into_iter().find(|p| !to.holds(*p, tol)) {
+            if let Some(p) = face_points(from, &from_on.query, i, from_edges, tol).into_iter().find(|p| !to.holds(*p, tol)) {
                 return Some(format!("its face through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
@@ -924,28 +940,26 @@ fn folded(a: &Target, b: &Target, (edges_a, edges_b): (&[Vec<usize>], &[Vec<usiz
     (0..a.members).filter(|i| !analytic(a.body, *i)).find_map(|i| {
         let marks = a.samples.get(i).filter(|marks| !marks.is_empty())?;
         let m = b.near(*marks.last()?).into_iter().find(|m| flat_side(b.body, *m).is_some_and(|flat| flat.holds(marks, near)))?;
-        // The one face in the other's place: this one's points are in that one, and their rims are
+        // The one face in the other's place: their rims are one, and this one's points are in that
         // one. (Whether a folded face holds a point beside its fold can't be asked.)
-        let spread = face_points(a.body, i, edges_a, tol);
         let rims = [edges_a.get(i)?, edges_b.get(m)?];
-        let points = |body: &solidcraft_kernel::Body, k: usize| -> Vec<Vec<[f64; 3]>> { rims[k].iter().map(|e| edge_points(body, *e)).collect() };
-        let (rim_a, rim_b) = (points(a.body, 0), points(b.body, 1));
-        // How far a point is from the other's rim. A solve that fails cannot tell, and gives the tolerance.
-        let off = |body: &solidcraft_kernel::Body, rim: &[usize], p: &[f64; 3]| {
-            body.closest_to_point(&[], rim, *p).ok().flatten().map_or(tol, |c| c.distance)
+        let rim_a: Vec<Vec<[f64; 3]>> = rims[0].iter().map(|e| edge_points(a.body, *e)).collect();
+        // How far a point is from the other's rim. A rim with no edge that is read cannot tell, and gives the tolerance.
+        let off = |on: &Target, rim: &[usize], p: &[f64; 3]| {
+            #[cfg(test)]
+            RIM_POINTS.with(|n| n.set(n.get() + 1));
+            rim.iter().filter_map(|e| on.query.edge_distance(*e, v(*p), SNUG)).min_by(f64::total_cmp).unwrap_or(tol)
         };
-        let apart = rim_a
-            .iter()
-            .flatten()
-            .map(|p| off(b.body, rims[1], p))
-            .chain(rim_b.iter().flatten().map(|p| off(a.body, rims[0], p)))
-            .fold(BASE_TOL, f64::max);
-        if apart > near || !spread.iter().all(|p| b.query.face_contains(m, v(*p), near)) {
-            return None;
-        }
+        // The flat face's rim first, read and measured no further than the first point that is off:
+        // the flat side round many small faces has the edges of them all, and is none of them (#41830).
+        let of_b = rims[1].iter().flat_map(|e| edge_points(b.body, *e)).map(|p| off(a, rims[0], &p));
+        let of_a = rim_a.iter().flatten().map(|p| off(b, rims[1], p));
+        let apart = of_b.chain(of_a).try_fold(BASE_TOL, |most, d| (d <= near).then_some(most.max(d)))?;
         let (area_a, area_b) = (a.body.face_area(i).ok()??, b.body.face_area(m).ok()??);
         let rounding = 1e-5 * area_a.max(area_b);
-        if (area_a - area_b).abs() <= rounding {
+        if (area_a - area_b).abs() <= rounding
+            || !face_points(a.body, &a.query, i, edges_a, tol).iter().all(|p| b.query.face_contains(m, v(*p), near))
+        {
             return None;
         }
         // An edge's length by its points at a quarter, half and three quarters of it.
@@ -981,7 +995,7 @@ fn bulged(a: &Target, (b, edges_b): (&Target, &[Vec<usize>]), tol: f64) -> bool 
         if flat.is_empty() {
             return false;
         }
-        let inside = inside_points(b.body, f, edges_b, close);
+        let inside = inside_points(b.body, &b.query, f, edges_b, close);
         let covers = |m: usize| !inside.is_empty() && inside.iter().all(|p| a.query.face_contains(m, (*p).into(), close + BASE_TOL));
         let Some((_, was)) = flat.into_iter().find(|(m, _)| covers(*m)) else { return false };
         let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
@@ -1002,7 +1016,7 @@ pub(super) fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Bod
     }
     let tol = body_tolerance(a).max(body_tolerance(b));
     let edges = face_edges(a);
-    let query = solidcraft_kernel::query::Query::of(b);
+    let (own, query) = (solidcraft_kernel::query::Query::of(a), solidcraft_kernel::query::Query::of(b));
     // Only a face whose box holds a point is asked about it: the exact query is the slow part.
     let boxes = b.face_boxes().filter(|boxes| boxes.len() == b.face_count());
     let reach = tol + BASE_TOL;
@@ -1018,7 +1032,7 @@ pub(super) fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Bod
             if wanted.get(i) != Some(&true) {
                 return None;
             }
-            let points = face_points(a, i, &edges, tol);
+            let points = face_points(a, &own, i, &edges, tol);
             let held = |m: usize| points.iter().filter(|p| near(m, **p) && query.face_contains(m, v(p), reach)).count();
             let mut best = (0, None);
             for m in 0..b.face_count() {
@@ -1039,9 +1053,9 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
     if a.is_mesh() || b.is_mesh() {
         return false;
     }
-    let (tol, edges) = (body_tolerance(a), face_edges(a));
+    let (tol, edges, query) = (body_tolerance(a), face_edges(a), solidcraft_kernel::query::Query::of(a));
     let points: Vec<_> = (0..a.face_count())
-        .flat_map(|i| face_points(a, i, &edges, tol))
+        .flat_map(|i| face_points(a, &query, i, &edges, tol))
         .map(|p| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]))
         .collect();
     !points.is_empty() && b.classify_points(&points).is_ok_and(|at| at.iter().all(|c| !matches!(c, solidcraft_kernel::PointClass::Outside)))
@@ -1325,6 +1339,172 @@ fn refused_ids(results: &[solidcraft_doc::FeatureResult], built: &BTreeSet<u64>)
     refused_steps(results, built).iter().map(|step| step.feature).collect()
 }
 
+/// A step that failed when the design was saved and builds now, whose work a body shows that is
+/// shown as rebuilt.
+struct BuildsNow {
+    name: String,
+    /// The bodies it changed, made or used up, and those that show its work since ([`reached`]).
+    bodies: BTreeSet<String>,
+    /// Those of them that stay as saved: a later step had worked on them ([`WorkedOn`]).
+    stay: BTreeSet<String>,
+}
+
+/// What a step that the saved model built worked on then, where the rebuild has not that work.
+struct WorkedOn {
+    /// Its place in the timeline.
+    at: usize,
+    /// The bodies, as they are called now; `None` where the file has no state from before or after it.
+    bodies: Option<BTreeSet<String>>,
+}
+
+/// The steps of `opened` that `saved` built, with the bodies each worked on whose work is missing in
+/// `model`, the rebuild. Of a step that fails now those are the bodies it takes by name and those it
+/// changed, made or used up. Of one that still builds they are those it changed, made or used up then
+/// and not now: a Cut with no target picked goes on without a body that is no longer there.
+/// `now_called` is the name a body has now.
+fn worked_on(opened: &Document, saved: &SavedModel, model: &solidcraft_doc::Model, now_called: &dyn Fn(&str) -> String) -> Vec<WorkedOn> {
+    let built = saved.built_features();
+    let after = saved.states_after().unwrap_or_default();
+    let mut before = Some(Arc::new(ModelState::default()));
+    let mut found = Vec::new();
+    for (at, f) in opened.features.iter().enumerate().filter(|(_, f)| built.contains(&f.id)) {
+        let now = after.get(at).cloned().flatten();
+        let states = std::mem::replace(&mut before, now.clone()).zip(now);
+        let Some(result) = model.result(f.id) else { continue };
+        let bodies = states.map(|(before, after)| {
+            let changed = changed_between(&before, &after).into_iter().map(|name| now_called(&name));
+            if result.error.is_some() {
+                changed.chain(works_on(&f.kind, &before).iter().map(|name| now_called(name))).collect()
+            } else {
+                let changes = changed_between(&model.state_before(f.id), &result.state);
+                changed.filter(|name| !changes.contains(name)).collect()
+            }
+        });
+        found.push(WorkedOn { at, bodies });
+    }
+    found
+}
+
+/// The bodies that are only in one of the two states or have another shape in the other.
+fn changed_between(before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+    let changed = before.bodies.iter().filter(|b| after.body(&b.name).is_none_or(|now| !now.body.same_shape(&b.body)));
+    changed.chain(after.bodies.iter().filter(|b| before.body(&b.name).is_none())).map(|b| b.name.clone()).collect()
+}
+
+/// The steps of `doc`, whose rebuild is `model`, that failed when `saved` was saved and build now,
+/// and whose work one of the bodies `shown`, shown as rebuilt, has in it. What else such a step
+/// reached is shown as rebuilt too, so a further step that reached that is one of them.
+///
+/// Not so a body that a later step had worked on when the design was saved, where the rebuild has not
+/// that work ([`worked_on`]): the body stays as saved. One of a link (`linked`) can't stay, and
+/// one the step itself changes is where the body it used up went.
+fn building_now(
+    doc: &Document,
+    opened: &Document,
+    model: &solidcraft_doc::Model,
+    saved: &SavedModel,
+    shown: &BTreeSet<String>,
+    linked: &dyn Fn(&str) -> bool,
+) -> Vec<BuildsNow> {
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let built = saved.built_features();
+    let steps: Vec<_> = model
+        .results
+        .iter()
+        .filter(|r| !r.skipped && r.error.is_none() && !built.contains(&r.id))
+        // One edited since the design opened builds for the edit.
+        .filter(|r| opened.feature(r.id).is_some_and(|f| doc.feature(r.id) == Some(f)))
+        .map(|r| (r, reached(doc, model, r.id)))
+        .filter(|(_, bodies)| !bodies.is_empty())
+        .collect();
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let renames = opened.body_renames_to(doc);
+    let worked = worked_on(opened, saved, model, &|name| renames.get(name).cloned().unwrap_or_else(|| name.to_string()));
+    let now = model.state();
+    let stay_as_saved = |step: u64, bodies: &BTreeSet<String>| -> BTreeSet<String> {
+        let Some(place) = opened.features.iter().position(|f| f.id == step) else { return BTreeSet::new() };
+        let own = model.result(step).map(|r| changed_between(&model.state_before(step), &r.state)).unwrap_or_default();
+        let later = |name: &String| worked.iter().any(|w| w.at > place && w.bodies.as_ref().is_none_or(|bodies| bodies.contains(name)));
+        let stays = |name: &&String| !linked(name) && (now.body(name).is_none() || !own.contains(*name)) && later(name);
+        bodies.iter().filter(stays).cloned().collect()
+    };
+    let mut others: Vec<BuildsNow> =
+        steps.into_iter().map(|(r, bodies)| BuildsNow { name: r.name.clone(), stay: stay_as_saved(r.id, &bodies), bodies }).collect();
+    for step in &mut others {
+        step.bodies.retain(|name| !step.stay.contains(name));
+    }
+    let mut shown = shown.clone();
+    let mut found = Vec::new();
+    while let Some(at) = others.iter().position(|step| !step.bodies.is_disjoint(&shown)) {
+        let step = others.remove(at);
+        shown.extend(step.bodies.iter().cloned());
+        found.push(step);
+    }
+    found
+}
+
+/// The bodies the step `feature` of `doc` changed, made or used up in the rebuild `model`, and those
+/// that have its work in them since: what a later Combine works on with one of them, and what a
+/// later step makes of one or uses up with it. A body such a step only changes beside it, as a Move
+/// of several does, has none of it.
+fn reached(doc: &Document, model: &solidcraft_doc::Model, feature: u64) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for step in model.results.iter().skip_while(|r| r.id != feature).filter(|r| !r.skipped && r.error.is_none()) {
+        let (before, after) = (model.state_before(step.id), &step.state);
+        if step.id == feature {
+            found.extend(changed_between(&before, after));
+            continue;
+        }
+        let Some(f) = doc.feature(step.id) else { continue };
+        if !works_on(&f.kind, &before).iter().any(|name| found.contains(name)) {
+            continue;
+        }
+        let both = |name: &String| before.body(name).is_some() && after.body(name).is_some();
+        let combine = matches!(f.kind, FeatureKind::Combine { .. });
+        found.extend(changed_between(&before, after).into_iter().filter(|name| combine || !both(name)));
+    }
+    found
+}
+
+/// The bodies a step of kind `kind` works on in `state`, by name or by the features that made them.
+fn works_on(kind: &FeatureKind, state: &ModelState) -> Vec<String> {
+    let mut names = kind.input_bodies();
+    if let FeatureKind::Combine { tool_features: by, .. }
+    | FeatureKind::BoundaryFill { tool_features: by, .. }
+    | FeatureKind::Stitch { body_features: by, .. } = kind
+    {
+        names.extend(by.iter().flat_map(|id| state.feature_body_names(id.0)).map(str::to_string));
+    }
+    names
+}
+
+/// What is said of the step `step`, which builds now: `linked` are the bodies of linked components
+/// it reached, each with its component, `gone` the saved bodies the rebuild has no more because of
+/// it, and `as_rebuilt` the others shown as rebuilt with it; `kept` are those that stay as saved.
+fn builds_now(step: &BuildsNow, linked: &[(String, String)], gone: &[String], as_rebuilt: &[String], kept: &[String]) -> String {
+    let mut said = format!("{} failed when this design was saved and builds in this version of SolidCraft", step.name);
+    if let Some((body, component)) = linked.iter().find(|(body, _)| step.bodies.contains(body)) {
+        said += &format!(". Its work shows on {body}, which follows the file of the linked component {component}");
+        if kept.is_empty() {
+            said += ", so all of what it does is shown";
+        }
+    }
+    if !gone.is_empty() {
+        said += &format!(". Used up by it now, and not kept as saved: {}", gone.join(", "));
+    }
+    if !as_rebuilt.is_empty() {
+        said += &format!(". Shown as rebuilt with it, not kept as saved: {}", as_rebuilt.join(", "));
+    }
+    if !kept.is_empty() {
+        said += &format!(". Not shown as rebuilt with it, because later steps had worked on it when the design was saved: {}", kept.join(", "));
+    }
+    said
+}
+
 /// What is said of a step that built when the design was saved and fails now.
 fn no_longer_builds(step: &Refused) -> String {
     format!("{} built when this design was saved and no longer builds in this version of SolidCraft: {}", step.name, step.error)
@@ -1335,14 +1515,8 @@ fn no_longer_builds(step: &Refused) -> String {
 /// and the pieces split from them since.
 fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelState) -> BTreeSet<String> {
     let Some(f) = doc.feature(feature) else { return BTreeSet::new() };
-    let mut names = f.kind.input_bodies();
-    if let FeatureKind::Combine { tool_features: by, .. }
-    | FeatureKind::BoundaryFill { tool_features: by, .. }
-    | FeatureKind::Stitch { body_features: by, .. } = &f.kind
-    {
-        names.extend(by.iter().flat_map(|id| rebuilt.feature_body_names(id.0)).map(str::to_string));
-    }
-    let mut used: BTreeSet<String> = names.into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
+    let mut used: BTreeSet<String> =
+        works_on(&f.kind, rebuilt).into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
     add_split_pieces(&mut used, saved, rebuilt);
     used
 }
@@ -1406,6 +1580,8 @@ struct BeforeEdit<'a> {
     bodies: &'a [(String, String)],
     /// The bodies a failing step had used up that are not taken away ([`keep_edited`]).
     stay: BTreeSet<String>,
+    /// The bodies that came out differently and that the edit changed: shown as the edit leaves them.
+    changed: BTreeSet<String>,
 }
 
 /// What is said of the body `body`, which came out differently (`why`) and is shown as rebuilt
@@ -1588,7 +1764,13 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     // The hardware of a body the edit changed differs from the saved one by the edit.
     saved.surface_sheets.retain(|sheet| !changed.iter().any(|(name, _)| now_called(name) == sheet.body));
     let marked = s.doc.clone();
-    let (mut said, bases) = keep_bodies(s, (&early.saved, &early.opened), &saved, &early.refused, Some(&BeforeEdit { bodies: &bodies, stay }));
+    let (mut said, bases) = keep_bodies(
+        s,
+        (&early.saved, &early.opened),
+        &saved,
+        &early.refused,
+        Some(&BeforeEdit { bodies: &bodies, stay, changed: changed.iter().map(|(name, _)| now_called(name)).collect() }),
+    );
     let taken = *s.doc != *marked;
     let mut doc = if taken { (*s.doc).clone() } else { (*edited).clone() };
     let added = doc.features.len().saturating_sub(edited.features.len());
@@ -1704,11 +1886,38 @@ fn keep_bodies(
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
     // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
+    let link_of = |name: &str| {
+        let of = |state: &ModelState| state.body(name).and_then(|body| linked_component(&before.doc, body));
+        of(saved_state).or_else(|| of(&rebuilt))
+    };
+    // What a step does that builds only now is shown whole or not at all: where it shows on a body
+    // of a link, what else the step reached is shown as rebuilt too (#41275).
+    let edited_too = edited.into_iter().flat_map(|edited| edited.changed.iter().map(String::as_str));
+    let linked: Vec<(String, String)> =
+        changes.iter().map(|(body, _, _)| body.name.as_str()).chain(edited_too).filter_map(|name| Some((name.to_string(), link_of(name)?))).collect();
+    let shown_linked = linked.iter().map(|(name, _)| name.clone()).collect();
+    let now_built = building_now(&before.doc, opened, &s.model, model, &shown_linked, &|name| link_of(name).is_some());
+    // Each with the first step that reached it: the saved bodies gone, those shown as rebuilt, and those that stay.
+    let mut with_step: Vec<[Vec<String>; 3]> = now_built.iter().map(|_| Default::default()).collect();
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen, std::collections::BTreeSet<String>)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
-        let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
-        if let Some(component) = linked {
+        let component = link_of(&body.name);
+        let step = now_built.iter().position(|step| step.bodies.contains(&body.name));
+        if let Some([gone, as_rebuilt, _]) = step.and_then(|at| with_step.get_mut(at)).filter(|_| component.is_none() || !still_built) {
+            if still_built {
+                as_rebuilt.push(format!("{} ({why})", body.name));
+            } else {
+                gone.push(body.name.clone());
+            }
+            continue;
+        }
+        if step.is_none()
+            && let Some([.., kept]) = now_built.iter().position(|step| step.stay.contains(&body.name)).and_then(|at| with_step.get_mut(at))
+        {
+            kept.push(body.name.clone());
+        }
+        if let Some(component) = component {
             warnings.push(format!(
                 "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
@@ -1726,6 +1935,7 @@ fn keep_bodies(
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
+    warnings.extend(now_built.iter().zip(&with_step).map(|(step, [gone, as_rebuilt, kept])| builds_now(step, &linked, gone, as_rebuilt, kept)));
     if candidates.is_empty() && (total > 0 || used.is_empty()) {
         return (warnings, BTreeMap::new());
     }
@@ -2672,6 +2882,7 @@ impl Session {
         }
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
+        self.note_copied_bodies();
         self.background_checks = background;
         self.model.unprime_after(offered);
         #[cfg(test)]
@@ -2683,7 +2894,7 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{PROBES, SOLVES, TAKING, difference};
+    use super::{PROBES, RIM_POINTS, SOLVES, TAKING, difference};
     use crate::Session;
     use std::sync::Arc;
 
@@ -2910,6 +3121,321 @@ mod tests {
         assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(names(&s), ["A", "B"]);
+    }
+
+    /// A 10 mm box `A` inserted from a STEP file, a 4 mm box `B` that shares 2 mm of its corner, and
+    /// what `then` adds. With `broken`, the link is broken.
+    fn linked_with(broken: bool, then: &dyn Fn(&mut Session, &str)) -> (Session, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        part.execute("file.export_step", &json!({"path": path})).unwrap();
+        let mut s = Session::default();
+        s.execute("file.insert_step", &json!({"path": path})).unwrap();
+        if broken {
+            let component = *s.doc.links.keys().next().unwrap();
+            s.execute("component.break_link", &json!({"component": component})).unwrap();
+        }
+        let a = s.model.state().bodies[0].name.clone();
+        assert_eq!(super::linked_component(&s.doc, s.model.state().body(&a).unwrap()).is_none(), broken);
+        s.execute("solid.box", &json!({"body_name": "B", "length": 4, "width": 4, "height": 4, "corner": [8, 8, 8], "operation": "new"})).unwrap();
+        then(&mut s, &a);
+        (s, a)
+    }
+
+    /// The model of `s` as a version saved it that refused the Combines `refused`: here, for a target
+    /// listed as its own tool too.
+    fn saved_refusing(s: &Session, refused: &[&str]) -> solidcraft_doc::SavedModel {
+        let mut then = Session::default();
+        let mut doc = (*s.doc).clone();
+        for f in doc.features.iter_mut().filter(|f| refused.contains(&f.name.as_str())) {
+            if let solidcraft_doc::FeatureKind::Combine { target, tools, .. } = &mut f.kind {
+                tools.push(target.clone());
+            }
+        }
+        then.set_doc(doc);
+        then.refresh();
+        for name in refused {
+            assert!(then.model.results.iter().any(|r| r.name == *name && r.error.is_some()), "{name} is refused");
+        }
+        then.model.saved(&then.doc).unwrap()
+    }
+
+    fn sizes(s: &Session) -> Vec<(String, f64)> {
+        let size = |b: &solidcraft_doc::ModelBody| (solidcraft_kernel::measure(&b.body).unwrap().volume * 1000.0).round() / 1000.0;
+        let mut all: Vec<_> = s.model.state().bodies.iter().map(|b| (b.name.clone(), size(b))).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    fn combine(s: &mut Session, name: &str, target: &str, tool: &str, operation: &str, keep_tools: bool) {
+        s.execute("solid.combine", &json!({"name": name, "target": target, "tools": [tool], "operation": operation, "keep_tools": keep_tools}))
+            .unwrap();
+    }
+
+    fn of(sizes: &[(&str, f64)]) -> Vec<(String, f64)> {
+        sizes.iter().map(|(name, size)| ((*name).to_string(), *size)).collect()
+    }
+
+    /// #41275: a Combine on a linked body, refused when the design was saved, builds now. The body
+    /// follows its file, so the Combine shows, and its tool is used up. With the link broken both
+    /// bodies are kept as saved, and Undo shows the Combine.
+    #[test]
+    fn a_combine_that_builds_now_on_a_linked_body_uses_its_tool_up() {
+        for (operation, size) in [("cut", 992.0), ("intersect", 8.0), ("join", 1056.0)] {
+            let (mut s, a) = linked_with(false, &|s, a| combine(s, "C1", a, "B", operation, false));
+            let model = saved_refusing(&s, &["C1"]);
+            let steps = s.undo.len();
+            let said = super::keep_saved_model(&mut s, &model).join(" ");
+            assert_eq!(sizes(&s), of(&[(&a, size)]), "{operation}: {said}");
+            assert!(said.contains("C1 failed when this design was saved and builds in this version"), "{operation}: {said}");
+            assert!(said.contains("not kept as saved: B") && !said.contains("B Saved Model"), "{operation}: {said}");
+            assert_eq!(s.undo.len(), steps, "{operation}: nothing was put in the design");
+
+            let (mut s, a) = linked_with(true, &|s, a| combine(s, "C1", a, "B", operation, false));
+            let model = saved_refusing(&s, &["C1"]);
+            let said = super::keep_saved_model(&mut s, &model).join(" ");
+            assert_eq!(sizes(&s), of(&[(&a, 1000.0), ("B", 64.0)]), "{operation}, link broken: {said}");
+            assert!(said.contains("B Saved Model") && !said.contains("C1 failed"), "{operation}, link broken: {said}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(sizes(&s), of(&[(&a, size)]), "{operation}, link broken, after Undo");
+        }
+    }
+
+    /// #41275: the linked body is the tool. It is used up, so the block it is cut from is shown cut, not
+    /// kept whole without it.
+    #[test]
+    fn a_combine_that_builds_now_with_a_linked_tool_shows_on_its_target() {
+        let (mut s, a) = linked_with(false, &|s, a| combine(s, "C1", "B", a, "cut", false));
+        let model = saved_refusing(&s, &["C1"]);
+        let said = super::keep_saved_model(&mut s, &model).join(" ");
+        assert_eq!(sizes(&s), of(&[("B", 56.0)]), "{said}");
+        assert!(said.contains(&format!("not kept as saved: {a}")) && said.contains("Shown as rebuilt with it, not kept as saved: B ("), "{said}");
+        assert!(!said.contains(&format!("{a} came out differently")), "{said}");
+    }
+
+    /// #41275: where the Combine built before too, and where another body came out differently beside
+    /// it, all is as without it: that body is kept as saved.
+    #[test]
+    fn a_body_no_step_that_builds_now_reached_is_kept_as_saved() {
+        let design = |side: f64| {
+            linked_with(false, &|s, a| {
+                combine(s, "C1", a, "B", "cut", false);
+                s.execute("solid.box", &json!({"body_name": "E", "length": side, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"}))
+                    .unwrap();
+            })
+        };
+        for refused in [&["C1"][..], &[]] {
+            let mut model = saved_refusing(&design(3.0).0, refused);
+            let (mut s, a) = design(5.0);
+            // The design's own hash is not looked at here: only the bodies differ.
+            let said = super::keep_saved_model(&mut s, &model).join(" ");
+            assert_eq!(sizes(&s), of(&[(&a, 992.0), ("E", 3.0)]), "{refused:?}: {said}");
+            assert_eq!(said.contains("C1 failed"), !refused.is_empty(), "{said}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(sizes(&s), of(&[(&a, 992.0), ("E", 5.0)]), "{refused:?}, after Undo");
+            model = saved_refusing(&s, refused);
+            assert_eq!(super::keep_saved_model(&mut s, &model).is_empty(), refused.is_empty());
+        }
+    }
+
+    /// #41275: one body is the tool of two Combines. Each shows its work whole: the one on the linked
+    /// body as rebuilt, the one on another body as saved.
+    #[test]
+    fn a_tool_of_two_combines_is_never_there_beside_its_work() {
+        let design = |keep: bool| {
+            linked_with(false, &|s, a| {
+                s.execute("solid.box", &json!({"body_name": "D", "length": 5, "width": 5, "height": 5, "corner": [11, 11, 11], "operation": "new"}))
+                    .unwrap();
+                combine(s, "C1", a, "B", "cut", true);
+                combine(s, "C2", "D", "B", "cut", false);
+                let mut doc = (*s.doc).clone();
+                for f in doc.features.iter_mut().filter(|f| f.name == "C1") {
+                    if let solidcraft_doc::FeatureKind::Combine { keep_tools, .. } = &mut f.kind {
+                        *keep_tools = keep;
+                    }
+                }
+                s.set_doc(doc);
+                s.refresh();
+            })
+        };
+        // C1 keeps B for C2. Refused both: C2 changes no linked body, so its bodies are as saved.
+        let (mut s, a) = design(true);
+        let model = saved_refusing(&s, &["C1", "C2"]);
+        let said = super::keep_saved_model(&mut s, &model).join(" ");
+        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("B", 64.0), ("D", 125.0)]), "{said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("D", 124.0)]), "after Undo");
+        // C1 takes B, so C2, which had it when the design was saved, fails now. Its work is kept.
+        let (mut s, a) = design(false);
+        let model = saved_refusing(&s, &["C1"]);
+        let said = super::keep_saved_model(&mut s, &model).join(" ");
+        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("D", 124.0)]), "{said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("D", 125.0)]), "after Undo");
+    }
+
+    /// #41275: the Combine works on D, which a later Join makes part of the linked body: the tool is
+    /// used up all the same. A body the linked one then cuts is shown as rebuilt with it.
+    #[test]
+    fn a_combine_that_builds_now_is_followed_into_the_linked_body() {
+        let (mut s, a) = linked_with(false, &|s, a| {
+            s.execute("solid.box", &json!({"body_name": "D", "length": 5, "width": 5, "height": 5, "corner": [10, 5, 5], "operation": "new"}))
+                .unwrap();
+            s.execute("solid.box", &json!({"body_name": "E", "length": 5, "width": 2, "height": 2, "corner": [12, 8, 8], "operation": "new"}))
+                .unwrap();
+            combine(s, "C1", "D", "B", "cut", false);
+            combine(s, "C2", a, "D", "join", false);
+            combine(s, "C3", "E", a, "cut", true);
+        });
+        // D reaches to x = 15 and lies in y and z from 5 to 10; B takes 2 x 2 x 2 of it from its corner.
+        let model = saved_refusing(&s, &["C1"]);
+        let was = model.final_state().unwrap();
+        assert!(was.body("B").is_some() && was.body("D").is_none());
+        let now = sizes(&s);
+        assert_eq!(now.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [a.as_str(), "E"], "{now:?}");
+        let said = super::keep_saved_model(&mut s, &model).join(" ");
+        assert_eq!(sizes(&s), of(&[(&a, 1117.0), ("E", 8.0)]), "{said}");
+    }
+
+    /// #41275, review: the tool was worked on after the Combine that failed, so it holds work the
+    /// rebuild has not: it stays as saved, as D does above, and Undo shows the design rebuilt. It is used
+    /// up where the later step was suppressed or worked on another body. A fillet of radius 1 on its
+    /// edge of 4 takes 4 (1 - pi / 4) = 0.858 of the 64, a shell of 1 open at the top 2 x 2 x 3 = 12.
+    /// A box with no target picked still builds without the tool, on the other bodies it meets or alone.
+    /// Of 1 x 1 x 9 from (11, 11, 11) it adds 8, as 1 of it is in the tool; of 40 on each side from there
+    /// it shares 1 with the tool and 1 with E.
+    #[test]
+    fn a_tool_later_steps_worked_on_stays_when_its_combine_builds_now() {
+        type Then<'a> = &'a dyn Fn(&mut Session, &str);
+        let boxed = |s: &mut Session, name: &str, side: f64, at: f64| {
+            s.execute(
+                "solid.box",
+                &json!({"body_name": name, "length": side, "width": side, "height": side, "corner": [at, at, at], "operation": "new"}),
+            )
+            .unwrap();
+        };
+        let run = |s: &mut Session, command: &str, params: serde_json::Value| {
+            s.execute(command, &params).unwrap();
+        };
+        let untargeted = |s: &mut Session, operation: &str, [x, y, z]: [f64; 3]| {
+            boxed(s, "E", 5.0, 50.0);
+            run(s, "solid.box", json!({"corner": [11, 11, 11], "length": x, "width": y, "height": z, "operation": operation}));
+        };
+        let moved = json!({"bodies": ["B"], "translate": [200, 0, 0], "name": "M"});
+        let cases: [(&str, Then, &[(&str, f64)]); 12] = [
+            ("moved away", &|s, _| run(s, "solid.move", json!({"bodies": ["B"], "translate": [200, 0, 0]})), &[("B", 64.0)]),
+            ("scaled", &|s, _| run(s, "solid.scale", json!({"bodies": ["B"], "factor": "2"})), &[("B", 512.0)]),
+            // D shares 2 x 2 x 2 with B
+            (
+                "D joined to it",
+                &|s, _| {
+                    boxed(s, "D", 5.0, 10.0);
+                    combine(s, "C2", "B", "D", "join", false);
+                },
+                &[("B", 181.0)],
+            ),
+            (
+                "it cuts D and is kept",
+                &|s, _| {
+                    boxed(s, "D", 5.0, 10.0);
+                    combine(s, "C2", "D", "B", "cut", true);
+                },
+                &[("B", 64.0), ("D", 117.0)],
+            ),
+            ("shelled", &|s, _| run(s, "solid.shell", json!({"body": "B", "faces": [[10, 10, 12]], "thickness": 1})), &[("B", 52.0)]),
+            ("an edge rounded", &|s, _| run(s, "solid.fillet", json!({"edges": [[12, 12, 10]], "radius": 1})), &[("B", 63.142)]),
+            (
+                "moved, suppressed",
+                &|s, _| {
+                    run(s, "solid.move", moved.clone());
+                    run(s, "timeline.suppress", json!({"feature": "M", "suppressed": true}));
+                },
+                &[],
+            ),
+            ("a box joined to it, no target", &|s, _| untargeted(s, "join", [1.0, 1.0, 9.0]), &[("B", 72.0), ("E", 125.0)]),
+            ("a box cut from it and E, no target", &|s, _| untargeted(s, "cut", [40.0; 3]), &[("B", 63.0), ("E", 124.0)]),
+            ("a box joined to it and E, no target", &|s, _| untargeted(s, "join", [40.0; 3]), &[("B", 64187.0)]),
+            ("another body", &|s, _| boxed(s, "E", 1.0, 50.0), &[("E", 1.0)]),
+            ("the linked body moved", &|s, a| run(s, "solid.move", json!({"bodies": [a], "translate": [0, 200, 0]})), &[]),
+        ];
+        for (operation, size) in [("cut", 992.0), ("join", 1056.0)] {
+            for (what, then, rest) in &cases {
+                // The steps after it are made with C1 refused, as they were then.
+                let (mut s, a) = linked_with(false, &|s, a| {
+                    combine(s, "C1", a, "B", operation, false);
+                    let listed = |s: &mut Session, on: bool| {
+                        let mut doc = (*s.doc).clone();
+                        for f in doc.features.iter_mut().filter(|f| f.name == "C1") {
+                            if let solidcraft_doc::FeatureKind::Combine { target, tools, .. } = &mut f.kind {
+                                tools.truncate(1);
+                                tools.extend(on.then(|| target.clone()));
+                            }
+                        }
+                        s.set_doc(doc);
+                        s.refresh();
+                    };
+                    listed(s, true);
+                    then(s, a);
+                    listed(s, false);
+                });
+                let model = saved_refusing(&s, &["C1"]);
+                let steps = s.undo.len();
+                let rebuilt = sizes(&s);
+                let said = super::keep_saved_model(&mut s, &model).join(" ");
+                let shown = sizes(&s);
+                for body in of(&[(&a, size)]).into_iter().chain(of(rest)) {
+                    assert!(shown.contains(&body), "{operation}, {what}: {body:?} of {shown:?}: {said}");
+                }
+                // (D, which a later Join had used up, is there beside it: #41547)
+                let beside = usize::from(*what == "D joined to it");
+                assert_eq!(shown.len(), 1 + rest.len() + beside, "{operation}, {what}: {shown:?}: {said}");
+                assert!(said.contains("C1 failed when this design was saved"), "{operation}, {what}: {said}");
+                let stays = rest.iter().any(|(name, _)| *name == "B");
+                assert_eq!(shown.iter().any(|(name, _)| name == "B"), stays, "{operation}, {what}: {shown:?}: {said}");
+                assert_eq!(said.contains("later steps had worked on it when the design was saved: B"), stays, "{operation}, {what}: {said}");
+                assert_eq!(said.contains("not kept as saved: B"), !stays, "{operation}, {what}: {said}");
+                assert_eq!(s.undo.len(), steps + usize::from(stays), "{operation}, {what}");
+                if stays {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(sizes(&s), rebuilt, "{operation}, {what}, after Undo");
+                }
+            }
+        }
+    }
+
+    /// #41275, with the linked body edited while the design was rebuilt beside the window: the tool is
+    /// not brought back beside the edited body either.
+    #[test]
+    fn a_combine_that_builds_now_uses_its_tool_up_under_an_early_edit() {
+        let (mut s, a) = linked_with(false, &|s, a| combine(s, "C1", a, "B", "cut", false));
+        let model = saved_refusing(&s, &["C1"]);
+        let original = model.final_state().unwrap();
+        let bodies = super::differing(&original, &s.model, &s.doc).into_iter().map(|(b, why, _)| (b.name.clone(), why.unwrap_or_default())).collect();
+        let early = super::Early {
+            saved: Arc::new(model),
+            opened: s.doc.clone(),
+            model: s.model.clone(),
+            rebuilt: s.model.state(),
+            bodies,
+            refused: std::collections::BTreeSet::new(),
+            new: Vec::new(),
+        };
+        for edits_a in [true, false] {
+            let corner = if edits_a { [0, 0, 0] } else { [50, 0, 0] };
+            s.execute("solid.box", &json!({"body_name": "Z", "length": 1, "width": 1, "height": 1, "corner": corner, "operation": "new"})).unwrap();
+            if edits_a {
+                combine(&mut s, "Notch", &a, "Z", "cut", false);
+            }
+            let said = super::keep_edited(&mut s, &early).0.join(" ");
+            let expected = if edits_a { of(&[(&a, 991.0)]) } else { of(&[(&a, 992.0), ("Z", 1.0)]) };
+            assert_eq!(sizes(&s), expected, "{said}");
+            assert!(said.contains("not kept as saved: B"), "{said}");
+            for _ in 0..if edits_a { 2 } else { 1 } {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
     }
 
     /// A design whose rebuild has a body more than its saved model: here a Combine that kept its tool
@@ -3411,6 +3937,34 @@ mod tests {
         for (x, y) in [(was, lower), (lower, was)] {
             let why = difference(x, Some(y)).expect("a dome of another height");
             assert!(why.starts_with("its face through"), "{why}");
+        }
+    }
+
+    /// #41830: a plate with 64 pads, each one spline face domed a little, all their edges in the
+    /// plate's flat top, saved with the pads in the opposite order. The top is beside every pad and
+    /// is none of them: a point or two of its rim says so. Every point of it, the edges of all the
+    /// pads, was measured against each pad, which took half a minute here and over ten on an
+    /// imported part.
+    #[test]
+    fn domed_pads_in_a_flat_side_are_told_from_it_by_a_few_points() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-64-domed-pads-reordered-0.71.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let saved = s.model.state();
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        let rebuilt = s.model.state();
+        let [was, now] = [&saved, &rebuilt].map(|state| state.body("Plate").unwrap());
+        let pads = |b: &solidcraft_kernel::Body| (0..b.face_count()).filter(|i| !super::analytic(b, *i)).count();
+        assert_eq!((pads(&was.body), pads(&now.body)), (64, 64));
+        let [moved, _] = super::other_surfaces(&was.body, &now.body, super::SNUG, super::SNUG);
+        assert!(moved.len() >= 60, "the pads come back in another order: {}", moved.len());
+        for (x, y) in [(was, now), (now, was)] {
+            RIM_POINTS.with(|n| n.set(0));
+            assert_eq!(difference(x, Some(y)), None);
+            // Each body's 64 pads, beside the other's top: 260 edges, three points each.
+            let asked = RIM_POINTS.with(std::cell::Cell::get);
+            assert!((128..=3 * 128).contains(&asked), "{asked} rim points measured");
         }
     }
 
