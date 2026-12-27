@@ -463,6 +463,10 @@ debug = false
 opt-level = 3
 [profile.web-release.package.solidcore-kernel]
 opt-level = 3
+[profile.web-release.package.solidcore-nurbs]
+opt-level = 3
+[profile.web-release.package.cad-geom]
+opt-level = 3
 [profile.web-release.package.solidcore-sweep]
 opt-level = 3
 [profile.web-release.package.solidcore-blend]

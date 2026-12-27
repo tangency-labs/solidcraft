@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(web["inherits"].as_str(), Some("release"));
         assert_eq!(web["opt-level"].as_str(), Some("s"));
         // Geometry, the sketch solver and drawing stay optimised for speed.
-        for name in ["solidcore", "solidcraft-kernel", "solidcraft-sketch", "solidcraft-render"] {
+        for name in ["solidcore", "solidcore-nurbs", "cad-geom", "solidcraft-kernel", "solidcraft-sketch", "solidcraft-render"] {
             assert_eq!(web["package"][name]["opt-level"].as_integer(), Some(3), "{name}");
         }
     }
