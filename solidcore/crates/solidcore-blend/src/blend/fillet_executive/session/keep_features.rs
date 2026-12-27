@@ -99,7 +99,10 @@
 //!   would be lost without a message. A chamfer is left to its caller unless it asks: refused
 //!   here over a tube, it is cut as the half-space it takes, with every feature in its width. A
 //!   round that would take out a tube, or another boss or hole beside one, is refused
-//!   (`Standing`).
+//!   (`Standing`). A tube that runs into the other wall cuts the round by its outside alone; where
+//!   the round goes on over its top those edges end in the open and part nothing, so the round is
+//!   refused, or made without the tube for a caller that joins it back
+//!   (`with_tubes_left_to_caller`).
 //! - **A blind hole in a boss under a concave round (solidcraft#38840).** Where the caller asks for
 //!   every feature, a hole in a boss's top goes on up through a round that covers it, as a tube's
 //!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
@@ -141,6 +144,7 @@ use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::query::api_queries::{
     edge_closest_point, face_internal_point, face_parameters_at_point,
 };
+use crate::query::edge::closest_point;
 use crate::query::face::p1::point_on_face;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
@@ -1035,6 +1039,40 @@ fn tube_faces(
         }
     }
     Ok((found, mouths))
+}
+
+/// Not the fork's: whether one of `creases` ends where neither another of them, nor its own other
+/// end, nor an edge of the faces `on` is within `tol`: the creases don't part those faces there.
+fn ends_in_the_open(
+    k: &Kernel,
+    b: &Brep,
+    on: &[FaceId],
+    creases: &[Curve],
+    tol: f64,
+) -> Result<bool> {
+    let mut ends = Vec::new();
+    for curve in creases {
+        let ivl = curve.natural_interval();
+        ends.push(curve.evaluate_point(k, ivl.min())?);
+        ends.push(curve.evaluate_point(k, ivl.max())?);
+    }
+    for (i, &p) in ends.iter().enumerate() {
+        let mut others = ends.iter().enumerate().filter(|&(j, _)| j != i);
+        if others.any(|(_, q)| q.distance(p) <= tol) {
+            continue;
+        }
+        let mut at_an_edge = false;
+        for &f in on {
+            for e in face::p4::edges(b, f, None, false, None)? {
+                at_an_edge = at_an_edge
+                    || closest_point(k, b, e, p)?.is_some_and(|near| near.distance <= tol);
+            }
+        }
+        if !at_an_edge {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `sheet_face` can reach a feature on `support`: its round rolls on `support`, or it is
@@ -1983,6 +2021,21 @@ impl FilletSession<'_> {
             }
         }
         drop((sheet_copy, target_copy, sheet_copy_cache, target_copy_cache));
+        // not the fork's: a tube that runs into the other wall, cut by its outside alone, can stand
+        // under a round that goes on over its top. Its creases end there, at the rim of the top,
+        // and part nothing. A caller that opens the bores itself has the round without the tube.
+        if super::tubes_left_to_caller() && features.iter().all(|f| f.fills || f.creases.is_empty())
+        {
+            let mut open = false;
+            for feature in features.iter().filter(|f| f.fills && !f.continued) {
+                open = open || ends_in_the_open(k, sheet, &sheet_faces, &feature.creases, on_tol)?;
+            }
+            if open {
+                for feature in &mut features {
+                    feature.creases.clear();
+                }
+            }
+        }
         // the continued walls of the bosses no band reaches leave the sheet
         for feature in &mut features {
             if !feature.continued || !feature.creases.is_empty() {

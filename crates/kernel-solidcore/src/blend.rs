@@ -4167,6 +4167,67 @@ mod tests {
         assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
     }
 
+    /// tangency-labs/solidcraft#39741: the foot of a wall that leans over the floor by 20 degrees,
+    /// rounded by 2.22 over a tube that runs into the wall, its bore right through the floor or
+    /// ending in it. The round goes on over the tube's top, where its outside no longer cuts it, and
+    /// was refused.
+    ///
+    /// By hand: the round's section between the floor, the wall and the ball, along the wall, less
+    /// what of it the tube holds already, up to its top, and all that is over the bore.
+    #[test]
+    fn a_leaning_wall_s_foot_is_rounded_over_a_tube_that_runs_into_the_wall() {
+        let (lean, r, outside, bore, out, top, width) = (20_f64.to_radians(), 2.22_f64, 0.73_f64, 0.23_f64, 0.83_f64, 2.47_f64, 30.0);
+        let (long, slope) = (10.0, lean.det_tan());
+        let brow = Vec2::new(-long * lean.det_sin(), long * lean.det_cos());
+        let outline = [Vec2::new(-25.0, -12.0), Vec2::new(25.0, -12.0), Vec2::new(25.0, brow.y), brow, Vec2::new(0.0, 0.0), Vec2::new(-25.0, 0.0)];
+        // across is y, up is z, along the wall is x
+        let side = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+        let block = crate::build::extrude(&side, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, width).unwrap().pop().unwrap();
+        let post = crate::cylinder(Vec3::new(12.0, -out, -1.0), Vec3::Z, outside, top + 1.0).unwrap();
+        let block = crate::boolean(&block, &post, crate::BoolOp::Union).unwrap().unwrap();
+
+        // the corner's angle is a right one less the lean; the ball's centre is `reach` out, `r` up
+        let corner = PI / 2.0 - lean;
+        let reach = r / (corner / 2.0).det_tan();
+        // the round over the floor, `y` out from the foot: the ball's underside, and where the ball
+        // stands under the wall, what is over it too
+        let round = |y: f64| -> [[f64; 2]; 2] {
+            let half = (r * r - (reach - y).det_powi(2)).max(0.0).sqrt();
+            let wall = y / slope;
+            if half <= 0.0 && y < reach { [[0.0, wall], [0.0, 0.0]] } else { [[0.0, r - half], [r + half, wall.max(r + half)]] }
+        };
+        let within = y_section(reach, corner, r) * width;
+        let steps = 1000_u32;
+        let mut taken = 0.0;
+        for i in 0..steps {
+            let from = outside * (f64::from(i) + 0.5) / f64::from(steps);
+            for j in 0..steps {
+                let a = PI * (f64::from(j) + 0.5) / f64::from(steps);
+                let y = out - from * a.det_cos();
+                let up_to = if from < bore { f64::INFINITY } else { top };
+                let held: f64 = round(y).iter().map(|&[lo, hi]| (hi.min(up_to) - lo).max(0.0)).sum();
+                // both halves of the tube
+                taken += 2.0 * held * from * (outside / f64::from(steps)) * (PI / f64::from(steps));
+            }
+        }
+        let expected = within - taken;
+        for below in [12.5, 5.0] {
+            let drill = crate::cylinder(Vec3::new(12.0, -out, -below), Vec3::Z, bore, below + top + 1.0).unwrap();
+            let body = crate::boolean(&block, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+            let before = crate::measure(&body).unwrap().volume;
+            let (built, gone) = fillet_removing(&body, &[Vec3::new(3.0, 0.0, 0.0)], r, FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty());
+            let added = crate::measure(&built).unwrap().volume - before;
+            assert!((added - expected).abs() < 1e-3, "bore {below} deep: {added} against {expected}");
+        }
+    }
+
+    /// The area between two lines that meet at the angle `corner` and the arc of radius `r` that
+    /// touches both, `reach` from where they meet.
+    fn y_section(reach: f64, corner: f64, r: f64) -> f64 {
+        reach * r - 0.5 * r * r * (PI - corner)
+    }
+
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].
     const BOSS_EDGE: Vec3 = Vec3::new(26.796894836538296, -10.5, -12.0);
 

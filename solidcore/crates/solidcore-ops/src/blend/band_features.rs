@@ -36,7 +36,9 @@ use std::cell::Cell;
 use solidcore::blend::band_islands::{
     chord_radius, holds_more, islands_in_band, left_open, BandIsland,
 };
-use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
+use solidcore::blend::fillet_executive::session::{
+    with_features_kept_in_fills, with_tubes_left_to_caller,
+};
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
@@ -62,7 +64,8 @@ thread_local! {
 }
 
 /// `f`, with a round it makes that fills a hole in a boss's top built all the same, and one that
-/// loses a boss refused at once, not made again with the boss kept.
+/// loses a boss refused at once, not made again with the boss kept. A tube that the round can't keep
+/// is left out of it ([`with_tubes_left_to_caller`]).
 /// For the round of [`super::carry_on()`], which opens the bores through a tube again: the caller
 /// reads the finished body for them ([`lost_beside`]).
 pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
@@ -74,7 +77,7 @@ pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(BORES_UNREAD.with(|c| c.replace(true)));
-    f()
+    with_tubes_left_to_caller(f)
 }
 
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
