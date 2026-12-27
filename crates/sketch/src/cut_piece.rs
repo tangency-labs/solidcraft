@@ -335,7 +335,7 @@ impl Source {
     /// for a curve with a start of its own ([`Sketch::own_start`]). A model edge and an ellipse
     /// (measured from its major axis, which can change ends when it is tilted) have none, and
     /// nothing but the shapes tells. Nothing is told of a closed curve that was opened or an open one
-    /// closed.
+    /// closed. `None` where the shapes don't tell.
     fn read_as(&self, new: &Source, start: Option<OwnStart>) -> Option<bspline::Carried> {
         let (was, now) = (|s: f64| self.point_at_share(s).map(lifted), |s: f64| new.point_at_share(s).map(lifted));
         match start {
@@ -928,8 +928,8 @@ impl Sketch {
     /// id. Where the update changed nothing, nothing is measured.
     ///
     /// All else on the source goes by its start and its end, and changes ends with it when it is
-    /// reversed. A piece is a stretch of it, so it stays where it is then, told by the shapes
-    /// ([`Source::read_as`]).
+    /// reversed with as many points. A piece is a stretch of it, so it stays where it is then, told
+    /// by the shapes ([`Source::read_as`]). Where they don't tell, it is released too.
     pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>) -> Vec<String> {
         let Some(before) = before else { return self.settle_cut_pieces() };
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();

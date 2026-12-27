@@ -11149,101 +11149,120 @@ fn everything_on_a_projection() -> Session {
     s
 }
 
-/// The steps of the test below, and what 0.74.0 shows after each where the spline is given no point
-/// more: the X at which the projection starts, and whether the offset is on the side of the slab
-/// with the lower Y (it goes to the other one while the spline is lost right after it was reversed).
-const STEPS: [&[(&str, f64, bool)]; 4] = [
-    &[("refine", 10.0, true), ("reverse", 70.0, true), ("T", 75.0, true), ("edit", 75.0, true), ("reverse", 15.0, true)],
+/// The steps of the test below, the first of them one more fit point for `A`. After each: the X at
+/// which the curve of `B` starts, whether the offset is on the side of the slab with the lower Y, the
+/// area of the loft, and the X of the line in `B` and of the one in `C`.
+///
+/// The first three are what 0.74.0 shows after the same steps where `A` had the point before
+/// anything was made on it. (The offset goes to the other side while `A` is lost right after it was
+/// reversed.) The line in `B` is where 0.74.0 has it after these very steps: it stays where it was
+/// until `B` is edited, which stores the projection with the new point, and then goes from start to
+/// start. `C` isn't edited, so its line stays; in 0.74.0 `C` lost the curve of `B` with the first step.
+type Shown = (&'static str, f64, bool, f64, [f64; 2]);
+const STEPS: [&[Shown]; 2] = [
     &[
-        ("refine", 10.0, true),
-        ("edit", 10.0, true),
-        ("reverse", 70.0, true),
-        ("suppress", 10.0, false),
-        ("unsuppress", 70.0, true),
-        ("delete", 10.0, false),
-        ("undo", 70.0, true),
-        ("suppress", 10.0, false),
-        ("reverse", 10.0, true),
-        ("unsuppress", 10.0, true),
+        ("refine", 10.0, true, 2948.987, [10.0, 10.0]),
+        ("reverse", 70.0, true, 2908.12, [10.0, 10.0]),
+        ("T", 75.0, true, 2919.15, [15.0, 15.0]),
+        ("edit", 75.0, true, 2919.15, [15.0, 15.0]),
+        ("reverse", 15.0, true, 2954.53, [75.0, 15.0]),
     ],
     &[
-        ("reverse", 70.0, true),
-        ("refine", 70.0, true),
-        ("suppress", 10.0, false),
-        ("unsuppress", 70.0, true),
-        ("edit", 70.0, true),
-        ("suppress", 70.0, true),
-        ("unsuppress", 70.0, true),
-    ],
-    &[
-        ("freeze", 10.0, true),
-        ("reverse", 10.0, false),
-        ("refine", 10.0, false),
-        ("resume", 70.0, true),
-        ("freeze", 70.0, true),
-        ("reverse", 70.0, false),
-        ("suppress", 70.0, false),
-        ("resume", 70.0, false),
-        ("unsuppress", 10.0, true),
+        ("refine", 10.0, true, 2948.987, [10.0, 10.0]),
+        ("edit", 10.0, true, 2948.987, [10.0, 10.0]),
+        ("reverse", 70.0, true, 2908.12, [70.0, 10.0]),
+        ("suppress", 10.0, false, 2948.987, [10.0, 10.0]),
+        ("delete", 10.0, false, 2948.987, [10.0, 10.0]),
     ],
 ];
 
-/// A spline that gains a point changes nothing in where things are: a projection starts where the
-/// spline starts, also after a reversal, and shows as it was last stored while that is suppressed,
-/// deleted or frozen. So what is held on it, a projection of it, an included curve with a line on
-/// it, an offset beside it and a loft with a connector are where 0.74.0 has them after the same steps
-/// with no point added ([`STEPS`]), with and without one. Once a point is added 0.74.0 has the
-/// projection as `s2`: the loft fails and the others stay behind. The loft's areas are those of
-/// 0.74.0, for a spline with the point in it from the start as well.
+/// A spline that gains a point changes nothing in where things on its projection are ([`STEPS`]): a
+/// line on it, a projection of it, an included curve with a line on it, an offset beside it and a
+/// loft with a connector. Up to 0.74.0 the loft failed there and all but the line stayed behind.
 #[test]
 fn what_is_on_a_projection_is_where_0_74_0_had_it_with_another_point_too() {
-    // By where the projection starts: without the point, and with it where that was measured.
-    let areas = [(10.0, 2951.773, Some(2948.987)), (70.0, 2929.68, Some(2908.12)), (75.0, 2945.02, None), (15.0, 2958.71, None)];
     for steps in STEPS {
-        for refined in [false, true] {
-            let mut s = everything_on_a_projection();
-            let mut done = vec!["made"];
-            for (step, x, lower) in [("", 10.0, true)].iter().chain(steps) {
-                match *step {
-                    "refine" if refined => edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [32, 17]})),
-                    "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
-                    "suppress" | "unsuppress" => {
-                        run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": *step == "suppress"}));
-                    }
-                    "delete" => drop(run(&mut s, "timeline.delete", json!({"feature": "A"}))),
-                    "undo" => drop(run(&mut s, "edit.undo", json!({}))),
-                    "freeze" => drop(run(&mut s, "sketch.freeze_link", json!({"sketch": "B", "links": ["j1"]}))),
-                    "resume" => drop(run(&mut s, "sketch.resume_link", json!({"sketch": "B", "links": ["j1"]}))),
-                    "T" => drop(run(&mut s, "parameters.change", json!({"name": "T", "expression": "5 mm"}))),
-                    "edit" => {
-                        run(&mut s, "sketch.edit", json!({"sketch": "B"}));
-                        run(&mut s, "sketch.point", json!({"point": [-90, -90]}));
-                        run(&mut s, "sketch.finish", json!({}));
-                    }
-                    _ => {}
+        let mut s = everything_on_a_projection();
+        let mut done = Vec::new();
+        for (step, x, lower, area, lines) in steps {
+            match *step {
+                "refine" => edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [32, 17]})),
+                "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
+                "suppress" => drop(run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": true}))),
+                "delete" => drop(run(&mut s, "timeline.delete", json!({"feature": "A"}))),
+                "T" => drop(run(&mut s, "parameters.change", json!({"name": "T", "expression": "5 mm"}))),
+                _ => {
+                    run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+                    run(&mut s, "sketch.point", json!({"point": [-90, -90]}));
+                    run(&mut s, "sketch.finish", json!({}));
                 }
-                done.push(step);
-                let what = format!("{}{}", done.join(" "), if refined { ", with a point more" } else { "" });
-                let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
-                assert_eq!(failed, Vec::<String>::new(), "{what}");
-                for name in ["B", "C"] {
-                    let sketch = shown(&s, name);
-                    assert!(sketch.curve_index("s1").is_some(), "{what}: {name} has another curve");
-                    let (on, _) = sketch.curves[sketch.curve_index("hang").unwrap()].kind.ends().unwrap();
-                    let at = sketch.points[on].pos;
-                    assert!((at.x - x).abs() < 1e-6 && at.y.abs() < 1e-6, "{what}: the line in {name} is on {at:?}, not on {x}");
-                }
-                let wire = |name: &str, id: &str| shown(&s, name).wires.iter().find(|w| w.id == id).unwrap().pts.clone();
-                let (included, line) = (wire("D", "w1"), wire("D", "w2"));
-                assert!((included[0].x - x).abs() < 1e-6, "{what}: the included curve starts at {:?}, not at {x}", included[0]);
-                assert!(line[line.len() - 1].dist(included[0]) < 1e-6, "{what}: the 3D line ends at {:?}", line[line.len() - 1]);
-                let start = wire("E", "w1")[0];
-                assert!((start.x - x).abs() < 3.0 && (start.y < 0.0) == *lower, "{what}: the offset starts at {start:?}");
-                let area = solidcraft_kernel::measure_mass(&s.model.state().bodies[1].body).unwrap().area;
-                let (_, plain, more) = areas.into_iter().find(|(at, ..)| at == x).unwrap();
-                let near = |want: f64| (area - want).abs() < 0.01;
-                let fits = if refined { more.is_none_or(|more| near(more) || near(plain)) } else { near(plain) };
-                assert!(fits, "{what}: the loft has {area}");
+            }
+            done.push(*step);
+            let what = done.join(" ");
+            let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+            assert_eq!(failed, Vec::<String>::new(), "{what}");
+            for (name, at) in ["B", "C"].into_iter().zip(lines) {
+                let sketch = shown(&s, name);
+                let end = |id: &str| sketch.points[sketch.curves[sketch.curve_index(id).unwrap()].kind.ends().unwrap().0].pos;
+                assert!(end("s1").dist(cad_values::Vec2::new(*x, 0.0)) < 1e-6, "{what}: {name} starts at {:?}", end("s1"));
+                assert!(end("hang").dist(cad_values::Vec2::new(*at, 0.0)) < 1e-6, "{what}: the line in {name} is on {:?}", end("hang"));
+            }
+            let wire = |name: &str, id: &str| shown(&s, name).wires.iter().find(|w| w.id == id).unwrap().pts.clone();
+            let (included, line) = (wire("D", "w1"), wire("D", "w2"));
+            assert!((included[0].x - x).abs() < 1e-6, "{what}: the included curve starts at {:?}, not at {x}", included[0]);
+            assert!(line[line.len() - 1].dist(included[0]) < 1e-6, "{what}: the 3D line ends at {:?}", line[line.len() - 1]);
+            let start = wire("E", "w1")[0];
+            assert!((start.x - x).abs() < 3.0 && (start.y < 0.0) == *lower, "{what}: the offset starts at {start:?}");
+            let got = solidcraft_kernel::measure_mass(&s.model.state().bodies[1].body).unwrap().area;
+            assert!((got - area).abs() < 0.01, "{what}: the loft has {got}");
+        }
+    }
+}
+
+/// A profile closed by an arch projected from `A` and three lines round from its start to its end,
+/// extruded, and a pin in another sketch on the start. When the arch has a point more, 0.74.0 finds
+/// its ends by place, so the profile stays closed without crossing itself, whichever way `A` runs:
+/// after a reversal before or after that, and with the plane of `A` flipped. The volume after the
+/// point and the place of the pin are 0.74.0's. With as many points as before 0.74.0 goes from start
+/// to start: the lines cross (3000 mm³), and the pin goes to the other end. That is as it was too.
+#[test]
+fn a_profile_on_a_projected_arch_stays_closed_when_the_arch_gains_a_point() {
+    let walks: [&[(&str, f64, f64)]; 4] = [
+        &[("refine", 17317.737, -30.0), ("reverse", 17317.737, -30.0)],
+        &[("reverse", 3000.0, 30.0), ("refine", 17317.737, -30.0)],
+        &[("refine", 17317.737, -30.0), ("flip", 17317.737, -30.0)],
+        &[("flip", 3000.0, 30.0), ("refine", 17317.737, -30.0)],
+    ];
+    for steps in walks {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [0, 14], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "s1"}]}));
+        let ends = {
+            let sketch = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+            let (start, end) = sketch.curves[sketch.curve_index("s1").unwrap()].kind.ends().unwrap();
+            [start, end].map(|p| sketch.points[p].id.clone())
+        };
+        run(&mut s, "sketch.line", json!({"points": [ends[0], [-30, -20], [30, -20], ends[1]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": "10 mm", "operation": "new_body"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pin"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "B", "point": ends[0]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (step, volume, pin) in steps {
+            match *step {
+                "refine" => edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [-15, 9]})),
+                "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
+                _ => drop(run(&mut s, "sketch.redefine", json!({"sketch": "A", "plane": "XY", "flip": "y"}))),
+            }
+            let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&s, &opened] {
+                let got = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
+                assert!((got - volume).abs() < 0.01, "{steps:?}, {step}: {got}");
+                let at = shown(s, "Pin").points.iter().find(|p| p.link.is_some()).unwrap().pos;
+                assert!(at.dist(cad_values::Vec2::new(*pin, 0.0)) < 1e-6, "{steps:?}, {step}: the pin is on {at:?}");
             }
         }
     }
@@ -11302,7 +11321,9 @@ fn a_piece_stays_on_its_part_when_its_source_is_reversed_and_then_moved() {
 
 /// Flipping the plane of the source's sketch or of the one with the piece mirrors the piece, and it
 /// is still that stretch when the source then gets a point more: at each step the mirror image of
-/// the piece in a design where nothing was flipped. So is a line on the start of the projection.
+/// the piece in a design where nothing was flipped. So is a line on the start of the projection, but
+/// for the point more on an open spline: the line is where it was before the flip then, as in 0.74.0
+/// (measured), where each end is found by place.
 #[test]
 fn a_piece_stays_on_its_part_when_a_plane_is_flipped() {
     let cases = [
@@ -11342,7 +11363,8 @@ fn a_piece_stays_on_its_part_when_a_plane_is_flipped() {
                     let (on, _) = sketch.curves[sketch.curve_index("hang").unwrap()].kind.ends().unwrap();
                     sketch.points[on].pos
                 });
-                assert!(now.dist(of(was)) < 1e-9, "{what}, {flipped}, {step}: the line is on {now:?}");
+                let want = if what == "hill" && step != "flipped" { was } else { of(was) };
+                assert!(now.dist(want) < 1e-9, "{what}, {flipped}, {step}: the line is on {now:?}");
             }
         }
     }

@@ -3021,26 +3021,28 @@ fn ends_of(sk: &Sketch, id: &str) -> [Vec2; 2] {
 }
 
 /// A projected spline is its source however many points the source has now: the curve keeps its
-/// id, what is held on it stays held, and what joins its ends stays joined to the same end: its
-/// start is the start of the source as that runs now, however the source moved or turned. The
-/// line drawn from the spline's end to its start therefore always runs from the fresh end to the
-/// fresh start, and the point held on the spline and on x = 0 goes to the fit point there.
+/// id, runs as the source runs, and what is held on it stays held. A line on its ends stays joined
+/// to them: by place where an end is found where it was in the link, as in 0.74.0. The other end is
+/// then the one that is left, and where neither is found the start is the start. The point held on
+/// the spline and on x = 0 goes to the fit point there.
 #[test]
 fn a_projected_spline_keeps_its_curve_and_constraints_when_its_source_gains_or_loses_a_point() {
-    let cases: [(&str, &[[f64; 2]], f64); 8] = [
-        ("a point more", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]], 14.0),
-        ("a point more, all moved up 20", &[[-30.0, 20.0], [-15.0, 29.0], [0.0, 34.0], [30.0, 20.0]], 34.0),
+    // What the source is now, whether the ends of the line go by place to the other ends, and the held Y.
+    let cases: [(&str, &[[f64; 2]], bool, f64); 9] = [
+        ("a point more", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]], false, 14.0),
+        ("a point more, all moved up 20", &[[-30.0, 20.0], [-15.0, 29.0], [0.0, 34.0], [30.0, 20.0]], false, 34.0),
         // Far from its old place in the link's box, which matching by place gives up on.
-        ("a point more, one end moved", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [80.0, 30.0]], 14.0),
-        // Half a turn puts the start where the end was, but for 20 mm: it is still the start.
-        ("a point more, turned half round", &[[30.0, 20.0], [15.0, 11.0], [0.0, 6.0], [-30.0, 20.0]], 6.0),
-        // Each end is exactly where the other was, once by turning and once by reversing.
-        ("a point more, turned half round in place", &[[30.0, 0.0], [15.0, -9.0], [0.0, -14.0], [-30.0, 0.0]], -14.0),
-        ("a point more, reversed", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]], 14.0),
-        ("two points more", &[[-30.0, 0.0], [-20.0, 7.0], [-10.0, 12.0], [0.0, 14.0], [30.0, 0.0]], 14.0),
-        ("a point less", &[[-30.0, 0.0], [30.0, 0.0]], 0.0),
+        ("a point more, one end moved", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [80.0, 30.0]], false, 14.0),
+        // Half a turn puts the start 20 mm from where the end was: neither end is found by place.
+        ("a point more, turned half round", &[[30.0, 20.0], [15.0, 11.0], [0.0, 6.0], [-30.0, 20.0]], false, 6.0),
+        // Each end is exactly where the other was: a line on it stays there.
+        ("a point more, turned half round in place", &[[30.0, 0.0], [15.0, -9.0], [0.0, -14.0], [-30.0, 0.0]], true, -14.0),
+        ("a point more, reversed", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]], true, 14.0),
+        ("a point more, reversed, one end moved", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-80.0, 30.0]], true, 14.0),
+        ("two points more", &[[-30.0, 0.0], [-20.0, 7.0], [-10.0, 12.0], [0.0, 14.0], [30.0, 0.0]], false, 14.0),
+        ("a point less", &[[-30.0, 0.0], [30.0, 0.0]], false, 0.0),
     ];
-    for (what, fresh, at_rail) in cases {
+    for (what, fresh, crossed, at_rail) in cases {
         let (mut sk, link, spline, line, held) = projected_arch();
         let constraints: Vec<String> = sk.constraints.iter().map(|k| k.id.clone()).collect();
         let update = sk.update_link_detail(&link, &[fit(fresh)]).unwrap();
@@ -3050,7 +3052,8 @@ fn a_projected_spline_keeps_its_curve_and_constraints_when_its_source_gains_or_l
         let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
         let (start, end) = (Vec2::new(first[0], first[1]), Vec2::new(last[0], last[1]));
         assert_eq!(ends_of(&sk, &spline), [start, end], "{what}");
-        assert_eq!(ends_of(&sk, &line), [end, start], "{what}: the line still joins the ends");
+        let joined = if crossed { [start, end] } else { [end, start] };
+        assert_eq!(ends_of(&sk, &line), joined, "{what}: the line still joins the ends");
         assert!(solve(&mut sk).ok(), "{what}");
         let held = sk.points[sk.point_index(&held).unwrap()].pos;
         assert!(held.dist(Vec2::new(0.0, at_rail)) < 1e-6, "{what}: {held:?}");
@@ -3059,11 +3062,11 @@ fn a_projected_spline_keeps_its_curve_and_constraints_when_its_source_gains_or_l
     }
 }
 
-/// A reversed source is read start to start with as many points as before, as in 0.74.0, and so it is
-/// with another number of points: a line on the start goes to the start as it is now, and a point at a
-/// quarter of the length stays at a quarter, from the other side now.
+/// With as many points as before, a line on the start of a reversed source goes to the start as it is
+/// now, and with another number of points it stays where it was, both as in 0.74.0. A point at a
+/// quarter of the length is at a quarter of the curve as it runs now, from the other side, each time.
 #[test]
-fn a_reversed_source_is_read_start_to_start_with_any_number_of_points() {
+fn a_line_on_a_reversed_source_stays_when_the_number_of_points_changes() {
     let as_many: &[[f64; 2]] = &[[30.0, 0.0], [0.0, 14.0], [-30.0, 0.0]];
     let more: &[[f64; 2]] = &[[30.0, 0.0], [15.0, 9.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]];
     for (fresh, rebuilt) in [(as_many, false), (more, true)] {
@@ -3078,9 +3081,37 @@ fn a_reversed_source_is_read_start_to_start_with_any_number_of_points() {
         assert!(update.rebuilt == rebuilt && update.dropped.is_empty(), "{update:?}");
         let (left, right) = (Vec2::new(-30.0, 0.0), Vec2::new(30.0, 0.0));
         assert_eq!(ends_of(&sk, &spline), [right, left]);
-        assert_eq!(ends_of(&sk, &line), [left, right]);
+        assert_eq!(ends_of(&sk, &line), if rebuilt { [right, left] } else { [left, right] });
         assert!(solve(&mut sk).ok());
         assert!(sk.points[sk.point_index(&id).unwrap()].pos.x > 10.0);
+    }
+}
+
+/// The ends that nothing in the sketch holds go the same way, and keep their ids there: a point of
+/// another sketch may name them.
+#[test]
+fn the_ends_of_a_projected_spline_keep_their_ids_where_they_were() {
+    let cases: [(&str, &[[f64; 2]], [[f64; 2]; 2]); 4] = [
+        ("a point more", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]], [[-30.0, 0.0], [30.0, 0.0]]),
+        ("reversed", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]], [[-30.0, 0.0], [30.0, 0.0]]),
+        ("reversed, one end moved", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-80.0, 30.0]], [[-80.0, 30.0], [30.0, 0.0]]),
+        ("both ends far off", &[[30.0, 20.0], [15.0, 11.0], [0.0, 6.0], [-30.0, 20.0]], [[30.0, 20.0], [-30.0, 20.0]]),
+    ];
+    for (what, fresh, places) in cases {
+        // Nothing on either end, and a line on the end alone.
+        for line in [false, true] {
+            let mut sk = Sketch::new();
+            let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&ARCH)]).unwrap();
+            let (start, end) = sk.curves[sk.link_curves(&link)[0]].kind.ends().unwrap();
+            let ids = [start, end].map(|p| sk.points[p].id.clone());
+            if line {
+                let far = sk.add_point(Vec2::new(50.0, -40.0), None).unwrap();
+                sk.add_line_pts(end, far, None).unwrap();
+            }
+            assert!(sk.update_link_detail(&link, &[fit(fresh)]).unwrap().rebuilt, "{what}");
+            let now = ids.map(|id| sk.points[sk.point_index(&id).unwrap()].pos);
+            assert_eq!(now, places.map(|[x, y]| Vec2::new(x, y)), "{what}, {line}");
+        }
     }
 }
 
@@ -3995,6 +4026,46 @@ fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
     }
 }
 
+/// A source with one end moved past the other is not reversed: a piece at its start stays there with
+/// the line on it, and one at its end goes along with that. Where the start moves too, nothing tells
+/// which way it runs, so the pieces are released where they were, and named.
+#[test]
+fn a_piece_keeps_its_end_of_a_source_whose_other_end_moves_past_it() {
+    let cases: [(&[[f64; 2]], [f64; 2]); 2] =
+        [(&[[10.0, 0.0], [20.0, 16.0], [45.0, 14.0], [70.0, 0.0]], [0.0, 30.0]), (&[[-30.0, 0.0], [0.0, 14.0], [30.0, 0.0]], [-35.0, 30.0])];
+    for (drawn, to) in cases {
+        let (mut sk, link, curve) = projected(fit(drawn));
+        let source = sk.curves[curve].id.clone();
+        let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
+        let (whole, inner, last) = ([place(0.0), place(1.0)], place(0.4), place(0.7));
+        let first = cut(&mut sk, curve, whole[0], inner);
+        let end = cut(&mut sk, curve, last, whole[1]);
+        let before = [&first, &end].map(|id| along(&sk, id));
+        let mut fresh = drawn.to_vec();
+        *fresh.last_mut().unwrap() = to;
+        let mut moved = sk.clone();
+        let update = moved.update_link_detail(&link, &[fit(&fresh)]).unwrap();
+        assert!(update.dropped.is_empty() && update.released.is_empty(), "{update:?}");
+        let at = |id: &str, share: f64| {
+            let source = moved.curve_index(&source).unwrap();
+            let [start, end] = ends_of(&moved, id);
+            (start, end, crate::solver::point_along(&moved, source, share).unwrap())
+        };
+        let (start, stop, want) = at(&first, 0.4);
+        assert!(start.dist(whole[0].0) < 1e-6 && stop.dist(want) < 1e-5, "{start:?} {stop:?}");
+        let (start, stop, want) = at(&end, 0.7);
+        assert!(start.dist(want) < 1e-5 && stop.dist(Vec2::new(to[0], to[1])) < 1e-6, "{start:?} {stop:?}");
+        assert_refreshed(&moved, "one end moved");
+        fresh[0][0] += 3.0;
+        let update = sk.update_link_detail(&link, &[fit(&fresh)]).unwrap();
+        assert_eq!(update.released, [first.clone(), end.clone()]);
+        for (id, before) in [&first, &end].into_iter().zip(&before) {
+            let miss = along(&sk, id).iter().zip(before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+            assert!(miss < 1e-6, "{id} is {miss} off");
+        }
+    }
+}
+
 /// A spline with tangent handles reads as one curve per span, in the order it runs. Reversed, each
 /// curve of the projection is the span from the other end, as in 0.74.0, and a piece goes with the
 /// curve it is cut from: it stays linked, and is a stretch of that curve.
@@ -4067,7 +4138,11 @@ fn a_piece_goes_with_a_source_that_is_mirrored_or_turned() {
                 };
                 let miss = along(&goes, &piece).iter().zip(&want).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
                 assert!(miss < within, "{what}: {miss} off");
-                assert!(ends_of(&goes, &line)[0].dist(of(ends_of(&stays, &line)[0])) < 1e-9, "{what}");
+                // With another number of points a line on an end goes by place, but for a closed
+                // spline, which has the one end.
+                let by_place = points == "a point more" && drawn.first() != drawn.last();
+                let want = if by_place { ends_of(&stays, &line)[0] } else { of(ends_of(&stays, &line)[0]) };
+                assert!(ends_of(&goes, &line)[0].dist(want) < 1e-9, "{what}");
                 assert_refreshed(&goes, &what);
             }
         }
