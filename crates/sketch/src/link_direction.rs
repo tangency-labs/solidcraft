@@ -45,10 +45,11 @@ pub struct SourcePoints {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MadeFrom {
     pub source: SourcePoints,
-    /// Where the copy started and ended then. A release that doesn't know this record keeps it when
-    /// it stores the copy again, from the source as that is by then: the copy is elsewhere if the
-    /// source ran the other way, and the record says nothing any more. A copy without such ends has
-    /// no record, as nothing could tell whether that still holds.
+    /// Where the copy started and ended then; for a closed one, which does both at one point whichever
+    /// way it runs, its second point and the last one before it is closed. A release that doesn't know
+    /// this record keeps it when it stores the copy again, from the source as that is by then: these
+    /// two are elsewhere if the source ran the other way, and the record says nothing any more. A copy
+    /// without such ends has no record, as nothing could tell whether that still holds.
     pub ends: [Vec2; 2],
 }
 
@@ -376,10 +377,23 @@ impl Sketch {
         (along.len() > 1).then_some((along, closed))
     }
 
-    /// Where the first and the last point of link `id` are ([`MadeFrom::ends`]).
+    /// Two places on the copy that link `id` holds that change when it is reversed ([`MadeFrom::ends`]).
+    /// An open one: its first point and its last. A closed one starts and ends at the same point both
+    /// ways, so its second point and the last one before it is closed.
     fn link_ends(&self, id: &str) -> Option<[Vec2; 2]> {
-        let (along, _) = self.link_run(id)?;
-        Some([self.point(*along.first()?)?, self.point(*along.last()?)?])
+        let (along, closed) = self.link_run(id)?;
+        Some([self.point(*along.get(usize::from(closed))?)?, self.point(*along.last()?)?])
+    }
+
+    /// [`Sketch::link_run`] of a link that [`Sketch::turn_link_curves`] can turn: its points are laid out
+    /// as its curves run through them.
+    fn turnable(&self, id: &str) -> Option<(Vec<usize>, bool)> {
+        self.link_run(id).filter(|(along, _)| *along == self.link_points(id))
+    }
+
+    /// Whether [`Sketch::turn_link_curves`] can turn link `id` in place.
+    pub fn can_turn_link(&self, id: &str) -> bool {
+        self.turnable(id).is_some()
     }
 
     /// The curve of another sketch that link `id` follows was reversed
@@ -391,10 +405,7 @@ impl Sketch {
     /// out as one curve reads.
     pub fn turn_link_curves(&mut self, id: &str) -> bool {
         let curves = self.link_curves(id);
-        let Some((along, closed)) = self.link_run(id) else { return false };
-        if along != self.link_points(id) {
-            return false;
-        }
+        let Some((along, closed)) = self.turnable(id) else { return false };
         let made = self.made_from(id).map(|made| made.source.reversed());
         let there: Vec<usize> =
             if closed { along.iter().take(1).chain(along.iter().skip(1).rev()).copied().collect() } else { along.iter().rev().copied().collect() };

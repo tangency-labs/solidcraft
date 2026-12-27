@@ -10119,32 +10119,236 @@ fn a_projection_follows_a_source_reversed_and_refined_over_several_edits() {
     }
 }
 
-/// Reversing a source turns the projection that is stored, so that it still runs as what hangs on it
-/// goes by when the source can't be read any more: each point stays in place, and it says that it was
-/// made from the points in the new order. A frozen one stays as it is.
+/// Reversing a source leaves the projection as it is stored, with what it says it was made from: that
+/// tells the next reading that it runs the other way. Only one that something keeps to a side or a
+/// share along, an offset on a face or a solid loft's connector, is turned as it is stored too, each
+/// point in place, and only if nothing else goes by the way it runs, as an included curve and a surface
+/// loft do. A frozen one never is.
 #[test]
-fn reversing_a_source_turns_the_stored_projection_unless_it_is_frozen() {
-    for frozen in [false, true] {
+fn a_stored_projection_is_turned_with_its_source_only_for_a_side_or_a_share() {
+    let cases = [
+        ("nothing", false),
+        ("offset", true),
+        ("connector", true),
+        ("offset, included", false),
+        ("connector, included", false),
+        ("connector of a surface loft", false),
+        ("offset, frozen", false),
+    ];
+    for (with, turns) in cases {
         let mut s = Session::default();
-        station(&mut s);
+        run(&mut s, "solid.box", json!({"length": "200 mm", "width": "120 mm", "height": "10 mm", "center": [0, 0, -5]}));
+        drawn_on_xy(&mut s, "Station", json!([[-30, 0], [-20, 16], [30, 0]]), false);
         let lower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}))["sketch"].as_u64().unwrap();
         run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
-        if frozen {
-            run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
+        let closed = json!({"points": ["s1.start", [-30, -30], [30, -30], "s1.end"], "infer": false});
+        let solid = with.starts_with("connector") && !with.ends_with("surface loft");
+        if solid {
+            run(&mut s, "sketch.line", closed.clone());
         }
         run(&mut s, "sketch.finish", json!({}));
+        if with.starts_with("offset") {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "D"}));
+            run(&mut s, "surface.offset_curve", json!({"face": [0, -40, 0], "from": {"sketch": "Lower", "curve": "s1"}, "distance": 3}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        if with.ends_with("included") {
+            included_with_a_line(&mut s, "C", "Lower");
+        }
+        if with.starts_with("connector") {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "High"}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}));
+            if solid {
+                run(&mut s, "sketch.line", closed);
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let point = json!({"curve": "s1", "at": 0.2});
+            let connectors = json!([[point, point]]);
+            if solid {
+                run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Lower"}, {"sketch": "High"}], "connectors": connectors}));
+            } else {
+                let sections = json!([{"sketch": "Lower", "curves": ["s1"]}, {"sketch": "High", "curves": ["s1"]}]);
+                run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors}));
+            }
+        }
+        if with.ends_with("frozen") {
+            run(&mut s, "sketch.freeze_link", json!({"sketch": "Lower", "links": ["j1"]}));
+        }
         let before = s.doc.sketch(lower).unwrap().clone();
         edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
         let after = s.doc.sketch(lower).unwrap();
-        if frozen {
-            assert_eq!(after, &before);
+        if !turns {
+            assert_eq!(after, &before, "{with}");
             continue;
         }
         let made = |sketch: &solidcraft_sketch::Sketch| sketch.made_from("j1").unwrap().source.points.clone();
-        assert_eq!([made(&before), made(after)], [["p1", "p2", "p3"], ["p3", "p2", "p1"]].map(|ids| ids.map(String::from).to_vec()));
-        assert_eq!(after.source_points("s1").unwrap().points, ["p3", "p2", "p1"]);
+        assert_eq!([made(&before), made(after)], [["p1", "p2", "p3"], ["p3", "p2", "p1"]].map(|ids| ids.map(String::from).to_vec()), "{with}");
+        assert_eq!(after.source_points("s1").unwrap().points, ["p3", "p2", "p1"], "{with}");
         for p in &before.points {
-            assert_eq!(after.points[after.point_index(&p.id).unwrap()].pos, p.pos, "{}", p.id);
+            assert_eq!(after.points[after.point_index(&p.id).unwrap()].pos, p.pos, "{with}: {}", p.id);
+        }
+    }
+}
+
+/// Sketch `name` with `s1` of `from` included in 3D as `w1`, and the 3D line `w2` that ends on its start.
+fn included_with_a_line(s: &mut Session, name: &str, from: &str) {
+    run(s, "sketch.create", json!({"plane": "XZ", "name": name}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.include_3d", json!({"refs": [{"sketch": from, "curve": "s1"}]}));
+    run(s, "sketch.line3d", json!({"points": [[-20, 0, 60], [-20, 0, 40]]}));
+    run(s, "sketch.constraint.coincident", json!({"a": "w2.end", "b": "w1.start"}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Sketch `D` with an offset, 3 mm aside on the top of a slab at z = 0, from the projection in `B`.
+fn offset_beside(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "D"}));
+    run(s, "surface.offset_curve", json!({"face": [100, -80, 0], "from": {"sketch": "B", "curve": "s1"}, "distance": 3}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The left end of the offset in `D`.
+fn left_end_of_the_offset(s: &Session) -> Spot {
+    let pts = &shown_in(s, "D")["w1"];
+    [pts[0], pts[pts.len() - 1]].into_iter().min_by(|p, q| p.x.total_cmp(&q.x)).unwrap()
+}
+
+/// What goes by the way a projection runs is where 0.74.0 had it, with no parameter changed between
+/// the steps: the spline reversed and then suppressed, or deleted, reversed while it is suppressed, and
+/// for comparison with a parameter changed after the reversal. While the spline is lost the projection
+/// shows as it was last stored, which is before the reversal. For a 3D line on an included curve and on
+/// one put on a face, a pattern along the projection, a disc on a plane along it, and a sheet made from
+/// it and thickened, each also with an offset on a face beside it, which keeps to a side of the
+/// projection. An X of each as drawn and as reversed, measured in 0.74.0.
+#[test]
+fn what_goes_by_the_way_a_projection_runs_is_where_0_74_0_had_it_when_its_source_is_lost() {
+    let rows = [
+        ("line on an included curve", 10.0, 70.0, true),
+        ("line on a curve on a face", 70.0, 10.0, true),
+        ("pattern", 18.79, -0.57, false),
+        ("plane", 14.85, 54.17, true),
+        ("thickened sheet", 10.0, 7.29, true),
+    ];
+    let orders = [
+        ("reverse suppress unsuppress", "back drawn back"),
+        ("reverse delete", "back drawn"),
+        ("suppress reverse unsuppress", "drawn drawn back"),
+        ("reverse T suppress", "back moved moved"),
+    ];
+    for ((what, drawn, back, goes_along), offset) in rows.into_iter().flat_map(|row| [(row, false), (row, true)]) {
+        for (steps, places) in orders {
+            let mut s = at_a_parameter("", false);
+            run(&mut s, "solid.box", json!({"length": "300 mm", "width": "200 mm", "height": "10 mm", "corner": [-150, -100, -10], "name": "Slab"}));
+            if offset {
+                offset_beside(&mut s);
+            }
+            match what {
+                "line on an included curve" => included_with_a_line(&mut s, "C", "B"),
+                "line on a curve on a face" => {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+                    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+                    let onto = json!({"curves": [{"sketch": "B", "curve": "s1"}], "face": [100, -80, 0]});
+                    run(&mut s, "sketch.project_to_surface", onto);
+                    run(&mut s, "sketch.line3d", json!({"points": [[-20, 0, 60], [-20, 0, 40]]}));
+                    run(&mut s, "sketch.constraint.coincident", json!({"a": "w2.end", "b": "w1.start"}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                "pattern" => {
+                    run(&mut s, "solid.box", json!({"length": "4 mm", "width": "4 mm", "height": "4 mm", "center": [10, 0, 0]}));
+                    let along = json!({"bodies": ["Body2"], "path_sketch": "B", "path": ["s1"], "count": 3, "spacing": 10});
+                    run(&mut s, "solid.pattern.path", along);
+                }
+                "plane" => {
+                    run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "B", "curve": "s1"}, "t": 0.2, "name": "Pl"}));
+                    run(&mut s, "sketch.create", json!({"plane": "Pl", "name": "K"}));
+                    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": "2 mm"}));
+                }
+                _ => {
+                    run(&mut s, "surface.extrude", json!({"sketch": "B", "curves": ["s1"], "distance": "20 mm"}));
+                    run(&mut s, "surface.thicken", json!({"bodies": ["Body2"], "thickness": "3 mm"}));
+                }
+            }
+            let place = |s: &mut Session| {
+                if what.starts_with("line") {
+                    let line = shown_in(s, "C")["w2"].clone();
+                    return line[line.len() - 1].x;
+                }
+                let bodies = run(s, "inspect.measure", json!({}))["bodies"].clone();
+                bodies.as_array().unwrap().last().unwrap()["bbox"]["min"][0].as_f64().unwrap()
+            };
+            let near =
+                |is: f64, want: f64, step: &str| assert!((is - want).abs() < 0.02, "{what}, offset: {offset}, {steps}, {step}: {is}, not {want}");
+            near(place(&mut s), drawn, "made");
+            for (step, shows) in steps.split(' ').zip(places.split(' ')) {
+                match step {
+                    "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
+                    "delete" => drop(run(&mut s, "timeline.delete", json!({"feature": "A"}))),
+                    "T" => drop(run(&mut s, "parameters.change", json!({"name": "T", "expression": "5 mm"}))),
+                    _ => drop(run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": step == "suppress"}))),
+                }
+                let want = match shows {
+                    "drawn" => drawn,
+                    "back" => back,
+                    _ if goes_along => back + 5.0,
+                    _ => back,
+                };
+                near(place(&mut s), want, step);
+                let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                near(place(&mut opened), want, &format!("{step}, opened"));
+            }
+        }
+    }
+}
+
+/// A projection with both an offset on a face, which keeps to a side of it, and an included curve,
+/// which starts where it does, with a line on that start. The stored projection can fit only one of
+/// them while the spline can't be read, and is left as 0.74.0 has it: the line is where it was there,
+/// and the offset is on its other side while the spline is suppressed and was reversed since the
+/// projection was stored, as there. It is on its own side after every other step: once the spline is
+/// back, once it is deleted, and once the projection is frozen, where 0.74.0 left it on the other side.
+#[test]
+fn an_offset_and_an_included_curve_of_one_projection_when_its_reversed_source_is_lost() {
+    let orders = [
+        ("reverse suppress unsuppress", "70 10,aside 70"),
+        ("suppress reverse unsuppress", "10 10,aside 70"),
+        ("reverse delete", "70 10"),
+        ("reverse suppress delete", "70 10,aside 10"),
+        ("reverse suppress freeze unsuppress resume", "70 10,aside 10 10 70"),
+        ("suppress freeze reverse resume unsuppress", "10 10 10 10,aside 70"),
+        ("suppress freeze reverse resume freeze", "10 10 10 10,aside 10"),
+        ("reverse edit suppress", "70 70 70"),
+    ];
+    for (steps, places) in orders {
+        let mut s = at_a_parameter("", false);
+        run(&mut s, "solid.box", json!({"length": "300 mm", "width": "200 mm", "height": "10 mm", "corner": [-150, -100, -10]}));
+        offset_beside(&mut s);
+        included_with_a_line(&mut s, "C", "B");
+        let check = |s: &Session, shows: &str, step: &str| {
+            let (x, aside) = (shows.trim_end_matches(",aside").parse::<f64>().unwrap(), shows.ends_with("aside"));
+            let line = &shown_in(s, "C")["w2"];
+            assert!((line[line.len() - 1].x - x).abs() < 1e-6, "{steps}, {step}: the line at {:?}", line[line.len() - 1]);
+            let want = if aside { Spot::new(7.29, 1.28, 0.0) } else { Spot::new(12.71, -1.28, 0.0) };
+            let is = left_end_of_the_offset(s);
+            assert!(is.dist(want) < 0.01, "{steps}, {step}: the offset at {is:?}, not {want:?}");
+        };
+        check(&s, "10", "made");
+        for (step, shows) in steps.split(' ').zip(places.split(' ')) {
+            match step {
+                "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
+                "delete" => drop(run(&mut s, "timeline.delete", json!({"feature": "A"}))),
+                "freeze" => freeze(&mut s, "sketch.freeze_link"),
+                "resume" => freeze(&mut s, "sketch.resume_link"),
+                "edit" => {
+                    run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+                    run(&mut s, "sketch.point", json!({"point": [-90, -90]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                _ => drop(run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": step == "suppress"}))),
+            }
+            check(&s, shows, step);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), shows, &format!("{step}, opened"));
         }
     }
 }
@@ -10818,8 +11022,9 @@ struct Copies {
     s: Session,
     /// The sketches with a copy: `B` of `A`, and `C` of the one in `B`.
     names: &'static [&'static str],
-    /// The last of them was pasted too, copied before anything was changed.
-    pasted: bool,
+    /// What the copy in the last of them, pasted too and copied before anything was changed, was last
+    /// stored from, and whether that is frozen.
+    pasted: Option<(Reading, bool)>,
     /// Whether `B` is a 3D copy, and whether the last one is.
     in_3d: [bool; 2],
     /// The first and the last point of each piece of the 3D copy, as made and once `A` is reversed,
@@ -10833,10 +11038,12 @@ struct Copies {
     /// Where each of `names` was as made.
     made: Vec<Places>,
     now: Reading,
-    /// `A` is suppressed.
+    /// What the copy in `B` was last stored from, which it shows while it can't be read.
+    stored: Reading,
+    /// `A` is suppressed or deleted.
     lost: bool,
-    /// What `B` was read from when it was frozen.
-    frozen: Option<Reading>,
+    /// The copy in `B` is frozen.
+    frozen: bool,
 }
 
 const OPEN: &[[i32; 2]] = &[[10, 0], [20, 16], [70, 0]];
@@ -10857,7 +11064,7 @@ fn copies(kind: &'static str) -> Copies {
     let holes: Option<&[[i32; 2]]> = match kind {
         "on a face, cut" => Some(&[[45, 13]]),
         "on a face, closed" => Some(&[[55, 12], [12, 0]]),
-        "offset on a face, cut" => Some(&[[25, 14]]),
+        "offset on a face, cut" | "offset from a copy" => Some(&[[25, 14]]),
         _ => None,
     };
     if let Some(holes) = holes {
@@ -10894,7 +11101,7 @@ fn copies(kind: &'static str) -> Copies {
         "on a face, closed" => {
             [&[[[57.83, 11.0], [11.34, -2.93]], [[10.84, 2.77], [52.1, 12.77]]], &[[[11.34, -2.93], [57.83, 11.0]], [[52.1, 12.77], [10.84, 2.77]]]]
         }
-        "offset on a face, cut" => [
+        "offset on a face, cut" | "offset from a copy" => [
             &[[[12.71, -1.28], [22.01, 13.77]], [[27.13, 16.11], [68.35, -2.51]]],
             &[[[68.35, -2.51], [27.13, 16.11]], [[22.01, 13.77], [12.71, -1.28]]],
         ],
@@ -10911,21 +11118,22 @@ fn copies(kind: &'static str) -> Copies {
     };
     let include = |sketch: &str| json!({"refs": [{"sketch": sketch, "curve": "s1"}]});
     let onto = json!({"curves": [from_a], "face": [100, -80, 10]});
-    let aside = json!({"face": [60, -60, 0], "from": from_a, "distance": 3});
+    let aside = |sketch: &str| json!({"face": [60, -60, 0], "from": {"sketch": sketch, "curve": "s1"}, "distance": 3});
     let mut names: &'static [&'static str] = &["B"];
     let in_3d = match kind {
-        "projected" | "projected closed" | "chain" | "chain closed" | "frozen" | "copy of a copy" | "included from a copy" => {
+        "projected" | "projected closed" | "chain" | "chain closed" | "frozen" => {
             hung_on(&mut s, "B", "A", on, false);
-            if kind == "copy of a copy" || kind == "included from a copy" {
-                names = &["B", "C"];
+            [false, false]
+        }
+        "copy of a copy" | "included from a copy" | "offset from a copy" => {
+            hung_on(&mut s, "B", "A", on, false);
+            names = &["B", "C"];
+            match kind {
+                "copy of a copy" => drop(hung_on(&mut s, "C", "B", on, false)),
+                "included from a copy" => hold_in_3d(&mut s, "C", "sketch.include_3d", include("B")),
+                _ => hold_in_3d(&mut s, "C", "surface.offset_curve", aside("B")),
             }
-            if kind == "copy of a copy" {
-                hung_on(&mut s, "C", "B", on, false);
-            }
-            if kind == "included from a copy" {
-                hold_in_3d(&mut s, "C", "sketch.include_3d", include("B"));
-            }
-            [false, kind == "included from a copy"]
+            [false, kind != "copy of a copy"]
         }
         "included" | "included closed" | "included, frozen" => {
             hold_in_3d(&mut s, "B", "sketch.include_3d", include("A"));
@@ -10941,7 +11149,7 @@ fn copies(kind: &'static str) -> Copies {
             [true, false]
         }
         "offset on a face, cut" => {
-            hold_in_3d(&mut s, "B", "surface.offset_curve", aside);
+            hold_in_3d(&mut s, "B", "surface.offset_curve", aside("A"));
             [true, true]
         }
         _ => {
@@ -10959,7 +11167,7 @@ fn copies(kind: &'static str) -> Copies {
         kind,
         s,
         names,
-        pasted: false,
+        pasted: None,
         in_3d,
         pieces,
         on_face,
@@ -10967,8 +11175,9 @@ fn copies(kind: &'static str) -> Copies {
         on,
         made,
         now: AS_MADE,
+        stored: AS_MADE,
         lost: false,
-        frozen: frozen.then_some(AS_MADE),
+        frozen,
     }
 }
 
@@ -10981,30 +11190,45 @@ impl Copies {
     /// The names of the sketches with a copy, for each what its copy is read from, and which one of
     /// `names` it is.
     fn read_from(&self) -> Vec<(String, Reading, usize)> {
-        // The stored copy shows while its source is suppressed. In the plane it goes with each change
-        // of a parameter, in 3D it is the one from when its sketch was edited.
-        let live = if self.lost && self.in_3d[0] { AS_MADE } else { self.now };
-        let b = self.frozen.unwrap_or(live);
+        let b = if self.lost || self.frozen { self.stored } else { self.now };
         let mut read: Vec<_> = self.names.iter().enumerate().map(|(i, name)| (name.to_string(), b, i)).collect();
-        if self.pasted {
+        if let Some((kept, frozen)) = self.pasted {
             let last = self.names.len() - 1;
-            // A copy of `B` is read from `A` as well, unless `B` was frozen when it was copied.
-            let from = if last > 0 {
-                b
-            } else if self.pasted_frozen() {
-                AS_MADE
-            } else {
-                live
+            // A copy of `B` is read from `A` as well, and one of `C` from `B`.
+            let from = match last {
+                0 if self.lost || frozen => kept,
+                0 => self.now,
+                _ => b,
             };
             read.push((format!("{} (2)", self.names[last]), from, last));
         }
         read
     }
 
-    /// Whether the pasted sketch `B (2)` has a frozen copy.
-    fn pasted_frozen(&self) -> bool {
-        let pasted = self.s.doc.features.iter().find(|f| f.name == "B (2)");
-        pasted.is_some_and(|f| self.s.doc.sketch(f.id).unwrap().links[0].frozen)
+    /// `step` is done: which copies are stored again by it. One in the plane is with each change of a
+    /// parameter while it is read, a 3D one only when its sketch is edited, frozen or resumed. One in
+    /// the plane that an offset keeps to a side of is turned as it is stored whenever its source is
+    /// reversed, or was while it was frozen.
+    fn stores(&mut self, step: &str) {
+        let read = !self.lost && !self.frozen;
+        let in_the_plane = !self.in_3d[0];
+        let turned = self.kind == "offset from a copy";
+        match step {
+            "T" | "H" => {
+                if in_the_plane && read {
+                    self.stored = self.now;
+                }
+                if let Some((kept, false)) = &mut self.pasted
+                    && in_the_plane
+                    && !self.lost
+                {
+                    *kept = self.now;
+                }
+            }
+            "edit" | "freeze" | "resume" if !self.lost && (step != "edit" || read) => self.stored = self.now,
+            "reverse" | "resume" if turned && !self.frozen => self.stored.back = self.now.back,
+            _ => {}
+        }
     }
 
     /// Everything is where it belongs, in the design as it is; saved and opened again; and with what it
@@ -11074,45 +11298,56 @@ impl Copies {
         }
     }
 
-    /// All of the steps below on this design, with [`Copies::check`] after each, and then undone one by
-    /// one, which shows what each had shown.
-    fn go_through(mut self) {
+    /// The steps `steps` on this design, with [`Copies::check`] after each, and then undone one by one,
+    /// which shows what each had shown. "T" and "H" change that parameter, "edit" adds a point to `B`,
+    /// and "delete" deletes `A`, which is undone at once.
+    fn go_through(mut self, steps: &str) {
         self.check("made");
         // An offset pasted once its spline was reversed is on its other side in 0.74.0 as well.
-        let paste = !matches!(self.s.doc.sketch(self.id("B")).unwrap().links[0].source, solidcraft_sketch::LinkSource::FaceOffset { .. });
+        let offset = self.kind.starts_with("offset");
         let mut shown = vec![self.shown()];
-        let steps = ["reverse", "T 5", "paste", "H 12", "T 8", "H 14", "suppress", "unsuppress", "reverse", "freeze", "reverse", "resume", "T 3"];
+        let (mut widths, mut heights) = ([5.0, 8.0, 3.0].into_iter().cycle(), [12.0, 14.0].into_iter().cycle());
         let mut done = Vec::new();
-        for step in steps {
-            let (value, frozen) = (step.get(2..).and_then(|v| v.parse::<f64>().ok()), self.frozen.is_some());
+        for step in steps.split_whitespace() {
             match step {
                 "reverse" => {
                     edit_spline(&mut self.s, "A", "sketch.spline.reverse", json!({}));
                     self.now.back = !self.now.back;
                 }
-                "paste" if paste => {
+                "paste" if !offset => {
                     run(&mut self.s, "timeline.paste", json!({}));
-                    self.pasted = true;
+                    self.pasted = Some((AS_MADE, self.kind.ends_with("frozen")));
                 }
                 "suppress" | "unsuppress" => {
                     self.lost = step == "suppress";
                     run(&mut self.s, "timeline.suppress", json!({"feature": "A", "suppressed": self.lost}));
                 }
-                "freeze" if !frozen => {
-                    freeze(&mut self.s, "sketch.freeze_link");
-                    self.frozen = Some(self.now);
+                "delete" => {
+                    let lost = std::mem::replace(&mut self.lost, true);
+                    run(&mut self.s, "timeline.delete", json!({"feature": "A"}));
+                    self.check(&format!("{}, delete", done.join(", ")));
+                    run(&mut self.s, "edit.undo", json!({}));
+                    self.lost = lost;
                 }
-                "resume" => {
-                    freeze(&mut self.s, "sketch.resume_link");
-                    self.frozen = None;
+                "freeze" | "resume" if self.frozen != (step == "freeze") => {
+                    freeze(&mut self.s, if step == "freeze" { "sketch.freeze_link" } else { "sketch.resume_link" });
+                    self.frozen = step == "freeze";
                 }
-                _ if step.starts_with("T ") || (step.starts_with("H ") && self.on_face) => {
-                    run(&mut self.s, "parameters.change", json!({"name": &step[..1], "expression": format!("{} mm", &step[2..])}));
-                    let of = if step.starts_with('T') { &mut self.now.t } else { &mut self.now.h };
-                    *of = value.unwrap();
+                "edit" => {
+                    run(&mut self.s, "sketch.edit", json!({"sketch": "B"}));
+                    run(&mut self.s, "sketch.point", json!({"point": [-90, -90]}));
+                    run(&mut self.s, "sketch.finish", json!({}));
                 }
+                // An offset from a copy that stays goes on being cut by the holes, which don't.
+                "T" if self.kind != "offset from a copy" || !(self.lost || self.frozen) => self.now.t = widths.next().unwrap(),
+                "H" if self.on_face => self.now.h = heights.next().unwrap(),
                 _ => continue,
             }
+            if step == "T" || step == "H" {
+                let value = if step == "T" { self.now.t } else { self.now.h };
+                run(&mut self.s, "parameters.change", json!({"name": step, "expression": format!("{value} mm")}));
+            }
+            self.stores(step);
             done.push(step);
             self.check(&done.join(", "));
             shown.push(self.shown());
@@ -11138,26 +11373,50 @@ impl Copies {
     }
 }
 
+/// Every step from every state, whether the spline is lost, the copy is frozen, and the spline was
+/// reversed since that was stored; and every two steps after each other.
+const EVERY_TWO: [&str; 7] = [
+    "reverse T paste T reverse reverse suppress reverse reverse T T unsuppress reverse suppress T unsuppress T",
+    "reverse edit paste edit reverse suppress unsuppress suppress delete reverse unsuppress delete T suppress delete unsuppress freeze",
+    "reverse freeze paste resume suppress freeze reverse reverse T unsuppress reverse reverse T suppress delete delete resume",
+    "reverse suppress paste unsuppress delete suppress freeze T unsuppress T suppress delete resume reverse delete freeze unsuppress",
+    "reverse suppress unsuppress paste suppress reverse edit T delete edit unsuppress edit suppress edit delete reverse edit",
+    "freeze reverse resume paste freeze reverse delete edit resume T freeze suppress resume unsuppress T edit freeze",
+    "reverse delete paste delete reverse delete freeze delete edit edit T resume delete freeze resume freeze edit suppress edit reverse edit unsuppress resume edit",
+];
+
+/// The steps one after another, also with the face moved, and each reversal right before the spline is
+/// suppressed, deleted and moved by a parameter, and while it is suppressed.
+const IN_TURN: [&str; 2] = [
+    "reverse T paste H T H suppress unsuppress reverse freeze reverse resume T",
+    "reverse suppress unsuppress delete paste suppress reverse H unsuppress freeze reverse delete resume suppress unsuppress T edit reverse H suppress edit unsuppress",
+];
+
 /// After every step a design shows the same as it is, saved and opened again, and with its solution
 /// stored first; and what is held on a copy of a spline is where it belongs. For a copy in the plane of
 /// its sketch that is where it was, moved along with the spline, whichever way that runs: 0.74.0 let the
-/// line jump to the other end at each reversal. The steps: the spline reversed, moved by a parameter,
-/// the sketch with the copy pasted from before the reversal, the spline suppressed and back, reversed
-/// again, reversed with the copy frozen, the copy resumed, and all of them undone.
+/// line jump to the other end at each reversal. The steps, and then all of them undone: the spline
+/// reversed, moved by a parameter, suppressed, back and deleted, the copy frozen and resumed, its
+/// sketch edited, and pasted from before the first of them.
 #[test]
 fn a_copy_in_the_plane_shows_the_same_from_what_is_stored_after_every_step() {
     for kind in ["projected", "projected closed", "chain", "chain closed", "copy of a copy", "frozen"] {
-        copies(kind).go_through();
+        for steps in EVERY_TWO.into_iter().chain(IN_TURN) {
+            copies(kind).go_through(steps);
+        }
     }
 }
 
 /// The same steps with a 3D copy, which is read start to start: a line held on the start of it goes to
 /// the other end when the spline is reversed, and is back where the sketch was last edited while that is
-/// suppressed. The numbers are those of 0.74.0 for the same steps.
+/// lost. One of a copy in the plane goes by the way that was last stored then: a parameter was changed,
+/// or its sketch was edited. The numbers are those of 0.74.0 for the same steps.
 #[test]
 fn a_3d_copy_shows_what_0_74_0_did_after_every_step() {
     for kind in ["included", "included closed", "included, frozen", "included from a copy", "copy of an included one"] {
-        copies(kind).go_through();
+        for steps in EVERY_TWO.into_iter().chain(IN_TURN) {
+            copies(kind).go_through(steps);
+        }
     }
 }
 
@@ -11165,19 +11424,29 @@ fn a_3d_copy_shows_what_0_74_0_did_after_every_step() {
 /// A hole cuts the curve in two, and each piece keeps its id.
 #[test]
 fn a_curve_on_a_moving_face_shows_what_0_74_0_did_after_every_step() {
-    copies("on a face, cut").go_through();
+    IN_TURN.into_iter().for_each(|steps| copies("on a face, cut").go_through(steps));
 }
 
 /// The same with a closed curve that two holes cut.
 #[test]
 fn a_closed_curve_on_a_moving_face_shows_what_0_74_0_did_after_every_step() {
-    copies("on a face, closed").go_through();
+    IN_TURN.into_iter().for_each(|steps| copies("on a face, closed").go_through(steps));
 }
 
 /// The same with an offset on a face, which stays on its side.
 #[test]
 fn an_offset_on_a_face_shows_what_0_74_0_did_after_every_step() {
-    copies("offset on a face, cut").go_through();
+    IN_TURN.into_iter().for_each(|steps| copies("offset on a face, cut").go_through(steps));
+}
+
+/// The same with an offset on a face from a copy in the plane: it stays on its side also while that
+/// shows as it was stored. In 0.74.0 it went to the other one when the spline was suppressed or deleted
+/// right after a reversal.
+#[test]
+fn an_offset_from_a_copy_stays_on_its_side_after_every_step() {
+    for steps in EVERY_TWO.into_iter().chain(IN_TURN) {
+        copies("offset from a copy").go_through(steps);
+    }
 }
 
 /// A closed spline on a face that two holes cut: its long piece is `w1` and stays that when the spline
@@ -11287,6 +11556,41 @@ fn an_included_spline_stored_again_by_0_74_0_reads_as_there() {
     at(&s, 75.0, [70.0, 10.0], "suppressed");
 }
 
+/// `closed-projection-stored-again-0.74.0.sc`, saved by the 0.74.0 release: a closed spline by the
+/// points (70, 0), (55, 12), (10, 0) and (50, -10), moved along X by `T`, and its projection `B`, with
+/// what that says it was made from, and the lines `hang` from its second point and `late` from its last.
+/// The spline was reversed there, and `B` edited, so it is stored as reversed, and the record no longer
+/// holds, though the copy starts and ends where it did: the points beside its start tell. Both lines
+/// stay where they were saved, when the design opens, when the spline is reversed again, and go along
+/// with `T`, also once the spline is suppressed.
+#[test]
+fn a_closed_projection_stored_again_by_0_74_0_keeps_its_points() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/closed-projection-stored-again-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    let at = |s: &Session, by: f64, what: &str| {
+        assert!(what == "suppressed" || said(s).is_empty(), "{what}: {:?}", said(s));
+        let shown = shown_in(s, "B");
+        for (line, x, y) in [("hang", 50.0, -10.0), ("late", 55.0, 12.0)] {
+            let is = shown[line][0];
+            assert!(is.dist(Spot::new(x + by, y, 0.0)) < 1e-9, "{what}: {line} at {is:?}");
+        }
+    };
+    at(&s, 0.0, "opened");
+    run(&mut s, "timeline.compute_all", json!({}));
+    at(&s, 0.0, "computed again");
+    let mut moved = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut moved, "parameters.change", json!({"name": "T", "expression": "5 mm"}));
+    at(&moved, 5.0, "moved");
+    edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+    at(&s, 0.0, "reversed again");
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "5 mm"}));
+    at(&s, 5.0, "reversed again and moved");
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": true}));
+    at(&s, 5.0, "suppressed");
+}
+
 /// A frozen copy that says nothing of what it was made from: a 3D one, and one in the plane in a design
 /// that a release up to 0.74.0 saved after its source had got a point more. An offset on a face from it
 /// is on the side it was made on once the copy is resumed after its source was reversed, as in 0.74.0.
@@ -11327,7 +11631,8 @@ fn an_offset_from_a_frozen_copy_without_a_record_is_on_its_side_once_that_is_res
 
 /// A loft's connector is on a section's curve at a share from its start, 0.2 here on both sections.
 /// Reversing the curve leaves it where it is, at 0.8, so the loft keeps its shape: of a curve drawn
-/// in the section, and of one projected into it, also with its source suppressed after that. In 0.73.0
+/// in the section, and of one projected into it, also with its source
+/// suppressed or deleted after that, and reversed while it is suppressed. In 0.73.0
 /// the first twisted the loft and the second failed it.
 #[test]
 fn a_loft_connector_stays_in_place_when_its_curve_is_reversed() {
@@ -11361,10 +11666,22 @@ fn a_loft_connector_stays_in_place_when_its_curve_is_reversed() {
         assert_eq!(shares(&s), [0.8, 0.2], "{projected}");
         has_areas(&s, &[area], "reversed");
         if projected {
-            run(&mut s, "timeline.suppress", json!({"feature": "Station", "suppressed": true}));
-            let now = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().area;
-            assert!((now - area).abs() < 1e-3, "source suppressed: {now}, not {area}");
-            run(&mut s, "edit.undo", json!({}));
+            let same = |s: &Session, what: &str| {
+                let now = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().area;
+                assert!((now - area).abs() < 1e-3, "{what}: {now}, not {area}");
+            };
+            let again = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let mut deleted = again(&s);
+            run(&mut deleted, "timeline.delete", json!({"feature": "Station"}));
+            same(&deleted, "source deleted");
+            let mut lost = again(&s);
+            run(&mut lost, "timeline.suppress", json!({"feature": "Station", "suppressed": true}));
+            same(&lost, "source suppressed");
+            edit_spline(&mut lost, "Station", "sketch.spline.reverse", json!({}));
+            assert!(shares(&lost).iter().all(|at| (at - 0.2).abs() < 1e-12), "reversed while suppressed: {:?}", shares(&lost));
+            same(&lost, "reversed while suppressed");
+            run(&mut lost, "timeline.suppress", json!({"feature": "Station", "suppressed": false}));
+            has_areas(&lost, &[area], "back");
         }
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(shares(&s), [0.2, 0.2], "{projected}, undone");

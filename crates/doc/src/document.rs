@@ -11165,6 +11165,7 @@ impl Document {
         for f in self.features.iter().filter(|f| gone.contains(&f.id)) {
             self.deleted_feature_names.insert(f.id, f.name.clone());
         }
+        crate::project::sources_deleted(self, &gone);
         self.features.retain(|f| !gone.contains(&f.id));
         for group in &mut self.timeline_groups {
             group.features.retain(|feature| !gone.contains(feature));
