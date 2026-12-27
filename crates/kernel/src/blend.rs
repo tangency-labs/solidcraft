@@ -4075,10 +4075,10 @@ mod tests {
     }
 
     /// The boss's base edge is vertical, so its two faces lean alike along up and along down:
-    /// the first distance goes to the first of the edge's two faces, here the plate's, whatever
-    /// `flip` says. Where the chamfer fits the plate's face, carrying the face on does not run
+    /// the first distance goes to the first of the edge's two faces, here the plate's, and with
+    /// `flip` to the boss's (decision 195). Where the chamfer fits the plate's face, carrying the face on does not run
     /// and the body is the plain chamfer, its material the section with the first distance along
-    /// the plate. The face found to be first is the one the plain chamfer takes: the chamfer asked along its
+    /// that face. The face found to be first is the one the plain chamfer takes: the chamfer asked along its
     /// normal is that same body (with the other face's normal it would be the other chamfer).
     /// Test change (decision 99, scx PF5783): the distance on the boss is round its circle, not
     /// its chord ([`boss_chamfer_sides_section`]): 3 and 5 adds 159.015237 mm³ (159.786161 with
@@ -4096,17 +4096,21 @@ mod tests {
         let before = crate::measure(&body).unwrap().volume;
         let bytes = |b: &Body| crate::encode_native_body(b).unwrap();
         for (d1, side) in [(3.0, ChamferSide::Distance(5.0)), (5.0, ChamferSide::Distance(3.0)), (5.0, ChamferSide::Angle(58f64.to_radians()))] {
-            let unflipped = bytes(&chamfer_sides(&body, &[BOSS_EDGE], d1, side, false).unwrap());
             for flip in [false, true] {
+                if flip && matches!(side, ChamferSide::Angle(_)) {
+                    // 5 along the boss and 58 degrees from it is another chamfer, not derived here.
+                    continue;
+                }
                 let plain = chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip).unwrap();
-                assert_eq!(bytes(&plain), unflipped, "{d1} {side:?}: flipped");
                 let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, flip).unwrap();
                 assert_eq!(bytes(&out), bytes(&plain), "{d1} {side:?} flip {flip}");
                 let first = first_face_normal(&body, BOSS_EDGE, flip).expect("the first face");
-                assert_eq!(first, Vec3::new(0.0, -1.0, 0.0), "the plate's front face");
+                assert_eq!(first == Vec3::new(0.0, -1.0, 0.0), !flip, "the plate's front face, the boss's with flip: {first:?}");
                 let along = crate::scx::ops::blend::chamfer_sides_along(&body, &[BOSS_EDGE], d1, side, first).unwrap();
                 assert_eq!(bytes(&along), bytes(&plain), "{d1} {side:?} flip {flip}: along the first face's normal");
                 let (p, q, area) = match side {
+                    // With `flip`, `d1` is along the boss and the second distance along the plate.
+                    ChamferSide::Distance(d2) if flip => boss_chamfer_sides_section(d2, d1),
                     ChamferSide::Distance(d2) => boss_chamfer_sides_section(d1, d2),
                     ChamferSide::Angle(angle) => boss_chamfer_angle_section(d1, angle),
                 };
@@ -4123,12 +4127,19 @@ mod tests {
         let steepest = (py.det_atan2(px) + (big / (px * px + py * py).sqrt()).det_asin()).to_degrees();
         assert!((steepest - 58.0700).abs() < 1e-4, "{steepest}");
         let past = ChamferSide::Angle(60f64.to_radians());
-        for flip in [false, true] {
-            let plain = chamfer_sides(&body, &[BOSS_EDGE], 5.0, past, flip).unwrap_err();
-            assert!(plain.to_string().contains("the chamfer's line would run through a face beside its edge"), "flip {flip}: {plain}");
-            let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 5.0, past, flip).unwrap_err();
-            assert_eq!(kept.to_string(), plain.to_string(), "flip {flip}");
-        }
+        let plain = chamfer_sides(&body, &[BOSS_EDGE], 5.0, past, false).unwrap_err();
+        assert!(plain.to_string().contains("the chamfer's line would run through a face beside its edge"), "{plain}");
+        let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 5.0, past, false).unwrap_err();
+        assert_eq!(kept.to_string(), plain.to_string());
+    }
+
+    /// Where an edge's two faces lean exactly alike, `flip` swaps the two distances: the chamfer
+    /// of `d1` and `d2` flipped is the one of `d2` and `d1`, as `build` (sizes, `flip`) gives it.
+    fn flipped_swaps_the_distances(what: &str, build: impl Fn(f64, f64, bool) -> Result<Body>, d1: f64, d2: f64) {
+        let measured = |r: Result<Body>| r.map(|b| crate::measure(&b).unwrap()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let (flipped, swapped) = (measured(build(d1, d2, true)), measured(build(d2, d1, false)));
+        assert!(flipped.shells == 1 && (flipped.volume - swapped.volume).abs() < 1e-6, "{what}: flipped {flipped:?}, swapped {swapped:?}");
+        assert!(flipped.centroid.dist(swapped.centroid) < 1e-6, "{what}: flipped {flipped:?}, swapped {swapped:?}");
     }
 
     /// Past the plate's face the first distance stays along the plate. 9 and 10, 10 and 9, and 8
@@ -4150,7 +4161,10 @@ mod tests {
         // The plate's top edge is z = 0 up to x 32.5 and the corner's arc from there.
         let on_plate = |p: (f64, f64)| Vec3::new(p.0, -10.5, if p.0 > 32.5 { on_corner_arc(p.0) } else { 0.0 });
         for (d1, d2) in [(9.0, 10.0), (10.0, 9.0), (8.0, 4.0)] {
-            for flip in [false, true] {
+            let build = |a, b, flip| chamfer_sides_carrying_face(&body, &[BOSS_EDGE], a, ChamferSide::Distance(b), flip);
+            flipped_swaps_the_distances(&format!("{d1} and {d2}"), build, d1, d2);
+            {
+                let flip = false;
                 let side = ChamferSide::Distance(d2);
                 // scx builds it plain (the old kernel refused it before the port to scx), so the carried-on path gives scx's body, checked below
                 assert!((chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip)).is_ok());
@@ -4382,7 +4396,7 @@ mod tests {
         }
     }
 
-    /// By a wall the first distance is along the wall's side, for either `flip`. 5 along it and
+    /// By a wall the first distance is along the wall's side, and with `flip` along the top. 5 along it and
     /// 15 along the plate's top runs 5 past the top's end at x 30, which scx builds plain (gate 911)
     /// as carried on: it is the triangle of its two sides less its tip past x 30, 5 long and as high as its
     /// line stands off the top there, also where the wall leans back and the chamfer stands over
@@ -4397,7 +4411,12 @@ mod tests {
             // The chamfer's line falls from the wall to the top, 15 - 5 cos(wedge) along the top.
             let tip = 5.0 * 5.0 * sin / (15.0 - 5.0 * cos);
             let full = 20.0 * 0.5 * (5.0 * 15.0 * sin - 5.0 * tip);
-            for flip in [false, true] {
+            let flipped = first_face_normal(&body, WALL_EDGE, true).expect("the first face flipped");
+            assert!(flipped.dist(Vec3::new(0.0, 1.0, 0.0)) < 1e-12, "{wedge}° flip: {flipped:?}");
+            let build = |a, b, flip| chamfer_sides_carrying_face(&body, &[WALL_EDGE], a, ChamferSide::Distance(b), flip);
+            flipped_swaps_the_distances(&format!("{wedge}°"), build, 5.0, 15.0);
+            {
+                let flip = false;
                 let first = first_face_normal(&body, WALL_EDGE, flip).expect("the first face");
                 assert!(first.dist(Vec3::new(sin, -cos, 0.0)) < 1e-12, "{wedge}° flip {flip}: {first:?}");
                 // Test change (scx gate 911): this asserted scx refuses the chamfer plain (the
@@ -4419,8 +4438,8 @@ mod tests {
         }
     }
 
-    /// By a wall the distance is along the wall's side and the angle is from it, for either
-    /// `flip`: the chamfer's contact on the plate's top is `d sin(angle) / sin(wedge + angle)`
+    /// By a wall the distance is along the wall's side and the angle is from it (with `flip`
+    /// along the top and from it): the chamfer's contact on the plate's top is `d sin(angle) / sin(wedge + angle)`
     /// from the edge. 8 at 60° and 5 at 80° by an upright wall (13.86 and 28.36 along the top),
     /// and 8 at 45° by a wall leaning back 30° (21.86, the chamfer standing over the wall's
     /// foot), run past the top's end at x 30, which scx builds plain (gate 911) as it is carried on: each is the
@@ -4439,7 +4458,20 @@ mod tests {
             // The chamfer's line stands this high over the top at its end.
             let tip = (along_top - 10.0) * d * sin / (along_top - d * cos);
             let full = 20.0 * 0.5 * (d * along_top * sin - (along_top - 10.0) * tip);
-            for flip in [false, true] {
+            // Flipped, `d` is along the top and its contact on the wall as far up it as `along_top`
+            // is along the top, where that is on the wall (20 long).
+            if along_top < 20.0 {
+                let what = format!("{wedge}°, {d} at {degrees}°, flipped");
+                let out =
+                    chamfer_sides_carrying_face(&body, &[WALL_EDGE], d, ChamferSide::Angle(angle), true).unwrap_or_else(|e| panic!("{what}: {e}"));
+                for z in [0.0, 20.0] {
+                    for v in [Vec3::new(20.0 + d, 10.0, z), Vec3::new(20.0 + along_top * cos, 10.0 + along_top * sin, z)] {
+                        assert!(has_vertex(&out, v, 1e-6), "{what}: no vertex at {v:?}");
+                    }
+                }
+            }
+            {
+                let flip = false;
                 let what = format!("{wedge}°, {d} at {degrees}°, flip {flip}");
                 let side = ChamferSide::Angle(angle);
                 // Test change (scx gate 911): this asserted scx refuses the chamfer plain (the

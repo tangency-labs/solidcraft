@@ -41,7 +41,8 @@ impl CutFace {
     pub fn sheet(&self) -> Result<&ModelBody, String> {
         self.sheet
             .get_or_init(|| {
-                let body = kernel::patch_region(&self.plane, &self.region).map_err(|e| e.to_string())?;
+                // Kept for every later ask, so a stop of this one does not end it.
+                let body = kernel::stop::unstoppable(|| kernel::patch_region(&self.plane, &self.region)).map_err(|e| e.to_string())?;
                 Ok(ModelBody::new(String::new(), body, self.feature))
             })
             .as_ref()
