@@ -3536,6 +3536,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
     app.tool.is_some()
         || crate::select_other::is_open(app)
         || app.menu.joint_move_warning.is_some()
+        || app.placing_paste.is_some()
         || app.viewport.joint_handles.is_some()
         || app.viewport.text_drag.is_some()
         || crate::occurrence_drag::active(app)
@@ -3568,6 +3569,7 @@ fn close_report_window(app: &mut SolveApp) -> bool {
 /// corner Cancel (#6709) takes this step first too. Returns whether anything was cancelled.
 pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     if crate::joint_handles::cancel(app)
+        || crate::paste_place::cancel(app)
         || crate::sketch_text_move::cancel_drag(app)
         || crate::occurrence_drag::cancel(app)
         || crate::occurrence_rotate::cancel(app)

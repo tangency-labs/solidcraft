@@ -1,0 +1,17 @@
+{
+  "en": {
+    "clipboard.place_hint": "Click where the copy goes. Esc cancels",
+    "ui.paste_and_place": "Paste and Place",
+    "ui.paste_new_and_place": "Paste New and Place"
+  },
+  "de": {
+    "clipboard.place_hint": "Klicken Sie dorthin, wo die Kopie hin soll. Esc bricht ab",
+    "ui.paste_and_place": "Einfügen und platzieren",
+    "ui.paste_new_and_place": "Neu einfügen und platzieren"
+  },
+  "pl": {
+    "clipboard.place_hint": "Kliknij miejsce, w którym ma stanąć kopia. Esc anuluje",
+    "ui.paste_and_place": "Wklej i ustaw",
+    "ui.paste_new_and_place": "Wklej jako nowy i ustaw"
+  }
+}

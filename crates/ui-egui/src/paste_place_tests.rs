@@ -1,0 +1,129 @@
+//! Copied components follow the pointer and are pasted where it clicks (#41678).
+use super::*;
+use crate::scenario::Harness;
+use solidcraft_engine::Sel;
+
+fn run(h: &mut Harness, id: &str, p: Value) -> Value {
+    h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// Two 10 mm cubes, 20 mm apart and at different heights, copied, seen from the top.
+fn two_copied() -> (Harness, Vec<u64>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut occurrences = Vec::new();
+    for (name, corner) in [("Low", [-5, -5, 0]), ("High", [15, -5, 30])] {
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut h, "component.create", json!({"name": name}))["occurrence"].as_u64().unwrap());
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    }
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    let items: Vec<_> = occurrences.iter().map(|id| json!({"type": "occurrence", "path": [id]})).collect();
+    run(&mut h, "select.set", json!({"items": items}));
+    assert!(crate::edit_clipboard::copy(&mut h.app));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 400.0;
+    h.frames(3);
+    (h, occurrences)
+}
+
+fn play(h: &mut Harness) {
+    while !h.app.synthetic.is_empty() {
+        h.frame();
+    }
+    h.frames(2);
+}
+
+/// The pointer goes to the world point `p`.
+fn point_at(h: &mut Harness, p: [f64; 3]) -> egui::Pos2 {
+    let [x, y] = h.at(&json!({"world": p})).expect("on screen");
+    let pos = egui::pos2(x as f32, y as f32);
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    play(h);
+    pos
+}
+
+fn click(h: &mut Harness, pos: egui::Pos2) {
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() });
+    }
+    play(h);
+}
+
+/// Where the bodies of the placement `path` are: the least corner of their box.
+fn corner(h: &Harness, path: &[u64]) -> Vec3 {
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let names = h.app.session.occurrence_bodies(path, true).unwrap();
+    names.iter().filter_map(|name| world.body(name)).fold(solidcraft_engine::geom::Aabb3::EMPTY, |all, b| all.union(&b.mesh().bounds())).min
+}
+
+/// Both copies are shown at the pointer, keep their place to each other and their height, and one
+/// click puts them there in one undo step, selected. The click picks nothing under it.
+#[test]
+fn copies_follow_the_pointer_and_one_click_places_them_in_one_undo_step() {
+    let (mut h, originals) = two_copied();
+    let undo = h.app.session.undo.len();
+    let item = menu_items(&h.app, None, true).into_iter().find(|item| item.id == PLACE).expect("offered");
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    assert!(h.app.placing_paste.is_some());
+    assert_eq!(h.app.session.doc.occurrences.len(), 2, "nothing is pasted yet");
+    // The middle of the two is at (10, 0, 20).
+    let at = point_at(&mut h, [50.0, 60.0, 20.0]);
+    let shown = preview(&h.app).expect("shown");
+    let by: Vec<f64> = shown[0].1["translate"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!((by[0] - 40.0).abs() < 0.5 && (by[1] - 60.0).abs() < 0.5 && by[2].abs() < 1e-9, "{by:?}");
+    assert_eq!(h.app.session.undo.len(), undo, "only shown");
+    click(&mut h, at);
+    assert!(h.app.placing_paste.is_none());
+    let made: Vec<Vec<u64>> =
+        h.app.session.selection.iter().filter_map(|sel| if let Sel::Occurrence { path } = sel { Some(path.clone()) } else { None }).collect();
+    assert_eq!((made.len(), h.app.session.doc.occurrences.len()), (2, 4), "{:?}", h.app.session.selection);
+    for (copy, original) in made.iter().zip(&originals) {
+        let moved = corner(&h, copy) - corner(&h, &[*original]);
+        assert!((moved - Vec3::new(by[0], by[1], 0.0)).len() < 1e-6, "{moved:?} for {by:?}");
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.doc.occurrences.len(), 2, "and one Undo takes both away");
+}
+
+/// Esc leaves no copy and no undo step, and the next click selects again.
+#[test]
+fn escape_puts_the_copies_down_without_pasting() {
+    let (mut h, _) = two_copied();
+    let undo = h.app.session.undo.len();
+    assert!(begin(&mut h.app, false, None));
+    let at = point_at(&mut h, [50.0, 60.0, 20.0]);
+    assert!(preview(&h.app).is_some());
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+    play(&mut h);
+    assert!(h.app.placing_paste.is_none());
+    click(&mut h, at);
+    assert_eq!((h.app.session.doc.occurrences.len(), h.app.session.undo.len()), (2, undo));
+}
+
+/// Paste New and Place makes components of their own, and Paste stays where the originals are.
+#[test]
+fn paste_new_places_independent_copies_and_paste_stays_in_place() {
+    let (mut h, originals) = two_copied();
+    let components = h.app.session.doc.components.len();
+    assert!(begin(&mut h.app, true, None));
+    let at = point_at(&mut h, [10.0, 80.0, 20.0]);
+    click(&mut h, at);
+    assert_eq!(h.app.session.doc.components.len(), components + 2);
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    let Some(Sel::Occurrence { path }) = h.app.session.selection.first().cloned() else { panic!("the paste is selected") };
+    assert!((corner(&h, &path) - corner(&h, &originals[..1])).len() < 1e-9, "Paste puts it on the original");
+}
+
+/// A design changed meanwhile ends it: what is in hand may be gone.
+#[test]
+fn an_undo_meanwhile_ends_it() {
+    let (mut h, _) = two_copied();
+    assert!(begin(&mut h.app, false, None));
+    run(&mut h, "edit.undo", json!({}));
+    h.frames(2);
+    assert!(h.app.placing_paste.is_none());
+}

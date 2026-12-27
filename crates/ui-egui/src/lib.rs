@@ -154,6 +154,7 @@ pub(crate) mod font_preview;
 pub mod fonts;
 pub mod forms_prototype;
 mod paste_job;
+mod paste_place;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
@@ -1265,6 +1266,8 @@ pub struct SolveApp {
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
     pub(crate) pastes: Vec<paste_job::Paste>,
+    /// Copied components following the pointer until a click pastes them ([`paste_place`], #41678).
+    pub(crate) placing_paste: Option<paste_place::Placing>,
     /// A part drag's release computing off the window thread ([`joint_drag::Released`]).
     pub(crate) released: Option<joint_drag::Released>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
@@ -1835,6 +1838,7 @@ impl SolveApp {
             dim_waiting: Vec::new(),
             breaking_links: Vec::new(),
             pastes: Vec::new(),
+            placing_paste: None,
             released: None,
             rebuild_queue: Vec::new(),
             start_after_roll: None,
