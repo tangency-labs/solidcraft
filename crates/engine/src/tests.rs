@@ -2918,6 +2918,7 @@ mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
 mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
+mod shell_touching_solids;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;

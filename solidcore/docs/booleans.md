@@ -306,6 +306,14 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   leaves the point unclassified (`QueryFailure::RegionNotFound`). The split vote is refused only
   where the region is read (the classification, region nesting): the body's ray fire
   (`ray_fire_kept`), which answers what the ray meets, returns the vertex hit with no region.
+- the solids of one body can have faces on one another (a STEP file's boxes side by side), and a ray
+  that leaves one of them meets a wall of each in one place. The wall of the other says only that
+  the start is outside that one, and which of the two is taken as the hit is their order or rounding.
+  So where the hit reads as empty space and the body has two solids or more, each other solid with a
+  boundary within the body's tolerance of the hit is asked too, by its boundary of lowest dimension
+  there, and the start lies in the one that says so (`solid_touching_at_hit`, solidcraft#41481). One
+  met along its face can't say; the next ray is then fired, and the first answer kept for a point no
+  ray settles (`every_solid_that_touches_another_is_hollowed`).
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S

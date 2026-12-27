@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/shells-of-touching-boxes-0.73.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.73.0 release: our own generated STEP files of two boxes that touch, each shelled; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

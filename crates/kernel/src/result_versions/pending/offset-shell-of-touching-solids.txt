@@ -1,0 +1,1 @@
+offset: Shell to the inside of a body whose solids touch at faces hollows each of them, whichever comes first, where one could be left filled in without a message (#41481)

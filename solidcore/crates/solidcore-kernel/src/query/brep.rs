@@ -2124,13 +2124,15 @@ impl<'a> BrepQuery<'a> {
                 return Ok(None);
             };
             let hit = &fired.intersection;
-            let certain = match (hit.point_class(), hit.object()) {
-                (PointClassType::Face, Some(EntityRef::Face(face))) => {
-                    let b = target.mutable()?;
-                    !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
-                }
-                _ => true,
-            };
+            // (solidcraft#41481) nor is an answer that a solid touching the one hit leaves open
+            let certain = !fired.touch_unclear
+                && match (hit.point_class(), hit.object()) {
+                    (PointClassType::Face, Some(EntityRef::Face(face))) => {
+                        let b = target.mutable()?;
+                        !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
+                    }
+                    _ => true,
+                };
             Ok(Some((fired.region, certain)))
         };
         // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a

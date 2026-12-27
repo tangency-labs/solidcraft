@@ -2019,14 +2019,79 @@ fn thin_shell_face_tol_caps(
     solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
     tol: f64,
 ) -> Result<Vec<(crate::FaceId, f64)>> {
-    use crate::topology::brep_cache::CacheObject;
-    struct RayFaceHit {
-        t: f64,
-        face: crate::FaceId,
-        up_shell: Option<ShellId>,
-        down_shell: Option<ShellId>,
-        tolerance: f64,
+    let hits = ray_face_hits(b, solutions)?;
+    let min_resolved = 4.0 * tol;
+    let mut caps: Vec<(crate::FaceId, f64)> = Vec::new();
+    let mut record = |face: crate::FaceId, cap: f64| {
+        if let Some((_, existing)) = caps.iter_mut().find(|&&mut (id, _)| id == face) {
+            *existing = existing.min(cap);
+        } else {
+            caps.push((face, cap));
+        }
+    };
+    for (i, a) in hits.iter().enumerate() {
+        for b in hits.get(i + 1..).unwrap_or(&[]) {
+            if a.face == b.face || !a.is_apart_from(b) {
+                continue;
+            }
+            let gap = (b.t - a.t).abs();
+            let lower = a.tolerance.max(b.tolerance).max(min_resolved);
+            let upper = (a.tolerance + b.tolerance) * (1.0 + 1e-6);
+            if gap > lower && gap <= upper {
+                let cap = 0.25 * gap;
+                record(a.face, cap);
+                record(b.face, cap);
+            }
+        }
     }
+    Ok(caps)
+}
+
+/// (Not upstream, solidcraft#41481) Whether a ray crosses two faces of disjoint shells in one
+/// place, to their tolerances: the walls of two solids that touch. It leaves the one solid and
+/// enters the other there, and of the two crossings `CurveClassification` keeps one, the first
+/// that was found. Where that is the wall of the solid entered, the shell the ray left is missing.
+fn crosses_touching_shells(
+    b: &Brep,
+    solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
+    tol: f64,
+) -> Result<bool> {
+    let hits = ray_face_hits(b, solutions)?;
+    let touch = |a: &RayFaceHit, b: &RayFaceHit| {
+        a.is_apart_from(b) && (b.t - a.t).abs() <= (a.tolerance + b.tolerance).max(4.0 * tol)
+    };
+    Ok(hits.iter().enumerate().any(|(i, a)| {
+        let later = hits.get(i + 1..).unwrap_or(&[]);
+        later.iter().any(|b| touch(a, b))
+    }))
+}
+
+/// Where a ray of [`is_inner_shell_of`] crosses a face with another shell on each side.
+struct RayFaceHit {
+    t: f64,
+    face: crate::FaceId,
+    up_shell: Option<ShellId>,
+    down_shell: Option<ShellId>,
+    tolerance: f64,
+}
+
+impl RayFaceHit {
+    /// Whether the two faces have no shell in common.
+    fn is_apart_from(&self, other: &Self) -> bool {
+        let shares = |x: Option<ShellId>, y: Option<ShellId>| x.is_some() && x == y;
+        !(shares(self.up_shell, other.up_shell)
+            || shares(self.up_shell, other.down_shell)
+            || shares(self.down_shell, other.up_shell)
+            || shares(self.down_shell, other.down_shell))
+    }
+}
+
+/// The [`RayFaceHit`]s among a ray's `solutions`.
+fn ray_face_hits(
+    b: &Brep,
+    solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
+) -> Result<Vec<RayFaceHit>> {
+    use crate::topology::brep_cache::CacheObject;
     let mut hits: Vec<RayFaceHit> = Vec::new();
     for sol in solutions {
         let Some(CacheObject::Face(face) | CacheObject::Surface(face)) =
@@ -2056,38 +2121,7 @@ fn thin_shell_face_tol_caps(
             tolerance: face_rec.tolerance,
         });
     }
-    let disjoint = |a: &RayFaceHit, b: &RayFaceHit| {
-        let shares = |x: Option<ShellId>, y: Option<ShellId>| x.is_some() && x == y;
-        !(shares(a.up_shell, b.up_shell)
-            || shares(a.up_shell, b.down_shell)
-            || shares(a.down_shell, b.up_shell)
-            || shares(a.down_shell, b.down_shell))
-    };
-    let min_resolved = 4.0 * tol;
-    let mut caps: Vec<(crate::FaceId, f64)> = Vec::new();
-    let mut record = |face: crate::FaceId, cap: f64| {
-        if let Some((_, existing)) = caps.iter_mut().find(|&&mut (id, _)| id == face) {
-            *existing = existing.min(cap);
-        } else {
-            caps.push((face, cap));
-        }
-    };
-    for (i, a) in hits.iter().enumerate() {
-        for b in hits.get(i + 1..).unwrap_or(&[]) {
-            if a.face == b.face || !disjoint(a, b) {
-                continue;
-            }
-            let gap = (b.t - a.t).abs();
-            let lower = a.tolerance.max(b.tolerance).max(min_resolved);
-            let upper = (a.tolerance + b.tolerance) * (1.0 + 1e-6);
-            if gap > lower && gap <= upper {
-                let cap = 0.25 * gap;
-                record(a.face, cap);
-                record(b.face, cap);
-            }
-        }
-    }
-    Ok(caps)
+    Ok(hits)
 }
 
 /// The outcome of a call whose status upstream ignores (see [`checked`]).
@@ -2133,7 +2167,9 @@ pub fn is_inner_shell_of_tri(
 /// upstream) A ray with a crossing past its start that is a limit root decides nothing, and
 /// the next sample is tried. (Not upstream, SolidCraft#39525) A face use's ray that starts close
 /// to another face ([`starts_on_sliver`]) answers only where no other ray does, as in
-/// [`crate::topology::topology_traverser::is_inner_shell`].
+/// [`crate::topology::topology_traverser::is_inner_shell`]. (Not upstream, solidcraft#41481) So
+/// does a ray that crosses the walls of two touching solids in one place
+/// ([`crosses_touching_shells`]) and says no, or says yes without an `outer`.
 /// Returns [`SM_TRUE`], [`SM_FALSE`] or [`SM_UNSURE`] (no ray decided).
 ///
 /// The random directions and the face samples' dithers come from one generator the call
@@ -2163,7 +2199,7 @@ pub fn is_inner_shell_of(
     id: ShellId,
     outer: Option<ShellId>,
 ) -> Result<i32> {
-    // the first answer of a ray that starts on a sliver
+    // the first answer of a ray that starts on a sliver, or crosses two solids where they touch
     let mut doubtful = None;
     let asked = is_inner_shell_of_holding(k, b, id, outer, &mut doubtful);
     // a held answer stands where a later face's sample, ray or crossing fails: without the
@@ -2435,6 +2471,8 @@ fn is_inner_shell_of_holding(
                 continue;
             }
 
+            let at_touching_shells = crosses_touching_shells(b, solutions.as_slice(), tol)?;
+
             // load solution into a CurveClassification
             let line_handle = CacheObject::Other(crate::geom::object::ObjectRef {
                 type_code: Line::TYPE,
@@ -2554,6 +2592,14 @@ fn is_inner_shell_of_holding(
                 (Some(_), None) => false,
             };
             let answer = if inside { SM_TRUE } else { SM_FALSE };
+            // (not upstream, solidcraft#41481) a "no" that may come of the crossing lost where two
+            // solids touch: it answers only where no other ray does. So does a "yes" to no outer
+            // shell, an empty stack, where the shell left is lost and the one entered is left again
+            if at_touching_shells && (!inside || outer.is_none()) {
+                *doubtful = doubtful.or(Some(answer));
+                found_solution = false;
+                continue;
+            }
             if let Some(f) = source {
                 if starts_on_sliver(k, b, f, line_pnt, line_vec, tol)? {
                     *doubtful = doubtful.or(Some(answer));
