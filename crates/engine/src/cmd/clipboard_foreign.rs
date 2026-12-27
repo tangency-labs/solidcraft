@@ -180,6 +180,11 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     Ok(())
 }
 
+/// The number in `(20) / 2`, where it has no unit.
+fn halved_number(e: &str) -> Option<&str> {
+    e.trim().strip_prefix('(')?.strip_suffix(") / 2").filter(|whole| solidcraft_doc::expr::is_bare_number(whole))
+}
+
 /// Length expression `e` with the design's `units` (`scale` mm) written into what it reads in them:
 /// a number added to a length, or a result with no unit. `values` are the parameters it reads.
 /// `None` where nothing is to be written, or the unit can't be (`max(w, 1)`).
@@ -187,8 +192,7 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
     use solidcraft_doc::expr;
     // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
     // the design's units, so it follows them as the bare number did.
-    let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
-    if halved || expr::is_literal(e) {
+    if halved_number(e).is_some() || expr::is_literal(e) {
         return None;
     }
     let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
@@ -204,10 +208,31 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
     (written.len() <= 4096).then_some(written)
 }
 
+/// The configuration cell `cell`, a length typed in a design in `units`, written with that unit in
+/// it, for [`Document::preserve_configuration_units`]; `values` are its row's parameter values.
+/// None where the text stays: it reads the same in every unit, or has no place for the unit.
+pub(super) fn cell_with_unit(cell: &str, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Option<String> {
+    use solidcraft_doc::expr;
+    let Some((expr::Kind::Length, scale)) = expr::unit_info(units.trim()) else { return None };
+    // A cell keeps its size, also one that holds an old file's radius (`length_with_unit`).
+    if let Some(whole) = halved_number(cell) {
+        return Some(format!("({} {}) / 2", whole.trim(), units.trim()));
+    }
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
+    // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
+    let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
+        expr::differs_between_design_units(cell, &look)
+    } else {
+        expr::eval_with_units_given(cell, &look).is_some()
+    };
+    if stays { None } else { length_with_unit(cell, units, scale, values) }
+}
+
 /// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
 /// display units. Before such a feature meets other units, write the old `units` into it: its
-/// lengths, the points that place it, and a sketch's typed point and text places. `values` are
-/// the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
+/// lengths, the points that place it, and a sketch's typed point (2D and 3D) and text places.
+/// `values` are the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
 /// out of `(…)`. Replies whether anything was written.
 pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
     use solidcraft_doc::expr::{self, Kind};
@@ -229,6 +254,12 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         }
     }
     let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    for e in sketch.wire_point_exprs_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
+            changed = true;
+        }
+    }
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
         solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
@@ -486,6 +517,17 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                     true
                 }
                 None => false,
+            }
+        }
+        solidcraft_sketch::WireConstraintKind::Symmetric { a, b, plane } => {
+            // One of them may be a 2D point, which is no wire: the plane goes with the 3D one.
+            let wire = if component.contains(&a.wire) { &a.wire } else { &b.wire };
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(wire), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
             }
         }
         solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
