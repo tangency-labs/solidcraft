@@ -786,8 +786,9 @@ pub(super) fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Res
 /// twice: a point there has two feet on the box, and rounding says which of them a neighbour or a
 /// geodesic starts from (from the one at the box's end it leaves the box at once). Nothing is lost
 /// by it: a point farther round than half is nearer the face's other side, so [`sides_crossed`]
-/// reads it as past that one, and no trim that reaches it is built. (A tube of one arc runs on for
-/// nine tenths of half: at half its parameters are infinite, and no trim is built close to there.)
+/// reads it as past that one, and no trim that reaches it is built. (Where the parameters of its last
+/// arc run to infinity sooner, a side goes nine tenths of the way there, as no trim is built close to
+/// that: for a tube of one arc nine tenths of half, less for one an earlier step carried on.)
 /// Round its axis a cone, cylinder, sphere or torus is kept apart so too, and runs on as far as
 /// `distance` takes it on its smallest circle: a corner on a circle near the axis lies much farther
 /// round than the distance measured at the side's middle, and a line that does not reach its corner

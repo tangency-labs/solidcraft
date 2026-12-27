@@ -24,9 +24,9 @@ use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
-use crate::surface::extend::{Continuity, ExtendRefusal};
+use crate::surface::extend::{Continuity, ExtendRefusal, TorusForm};
 use crate::surface::side::BoxSide;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 use super::curved::{
     as_spline, foot, lies_along, line_of, regained, tangents, too_long, unsupported, OP,
@@ -76,7 +76,8 @@ fn between(a: f64, m: f64, z: f64) -> bool {
 
 /// The surface `own` of a face, over its box `whole`, continued as `how` says past the side of that
 /// box the edge `picked` of the face's outer loop is proved to run along ([`lies_along`]), by
-/// `distance` across the side at the edge's middle ([`Surface::extended_by_distance_at`]). `None` for
+/// `distance` across the side at the edge's middle ([`Surface::extended_by_distance_at`]; round the
+/// tube of a torus held as a B-spline, [`TorusForm::moved_round_the_tube`]). `None` for
 /// an edge along no side, and where the surface closes, so that its ends cannot be told apart.
 ///
 /// # Errors
@@ -137,25 +138,36 @@ pub(super) fn side_moved(
     } else {
         Extent2d::from_bounds(a.min(z), lo.y, a.max(z), hi.y)
     };
-    let Some(made) = own.extended_by_distance_at(k, whole, &edge, side, how, distance)? else {
-        return Err(unsupported(
-            "a distance below the resolution of the side it is measured across",
-        ));
+    let below = || unsupported("a distance below the resolution of the side it is measured across");
+    // a torus an earlier step carried on is a B-spline that has lost its label: round its tube it is
+    // still moved as the torus, all along the side alike, and farther than its last arc goes
+    let tube = match own.kind() {
+        SurfaceKind::BSpline(_) if how == Continuity::Natural => {
+            TorusForm::read(k, own)?.filter(|torus| !torus.round_the_axis(side))
+        }
+        _ => None,
     };
     // the edge's stretch of the side, read on the surface as it was made, whatever kind it is given
-    let now = made.side_of(side);
+    let (made, now, uniform) = if let Some(torus) = tube {
+        let made = torus.moved_round_the_tube(k, own, side, distance)?;
+        (made.ok_or_else(below)?, side, true)
+    } else {
+        let made = own
+            .extended_by_distance_at(k, whole, &edge, side, how, distance)?
+            .ok_or_else(below)?;
+        let now = made.side_of(side);
+        (made.surface, now, own.distance_is_uniform(k, side, how)?)
+    };
     let held = if now.is_u() {
         SurfParamType::U
     } else {
         SurfParamType::V
     };
-    let dom = made.surface.natural_uv_domain_with_nurb(k)?;
-    let Some([a, z]) = over(&made.surface, &dom, held)? else {
+    let dom = made.natural_uv_domain_with_nurb(k)?;
+    let Some([a, z]) = over(&made, &dom, held)? else {
         return Ok(None);
     };
-    let line =
-        made.surface
-            .create_iso_parametric_curve(k, held, now.at(&dom), 0.1 * tol, None, false)?;
+    let line = made.create_iso_parametric_curve(k, held, now.at(&dom), 0.1 * tol, None, false)?;
     if line.max_gap_3d > 0.1 * tol {
         return Err(unsupported(
             "a side of the continued surface with no curve near enough to it",
@@ -167,7 +179,7 @@ pub(super) fn side_moved(
         } else {
             Point2::new(t, now.at(&dom))
         };
-        parameter(k, &line.curve, made.surface.evaluate_point(k, uv)?, tol)
+        parameter(k, &line.curve, made.evaluate_point(k, uv)?, tol)
     };
     let (from, to) = (on(a)?, on(z)?);
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
@@ -181,8 +193,8 @@ pub(super) fn side_moved(
         curve: line.curve,
     };
     Ok(Some(SideMoved {
-        uniform: own.distance_is_uniform(k, side, how)?,
-        surface: regained(k, own, made.surface)?,
+        uniform,
+        surface: regained(k, own, made)?,
         to,
     }))
 }

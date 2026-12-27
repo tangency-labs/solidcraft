@@ -142,11 +142,17 @@ const APART: f64 = 0.4999;
 const APART_STEPS: u32 = 16;
 
 /// How much of the way to where its parameters run to infinity a torus's last arc is carried on at
-/// most where the ends are to stay apart. The arc, of angle `a`, is a conic about its middle: it
-/// gets to the point opposite that, `PI - a / 2` past its end, at an infinite parameter. A tube
-/// 10 degrees round carried on by [`APART`] of its open turn would be 37000 times as long in
-/// parameter as it was, and a trim could not be built on it; at nine tenths of the way it is 74 times.
+/// most where the ends are to stay apart, and before a side goes on by new arcs ([`tube_side_on`]).
+/// How far that way is, [`left_on_last_arc`] says. A tube 10 degrees round carried on by [`APART`]
+/// of its open turn would be 37000 times as long in parameter as it was, and a trim could not be
+/// built on it; at nine tenths of the way it is 74 times.
 const EVEN: f64 = 0.9;
+
+/// The widest single arc a side round the tube goes on by ([`tube_side_on`]): 150 degrees, its
+/// middle weight `cos 75 = 0.26` of its ends'. As few arcs as can be, since the surface's second
+/// derivatives jump where two of them join, and a curve carried on across there by the parameter is
+/// fitted the worse for it.
+const WIDEST_ARC: f64 = PI * 5.0 / 6.0;
 
 fn refused(refusal: ExtendRefusal, distance: Option<f64>) -> SolidError {
     SolidError::ExtendRefused {
@@ -188,6 +194,9 @@ struct Frame {
     /// Whether the two ends round the tube, and round the axis, are to stay apart ([`EVEN`],
     /// [`apart_reach`]).
     ends_apart: bool,
+    /// Whether a side round the tube runs on by new arcs where the distance is past what its last
+    /// arc can be carried on by ([`tube_side_on`]).
+    arcs_on: bool,
 }
 
 /// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane where `keep` says its
@@ -258,6 +267,7 @@ pub(super) fn analytic_extended_sides(
                 quarter: 0.25 * open,
                 tube_left: 0.0,
                 ends_apart: keep.ends_apart,
+                arcs_on: false,
             },
             Iso::Ruling,
         ),
@@ -279,6 +289,7 @@ pub(super) fn analytic_extended_sides(
                     quarter: 0.25 * open,
                     tube_left: 0.0,
                     ends_apart: keep.ends_apart,
+                    arcs_on: false,
                 },
                 Iso::Meridian { radius },
             )
@@ -298,6 +309,7 @@ pub(super) fn analytic_extended_sides(
                 tube_left: (TURN - step.v_interval().length().to_radians())
                     * if keep.ends_apart { APART } else { 1.0 },
                 ends_apart: keep.ends_apart,
+                arcs_on: false,
             },
             Iso::Tube { major, minor },
         ),
@@ -311,6 +323,7 @@ pub(super) fn analytic_extended_sides(
                 quarter: 0.0,
                 tube_left: 0.0,
                 ends_apart: false,
+                arcs_on: false,
             },
             Iso::Ruling,
         ),
@@ -396,6 +409,7 @@ pub(super) fn revolution_turned_on(
             quarter: 0.25 * open,
             tube_left: 0.0,
             ends_apart: keep.ends_apart,
+            arcs_on: false,
         };
         return extended_on(
             k,
@@ -466,6 +480,7 @@ pub(super) fn revolution_turned_on(
         quarter: 0.25 * open,
         tube_left: 0.0,
         ends_apart: keep.ends_apart,
+        arcs_on: false,
     };
     extended_on(
         k,
@@ -696,6 +711,46 @@ impl TorusForm {
         self.extended_in(k, s, asked, distance, frame)
     }
 
+    /// `s`, the B-spline this was read off, continued Natural past its side `side` round the tube by
+    /// just `distance` along the tube's circle, which is that all along the side: by its last arc as
+    /// far as that goes well, and farther by new arcs of the torus ([`tube_side_on`]). `None` for a
+    /// distance below the side's resolution.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtendRefusal::OverATurn`] for a distance that takes all of the turn the tube leaves open,
+    /// naming it; invalid input for a side round the axis; else as [`Self::extended`].
+    pub(crate) fn moved_round_the_tube(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        side: BoxSide,
+        distance: f64,
+    ) -> Result<Option<Surface>> {
+        if self.round_the_axis(side) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a side round the torus's axis, not round its tube",
+            ));
+        }
+        if distance >= self.tube_open_length() {
+            return Err(refused(
+                ExtendRefusal::OverATurn,
+                Some(self.tube_open_length()),
+            ));
+        }
+        let frame = Frame {
+            arcs_on: true,
+            ..self.frame()
+        };
+        let made = self.extended_in(k, s, &[side], distance, frame)?;
+        Ok(made
+            .sides
+            .iter()
+            .any(|done| matches!(done, SideExtension::Extended(_)))
+            .then_some(made.surface))
+    }
+
     /// The torus's axis and what its form leaves open.
     fn frame(&self) -> Frame {
         Frame {
@@ -706,6 +761,7 @@ impl TorusForm {
             quarter: 0.25 * self.open,
             tube_left: self.tube_left,
             ends_apart: false,
+            arcs_on: false,
         }
     }
 
@@ -901,6 +957,9 @@ fn extended_on(
             None
         };
         let grown = match (iso, far.map_or(turn, TurnReach::Apart)) {
+            (Iso::Tube { .. }, _) if frame.arcs_on => {
+                tube_side_on(&cur, side, &frame, iso, &implicit, distance)?
+            }
             (Iso::Parallel, TurnReach::Apart(turn)) => {
                 Some(turn_apart(&cur, side, &frame, &implicit, turn, distance)?)
             }
@@ -1259,90 +1318,44 @@ fn side_outward(
     Ok((at, if about < 0.0 { -1.0 } else { 1.0 }))
 }
 
-/// `cur` turned on round the axis past `side` by `turn` radians, in equal arcs of a quarter turn
-/// at most, each a rational quadratic span of the analytic's own rows: the result, its length
-/// across the side, whether that is less than the `distance` asked, and its construction bound.
-///
-/// The source's one conic continued Natural ([`extend_side`]) reaches its parameter's infinity
-/// short of half a turn, and is ill-conditioned well before, so it cannot hold every run. Here
-/// each arc is a new span ([`arc_spans`]), joined at a knot of full multiplicity as the source's
-/// own arcs are, the parameter's speed kept over the joint. A point of an arc is the joint's,
-/// turned about the axis: on the analytic to one evaluation's rounding.
-///
-/// # Errors
-/// `Unsupported` where the rows round the axis are not rational quadratic arcs;
-/// [`ExtendRefusal::NotExact`] where the parameter has no speed at the side or the new knots are
-/// too close to keep; `SM_ERR` where every row ends on the axis.
-fn turn_side(
-    cur: &BSplineSurface,
-    side: BoxSide,
-    f: &Frame,
-    turn: f64,
-    distance: f64,
-) -> Result<(BSplineSurface, Across, bool, f64)> {
-    let unsupported = SolidError::Unsupported {
-        operation: OP,
-        reason: "a form round its axis not of rational quadratic arcs",
-    };
-    let Some(net) = cur.gw_nurb() else {
-        return Err(unsupported);
-    };
-    let (p, q) = net.degrees();
-    let (is_u, high) = (side.is_u(), side.is_high());
-    if !net.is_rational() || (if is_u { p } else { q }) != 2 {
-        return Err(unsupported);
-    }
-    // the net as slices across the side, and its knots, both from the far side on to this one
+/// The points of `net` as slices across `side`, and its knots there, both from the far side on to
+/// this one.
+fn outward(net: &Net, side: BoxSide) -> (Vec<Vec<CPoint>>, Vec<f64>) {
     let mut slices = net.cpts();
-    let mut knots = if is_u { net.u_knots() } else { net.v_knots() }.to_vec();
-    if !is_u {
+    let mut knots = if side.is_u() {
+        net.u_knots()
+    } else {
+        net.v_knots()
+    }
+    .to_vec();
+    if !side.is_u() {
         slices = transposed(&slices);
     }
-    if !high {
+    if !side.is_high() {
         slices.reverse();
         knots.reverse();
     }
-    let ([.., inner, joint], [.., before, end, _, _]) = (slices.as_slice(), knots.as_slice())
-    else {
-        return Err(unsupported);
-    };
-    let (inner, joint, before, end) = (inner.clone(), joint.clone(), *before, *end);
-    let point = |c: &CPoint| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
-    // every row turns alike: the parameter's speed is read off the row farthest from the axis
-    let (mut rho, mut speed) = (0.0_f64, 0.0_f64);
-    for (c, i) in joint.iter().zip(&inner) {
-        let r = radial(f, point(c)).length();
-        if r > rho {
-            rho = r;
-            speed = 2.0 * (i.w / c.w) * (point(c) - point(i)).length() / (end - before).abs();
-        }
-    }
-    if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-        return Err(on_axis());
-    }
-    let (at, out) = side_outward(cur, &knot_box(cur)?, side, f)?;
-    // (the turn is less than a full one, so four arcs are the most)
-    let arcs = (1..4_u32)
-        .find(|&n| turn <= f64::from(n) * FRAC_PI_2)
-        .unwrap_or(4);
-    let arc = turn / f64::from(arcs);
-    // an arc's own speed at its ends is `2 rho sin(arc / 2)` over its parameter length
-    let span = 2.0 * rho * det::sin(0.5 * arc) / speed;
+    (slices, knots)
+}
+
+/// `net` carried on past `side` by `arcs` arcs, each a rational quadratic span `span` of the
+/// parameter long: `slices` and `knots` are the net's ([`outward`]), `rows` the points past the side
+/// along each row, joined at knots of full multiplicity.
+///
+/// # Errors
+/// [`ExtendRefusal::NotExact`] where the new knots are too close to keep; those of the net.
+fn with_arcs(
+    net: &Net,
+    side: BoxSide,
+    (mut slices, mut knots): (Vec<Vec<CPoint>>, Vec<f64>),
+    rows: &[Vec<CPoint>],
+    (arcs, span): (u32, f64),
+) -> Result<Net> {
+    let (p, q) = net.degrees();
+    let (is_u, high) = (side.is_u(), side.is_high());
+    let end = knots.last().copied().ok_or_else(super::op_err)?;
     let span = if high { span } else { -span };
-    let rows: Vec<Vec<CPoint>> = joint
-        .iter()
-        .map(|c| {
-            let from = WeightedPoint {
-                p: point(c),
-                w: c.w,
-            };
-            arc_spans(from, f.origin, f.axis * out, arcs as usize, arc)
-                .into_iter()
-                .map(|WeightedPoint { p, w }| CPoint::new(p.x * w, p.y * w, p.z * w, w))
-                .collect()
-        })
-        .collect();
-    slices.extend(transposed(&rows));
+    slices.extend(transposed(rows));
     // the clamped end holds its knot once more than an interior joint
     knots.pop();
     for n in 1..=arcs {
@@ -1372,6 +1385,81 @@ fn turn_side(
             "the extension moved the source's net",
         ));
     }
+    Ok(grown)
+}
+
+/// `cur` turned on round the axis past `side` by `turn` radians, in equal arcs of a quarter turn
+/// at most, each a rational quadratic span of the analytic's own rows: the result, its length
+/// across the side, whether that is less than the `distance` asked, and its construction bound.
+///
+/// The source's one conic continued Natural ([`extend_side`]) reaches its parameter's infinity
+/// short of half a turn, and is ill-conditioned well before, so it cannot hold every run. Here
+/// each arc is a new span ([`arc_spans`]), joined at a knot of full multiplicity as the source's
+/// own arcs are, the parameter's speed kept over the joint. A point of an arc is the joint's,
+/// turned about the axis: on the analytic to one evaluation's rounding.
+///
+/// # Errors
+/// `Unsupported` where the rows round the axis are not rational quadratic arcs;
+/// [`ExtendRefusal::NotExact`] where the parameter has no speed at the side or the new knots are
+/// too close to keep; `SM_ERR` where every row ends on the axis.
+fn turn_side(
+    cur: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    turn: f64,
+    distance: f64,
+) -> Result<(BSplineSurface, Across, bool, f64)> {
+    let unsupported = SolidError::Unsupported {
+        operation: OP,
+        reason: "a form round its axis not of rational quadratic arcs",
+    };
+    let Some(net) = cur.gw_nurb() else {
+        return Err(unsupported);
+    };
+    let (p, q) = net.degrees();
+    if !net.is_rational() || (if side.is_u() { p } else { q }) != 2 {
+        return Err(unsupported);
+    }
+    let (slices, knots) = outward(net, side);
+    let ([.., inner, joint], [.., before, end, _, _]) = (slices.as_slice(), knots.as_slice())
+    else {
+        return Err(unsupported);
+    };
+    let point = |c: &CPoint| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+    // every row turns alike: the parameter's speed is read off the row farthest from the axis
+    let (mut rho, mut speed) = (0.0_f64, 0.0_f64);
+    for (c, i) in joint.iter().zip(inner) {
+        let r = radial(f, point(c)).length();
+        if r > rho {
+            rho = r;
+            speed = 2.0 * (i.w / c.w) * (point(c) - point(i)).length() / (end - before).abs();
+        }
+    }
+    if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return Err(on_axis());
+    }
+    let (at, out) = side_outward(cur, &knot_box(cur)?, side, f)?;
+    // (the turn is less than a full one, so four arcs are the most)
+    let arcs = (1..4_u32)
+        .find(|&n| turn <= f64::from(n) * FRAC_PI_2)
+        .unwrap_or(4);
+    let arc = turn / f64::from(arcs);
+    // an arc's own speed at its ends is `2 rho sin(arc / 2)` over its parameter length
+    let span = 2.0 * rho * det::sin(0.5 * arc) / speed;
+    let rows: Vec<Vec<CPoint>> = joint
+        .iter()
+        .map(|c| {
+            let from = WeightedPoint {
+                p: point(c),
+                w: c.w,
+            };
+            arc_spans(from, f.origin, f.axis * out, arcs as usize, arc)
+                .into_iter()
+                .map(|WeightedPoint { p, w }| CPoint::new(p.x * w, p.y * w, p.z * w, w))
+                .collect()
+        })
+        .collect();
+    let grown = with_arcs(net, side, (slices, knots), &rows, (arcs, span))?;
     let length = radial(f, at).length() * turn;
     let rounding = gamma(64) * (length + f.size);
     let across = Across {
@@ -1434,6 +1522,198 @@ fn turn_apart(
     };
     let capped = across.enclosure.upper < distance;
     Ok((grown, across, capped, bound.max(rounding)))
+}
+
+/// How far past `side` round the tube the last arc of `cur` there (of `source`, the form's rows at
+/// that side) gets as its parameter runs to infinity, in radians.
+///
+/// The arc, of angle `a` and end weights `w0` and `w2`, is a conic whose parameter `t` (0 to 1 over
+/// it) is at the angle `p` from its middle with `tan(p / 2) = tan(a / 4) (k t - (1 - t)) / (k t +
+/// (1 - t))`, `k = sqrt(w2 / w0)`: at an infinite `t` that is `tan(a / 4) (k + 1) / (k - 1)`. With
+/// equal end weights it is the point opposite the middle, `PI - a / 2` past the end. An arc that is
+/// itself the continuation of one before it is on that one's polynomial, and ends opposite the
+/// middle of that one: a quarter turn carried on by 121.5 degrees has 13.5 left, not 119.25.
+fn left_on_last_arc(
+    cur: &BSplineSurface,
+    source: &Local,
+    side: BoxSide,
+    f: &Frame,
+    iso: Iso,
+) -> Result<f64> {
+    let middle = side.point(&knot_box(cur)?, 0.5);
+    let x_side = cur.evaluate_point(middle)?;
+    // the arc runs from the knot before the side's
+    let start = source.before_end(0)?;
+    let knot = if side.is_high() { start } else { -start };
+    let from = cur.evaluate_point(if side.is_u() {
+        Point2::new(knot, middle.y)
+    } else {
+        Point2::new(middle.x, knot)
+    })?;
+    let Some((centre, _, _)) = circle(f, iso, x_side)? else {
+        return Err(on_axis());
+    };
+    let arc = angle(from - centre, x_side - centre);
+    // its end weights, off any row (the rows' weights are one row's by a factor each): the first by
+    // the knot `start` put in until it is a point of the net
+    let (end, before) = (source.end()?, source.before_end(1)?);
+    let Some([.., a, b, c]) = source.rows.first().map(Vec::as_slice) else {
+        return Err(super::op_err());
+    };
+    let first = ((end - start) * a[3] + (start - before) * b[3]) / (end - before);
+    let ratio = c[3] / first;
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return Err(refused(ExtendRefusal::WeightVanishes, None));
+    }
+    let k = ratio.sqrt();
+    let (sin, cos) = det::sin_cos(0.25 * arc);
+    Ok(2.0 * det::atan2((k + 1.0) * sin, (k - 1.0) * cos) - 0.5 * arc)
+}
+
+/// `cur` continued past `side` round the tube by all of `distance`, less than the turn left open:
+/// by its last arc ([`extend_side`]) up to [`EVEN`] of where its parameter ends
+/// ([`left_on_last_arc`]), and farther by arcs of the torus of their own from the side on
+/// ([`tube_arcs`]). `None` for a distance below the side's resolution.
+///
+/// # Errors
+/// As [`extend_side`] and [`tube_arcs`].
+fn tube_side_on(
+    cur: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    iso: Iso,
+    implicit: &Implicit,
+    distance: f64,
+) -> Result<Option<(BSplineSurface, Across, bool, f64)>> {
+    let (Iso::Tube { major, minor }, Some(net)) = (iso, cur.gw_nurb()) else {
+        return Err(not_arcs_round_the_tube());
+    };
+    let turn = distance / minor;
+    if turn <= EVEN * left_on_last_arc(cur, &Local::of(net, side)?, side, f, iso)? {
+        return extend_side(cur, side, f, (iso, turn), implicit, distance);
+    }
+    tube_arcs(cur, side, f, (major, minor), turn).map(Some)
+}
+
+/// A form that does not run round its torus's tube by rational quadratic arcs.
+fn not_arcs_round_the_tube() -> SolidError {
+    SolidError::Unsupported {
+        operation: OP,
+        reason: "a form round its tube not of rational quadratic arcs",
+    }
+}
+
+/// `cur` turned on round the tube of radii `major` and `minor` past `side` by `turn` radians, in
+/// equal arcs of [`WIDEST_ARC`] at most, as [`turn_side`] turns one on round the axis: the profile,
+/// a circle in the plane through the axis, turned about its centre there, and carried to every row
+/// as the form revolves it ([`on_definition`]).
+///
+/// # Errors
+/// As [`turn_side`].
+fn tube_arcs(
+    cur: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    (major, minor): (f64, f64),
+    turn: f64,
+) -> Result<(BSplineSurface, Across, bool, f64)> {
+    let net = cur.gw_nurb().ok_or_else(not_arcs_round_the_tube)?;
+    let (p, q) = net.degrees();
+    if !net.is_rational() || (if side.is_u() { p } else { q }) != 2 {
+        return Err(not_arcs_round_the_tube());
+    }
+    let (slices, knots) = outward(net, side);
+    let ([.., inner, joint], [.., before, end, _, _]) = (slices.as_slice(), knots.as_slice())
+    else {
+        return Err(not_arcs_round_the_tube());
+    };
+    let point = |c: &CPoint| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+    // the profile's row: the joint nearest the axis (the others are its scaled copies, the middles
+    // of the arcs round the axis)
+    let away = |c: &CPoint| radial(f, point(c)).length();
+    let nearest = joint
+        .iter()
+        .zip(inner)
+        .min_by(|(a, _), (b, _)| away(a).total_cmp(&away(b)));
+    let Some((c, i)) = nearest else {
+        return Err(not_arcs_round_the_tube());
+    };
+    let rho = away(c);
+    if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return Err(on_axis());
+    }
+    // about the profile circle's centre: along the radius from the axis, and along the axis
+    let dir = radial(f, point(c)) * (1.0 / rho);
+    let plane = |x: Vec3| {
+        let d = x - f.origin;
+        (dir.dot(d) - major, f.axis.dot(d))
+    };
+    let ((a0, b0), (a1, b1)) = (plane(point(c)), plane(point(i)));
+    // the way the profile runs outward: from the point before the side's, on its tangent there
+    let sense = if a0 * (b0 - b1) - b0 * (a0 - a1) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let arcs = (1..3_u32)
+        .find(|&n| turn <= f64::from(n) * WIDEST_ARC)
+        .unwrap_or(3);
+    let arc = turn / f64::from(arcs);
+    let (half_sin, half_cos) = det::sin_cos(0.5 * arc);
+    // the parameter's speed kept over the joint: an arc's own at its ends is
+    // `2 minor sin(arc / 2)` over its parameter length
+    let speed = 2.0 * (i.w / c.w) * (point(c) - point(i)).length() / (end - before).abs();
+    let span = 2.0 * minor * half_sin / speed;
+    // the profile past the joint: each point along the radius and the axis, and its weight by the
+    // joint's
+    let turned = |phi: f64, scale: f64| {
+        let (sin, cos) = det::sin_cos(sense * phi);
+        (
+            (a0 * cos - b0 * sin) * scale + major,
+            (a0 * sin + b0 * cos) * scale,
+        )
+    };
+    let profile: Vec<((f64, f64), f64)> = (0..arcs)
+        .flat_map(|n| {
+            let from = f64::from(n) * arc;
+            [
+                (turned(from + 0.5 * arc, 1.0 / half_cos), half_cos),
+                (turned(from + arc, 1.0), 1.0),
+            ]
+        })
+        .collect();
+    let rows: Vec<Vec<CPoint>> = joint
+        .iter()
+        .map(|c| {
+            let template = radial(f, point(c)) * (1.0 / rho);
+            profile
+                .iter()
+                .map(|&((s, h), ratio)| {
+                    let (x, w) = (f.origin + f.axis * h + template * s, c.w * ratio);
+                    CPoint::new(x.x * w, x.y * w, x.z * w, w)
+                })
+                .collect()
+        })
+        .collect();
+    let grown = with_arcs(net, side, (slices, knots), &rows, (arcs, span))?;
+    let length = minor * turn;
+    let rounding = gamma(64) * (length + f.size);
+    let across = Across {
+        enclosure: Bracket {
+            lower: (length - rounding).max(0.0),
+            upper: length + rounding,
+        },
+        truncation: 0.0,
+        rounding,
+        converged: true,
+        resolution: 0.0,
+    };
+    Ok((
+        BSplineSurface::from_gw_nurb(&grown),
+        across,
+        false,
+        rounding,
+    ))
 }
 
 /// The points of a net, its two directions exchanged.
@@ -1565,19 +1845,9 @@ fn extend_side(
             radius * angle(x_side - f.origin, pole)
         }
         Iso::Tube { minor, .. } if f.ends_apart => {
-            // the side's last arc, from the knot before the side's
-            let knot = source.before_end(0)?;
-            let knot = if side.is_high() { knot } else { -knot };
-            let from = cur.evaluate_point(if side.is_u() {
-                Point2::new(knot, middle.y)
-            } else {
-                Point2::new(middle.x, knot)
-            })?;
-            let Some((centre, _, _)) = circle(f, iso, x_side)? else {
-                return Err(on_axis());
-            };
-            let arc = angle(from - centre, x_side - centre);
-            minor * f.tube_left.min(EVEN * (PI - 0.5 * arc))
+            minor
+                * f.tube_left
+                    .min(EVEN * left_on_last_arc(cur, &source, side, f, iso)?)
         }
         Iso::Tube { minor, .. } => minor * f.tube_left,
         Iso::Ruling => match f.apex {
@@ -2338,6 +2608,7 @@ mod tests {
             quarter: 0.0,
             tube_left: 0.0,
             ends_apart: false,
+            arcs_on: false,
         };
         let dom = knot_box(&form).unwrap();
         let mut tested = 0;
@@ -2391,6 +2662,7 @@ mod tests {
             quarter: 0.0,
             tube_left: 0.0,
             ends_apart: false,
+            arcs_on: false,
         };
         let dom = knot_box(&form).unwrap();
         let mut tested = 0;

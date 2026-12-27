@@ -255,8 +255,9 @@ fn every_kind_that_extends_stays_what_0_75_0_made_of_it() {
     }
 }
 
-/// The cone of [`cone_moved_10`] as `Cone`, its side at y = 0 cut to an arc 16 in at half its height.
-fn notched_cone() -> Session {
+/// The cone of [`cone_moved_10`] as `Cone`, its side at y = 0 cut to an arc `ends` in at 5 below and
+/// above it and `middle` in at half its height.
+fn notched_cone(ends: i32, middle: i32) -> Session {
     let mut s = Session::default();
     let sheet = |s: &mut Session, name: &str, x: [i32; 3], y: [i32; 3], command: &str, curve: Value| {
         run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 0], "x_dir": x, "y_dir": y}}));
@@ -265,7 +266,7 @@ fn notched_cone() -> Session {
     };
     sheet(&mut s, "C", [1, 0, 0], [0, 0, 1], "sketch.line", json!({"points": [[25, 0], [15, 40]]}));
     run(&mut s, "surface.revolve", json!({"sketch": "C", "curves": ["l1"], "axis": "Z", "angle": 90, "body_name": "Cone"}));
-    sheet(&mut s, "N", [0, 1, 0], [0, 0, 1], "sketch.arc.three_point", json!({"start": [-4, -5], "through": [-16, 20], "end": [-4, 45]}));
+    sheet(&mut s, "N", [0, 1, 0], [0, 0, 1], "sketch.arc.three_point", json!({"start": [-ends, -5], "through": [-middle, 20], "end": [-ends, 45]}));
     run(&mut s, "surface.extrude", json!({"sketch": "N", "curves": ["a1"], "distance": 30, "body_name": "Knife"}));
     run(&mut s, "surface.trim", json!({"body": "Cone", "tool": {"body": "Knife"}, "keep": [0, -20, 20]}));
     s
@@ -283,12 +284,14 @@ fn every_kind_that_extends_follows_the_sheet_s_lines_when_new() {
         assert!(rel(area, want) < 2e-6 && edges.is_none_or(|e| e == has), "{name}: {area} with {has} edges, not {want} with {edges:?}");
     };
     for d in [2.0, 4.0] {
-        let mut s = notched_cone();
+        let mut s = notched_cone(4, 16);
         let plane = json!({"origin": [0, -d, 0], "normal": [0, 1, 0]});
         run(&mut s, "surface.extend", json!({"body": "Cone", "edges": [[12, -16, 20]], "mode": "natural", "up_to": plane}));
         is(&mut s, "Cone", cone_up_to(d), Some(4));
     }
-    let mut s = notched_cone();
+    // (a trim extends the edge whose middle is nearest the wall: here the arc, 6 away, with the small rim
+    // 8.98. With the deeper cut above that is the small rim, 9.41 with the arc 12, which can't get there)
+    let mut s = notched_cone(6, 10);
     run(&mut s, "sketch.create", json!({"name": "W", "plane": {"origin": [0, -4, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
     run(&mut s, "sketch.line", json!({"points": [[-20, -10], [40, -10], [40, 50], [-20, 50]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -444,9 +447,10 @@ type Case<'a> = (fn() -> Session, &'a str, f64, &'a [[f64; 3]], f64, f64);
 /// Natural: the areas worked out apart from the kernel, as the area under the first side's offset
 /// (its points geodesics by Runge-Kutta steps) carried on along its own geodesic to the second side
 /// moved one step of the surface's parameter (on the torus moved 25, at the angle it leaves the
-/// meridians at: its geodesic turns back). The torus's low circle moved 12 can still be offset, and an
-/// offset runs on past its end straight, not round the circle: 0.3066 less there. Curvature: 0.74.0's areas, whose first side was moved one
-/// parameter step, not the distance all along, within 1 in 200.
+/// meridians at: its geodesic turns back). The torus's circles moved 12 can still be offset, and an
+/// offset runs on past its end straight, not round the circle: of the 2003.1814 with both circles
+/// carried on that takes 0.3066 at the low one and 0.7362 at the high one. Curvature: 0.74.0's areas,
+/// whose first side was moved one parameter step, not the distance all along, within 1 in 200.
 #[test]
 fn a_side_extends_after_another_step_moved_the_one_beside_it() {
     let (left, right, wave) = ([0.0, 15.0, 1.0], [40.0, 18.0, 1.0], [20.0, 5.0, 0.0]);
@@ -456,7 +460,7 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
         (wavy, "natural", 6.0, &[left, wave], 1731.5488, 2e-6),
         (wavy, "natural", 6.0, &[right, wave], 1779.7839, 2e-6),
         (wavy, "natural", 10.0, &[left, wave], 2080.7731, 2e-6),
-        (torus, "natural", 12.0, &[MERIDIAN, LOW, HIGH], 2002.8748, 1e-5),
+        (torus, "natural", 12.0, &[MERIDIAN, LOW, HIGH], 2002.1386, 1e-5),
         (torus, "natural", 25.0, &[MERIDIAN, HIGH], 2283.9237, 1e-5),
         (torus, "natural", 25.0, &[MERIDIAN, LOW], 2294.3623, 1e-5),
         (wavy, "curvature", 6.0, &[right, wave], 1769.336, 5e-3),
