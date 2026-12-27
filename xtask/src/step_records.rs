@@ -54,16 +54,126 @@ const MENTIONS: &[(&str, &[&str], &str)] = &[
         "styles of something other than the surface, passed over",
     ),
     ("crates/kernel-solidcore/src/step_in/mod.rs:step_validate", &[], "checks the files SolidCraft writes"),
-    ("crates/kernel-solidcore/src/step_in/pmi.rs:dimension", &[], "dimensions are listed as not brought in yet"),
-    (
-        "crates/kernel-solidcore/src/step_in/pmi.rs:read_ids",
-        &["angular_location", "dimensional_location", "dimensional_size"],
-        "dimensions are listed as not brought in yet",
-    ),
     (
         "crates/kernel-solidcore/src/step_in/pmi.rs:read_ids",
         &["centre_of_symmetry", "shape_aspect_deriving_relationship"],
         "what sits on a centre is listed as not brought in",
+    ),
+    ("crates/kernel-solidcore/src/step_in/pmi.rs:read_ids", &["datum_target"], "reads the target number for the message"),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:is_datum_target",
+        &["datum_target", "placed_datum_target_feature"],
+        "datum targets are listed as not brought in",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:is_group",
+        &["all_around_shape_aspect", "between_shape_aspect", "composite_group_shape_aspect", "composite_shape_aspect", "continuous_shape_aspect"],
+        "rejects a feature made of other features rather than reading only part of it",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:is_dimension",
+        &["angular_location", "angular_size", "directed_dimensional_location"],
+        "finds dimensions to report, including kinds the reader cannot measure",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:dimension",
+        &[
+            "angular_location",
+            "angular_size",
+            "composite_group_shape_aspect",
+            "dimensional_characteristic_representation",
+            "dimensional_location",
+            "dimensional_location_with_path",
+            "dimensional_size",
+            "dimensional_size_with_path",
+            "directed_dimensional_location",
+            "limits_and_fits",
+            "plus_minus_tolerance",
+            "tolerance_value",
+        ],
+        "dimensions are reported, but a size with a datum feature can still supply the datum",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:is_callout",
+        &[
+            "angular_dimension",
+            "curve_dimension",
+            "datum_feature_callout",
+            "datum_target_callout",
+            "diameter_dimension",
+            "dimension_callout",
+            "dimension_curve_directed_callout",
+            "draughting_callout",
+            "draughting_elements",
+            "geometrical_tolerance_callout",
+            "leader_directed_callout",
+            "leader_directed_dimension",
+            "linear_dimension",
+            "ordinate_dimension",
+            "projection_directed_callout",
+            "radius_dimension",
+            "structured_dimension_callout",
+            "surface_condition_callout",
+        ],
+        "counts callouts that are only drawn",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:notes_and_drawings",
+        &[
+            "annotation_curve_occurrence",
+            "annotation_fill_area_occurrence",
+            "annotation_occurrence",
+            "annotation_placeholder_occurrence",
+            "annotation_placeholder_occurrence_with_leader_line",
+            "annotation_point_occurrence",
+            "annotation_subfigure_occurrence",
+            "annotation_symbol_occurrence",
+            "annotation_text_occurrence",
+            "draughting_annotation_occurrence",
+            "draughting_model_item_association",
+            "draughting_model_item_association_with_external_image_placement",
+            "draughting_model_item_association_with_placeholder",
+            "item_identified_representation_usage",
+            "tessellated_annotation_occurrence",
+        ],
+        "counts drawings and follows their links to avoid counting the same annotation twice",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:is_tolerance",
+        &["modified_geometric_tolerance", "unequally_disposed_geometric_tolerance"],
+        "finds unsupported tolerances for the import message",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:tolerance",
+        &[
+            "geometric_tolerance_with_defined_area_unit",
+            "geometric_tolerance_with_defined_unit",
+            "geometric_tolerance_with_maximum_tolerance",
+            "unequally_disposed_geometric_tolerance",
+        ],
+        "reports a tolerance whose extra requirements cannot be kept",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:about_tolerances",
+        &[
+            "directed_tolerance_zone",
+            "geometric_tolerance_relationship",
+            "oriented_tolerance_zone",
+            "tolerance_zone_definition",
+            "tolerance_zone_with_datum",
+        ],
+        "identifies linked tolerances and special zones the import must report",
+    ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:zone_definition",
+        &[
+            "non_uniform_zone_definition",
+            "projected_zone_definition",
+            "projected_zone_definition_with_offset",
+            "runout_zone_definition",
+            "tolerance_zone_definition",
+        ],
+        "names the reason a tolerance zone cannot be brought in",
     ),
     ("solidcore/crates/solidcore-step/src/read.rs:Reader::read_curve", &["offset_curve_3d"], "read, then refused as an edge's curve"),
     ("solidcore/crates/solidcore-step/src/topology.rs:map_edge", &["offset_curve_3d"], "the message that refuses it"),
@@ -565,13 +675,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The list and the reader in this tree agree.
+    /// Run the same check as the command, including the comparison of silent records with the base.
     #[test]
     fn this_tree_passes() {
-        let root = crate::root();
-        let (list, errors) = parse(&std::fs::read_to_string(root.join(LIST)).unwrap());
-        assert_eq!(errors, Vec::<String>::new());
-        assert_eq!(miscounted(&list, None, RECORDS), Vec::<String>::new());
-        assert_eq!(judge(&list, &reader_names(&root).unwrap(), MENTIONS), Vec::<String>::new());
+        run(&crate::root(), &[]).unwrap();
     }
 }

@@ -129,27 +129,27 @@ and_expression helper 1-4 formulas
 angle_assembly_constraint_with_dimension silent 1-4 assembly constraints
 angle_direction_reference helper 1-4 plies and laminates
 angle_geometric_constraint silent 1-4 sketches and parameters
-angular_dimension silent 1-4 drawing sheets
+angular_dimension named 1-4 drawing sheets
 angular_location named 1-4 tolerances, datums, dimensions
-angular_size silent 1-4 tolerances, datums, dimensions
+angular_size named 1-4 tolerances, datums, dimensions
 angularity_tolerance used 1-4 tolerances, datums, dimensions
-annotation_curve_occurrence silent 1-4 drawn annotations
+annotation_curve_occurrence named 1-4 drawn annotations
 annotation_fill_area helper 1-4 drawn annotations
-annotation_fill_area_occurrence silent 1-4 drawn annotations
-annotation_occurrence silent 1-4 drawn annotations
+annotation_fill_area_occurrence named 1-4 drawn annotations
+annotation_occurrence named 1-4 drawn annotations
 annotation_occurrence_associativity helper 1-4 drawn annotations
 annotation_occurrence_relationship helper 1-4 drawn annotations
 annotation_placeholder_leader_line helper 3-4 drawn annotations
-annotation_placeholder_occurrence silent 2-4 drawn annotations
-annotation_placeholder_occurrence_with_leader_line silent 3-4 drawn annotations
+annotation_placeholder_occurrence named 2-4 drawn annotations
+annotation_placeholder_occurrence_with_leader_line named 3-4 drawn annotations
 annotation_plane silent 1-4 drawn annotations
-annotation_point_occurrence silent 2-4 drawn annotations
-annotation_subfigure_occurrence silent 1-4 drawn annotations
+annotation_point_occurrence named 2-4 drawn annotations
+annotation_subfigure_occurrence named 1-4 drawn annotations
 annotation_symbol helper 1-4 drawn annotations
-annotation_symbol_occurrence silent 1-4 drawn annotations
+annotation_symbol_occurrence named 1-4 drawn annotations
 annotation_text helper 1-4 drawn annotations
 annotation_text_character helper 1-4 drawn annotations
-annotation_text_occurrence silent 1-4 drawn annotations
+annotation_text_occurrence named 1-4 drawn annotations
 annotation_to_annotation_leader_line helper 3-4 drawn annotations
 annotation_to_model_leader_line helper 3-4 drawn annotations
 ap242_assignment_object_relationship helper 2-4 standard part classes, groups
@@ -582,7 +582,7 @@ curve_based_path silent 1-4 joints and movement
 curve_based_path_with_orientation silent 1-4 joints and movement
 curve_based_path_with_orientation_and_parameters silent 1-4 joints and movement
 curve_bounded_surface silent 1-4 curves and surfaces
-curve_dimension silent 1-4 drawing sheets
+curve_dimension named 1-4 drawing sheets
 curve_distance_geometric_constraint silent 1-4 sketches and parameters
 curve_length_geometric_constraint silent 1-4 sketches and parameters
 curve_replica used 1-4 curves and surfaces
@@ -660,15 +660,15 @@ date_time_role helper 1-4 approvals, contracts, changes
 dated_effectivity silent 1-4 configurations and validity
 datum used 1-4 tolerances, datums, dimensions
 datum_feature used 1-4 tolerances, datums, dimensions
-datum_feature_callout silent 1-4 drawing sheets
+datum_feature_callout named 1-4 drawing sheets
 datum_reference helper 1-4 tolerances, datums, dimensions
 datum_reference_compartment helper 1-4 tolerances, datums, dimensions
 datum_reference_element helper 1-4 tolerances, datums, dimensions
 datum_reference_modifier_with_value helper 1-4 tolerances, datums, dimensions
 datum_system used 1-4 tolerances, datums, dimensions
 datum_system_for_composite_group_element helper 4-4 tolerances, datums, dimensions
-datum_target silent 1-4 tolerances, datums, dimensions
-datum_target_callout silent 1-4 drawing sheets
+datum_target named 1-4 tolerances, datums, dimensions
+datum_target_callout named 1-4 drawing sheets
 decision_point silent 4-4 process plans and tasks
 default_model_geometric_view silent 2-4 saved views and sections
 default_tolerance_table silent 1-4 notes and tables
@@ -702,7 +702,7 @@ detailed_equivalence_report_request helper 2-4 quality reports
 detailed_equivalence_report_request_with_number_of_instances helper 2-4 quality reports
 detailed_report_request helper 1-4 quality reports
 detailed_report_request_with_number_of_data helper 1-4 quality reports
-diameter_dimension silent 1-4 drawing sheets
+diameter_dimension named 1-4 drawing sheets
 dielectric_constant_measure_with_unit helper 1-4 units and measures
 different_angle_of_assembly_constraint silent 2-4 quality reports
 different_assembly_centroid silent 2-4 quality reports
@@ -726,11 +726,11 @@ different_placement_of_component silent 2-4 quality reports
 different_surface_area silent 2-4 quality reports
 different_surface_normal silent 2-4 quality reports
 different_volume silent 2-4 quality reports
-dimension_callout silent 1-4 drawing sheets
+dimension_callout named 1-4 drawing sheets
 dimension_callout_component_relationship helper 1-4 drawing sheets
 dimension_callout_relationship helper 1-4 drawing sheets
 dimension_curve helper 1-4 drawing sheets
-dimension_curve_directed_callout silent 1-4 drawing sheets
+dimension_curve_directed_callout named 1-4 drawing sheets
 dimension_curve_terminator helper 1-4 drawing sheets
 dimension_curve_terminator_to_projection_curve_associativity helper 1-4 drawing sheets
 dimension_pair silent 1-4 joints and movement
@@ -739,17 +739,17 @@ dimension_text_associativity helper 1-4 drawing sheets
 dimensional_characteristic_representation helper 1-4 tolerances, datums, dimensions
 dimensional_exponents helper 1-4 units and measures
 dimensional_location named 1-4 tolerances, datums, dimensions
-dimensional_location_with_datum_feature silent 1-4 tolerances, datums, dimensions
-dimensional_location_with_normal_constraint silent 4-4 tolerances, datums, dimensions
-dimensional_location_with_path silent 1-4 tolerances, datums, dimensions
+dimensional_location_with_datum_feature named 1-4 tolerances, datums, dimensions
+dimensional_location_with_normal_constraint named 4-4 tolerances, datums, dimensions
+dimensional_location_with_path named 1-4 tolerances, datums, dimensions
 dimensional_size named 1-4 tolerances, datums, dimensions
 dimensional_size_with_datum_feature used 1-4 tolerances, datums, dimensions
-dimensional_size_with_path silent 1-4 tolerances, datums, dimensions
+dimensional_size_with_path named 1-4 tolerances, datums, dimensions
 directed_action silent 1-4 approvals, contracts, changes
 directed_action_assignment helper 2-4 approvals, contracts, changes
 directed_angle helper 1-4 tolerances, datums, dimensions
-directed_dimensional_location silent 1-4 tolerances, datums, dimensions
-directed_tolerance_zone silent 2-4 tolerances, datums, dimensions
+directed_dimensional_location named 1-4 tolerances, datums, dimensions
+directed_tolerance_zone named 2-4 tolerances, datums, dimensions
 direction used 1-4 curves and surfaces
 direction_feature_tolerance_zone silent 4-4 tolerances, datums, dimensions
 direction_shape_representation helper 1-4 free curves, wireframes
@@ -775,10 +775,10 @@ dose_equivalent_unit helper 1-4 units and measures
 double_offset_shelled_solid silent 1-4 construction steps
 draped_defined_transformation helper 1-4 plies and laminates
 draped_orientation_angle helper 2-4 plies and laminates
-draughting_annotation_occurrence silent 1-4 drawn annotations
-draughting_callout silent 1-4 drawn annotations
+draughting_annotation_occurrence named 1-4 drawn annotations
+draughting_callout named 1-4 drawn annotations
 draughting_callout_relationship helper 1-4 drawn annotations
-draughting_elements helper 1-4 drawing sheets
+draughting_elements named 1-4 drawing sheets
 draughting_model helper 1-4 saved views and sections
 draughting_model_item_association helper 1-4 drawn annotations
 draughting_model_item_association_with_external_image_placement helper 4-4 drawn annotations
@@ -1058,13 +1058,13 @@ geometric_set silent 1-4 free curves, wireframes
 geometric_tolerance used 1-4 tolerances, datums, dimensions
 geometric_tolerance_auxiliary_classification silent 2-4 tolerances, datums, dimensions
 geometric_tolerance_related_to_edge silent 4-4 quality reports
-geometric_tolerance_relationship silent 1-4 tolerances, datums, dimensions
+geometric_tolerance_relationship named 1-4 tolerances, datums, dimensions
 geometric_tolerance_with_datum_reference used 1-4 tolerances, datums, dimensions
-geometric_tolerance_with_defined_area_unit silent 1-4 tolerances, datums, dimensions
-geometric_tolerance_with_defined_unit silent 1-4 tolerances, datums, dimensions
-geometric_tolerance_with_maximum_tolerance silent 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_defined_area_unit named 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_defined_unit named 1-4 tolerances, datums, dimensions
+geometric_tolerance_with_maximum_tolerance named 1-4 tolerances, datums, dimensions
 geometric_tolerance_with_modifiers used 1-4 tolerances, datums, dimensions
-geometrical_tolerance_callout silent 1-4 drawing sheets
+geometrical_tolerance_callout named 1-4 drawing sheets
 geometrically_bounded_2d_wireframe_representation helper 1-4 free curves, wireframes
 geometrically_bounded_surface_shape_representation helper 1-4 surfaces without a body
 geometrically_bounded_wireframe_shape_representation helper 1-4 free curves, wireframes
@@ -1247,8 +1247,8 @@ language_dependent_product_definition_exchange_context helper 4-4 products and n
 large_aspect_ratio_triangle silent 4-4 quality reports
 large_number_of_triangles silent 4-4 quality reports
 leader_curve silent 1-4 drawn annotations
-leader_directed_callout silent 1-4 drawn annotations
-leader_directed_dimension silent 1-4 drawing sheets
+leader_directed_callout named 1-4 drawn annotations
+leader_directed_dimension named 1-4 drawing sheets
 leader_terminator silent 1-4 drawn annotations
 length_function helper 1-4 formulas
 length_measure_with_unit helper 1-4 units and measures
@@ -1268,7 +1268,7 @@ line_on_plane_pcurve helper 4-4 curves and surfaces
 line_profile_tolerance used 1-4 tolerances, datums, dimensions
 linear_array_component_definition_link helper 1-4 assembly structure
 linear_array_placement_group_component silent 1-4 assembly structure
-linear_dimension silent 1-4 drawing sheets
+linear_dimension named 1-4 drawing sheets
 linear_flexible_and_pinion_pair silent 1-4 joints and movement
 linear_flexible_and_planar_curve_pair silent 1-4 joints and movement
 linear_flexible_link_representation helper 1-4 joints and movement
@@ -1393,7 +1393,7 @@ missing_edge silent 2-4 quality reports
 missing_face silent 2-4 quality reports
 mod_expression helper 1-4 formulas
 model_geometric_view silent 2-4 saved views and sections
-modified_geometric_tolerance silent 1-4 tolerances, datums, dimensions
+modified_geometric_tolerance named 1-4 tolerances, datums, dimensions
 modified_pattern silent 1-4 holes and other features
 modified_solid helper 1-4 construction steps
 modified_solid_with_placed_configuration helper 1-4 construction steps
@@ -1443,7 +1443,7 @@ non_manifold_at_vertex silent 1-4 quality reports
 non_manifold_surface_shape_representation helper 1-4 surfaces without a body
 non_referenced_coordinate_system silent 1-4 quality reports
 non_smooth_geometry_transition_across_edge helper 1-4 quality reports
-non_uniform_zone_definition silent 1-4 tolerances, datums, dimensions
+non_uniform_zone_definition named 1-4 tolerances, datums, dimensions
 not_expression helper 1-4 formulas
 null_representation_item helper 1-4 properties
 numeric_defined_function helper 1-4 formulas
@@ -1465,7 +1465,7 @@ open_path_profile helper 1-4 holes and other features
 open_shell used 1-4 exact shape
 or_expression helper 1-4 formulas
 ordinal_date helper 1-4 approvals, contracts, changes
-ordinate_dimension silent 1-4 drawing sheets
+ordinate_dimension named 1-4 drawing sheets
 organization silent 1-4 approvals, contracts, changes
 organization_assignment helper 1-4 approvals, contracts, changes
 organization_relationship helper 1-4 approvals, contracts, changes
@@ -1485,7 +1485,7 @@ oriented_joint helper 1-4 joints and movement
 oriented_open_shell used 1-4 exact shape
 oriented_path helper 1-4 free curves, wireframes
 oriented_surface silent 1-4 curves and surfaces
-oriented_tolerance_zone silent 2-4 tolerances, datums, dimensions
+oriented_tolerance_zone named 2-4 tolerances, datums, dimensions
 outer_boundary_curve helper 1-4 curves and surfaces
 outer_round silent 1-4 holes and other features
 outside_profile silent 1-4 holes and other features
@@ -1557,7 +1557,7 @@ physical_component_terminal silent 1-4 wire harness
 physical_element_usage silent 1-4 breakdowns and interfaces
 picture_representation silent 1-4 drawn annotations
 picture_representation_item helper 1-4 drawn annotations
-placed_datum_target_feature silent 1-4 tolerances, datums, dimensions
+placed_datum_target_feature named 1-4 tolerances, datums, dimensions
 placed_feature silent 1-4 holes and other features
 placement helper 1-4 curves and surfaces
 planar_box helper 1-4 curves and surfaces
@@ -1754,10 +1754,10 @@ product_relationship silent 1-4 products and names
 product_resource helper 2-4 documents
 product_specification silent 1-4 products and names
 profile_floor helper 1-4 holes and other features
-projected_zone_definition silent 1-4 tolerances, datums, dimensions
-projected_zone_definition_with_offset silent 1-4 tolerances, datums, dimensions
+projected_zone_definition named 1-4 tolerances, datums, dimensions
+projected_zone_definition_with_offset named 1-4 tolerances, datums, dimensions
 projection_curve helper 1-4 drawing sheets
-projection_directed_callout silent 1-4 drawing sheets
+projection_directed_callout named 1-4 drawing sheets
 promissory_usage_occurrence silent 1-4 assembly structure
 property_definition used 1-4 properties
 property_definition_relationship helper 1-4 properties
@@ -1781,7 +1781,7 @@ rack_and_pinion_pair_value helper 1-4 joints and movement
 rack_and_pinion_pair_with_range silent 1-4 joints and movement
 radioactivity_measure_with_unit helper 1-4 units and measures
 radioactivity_unit helper 1-4 units and measures
-radius_dimension silent 1-4 drawing sheets
+radius_dimension named 1-4 drawing sheets
 radius_geometric_constraint silent 1-4 sketches and parameters
 range_characteristic helper 1-4 properties
 ratio_measure_with_unit helper 1-4 units and measures
@@ -1911,7 +1911,7 @@ rule_software_definition silent 1-4 handling rules
 rule_superseded_assignment helper 1-4 handling rules
 rule_supersedence helper 1-4 handling rules
 ruled_surface_swept_area_solid silent 1-4 constructed solids
-runout_zone_definition silent 1-4 tolerances, datums, dimensions
+runout_zone_definition named 1-4 tolerances, datums, dimensions
 runout_zone_orientation silent 1-4 tolerances, datums, dimensions
 runout_zone_orientation_reference_direction helper 1-4 tolerances, datums, dimensions
 same_as_external_item_assignment silent 2-4 documents
@@ -2140,7 +2140,7 @@ string_defined_function helper 1-4 formulas
 string_expression helper 1-4 formulas
 string_literal helper 1-4 formulas
 string_variable helper 1-4 formulas
-structured_dimension_callout silent 1-4 drawing sheets
+structured_dimension_callout named 1-4 drawing sheets
 structured_message silent 2-4 handling rules
 structured_text_composition helper 1-4 notes and tables
 structured_text_representation silent 1-4 notes and tables
@@ -2156,7 +2156,7 @@ summary_report_request helper 1-4 quality reports
 summary_report_request_with_number_of_instances helper 2-4 quality reports
 supplied_part_relationship silent 1-4 approvals, contracts, changes
 surface helper 1-4 curves and surfaces
-surface_condition_callout silent 1-4 drawing sheets
+surface_condition_callout named 1-4 drawing sheets
 surface_curve used 1-4 curves and surfaces
 surface_curve_swept_area_solid silent 1-4 constructed solids
 surface_curve_swept_surface named 2-4 curves and surfaces
@@ -2237,7 +2237,7 @@ tee_profile helper 1-4 holes and other features
 terminal_feature silent 2-4 wire harness
 terminal_location_group silent 2-4 wire harness
 terminator_symbol silent 1-4 drawn annotations
-tessellated_annotation_occurrence silent 1-4 drawn annotations
+tessellated_annotation_occurrence named 1-4 drawn annotations
 tessellated_brep_shape_representation helper 4-4 curved triangles
 tessellated_closed_shell named 4-4 curved triangles
 tessellated_connecting_edge helper 1-4 triangles
@@ -2304,7 +2304,7 @@ tolerance_value helper 1-4 tolerances, datums, dimensions
 tolerance_zone used 1-4 tolerances, datums, dimensions
 tolerance_zone_definition helper 1-4 tolerances, datums, dimensions
 tolerance_zone_form helper 1-4 tolerances, datums, dimensions
-tolerance_zone_with_datum silent 2-4 tolerances, datums, dimensions
+tolerance_zone_with_datum named 2-4 tolerances, datums, dimensions
 topological_representation_item helper 1-4 exact shape
 topology_related_to_multiply_defined_geometry helper 1-4 quality reports
 topology_related_to_nearly_degenerate_geometry helper 1-4 quality reports
@@ -2358,7 +2358,7 @@ uncertainty_measure_with_unit helper 1-4 units and measures
 uncertainty_qualifier helper 1-4 tolerances, datums, dimensions
 unconstrained_pair silent 1-4 joints and movement
 unconstrained_pair_value helper 1-4 joints and movement
-unequally_disposed_geometric_tolerance silent 1-4 tolerances, datums, dimensions
+unequally_disposed_geometric_tolerance named 1-4 tolerances, datums, dimensions
 uniform_curve used 1-4 curves and surfaces
 uniform_product_space helper 1-4 formulas
 uniform_resource_identifier helper 1-4 parts in other files
