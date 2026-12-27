@@ -3518,6 +3518,7 @@ fn candidate_separating_cylinders(
 
 /// Bounds of the distance from `cyl`'s axis to the points of a whole ball or torus. `None` for
 /// any other surface, and where the surface's form is not proved to be the one it is labelled as.
+/// The third number is how far rounding can put either bound off.
 ///
 /// Seen along `cyl`'s axis, a torus's middle circle is an ellipse with the semi-axes `major` and
 /// `major cos(tilt)`, so its points lie between `major cos(tilt)` and `major` from the centre
@@ -3527,7 +3528,7 @@ fn round_surface_radial_bounds(
     k: &Kernel,
     surface: &Surface,
     cyl: &CylSpec,
-) -> Result<Option<(f64, f64)>> {
+) -> Result<Option<(f64, f64, f64)>> {
     if !matches!(
         surface.kind(),
         SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
@@ -3554,10 +3555,33 @@ fn round_surface_radial_bounds(
     let centre = placement.origin();
     let distance = cyl.radial_dist(centre);
     let narrow = major * axis.dot(cyl.axis).abs();
-    let pad = gamma(16) * (major + minor + distance + (centre - cyl.origin).length());
-    let lower = (narrow - distance).max(distance - major) - minor - pad;
-    let upper = major + distance + minor + pad;
-    Ok((lower.is_finite() && upper.is_finite()).then_some((lower.max(0.0), upper)))
+    let rounding = gamma(16) * (major + minor + distance + (centre - cyl.origin).length())
+        + gamma(8) * centre.length();
+    let lower = (narrow - distance).max(distance - major) - minor;
+    let upper = major + distance + minor;
+    Ok(
+        (lower.is_finite() && upper.is_finite() && rounding.is_finite())
+            .then_some((lower, upper, rounding)),
+    )
+}
+
+/// Whether a whole ball or torus lies in (`Inside`) or out of (`Outside`) `cyl`. The cylinder's
+/// own slack is not free to spend here: the surface's radii are exact, so an overlap past the
+/// rounding of its bounds is one, however small.
+fn round_surface_certifies(
+    k: &Kernel,
+    surface: &Surface,
+    cyl: &CylSpec,
+    side: RadialSide,
+) -> Result<bool> {
+    let Some((lower, upper, rounding)) = round_surface_radial_bounds(k, surface, cyl)? else {
+        return Ok(false);
+    };
+    let past = match side {
+        RadialSide::Inside => upper - cyl.radius,
+        RadialSide::Outside => cyl.radius - lower,
+    };
+    Ok(past <= rounding && past + rounding <= cyl.eps)
 }
 
 /// Whether every face lies in the cylinder or the optional axial half-space.
@@ -3627,9 +3651,7 @@ fn body_inside_cylinder(
                 }
             }
             SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
-                if !round_surface_radial_bounds(k, &fp.surface, cyl)?
-                    .is_some_and(|(_, r_max)| r_max <= limit)
-                {
+                if !round_surface_certifies(k, &fp.surface, cyl, RadialSide::Inside)? {
                     return Ok(false);
                 }
             }
@@ -3950,9 +3972,7 @@ fn body_outside_cylinder(
                 }
             }
             SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
-                if !round_surface_radial_bounds(k, &fp.surface, cyl)?
-                    .is_some_and(|(r_min, _)| r_min >= limit)
-                {
+                if !round_surface_certifies(k, &fp.surface, cyl, RadialSide::Outside)? {
                     return Ok(false);
                 }
             }

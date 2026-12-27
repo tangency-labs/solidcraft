@@ -332,9 +332,27 @@ fn a_ring_that_fits_its_pin_exactly_shares_no_material_with_it() {
     verdict_is(&k, &mut ring, &mut pin, 1e-6, Verdict::Yes);
     let shared = interiors_disjoint(&k, &mut ring, &mut pin).unwrap();
     assert_eq!(shared, Verdict::Yes);
-    let mut thicker = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 8.01, 10.0).unwrap();
-    let shared = interiors_disjoint(&k, &mut ring, &mut thicker).unwrap();
-    assert_ne!(shared, Verdict::Yes);
+    // an overlap is never called none, however thin
+    for thicker in [0.01, 1e-7, 1e-10, 1e-12] {
+        let at = Point3::new(0.0, 0.0, -5.0);
+        let mut thicker = create_cylinder(&mut k, at, 8.0 + thicker, 10.0).unwrap();
+        let shared = interiors_disjoint(&k, &mut ring, &mut thicker).unwrap();
+        assert_ne!(shared, Verdict::Yes);
+        let shared = interiors_disjoint(&k, &mut thicker, &mut ring).unwrap();
+        assert_ne!(shared, Verdict::Yes);
+    }
+}
+
+/// The same from the inside: a ball in a tube bored to its own radius, and to a hair less.
+#[test]
+fn a_ball_that_fits_its_tube_exactly_shares_no_material_with_it() {
+    let mut k = k();
+    for (less, apart) in [(0.0, true), (1e-12, false), (1e-10, false), (1e-7, false)] {
+        let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 10.0), 5.0).unwrap();
+        let mut tube = sleeve(&mut k, 5.0 - less);
+        let shared = interiors_disjoint(&k, &mut ball, &mut tube).unwrap();
+        assert_eq!(shared == Verdict::Yes, apart, "{less} less: {shared:?}");
+    }
 }
 
 #[test]
