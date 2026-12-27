@@ -1720,6 +1720,9 @@ impl Dialog {
     /// its inputs take it; Plane, Axis and Point open as the method their picks call for
     /// (`dialogs_auto`). `None` for a command that has no dialog.
     pub fn for_command(app: &SolveApp, id: &str) -> Option<Dialog> {
+        // Extrude Cut (#9507) is Extrude's window, opened at a cut.
+        let extrude_cut = id == "solid.extrude_cut";
+        let id = if extrude_cut { "solid.extrude" } else { id };
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
         let mut d = match id {
@@ -2187,11 +2190,15 @@ impl Dialog {
                 Dialog::new(kind, inputs)
             }
         };
-        recall(app, &mut d);
-        if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
-            set_thin(&mut d.inputs, true);
+        if extrude_cut {
+            start_extrude_cut(&mut d);
+        } else {
+            recall(app, &mut d);
+            if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
+                set_thin(&mut d.inputs, true);
+            }
+            crate::op_auto::start_new_body(app, &mut d);
         }
-        crate::op_auto::start_new_body(app, &mut d);
         // Patterns of features picked in the timeline: the objects are features. Construction
         // planes, axes and points stand for their geometry (e.g. a mirror plane or pattern axis),
         // not features to repeat (#25338).
@@ -8437,9 +8444,10 @@ fn auto_operation(app: &SolveApp, d: &mut Dialog) {
         let new_first = smart.picked.first() != picked.first();
         let picked = picked.to_vec();
         let side_of_pick = if new_first && !smart.manual_dir { picked.first().and_then(|first| picked_side(app, d, first)) } else { None };
-        let Kind::Extrude { direction, smart, .. } = &mut d.kind else { return };
+        let Kind::Extrude { direction, operation, smart, .. } = &mut d.kind else { return };
         smart.picked = picked;
         smart.latch = None;
+        smart.point_cut |= smart.extrude_cut && new_first && *operation == crate::op_auto::CUT;
         if *direction < 2
             && let Some(dir) = side_of_pick
         {
@@ -9743,9 +9751,25 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
     }
 }
 
+/// Extrude Cut (#9507, #10714): a new Extrude window set to Cut, through all, as if both were picked
+/// by hand. [`auto_operation`] turns it into the body once a profile is picked. It starts the same way
+/// every time, whatever was extruded before (see [`remember`]).
+fn start_extrude_cut(d: &mut Dialog) {
+    let Kind::Extrude { operation, auto_op, all, smart, .. } = &mut d.kind else { return };
+    *operation = crate::op_auto::CUT;
+    *auto_op = false;
+    *all = true;
+    smart.extrude_cut = true;
+    d.op_auto.manual = true;
+}
+
 /// Keep the options and values of an applied dialog for the next one of the same command.
 pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     if !app.preferences.remember_dialog_values {
+        return;
+    }
+    // Extrude Cut's Cut and All are its own: the next Extrude opens as the last Extrude was.
+    if matches!(&dialog.kind, Kind::Extrude { smart, .. } if smart.extrude_cut) {
         return;
     }
     let mut kind = dialog.kind.clone();

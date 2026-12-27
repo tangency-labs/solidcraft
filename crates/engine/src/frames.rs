@@ -183,7 +183,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
-        "solid.extrude" => &[
+        "solid.extrude" | "solid.extrude_cut" => &[
             ("face", Pick),
             ("faces", Picks),
             ("face_body", Body),
@@ -1755,7 +1755,7 @@ const MAX_PICK_DEPTH: usize = 8;
 /// From Object).
 fn object_points(id: &str) -> &'static [&'static str] {
     match id {
-        "solid.extrude" => &["to", "from"],
+        "solid.extrude" | "solid.extrude_cut" => &["to", "from"],
         "solid.revolve" => &["to"],
         _ => &[],
     }
@@ -2439,8 +2439,12 @@ fn map_local_with_input(
     } else {
         obj
     };
-    let face_captures = if matches!(id, "solid.extrude" | "solid.revolve") { face_captured_bodies(s, world, &command_frames, obj) } else { None };
-    let design = if matches!(id, "solid.extrude" | "solid.revolve") && !face_profile(obj) {
+    let face_captures = if matches!(id, "solid.extrude" | "solid.extrude_cut" | "solid.revolve") {
+        face_captured_bodies(s, world, &command_frames, obj)
+    } else {
+        None
+    };
+    let design = if matches!(id, "solid.extrude" | "solid.extrude_cut" | "solid.revolve") && !face_profile(obj) {
         sketch_component(s, obj).and_then(|c| pending_component_frame(s, c))
     } else {
         None

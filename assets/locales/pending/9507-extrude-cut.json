@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.solid_extrude_cut": "Extrude Cut",
+    "help.solid.extrude_cut": "Pushes a sketch profile into a body and removes the material it passes through. It opens Extrude set to Cut, through the whole body. Use it for holes, slots and pockets."
+  },
+  "ar": {
+    "cmd.solid_extrude_cut": "قطع بالبثق",
+    "help.solid.extrude_cut": "يدفع مقطع رسم داخل جسم ويزيل المادة التي يمر بها. يفتح البثق مضبوطًا على القطع عبر الجسم كله. استخدمه للثقوب والشقوق والتجاويف."
+  },
+  "he": {
+    "cmd.solid_extrude_cut": "חיתוך בשיחול",
+    "help.solid.extrude_cut": "דוחף פרופיל של סקיצה לתוך גוף ומסיר את החומר שהוא עובר בו. נפתח חלון השיחול במצב חיתוך דרך כל הגוף. מתאים לחורים, לחריצים ולכיסים."
+  },
+  "ja": {
+    "cmd.solid_extrude_cut": "押し出しカット",
+    "help.solid.extrude_cut": "スケッチの輪郭をボディに押し込み、通過した部分の材料を取り除きます。押し出しを、ボディ全体を貫通するカットの設定で開きます。穴、溝、ポケットに使います。"
+  },
+  "vi": {
+    "cmd.solid_extrude_cut": "Đùn cắt",
+    "help.solid.extrude_cut": "Đẩy biên dạng phác thảo vào khối và bỏ phần vật liệu nó đi qua. Lệnh mở Đùn ở chế độ Cắt, xuyên qua toàn bộ khối. Dùng cho lỗ, rãnh và hốc."
+  },
+  "zh": {
+    "cmd.solid_extrude_cut": "拉伸切除",
+    "help.solid.extrude_cut": "将草图轮廓推入实体，去除其经过的材料。打开的拉伸窗口已设为切除并贯穿整个实体。用于孔、槽和凹槽。"
+  }
+}

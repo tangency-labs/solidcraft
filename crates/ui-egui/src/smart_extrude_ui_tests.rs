@@ -459,3 +459,77 @@ fn the_extrude_options_show_their_labels_whole() {
         }
     }
 }
+
+/// Whether the open extrude goes through all.
+fn through_all(h: &Harness) -> bool {
+    matches!(&h.app.dialog, Some(Dialog { kind: Kind::Extrude { all: true, .. }, .. }))
+}
+
+/// #9507, #10714: Extrude Cut opens at Cut, through all and into the body; OK alone cuts right through.
+/// Extrude opened afterwards is as it always was, also with the last values remembered.
+#[test]
+fn extrude_cut_opens_at_a_cut_through_the_body() {
+    for remember in [false, true] {
+        let mut h = box_with_top_extrude(false);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.app.preferences.remember_dialog_values = remember;
+        h.step(&json!({"start":"solid.extrude_cut"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "the sketch's profile is taken");
+        assert_eq!(state(&h), (1, CUT, false), "Cut, turned into the box");
+        assert!(through_all(&h));
+        assert_eq!(h.app.last_command.as_ref().map(|c| c.0.as_str()), Some("solid.extrude_cut"), "Repeat opens it again");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK");
+        assert!((volume(&h) - 3000.0).abs() < 1e-6, "a 10 x 10 hole through the 10 mm box: {}", volume(&h));
+
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        let (_, operation, auto) = state(&h);
+        assert!(auto && operation != CUT && !through_all(&h), "Extrude opens as before (remember {remember})");
+    }
+}
+
+/// The profile picked after Extrude Cut has opened turns the cut too, from either side of the box:
+/// a sketch on its top cuts down and one on its bottom cuts up. A direction set by hand stays.
+#[test]
+fn extrude_cut_turns_into_the_body_from_either_side() {
+    for (z, view, into) in [(10.0, "top", 1), (0.0, "bottom", 0)] {
+        for by_hand in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+            h.app.run("sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[15,15]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("select.clear", json!({})).unwrap();
+            h.step(&json!({"call":"ui.view","params":{"view":view}})).unwrap();
+            h.settle();
+            h.step(&json!({"start":"solid.extrude_cut"})).unwrap();
+            h.frames(3);
+            if h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty() {
+                h.step(&json!({"click":{"world":[10,10,z]}})).unwrap();
+                h.frames(3);
+            }
+            assert_eq!(state(&h), (into, CUT, false), "{view}: into the box");
+            if by_hand {
+                h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+                h.frames(3);
+                assert_eq!(state(&h).0, 1 - into, "{view}: Reverse is kept");
+                continue;
+            }
+            h.step(&json!({"key":"Enter"})).unwrap();
+            assert!((volume(&h) - 3000.0).abs() < 1e-6, "{view}: {}", volume(&h));
+        }
+    }
+}
+
+/// "Start in New Body" is about features whose operation nobody chose: Extrude Cut's is chosen.
+#[test]
+fn extrude_cut_stays_a_cut_with_start_in_new_body() {
+    let mut h = box_with_top_extrude(false);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.preferences.new_body_default = true;
+    h.step(&json!({"start":"solid.extrude_cut"})).unwrap();
+    h.frames(3);
+    assert_eq!(state(&h), (1, CUT, false));
+}

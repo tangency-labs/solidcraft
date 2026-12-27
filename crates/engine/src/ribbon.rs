@@ -119,7 +119,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "CREATE",
         promoted: 3,
-        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge", "form.prototype.create"],
+        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge", "solid.extrude_cut", "form.prototype.create"],
     },
     Section {
         tab: "MODEL",

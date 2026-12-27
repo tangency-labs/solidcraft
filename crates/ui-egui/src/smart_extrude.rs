@@ -52,6 +52,8 @@ pub struct Smart {
     pub auto: Option<(u64, Option<&'static str>)>,
     /// Cut was just chosen by hand: the direction turns into the body if it points away (#18243).
     pub point_cut: bool,
+    /// Opened by Extrude Cut (#9507): each new profile turns the cut into the body.
+    pub extrude_cut: bool,
 }
 
 /// One-side direction for a new pick: 0 (along the normal) or 1 (reversed). `ray` is the view

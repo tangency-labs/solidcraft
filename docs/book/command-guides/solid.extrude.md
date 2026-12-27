@@ -28,6 +28,13 @@ body. For example, a rectangle extruded 20 mm becomes a rectangular block.
 | Target bodies | Chooses which existing bodies take part in a join, cut or intersection. | Several bodies lie in the extrusion's path. |
 | Thin Extrude | Builds walls along curves; thickness and side control where the material lies. Two-sided walls can have different thicknesses. | Make ribs, walls or rings without drawing both wall boundaries. |
 
+#### Extrude Cut
+
+**Extrude Cut** opens this same window set to **Cut** and **All**, turned into the body, so a hole
+through a part takes a profile and **OK**. Every choice can still be changed. It is in the
+**Create** menu and in command search; Customize Toolbar puts it on the ribbon, and Preferences >
+Shortcuts gives it a key.
+
 #### Try it: a 20 mm block
 
 1. Create a sketch on the XY plane and draw a closed rectangle.

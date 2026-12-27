@@ -569,6 +569,15 @@ pub static COMMANDS: &[CommandSpec] = &[
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body (body: the whole tool body as it is, a surface body or a solid; a solid leaves the part inside it and the rest), tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live bodies cut whole) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
             feature_common_doc!(),
         )),
+    // Extrude with its operation set to Cut, so that a cut has a button, a key and a search entry of
+    // its own (#9507, #10714). Its window is Extrude's, which runs `solid.extrude`.
+    CommandSpec::new("solid.extrude_cut", "Extrude Cut", crate::checked!("solid.extrude_cut", extrude_cut)).begins_edit()
+        .at("SOLID", "CREATE")
+        .icon("extrude_cut")
+        .contract(&EXTRUDE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .from_selection(super::model_selection::profiles)
+        .params("as solid.extrude; operation?: cut (always: any other operation is refused)"),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
         .contract(&PRESS_PULL_CONTRACT)
         .output(output_schema_for::<PressPullResult>)
@@ -2203,6 +2212,20 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             doc.appearances.bodies.insert(piece.clone(), look);
         }
     }
+}
+
+/// Extrude Cut (#9507): [`extrude`] with its operation set to Cut. An operation given anyway must
+/// be `cut`: another one is refused, never quietly replaced.
+fn extrude_cut(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.extrude_cut";
+    let mut params = p.as_object().cloned().unwrap_or_default();
+    if let Some(given) = params.get("operation").filter(|v| !v.is_null())
+        && !given.as_str().is_some_and(|op| op.eq_ignore_ascii_case("cut"))
+    {
+        return Err(bad(cmd, format!("the operation is always cut, not {given}: use solid.extrude for the others")));
+    }
+    params.insert("operation".into(), serde_json::json!("cut"));
+    extrude(s, &Value::Object(params))
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {

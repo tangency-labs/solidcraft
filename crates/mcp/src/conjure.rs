@@ -240,6 +240,9 @@ fn expects_geometry_change(command: &str, params: &Value) -> bool {
     ) {
         return true;
     }
+    if id == "solid.extrude_cut" {
+        return true;
+    }
     if matches!(id, "solid.extrude" | "solid.revolve" | "solid.sweep" | "solid.loft" | "solid.box" | "solid.cylinder" | "solid.cone" | "solid.sphere")
     {
         return matches!(params.get("operation").and_then(Value::as_str), Some("cut" | "intersect"));

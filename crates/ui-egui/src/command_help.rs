@@ -359,6 +359,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.draft",
     "solid.emboss",
     "solid.extrude",
+    "solid.extrude_cut",
     "solid.fillet",
     "solid.finger_joint",
     "solid.hole",
