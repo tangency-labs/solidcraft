@@ -4814,13 +4814,17 @@ fn rail_edge_at(pseudo: &FilletBrep, fv: VertexId) -> Result<EdgeId> {
 /// [`cap_end_whose_rail_misses_side_edge`] ends: its rail misses its side edge without running
 /// past that edge's far end, the side edge turning back short of the rail (its point nearest
 /// the rail lies inside it, as a straight side beside an arc's rail has it), and neither the
-/// blended edge, the end face nor the rail's face runs on tangentially there. An End another
+/// blended edge, the end face nor the rail's face runs on tangentially there. The rail lies on
+/// its face where the two come nearest: a rail on the edge's other side is off the face, the
+/// blend takes the whole face there, no cap's edge on the face reaches the rail, and the end
+/// face continued closes the open end (#39682). An End another
 /// blend's End faces is left to the overflow's open end, as is one whose rail cannot be placed
 /// and one whose side edge is nearest the rail at one of its ends (an earlier chamfer's edge
 /// beside a chamfer's rail, `neighbouring_unequal_chamfers_build_in_either_history_order`).
 ///
 /// # Errors
-/// Those of the topology walks and the tangency tests; a cancelled or unported rail solve.
+/// Those of the topology walks and the tangency tests; those of the drop of the rail's point
+/// onto its face and its classification there; a cancelled or unported rail solve.
 #[allow(clippy::too_many_arguments)] // the End's topology, as `calc_end_edge_geom` holds it
 fn overflow_end_turns_back_short_of_rail(
     k: &Kernel,
@@ -4858,6 +4862,37 @@ fn overflow_end_turns_back_short_of_rail(
         || rail_rolls_on_past_side_edge(k, target, corner, side_eu, rail_face)?
     {
         return Ok(false);
+    }
+    // T, the rail's point nearest the side edge: on the rail's face, or past the edge, off it.
+    // The rail approximates the contact line, so T is judged by its foot on the face's surface
+    let nearest_on_rail = rail_curve.evaluate_point(k, rail_gap(k, &rail_curve, q)?.1)?;
+    let surface = crate::topology::face::p2::surface(target, rail_face)?
+        .ok_or_else(|| face_without_surface(OP, rail_face))?
+        .clone_for_evaluation()?;
+    let foot = surface.drop_point::<NoObject>(
+        k,
+        nearest_on_rail,
+        &surface.natural_uv_domain_with_nurb(k)?,
+        &DropPointOptions::default(),
+    )?;
+    // (a drop that fails says nothing about T)
+    if foot.success {
+        let foot = surface.evaluate_point(k, foot.result_uv)?;
+        let zone = zone_tol3d(k, target.face(rail_face)?.tolerance);
+        let mut on = PointClassification::new(zone);
+        point_3d_classify(
+            k,
+            target,
+            rail_face,
+            foot,
+            zone,
+            true,
+            &mut on,
+            Point3dClassifyOptions::default(),
+        )?;
+        if on.point_class() == PointClassType::Unknown {
+            return Ok(false);
+        }
     }
     match radius_reaching_side_edge_end(k, target, corner, solvers, fil_eu, side_eu, other_face) {
         Ok((past, _)) => Ok(!past),
