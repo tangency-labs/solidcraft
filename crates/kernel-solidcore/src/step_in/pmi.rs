@@ -393,28 +393,62 @@ fn is_datum_target(e: &Entity) -> bool {
     e.has("DATUM_TARGET") || e.has("PLACED_DATUM_TARGET_FEATURE")
 }
 
-/// Whether `e` is a dimension of any kind, read or not. The kinds of a size and of a location are
-/// named after them (`DIMENSIONAL_LOCATION_WITH_PATH`).
+/// Whether `e` is a dimension of any kind, read or not.
 fn is_dimension(e: &Entity) -> bool {
-    e.records.iter().any(|r| {
-        r.name.starts_with("DIMENSIONAL_SIZE")
-            || r.name.starts_with("DIMENSIONAL_LOCATION")
-            || matches!(r.name.as_str(), "ANGULAR_SIZE" | "ANGULAR_LOCATION" | "DIRECTED_DIMENSIONAL_LOCATION")
+    dimension_name(e).is_some()
+}
+
+/// The record that makes `e` a dimension. The kinds of a size and of a location are named after
+/// them (`DIMENSIONAL_LOCATION_WITH_PATH`).
+fn dimension_name(e: &Entity) -> Option<&str> {
+    e.records.iter().map(|r| r.name.as_str()).find(|name| {
+        name.starts_with("DIMENSIONAL_SIZE")
+            || name.starts_with("DIMENSIONAL_LOCATION")
+            || matches!(*name, "ANGULAR_SIZE" | "ANGULAR_LOCATION" | "DIRECTED_DIMENSIONAL_LOCATION")
     })
 }
 
 /// Whether `e` is a geometric tolerance, of a characteristic this reader knows or not.
 fn is_tolerance(e: &Entity) -> bool {
-    e.records.iter().any(|r| {
-        tolerance_kind(&r.name).is_some()
-            || r.name.starts_with("GEOMETRIC_TOLERANCE_WITH_")
-            || matches!(r.name.as_str(), "GEOMETRIC_TOLERANCE" | "MODIFIED_GEOMETRIC_TOLERANCE" | "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
+    tolerance_name(e).is_some()
+}
+
+/// The record that makes `e` a tolerance: the one of its characteristic, when it has one.
+fn tolerance_name(e: &Entity) -> Option<&str> {
+    let names = || e.records.iter().map(|r| r.name.as_str());
+    names().find(|name| tolerance_kind(name).is_some()).or_else(|| {
+        names().find(|name| {
+            name.starts_with("GEOMETRIC_TOLERANCE_WITH_")
+                || matches!(*name, "GEOMETRIC_TOLERANCE" | "MODIFIED_GEOMETRIC_TOLERANCE" | "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
+        })
     })
 }
 
 /// One line counting the text notes, and one counting the callouts that are only drawn: linked to
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
+    counted_notes_and_drawings(ex).0
+}
+
+/// How many text notes and only drawn callouts [`notes_and_drawings`] counts.
+pub(super) fn notes_and_drawn(ex: &Exchange) -> usize {
+    counted_notes_and_drawings(ex).1
+}
+
+/// Whether `e` is a datum feature, datum target, tolerance or dimension, read or not.
+pub(super) fn is_item(e: &Entity) -> bool {
+    items(e).next().is_some()
+}
+
+/// The datum feature, datum target, tolerance and dimension that `e` is, each by its record. One
+/// instance can be several, such as a datum feature that is also a size.
+pub(super) fn items(e: &Entity) -> impl Iterator<Item = &str> {
+    let datum = ["DATUM_FEATURE"].into_iter().filter(|name| e.has(name));
+    let target = ["PLACED_DATUM_TARGET_FEATURE", "DATUM_TARGET"].into_iter().find(|name| e.has(name));
+    datum.chain(target).chain(tolerance_name(e)).chain(dimension_name(e))
+}
+
+fn counted_notes_and_drawings(ex: &Exchange) -> (Vec<String>, usize) {
     let mut notes: BTreeSet<u64> = BTreeSet::new();
     // The callouts and drawn annotations linked to a datum, tolerance or dimension, and to texts.
     let mut semantic: BTreeSet<u64> = BTreeSet::new();
@@ -422,11 +456,28 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     // The annotations each callout is made of.
     let mut contents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut drawings = Vec::new();
+    // The texts about the part as a whole, and the properties that have a value: the import keeps
+    // such a text as the part's own property, or warns of it.
+    let (mut of_part, mut valued): (Vec<u64>, BTreeSet<u64>) = Default::default();
+    // The drawings linked to a datum, by datum, and the datums a feature, target or size names: a
+    // datum on its own is neither read nor listed.
+    let (mut of_datum, mut named): (Vec<(u64, u64)>, BTreeSet<u64>) = Default::default();
     for (id, e) in &ex.entities {
         for r in &e.records {
             match r.name.as_str() {
                 "PROPERTY_DEFINITION" if r.params.first().and_then(Param::as_str) == Some("semantic text") => {
                     notes.insert(*id);
+                    let of = r.params.get(2).and_then(Param::as_ref_id).and_then(|of| ex.get(of)).map_or("", Entity::name);
+                    if !e.is_complex() && matches!(of, "PRODUCT_DEFINITION" | "PRODUCT_DEFINITION_SHAPE") {
+                        of_part.push(*id);
+                    }
+                }
+                "PROPERTY_DEFINITION_REPRESENTATION" => valued.extend(r.params.first().and_then(Param::as_ref_id)),
+                "SHAPE_ASPECT_RELATIONSHIP" => {
+                    let ref_at = |at: usize| r.params.get(at).and_then(Param::as_ref_id);
+                    if ref_at(2).and_then(|feature| ex.get(feature)).is_some_and(is_item) {
+                        named.extend(ref_at(3));
+                    }
                 }
                 "DRAUGHTING_MODEL_ITEM_ASSOCIATION"
                 | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_EXTERNAL_IMAGE_PLACEMENT"
@@ -437,8 +488,10 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4))
                         && let Some(w) = ex.get(what)
                     {
-                        if is_tolerance(w) || is_dimension(w) || is_datum_target(w) || w.has("DATUM_FEATURE") || w.has("DATUM") {
+                        if is_item(w) {
                             semantic.insert(drawing);
+                        } else if w.has("DATUM") {
+                            of_datum.push((what, drawing));
                         } else if w.has("PROPERTY_DEFINITION") {
                             texts.entry(drawing).or_default().push(what);
                         }
@@ -466,6 +519,10 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     }
     // A complex annotation has a record of each of its kinds.
     drawings.dedup();
+    semantic.extend(of_datum.iter().filter(|(datum, _)| named.contains(datum)).map(|(_, drawing)| *drawing));
+    for text in of_part.iter().filter(|text| valued.contains(text)) {
+        notes.remove(text);
+    }
     notes.extend(drawings.iter().filter_map(|d| texts.get(d)).flatten());
     // The file can link the callout or one of the annotations in it.
     let parts: BTreeSet<u64> = contents.values().flatten().copied().collect();
@@ -479,7 +536,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     if drawn > 0 {
         out.push(format!("{}: only drawn, with no datum, tolerance or dimension to read", count(drawn, "callout")));
     }
-    out
+    (out, notes.len() + drawn)
 }
 
 /// What the file's other records say of a tolerance.
