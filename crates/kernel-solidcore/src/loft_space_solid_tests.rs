@@ -340,23 +340,32 @@ fn volume(b: &Body, what: &str) -> f64 {
     measure(b).unwrap().volume
 }
 
-/// The control points of the end of `b` over its first section, or its last.
-fn end_net(b: &Body, last: bool) -> Vec<Vec3> {
+/// The control points, row by row, of the end of `b` over its first section, or its last.
+fn end_net(b: &Body, last: bool) -> Vec<Vec<Vec3>> {
     let face = caps(b)[usize::from(last)];
     match b.record().faces[face].parameters() {
-        Surface::Spline { points, .. } => points.iter().flatten().map(|p| Vec3::from(*p)).collect(),
-        Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().map(|[x, y, z, w]| Vec3::new(x / w, y / w, z / w)).collect(),
+        Surface::Spline { points, .. } => points.iter().map(|row| row.iter().map(|p| Vec3::from(*p)).collect()).collect(),
+        Surface::RationalSpline { homogeneous, .. } => {
+            homogeneous.iter().map(|row| row.iter().map(|[x, y, z, w]| Vec3::new(x / w, y / w, z / w)).collect()).collect()
+        }
         other => panic!("an end that is no fitted surface: {other:?}"),
     }
 }
 
-/// Two ends are one surface: as many control points, the same in turn. The fits differ by rounding at
-/// most, which the control points past the loop, hanging on little, take up to 1e-7 of; 1e-6 is the
-/// kernel's same-point tolerance.
-fn one_end(a: &[Vec3], b: &[Vec3], what: &str) {
-    assert_eq!(a.len(), b.len(), "{what}");
-    let off = a.iter().zip(b).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
-    assert!(off <= 1e-6, "{what}: {off}");
+/// Two ends are one surface: as many control points, the same in turn, or in turn with rows and columns
+/// changed over: a sewn solid turns a face whose normal points into it by swapping its u and v, and two
+/// lofts on either side of a loop have opposite normals there. The fits differ by rounding at most,
+/// which the control points past the loop, hanging on little, take up to 1e-7 of; 1e-6 is the kernel's
+/// same-point tolerance.
+fn one_end(a: &[Vec<Vec3>], b: &[Vec<Vec3>], what: &str) {
+    let columns = b.first().map_or(0, Vec::len);
+    let turned: Vec<Vec<Vec3>> = (0..columns).map(|k| b.iter().map(|row| row[k]).collect()).collect();
+    let off = |b: &[Vec<Vec3>]| {
+        let alike = a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.len() == q.len());
+        alike.then(|| a.iter().flatten().zip(b.iter().flatten()).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max))
+    };
+    let offs = [off(b), off(&turned)];
+    assert!(offs.iter().flatten().any(|off| *off <= 1e-6), "{what}: {offs:?}");
 }
 
 /// A loft cut in two at a bent loop of its own walls is its two halves (#42375). The middle loop's
@@ -403,8 +412,11 @@ fn two_lofts_on_one_bent_loop_combine_without_a_sliver() {
 ///
 /// - with the loop drawn from another corner, or the other way round,
 /// - with the sections the other way up in the list, the loop the last one,
-/// - under a polygon of six corners, one in the middle of a side, for which the loft cuts one of the
-///   loop's lines in two,
+/// - under a polygon of six corners, for which the loft cuts one of the loop's lines in two. The sixth
+///   stands off the middle of the second side by a tenth of the side's length L. The wall there leaves
+///   the upright one by a tenth of L at the corner, evenly less down to the loop and along to the side's
+///   ends, so it adds L · L/10 · h/4, h the height over the line's middle (half of L · L/10 all along,
+///   and half of that from the loop up),
 /// - with a third section past the flat one,
 /// - moved by (100, -50, 20) with everything, when it is moved back.
 #[test]
@@ -425,19 +437,22 @@ fn the_end_over_a_loop_is_the_same_under_any_loft() {
     let b = on(&[flat(&A, 30.0), ring(&A, 0, false)]);
     one_end(&end_net(&b, true), &want, "the last section");
     let mut six = A.to_vec();
-    six.insert(2, std::array::from_fn(|i| 0.5 * (A[1][i] + A[2][i])));
+    let [mx, my, mz] = std::array::from_fn(|i| 0.5 * (A[1][i] + A[2][i]));
+    let (dx, dy) = (A[2][0] - A[1][0], A[2][1] - A[1][1]);
+    six.insert(2, [mx + 0.1 * dy, my - 0.1 * dx, mz]);
     let b = on(&[ring(&A, 0, false), flat(&six, 30.0)]);
     let start = caps(&b)[0];
     let around = b.record().edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == start)).count();
     assert_eq!(around, 6, "a line of the loop is cut in two");
-    assert!(close(volume(&b, "six"), volume(&low, "30"), 1e-7));
+    let more = 0.1 * (dx * dx + dy * dy) * (30.0 - mz) / 4.0;
+    assert!(close(volume(&b, "six"), volume(&low, "30") + more, 1e-7));
     one_end(&end_net(&b, false), &want, "with a line cut in two");
     let b = on(&[ring(&A, 0, false), flat(&A, 30.0), ring(&Z.map(|[x, y, z]| [x, y, z + 40.0]), 0, false)]);
     one_end(&end_net(&b, false), &want, "with a third section");
     let by = [100.0, -50.0, 20.0];
     let there = A.map(|p| std::array::from_fn(|i| p[i] + by[i]));
     let b = on(&[ring(&there, 0, false), flat(&there, 50.0)]);
-    let home: Vec<Vec3> = end_net(&b, false).into_iter().map(|p| p - Vec3::from(by)).collect();
+    let home: Vec<Vec<Vec3>> = end_net(&b, false).iter().map(|row| row.iter().map(|p| *p - Vec3::from(by)).collect()).collect();
     one_end(&home, &want, "moved");
 }
 

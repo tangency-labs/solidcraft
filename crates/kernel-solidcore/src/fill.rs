@@ -704,16 +704,12 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 /// the loop's points; `None` for one within the first tolerance.
 ///
 /// A loop that bounds no height field gets the general fill, whose patches end on the body's own
-/// edges: its surface is the same for two bodies that cut the loop into the same edges. One with an
-/// edge that has no spline form ([`has_spline_form`]) has no shape to read: it is closed by its plane
-/// where it is flat, and refused where it is not, since no fitted surface can end on such an edge.
+/// edges: its surface is the same for two bodies that cut the loop into the same edges. A traced edge
+/// has no spline form to read, and is refused by name ([`iso_edge`]); a circle or ellipse always has one
+/// in a record.
 pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<(Body, Option<f64>)> {
     let record = crate::native::brep_record(body)?;
     let mut chain = closed_chain(&record, edges.to_vec())?;
-    let bare = |&(e, _): &(usize, bool)| record.edges.get(e).is_some_and(|edge| !has_spline_form(edge.parameters()));
-    if chain.iter().any(bare) {
-        return Ok((fill_chain(body, &record, &chain, 0.0, None)?, None));
-    }
     let shape = loop_shape(&record, &chain)?;
     // The edges as the loop's shape runs them.
     let (first, along) = shape.first().ok_or_else(|| KernelError::Failed("patch: the loop's start".into()))?;
@@ -772,15 +768,6 @@ const LOOSER: [f64; 2] = [10.0, 100.0];
 /// its gap ([`hold_gap`]) and it is sewn to the walls at ten times it, so two corners stay apart by more
 /// than what their vertices hold together, and the end is sewn at half the side at most.
 const SIDE_PARTS: f64 = 20.0;
-
-/// Whether the curve is a polynomial or rational one, whose control points [`iso_edge`] reads. A circle
-/// or ellipse held without its NURBS form and a traced curve are not.
-fn has_spline_form(curve: &b::Curve) -> bool {
-    match curve {
-        b::Curve::Line { .. } | b::Curve::Polyline { .. } | b::Curve::Spline { .. } | b::Curve::RationalSpline { .. } => true,
-        b::Curve::Circle { .. } | b::Curve::Ellipse { .. } | b::Curve::SurfaceIntersection { .. } => false,
-    }
-}
 
 /// At how many places along each side of a loop its size and its plane are read.
 const SHAPE_POINTS: u32 = 16;
@@ -1556,31 +1543,6 @@ mod tests {
 
     fn regular(n: usize, phase: f64) -> Vec<Vec2> {
         (0..n).map(|k| Vec2::from_angle(phase + k as f64 * std::f64::consts::TAU / n as f64) * 20.0).collect()
-    }
-
-    /// A flat end needs no spline form of its loop's edges: the rim of a tube of radius 10, 30 high, held
-    /// as a bare circle, is closed by its plane at 30, a disc of area 100π.
-    #[test]
-    fn a_flat_end_over_a_bare_circle_is_its_plane() {
-        let solid = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
-        let side = 10.0 * 0.5f64.sqrt();
-        let mut walls = record(&copy_faces(&solid, &[Vec3::new(side, side, 15.0)]).unwrap());
-        let height = |walls: &b::Brep, e: &b::Edge| walls.vertices[e.vertices[0] as usize].point[2];
-        let rims: Vec<usize> =
-            (0..walls.edges.len()).filter(|e| walls.edges[*e].uses.len() == 1 && height(&walls, &walls.edges[*e]) > 29.0).collect();
-        let &[rim] = rims.as_slice() else { panic!("one closed edge at the top: {rims:?}") };
-        let start = v3(walls.vertices[walls.edges[rim].vertices[0] as usize].point);
-        let x = (start - Vec3::new(0.0, 0.0, 30.0)) / 10.0;
-        let y = Vec3::Z.cross(x);
-        let frame = b::Frame { origin: [0.0, 0.0, 30.0], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] };
-        let edge = &mut walls.edges[rim];
-        (edge.curve, edge.nurbs, edge.interval) = (b::Curve::Circle { frame, radius: 10.0 }, None, [0.0, std::f64::consts::TAU]);
-        let walls = Body::from_record(walls).unwrap();
-        let (end, off) = super::patch_edge_loop(&walls, &[rim]).unwrap();
-        assert_eq!(off, None);
-        assert!(matches!(first_surface(&end), b::Surface::Plane { .. }));
-        let area = measure(&end).unwrap().area;
-        assert!((area - 100.0 * std::f64::consts::PI).abs() < 1e-6, "{area}");
     }
 
     /// The body's record.

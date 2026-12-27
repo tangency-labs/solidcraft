@@ -287,45 +287,58 @@ fn a_loop_on_the_edge_of_a_choice_has_one_surface_however_it_is_given() {
 }
 
 /// A curved loop whose box is exactly half as wide as long, cut into other arcs, has other numbers,
-/// so its fill can only agree to rounding, and the choices must keep clear of their edges: four arcs,
-/// each seen from above a quarter of the ellipse with half axes 40 and 20, that meet 3 up at the ends
-/// of the long axis and 3 down at the ends of the short one (each one's middle control point is at
-/// height 0). Whole, cut in halves, or at a fifth, the grids are the same and the control points
-/// agree to 1e-5: those past the loop hang on little and take up more of the rounding.
+/// so its fill can only agree to rounding, and the choices must keep clear of their edges: seen from above
+/// the ellipse with half axes 40 and 20, at the height 3 (x²/1600 - y²/400), so 3 up at the ends of the long
+/// axis, 3 down at the ends of the short one, and smooth all round. A quarter of the ellipse has the
+/// homogeneous control points (x, y, w) = (a, 1), ((a + b) v, v), (b, 1) with v = √½; times its own w,
+/// with the height's two squares, it is one arc of degree 4, whose control points are the products'
+/// (`times`). Whole, cut in halves, or at a fifth, the grids are the same and the control points agree
+/// to 1e-5: those past the loop hang on little and take up more of the rounding.
 #[test]
 fn a_curved_loop_cut_elsewhere_has_the_same_grid() {
-    let w = 0.5f64.sqrt();
-    let quarter = |k: usize| -> [[f64; 4]; 3] {
-        let end = |k: usize| {
-            [
-                [40.0, 0.0, 3.0],
-                [0.0, 20.0, -3.0],
-                [-40.0, 0.0, 3.0],
-                [0.0, -20.0, -3.0],
-            ][k % 4]
-        };
+    // The Bernstein control values of the product of two quadratics.
+    let times = |f: [f64; 3], g: [f64; 3]| -> [f64; 5] {
+        [
+            f[0] * g[0],
+            0.5 * (f[0] * g[1] + f[1] * g[0]),
+            (f[0] * g[2] + 4.0 * f[1] * g[1] + f[2] * g[0]) / 6.0,
+            0.5 * (f[1] * g[2] + f[2] * g[1]),
+            f[2] * g[2],
+        ]
+    };
+    let v = 0.5f64.sqrt();
+    let quarter = |k: usize| -> Vec<[f64; 4]> {
+        let end = |k: usize| [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][k % 4];
         let (a, b) = (end(k), end(k + 1));
-        let m = [(a[0] + b[0]) * w, (a[1] + b[1]) * w, 0.0, w];
-        [[a[0], a[1], a[2], 1.0], m, [b[0], b[1], b[2], 1.0]]
+        let [x, y] = [0, 1].map(|i| [a[i], (a[i] + b[i]) * v, b[i]]);
+        let w = [1.0, v, 1.0];
+        let (xw, yw, ww) = (times(x, w), times(y, w), times(w, w));
+        let (xx, yy) = (times(x, x), times(y, y));
+        (0..5)
+            .map(|i| [40.0 * xw[i], 20.0 * yw[i], 3.0 * (xx[i] - yy[i]), ww[i]])
+            .collect()
     };
     let mix = |a: [f64; 4], b: [f64; 4], t: f64| -> [f64; 4] {
         std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * t)
     };
-    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    // Each quarter cut at `t` by de Casteljau's steps.
+    let knots: Vec<f64> = [[0.0; 5], [1.0; 5]].concat();
+    // Each quarter cut at `t` by de Casteljau's steps: the first points of the levels, and the last.
     let cut_at = |t: f64| -> Vec<Edge> {
         (0..4)
             .flat_map(|k| {
-                let [a, m, b] = quarter(k);
-                let (p, q) = (mix(a, m, t), mix(m, b, t));
-                let c = mix(p, q, t);
-                [vec![a, p, c], vec![c, q, b]].map(|points| Edge(2, knots.clone(), points))
+                let mut level = quarter(k);
+                let (mut first, mut second) = (vec![level[0]], vec![level[4]]);
+                while level.len() > 1 {
+                    level = level.windows(2).map(|p| mix(p[0], p[1], t)).collect();
+                    first.push(level[0]);
+                    second.push(level[level.len() - 1]);
+                }
+                second.reverse();
+                [first, second].map(|points| Edge(4, knots.clone(), points))
             })
             .collect()
     };
-    let whole: Vec<Edge> = (0..4)
-        .map(|k| Edge(2, knots.clone(), quarter(k).to_vec()))
-        .collect();
+    let whole: Vec<Edge> = (0..4).map(|k| Edge(4, knots.clone(), quarter(k))).collect();
     let want = end_fill(&whole, 1e-4);
     let points = want.surface.homogeneous();
     for edges in [whole, cut_at(0.5), cut_at(0.2)]

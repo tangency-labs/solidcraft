@@ -412,24 +412,6 @@ impl LoopShape {
         Some(s.from + run * x)
     }
 
-    /// The place in [`KEYS`], from `first` on, of the first key that is not even along `arc`.
-    fn key_along(&self, arc: &Arc, first: usize, middle: &Middle) -> Option<usize> {
-        let points = (0..=LOOKS)
-            .map(|i| Some(arc.at(f64::from(i) / f64::from(LOOKS))?.0))
-            .collect::<Option<Vec<Vec3>>>()?;
-        let even = ALIKE * arc.reach();
-        let uneven = |key: &Key| {
-            let measures = points.iter().map(|p| key.of(*p, middle));
-            let (low, high) = measures.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), m| {
-                (l.min(m), h.max(m))
-            });
-            high - low > even
-        };
-        let rest = KEYS.iter().enumerate().skip(first);
-        let found = rest.filter(|(_, key)| uneven(key)).map(|(k, _)| k).next();
-        found.or(Some(first))
-    }
-
     /// Where a loop with no corner starts: the stretch that begins at its farthest point, the
     /// stretch the point lies in cut in two there.
     fn farthest(&self, stretches: &mut Vec<Stretch>, middle: &Middle) -> SplineResult<usize> {
@@ -461,7 +443,7 @@ impl LoopShape {
         let keys: Vec<usize> = self
             .arcs
             .iter()
-            .map(|arc| self.key_along(arc, first, middle))
+            .map(|arc| key_along(arc, first, middle))
             .collect::<Option<_>>()
             .ok_or_else(broken)?;
         let key = |k: usize| keys.get(stretches.get(k)?.arc).copied();
@@ -529,6 +511,24 @@ impl LoopShape {
         drop(stretches.splice(k..=k, parts));
         Ok(k + 1)
     }
+}
+
+/// The place in [`KEYS`], from `first` on, of the first key that is not even along `arc`.
+fn key_along(arc: &Arc, first: usize, middle: &Middle) -> Option<usize> {
+    let points = (0..=LOOKS)
+        .map(|i| Some(arc.at(f64::from(i) / f64::from(LOOKS))?.0))
+        .collect::<Option<Vec<Vec3>>>()?;
+    let even = ALIKE * arc.reach();
+    let uneven = |key: &Key| {
+        let measures = points.iter().map(|p| key.of(*p, middle));
+        let (low, high) = measures.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), m| {
+            (l.min(m), h.max(m))
+        });
+        high - low > even
+    };
+    let rest = KEYS.iter().enumerate().skip(first);
+    let found = rest.filter(|(_, key)| uneven(key)).map(|(k, _)| k).next();
+    found.or(Some(first))
 }
 
 fn broken() -> SplineError {
@@ -761,7 +761,7 @@ fn middle_of(arcs: &[Arc], stretches: &[Stretch]) -> SplineResult<(Middle, bool)
         let arc = arcs.get(s.arc).ok_or_else(broken)?;
         length += s.length;
         sum += integral(arc, [s.from, s.to], |p, v| p * v.len()).ok_or_else(broken)?;
-        area += integral(arc, [s.from, s.to], |p, v| p.cross(v)).ok_or_else(broken)?;
+        area += integral(arc, [s.from, s.to], Vec3::cross).ok_or_else(broken)?;
     }
     if !(length > 0.0 && length.is_finite()) {
         return invalid("a loop has no length");
