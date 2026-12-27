@@ -2623,10 +2623,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         swept_through: bool,
         /// A face cut along parameter lines of its B-spline surface (u or v constant) gets a
-        /// surface of its own: the same points over the face alone, a control net Edit Face,
-        /// Rebuild Surface and Match Surface take (#36722). The part cut away is then not under
-        /// the face any more: a later Untrim does not find it, and a later Extend continues the
-        /// face's own surface. Unset, as every design saved before it: the whole surface stays
+        /// surface of its own: the same points over the face alone, a control net Edit Face and
+        /// Rebuild Surface take (#36722), Match Surface on a surface body only. The part cut away
+        /// is then not under the face any more: a later Untrim does not find it, and a later Extend
+        /// continues the face's own surface. Unset, as every design saved before it: the whole surface stays
         /// under the face.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shrink_surface: bool,
