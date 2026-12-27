@@ -241,6 +241,7 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
 
 type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
 const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
+const OP_GROWN_CORNER: &str = "boolean::operand_tolerances::grown_corner_beside_an_edge";
 
 /// A cap on a cylindrical wall. The wall continues at the rim's radius. On a sphere or
 /// another varying-radius support, a radial gap at the cap can close immediately beside it.
@@ -351,6 +352,14 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
+/// The clearance of the corner feet of the two operands, and that of their parallel planes.
+fn distinct_clearances(k: &Kernel, a: &Brep, b: &Brep) -> Result<(f64, f64)> {
+    let zone = a.tolerance().min(b.tolerance());
+    let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
+    let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
+    Ok((first.min(second), distinct_parallel_planes(k, a, b)?))
+}
+
 /// The operands as they were before the gap between two parallel planes tightened them, for a
 /// boolean that is refused at that finer tolerance ([`matched_tolerances_or_without_planes`]).
 pub struct WithoutPlanes {
@@ -380,11 +389,7 @@ fn resolve_distinct_corner_feet(
     a: &mut Brep,
     b: &mut Brep,
 ) -> Result<Option<WithoutPlanes>> {
-    let zone = a.tolerance().min(b.tolerance());
-    let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
-    let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let feet = first.min(second);
-    let planes = distinct_parallel_planes(k, a, b)?;
+    let (feet, planes) = distinct_clearances(k, a, b)?;
     let before = (a.tolerance(), b.tolerance());
     let need = zone_tolerance(FEATURE_MARGIN * planes);
     let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
@@ -398,6 +403,105 @@ fn resolve_distinct_corner_feet(
     };
     tighten_for_clearance(k, a, b, feet.min(planes))?;
     Ok(kept.filter(|_| (a.tolerance(), b.tolerance()) != before))
+}
+
+/// Whether a corner of `body` wider than `need` stands beside a straight edge of `other`: no
+/// nearer than half of `clearance` and within twice the two tolerances. An edge of the corner
+/// that crosses the other one there takes the corner for the crossing, whatever the body's own
+/// tolerance resolves.
+fn grown_corner_beside_an_edge(
+    k: &Kernel,
+    body: &Brep,
+    other: &Brep,
+    need: f64,
+    clearance: f64,
+) -> Result<bool> {
+    let mut grown = Balls::of(body)?.by_x;
+    grown.retain(|&(_, zone)| zone > need);
+    if grown.is_empty() {
+        return Ok(false);
+    }
+    let mut straight = Vec::new();
+    let mut widest = 0.0f64;
+    for id in other.edges().ids() {
+        k.check_cancelled(OP_GROWN_CORNER)?;
+        let e = other.edge(id)?;
+        let Some(curve) = e
+            .curve
+            .as_ref()
+            .filter(|c| matches!(c.kind(), CurveKind::Line(_)))
+        else {
+            continue;
+        };
+        let start = curve.evaluate_point(k, e.interval.min())?;
+        let end = curve.evaluate_point(k, e.interval.max())?;
+        widest = widest.max(e.tolerance);
+        straight.push((start, end, e.tolerance));
+    }
+    let index = SpatialIndex::new(
+        straight
+            .iter()
+            .map(|&(p, q, _)| Some(Extent3d::from_points(p, q))),
+    );
+    let beside = |p: Point3, zone: f64, &(start, end, e_zone): &(Point3, Point3, f64)| {
+        let line = end - start;
+        let along = ((p - start).dot(line) / line.dot(line)).clamp(0.0, 1.0);
+        let apart = p.distance(start + along * line);
+        apart >= 0.5 * clearance && apart <= 2.0 * (zone + e_zone)
+    };
+    for (p, zone) in grown {
+        k.check_cancelled(OP_GROWN_CORNER)?;
+        let near = index.near_point(p, 2.0 * (zone + widest));
+        if near
+            .into_iter()
+            .filter_map(|i| straight.get(i))
+            .any(|edge| beside(p, zone, edge))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether [`tighten_grown_corners`] may change `a` or `b`: a corner of one, wider than its
+/// body's tolerance, stands beside a straight edge of the other.
+///
+/// # Errors
+/// Those of the topology walks and the curve evaluations; a cancellation.
+pub(super) fn has_grown_corner(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    Ok(grown_corner_beside_an_edge(k, a, b, a.tolerance(), 0.0)?
+        || grown_corner_beside_an_edge(k, b, a, b.tolerance(), 0.0)?)
+}
+
+/// Tightens each operand that has a corner wider than the narrowest feature between the two
+/// needs, beside a straight edge of the other ([`grown_corner_beside_an_edge`]), where both pass
+/// the check so tightened. [`tighten_for_clearance`] compares the bodies' tolerances alone and
+/// leaves such a corner wide. Returns whether an operand was tightened.
+///
+/// # Errors
+/// Those of the clearance measurement, the copies and the tolerance updates; a cancellation.
+pub(super) fn tighten_grown_corners(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<bool> {
+    let (feet, planes) = distinct_clearances(k, a, b)?;
+    let clearance = feet.min(planes);
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    if !(need > 0.0 && need.is_finite()) {
+        return Ok(false);
+    }
+    let grown_a = grown_corner_beside_an_edge(k, a, b, need, clearance)?;
+    let grown_b = grown_corner_beside_an_edge(k, b, a, need, clearance)?;
+    if !(grown_a || grown_b)
+        || !valid_when_tightened(k, a, grown_a.then_some(need))?
+        || !valid_when_tightened(k, b, grown_b.then_some(need))?
+    {
+        return Ok(false);
+    }
+    if grown_a {
+        tightened(k, a, need)?;
+    }
+    if grown_b {
+        tightened(k, b, need)?;
+    }
+    Ok(true)
 }
 
 /// Both operands must validate at their resulting zones before either is changed.
@@ -422,8 +526,12 @@ fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: 
 }
 
 fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
+    valid_when_tightened(k, body, (zone < body.tolerance()).then_some(zone))
+}
+
+fn valid_when_tightened(k: &mut Kernel, body: &Brep, zone: Option<f64>) -> Result<bool> {
     let mut trial = brep_copy(k, body)?;
-    if zone < trial.tolerance() {
+    if let Some(zone) = zone {
         tightened(k, &mut trial, zone)?;
     }
     match check_brep(k, &mut trial, CheckLevel::Level2) {
@@ -1019,6 +1127,68 @@ mod tests {
                 matched_tolerances(&mut k, &mut a, &mut b).unwrap();
                 assert_eq!((a.tolerance(), b.tolerance()), before);
             }
+        }
+    }
+
+    /// The search for a grown corner beside an edge stops at a cancel among the corners too, not
+    /// only among the edges it reads first.
+    #[test]
+    fn the_search_for_a_grown_corner_stops_at_a_cancel_among_the_corners() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25).unwrap();
+        let b = create_box(&mut k, Point3::new(5.0, 0.0, 0.0), 0.6, 0.4, 0.25).unwrap();
+        let corners: Vec<_> = a.vertices().ids().collect();
+        for &v in &corners {
+            vertex::set_tolerance(&mut a, v, 1.6e-4, true, true).unwrap();
+        }
+        let need = 1e-5;
+        let edges = u64::try_from(b.edges().ids().count()).unwrap();
+        for corner in 1..=u64::try_from(corners.len()).unwrap() {
+            k.set_cancel_token(CancelToken::after_polls(edges + corner));
+            let found = grown_corner_beside_an_edge(&k, &a, &b, need, 0.0);
+            assert!(
+                matches!(found, Err(SolidError::Cancelled { .. })),
+                "corner {corner}: {found:?}"
+            );
+        }
+        k.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(!grown_corner_beside_an_edge(&k, &a, &b, need, 0.0).unwrap());
+    }
+
+    /// Two blocks whose faces stand 2e-4 apart, one with a corner grown to 1.6e-4: the matching
+    /// before a boolean leaves the corner, the bodies' tolerances resolving the gap, and
+    /// [`tighten_grown_corners`] tightens it. Where the other block ends short of the corner,
+    /// nothing changes.
+    #[test]
+    fn a_grown_corner_is_tightened_only_beside_an_edge_of_the_other_operand() {
+        use crate::primitive::api_primitives::create_box;
+
+        let gap = 2e-4;
+        let need = zone_tolerance(FEATURE_MARGIN * gap);
+        for (width, beside) in [(0.4, true), (0.2, false)] {
+            let mut k = Kernel::default();
+            let mut a = create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25).unwrap();
+            let mut b = create_box(&mut k, Point3::new(gap, 0.0, 0.0), 0.6, width, 0.25).unwrap();
+            assert!(!has_grown_corner(&k, &a, &b).unwrap());
+            let v = {
+                let far = |v: &crate::topology::VertexId| a.vertex(*v).unwrap().point.y > 0.3;
+                a.vertices().ids().find(far).unwrap()
+            };
+            vertex::set_tolerance(&mut a, v, 1.6e-4, true, true).unwrap();
+            assert!(a.tolerance() < need, "{}", a.tolerance());
+            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+            let grown = |a: &Brep| a.vertex(v).unwrap().tolerance;
+            assert!((grown(&a) - 1.6e-4).abs() < 1e-12, "{}", grown(&a));
+            assert_eq!(has_grown_corner(&k, &a, &b).unwrap(), beside);
+            assert_eq!(
+                tighten_grown_corners(&mut k, &mut a, &mut b).unwrap(),
+                beside
+            );
+            assert_eq!(grown(&a) <= need, beside, "{} for {need}", grown(&a));
         }
     }
 
