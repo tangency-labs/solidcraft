@@ -6223,26 +6223,47 @@ fn a_holes_centre_from_its_face_keeps_the_faces_normal() {
     assert!(face_point_source(&app, true, &centre).is_none(), "no face woken");
 }
 
-/// An edge of the woken face, hovered or picked in a joint input, is the face's point on it: the
-/// edge's middle, with the face's normal as z rather than the edge's direction (#11476). With no
-/// face woken an edge keeps its own direction, so a revolute joint on it turns about it (#5457).
+/// Directly clicking a straight edge keeps the axis drawn on hover, even when a neighbouring
+/// face has offered its midpoint. The separate face snap remains available away from the edge.
 #[test]
-fn a_woken_faces_edge_takes_the_faces_normal() {
+fn a_direct_edge_keeps_its_axis_when_a_face_is_woken() {
     let (mut app, body) = joint_over_a_front_face();
     let edge = edge_sel(&app.session, Vec3::new(20.0, 0.0, 7.0)).unwrap();
+    let hovered = snap_hovered(&app, &edge).unwrap();
     let picked = woken_pick(&app, true, edge.clone());
-    assert_eq!(picked, Sel::Vertex { body, point: Vec3::new(20.0, 0.0, 5.0) });
-    let d = app.dialog.take();
-    let hovered = snap_hovered(&app, &picked).unwrap();
-    app.dialog = d;
-    assert_eq!(hovered.kind, SnapKind::EdgeMid);
-    assert!(hovered.z.dist(-Vec3::Y) < 1e-9, "{hovered:?}");
-    assert_eq!(woken_pick(&app, false, edge.clone()), edge, "an input that takes no joint origins");
+    assert_eq!(picked, edge);
+    let Sel::Edge { index, point, .. } = &picked else { panic!("straight edge") };
+    let hit = crate::viewport::Hit::Edge { body, index: *index, mid: hovered.at, point: *point };
+    crate::viewport::dialog_pick(&mut app, &hit, picked.clone());
+    let d = app.dialog.as_ref().unwrap();
+    let actual = snap_in(&app, &d.inputs[0], &picked).unwrap();
+    assert_eq!(actual.kind, SnapKind::EdgeMid);
+    assert!(actual.z.cross(Vec3::Z).len() < 1e-9, "along the edge: {actual:?}");
+    assert_eq!(hovered.z, actual.z);
+    assert_eq!(hovered.at, actual.at);
+    assert_eq!(hovered.param, actual.param);
+}
 
-    app.viewport.woken = crate::snap_wake::Woken::default();
-    assert_eq!(woken_pick(&app, true, edge.clone()), edge);
-    let own = snap_of(&app.session, &edge).unwrap();
-    assert!(own.z.cross(Vec3::Z).len() < 1e-9, "along the edge: {own:?}");
+/// At the edge midpoint, the woken point must not steal the direct edge hit.
+#[test]
+fn an_edge_midpoint_pick_keeps_the_hovered_hinge_axis() {
+    let mut h = joint_picking_component_1();
+    h.step(&json!({"move":{"world":[15,0,10]}})).unwrap();
+    h.step(&json!({"move":{"world":[10,0,10]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+    let hover = f.hover.as_ref().and_then(|(_, snap)| snap.clone()).unwrap();
+    assert!(hover.z.cross(Vec3::X).len() < 1e-9, "{hover:?}");
+    let at = h.call("ui.at", json!({"world":[10,0,10]}))["result"].clone();
+    h.step(&json!({"click":at})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let input = &d.inputs[0];
+    assert!(matches!(input.items.as_slice(), [Sel::Edge { .. }]), "{:?}", input.items);
+    let picked = snap_in(&h.app, input, &input.items[0]).unwrap();
+    assert_eq!(hover.z, picked.z);
+    assert_eq!(hover.at, picked.at);
+    assert_eq!(hover.param, picked.param);
 }
 
 /// In a joint origin input an edge under the pointer wakes the points of the face beside it that
@@ -9028,6 +9049,7 @@ fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(f.match_faces && f.animate_placement);
     assert!(h.app.joint_match_faces);
+    assert!(h.app.joint_animate_placement);
 
     // Canceling the joint leaves the chosen mode in effect for the next creation.
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
@@ -9035,22 +9057,26 @@ fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
     h.frames(2);
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(f.match_faces);
-    assert!(!f.animate_placement);
+    assert!(f.animate_placement);
 
-    // Saved preferences do not carry the face-matching choice to a new app.
+    // Saved preferences do not carry either session choice to a new app.
     let mut fresh = two_boxes();
     fresh.load_prefs(&h.app.prefs());
     fresh.start("joint.create");
     let Kind::Assembly(Asm::Joint(f)) = &fresh.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
+    assert!(!f.animate_placement);
 
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.animate_placement"}})).unwrap();
     h.frames(2);
     assert!(!h.app.joint_match_faces);
+    assert!(!h.app.joint_animate_placement);
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.app.start("joint.create");
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
+    assert!(!f.animate_placement);
 }
 
 /// The Joint dialog option changes only a pair of planar face picks. The first component moves,

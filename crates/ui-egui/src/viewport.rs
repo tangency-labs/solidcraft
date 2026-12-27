@@ -9596,6 +9596,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             bestv.offer(key, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
         }
     }
+    // A direct straight edge in a joint origin input has its own axis. Its woken middle
+    // must not replace it with a face-normal point while the edge itself is under the pointer.
+    let joint_edges = app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) && !app.ui.pick_off.iter().any(|x| x == "edges");
     // Woken snap points (a hole's centre, a line's middle) come first: right under the
     // pointer over anything (a line's middle lies on the line), further out unless an edge or a
     // sketch curve under the pointer is nearer (a small hole's rim stays pickable).
@@ -9633,7 +9636,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             if on_held(*dd) {
                 return kept(*point);
             }
-            if *dd >= crate::snap_wake::REACH || *dd >= other_vertex || (*dd >= crate::snap_wake::ON && *dd >= edge_near) {
+            let direct_middle = joint_edges
+                && *kind == solidcraft_engine::snap::SnapKind::Middle
+                && beste.v.iter().any(|(_, edge)| {
+                    matches!(edge, Hit::Edge { body: owner, index, mid, .. }
+                        if owner == body && mid.dist(*point) <= 1e-6 * (1.0 + point.len())
+                            && st.body(body).is_some_and(|b| b.body.edge_is_line(*index)))
+                });
+            if direct_middle || *dd >= crate::snap_wake::REACH || *dd >= other_vertex || (*dd >= crate::snap_wake::ON && *dd >= edge_near) {
                 return false;
             }
             let inside_wall = *kind == solidcraft_engine::snap::SnapKind::AxisMiddle

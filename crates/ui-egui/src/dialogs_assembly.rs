@@ -685,6 +685,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
             form.match_faces = app.joint_match_faces;
+            form.animate_placement = app.joint_animate_placement;
             let moving_first = app.preferences.joint_moving_first;
             if moving_first {
                 form.primary_order = [1, 0];
@@ -1983,8 +1984,8 @@ fn placed_on(snap: &mut SnapPt, path: &[u64]) {
 }
 
 /// A pick in a joint origin input, given the woken snap points (#11227, #11476):
-/// - an edge of the woken flat face is the face's point on it (a straight edge's middle, a
-///   hole's centre), so it lies on the face as the face's other points do;
+/// - a straight edge picked directly keeps its own axis, even if a neighbouring face's
+///   snap points are awake. A curved edge of the woken flat face is the face's point on it;
 /// - a woken point that is its item's own snap (a hole's centre, an edge's middle, a face's
 ///   centre) stands for that item, or for a face of its body crossed on the way to its centre:
 ///   the joint keeps it by name, as a pick of the item itself would. Any other woken point (a
@@ -2001,6 +2002,11 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     }
     if let Some(slot) = woken.slot(&sel) {
         return placement_of_body(&app.session, &slot.point.body).and_then(|path| slot.sketch_point(&app.session, &path)).unwrap_or(sel);
+    }
+    if let Sel::Edge { body, index, .. } = &sel
+        && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.edge_is_line(*index))
+    {
+        return sel;
     }
     if let (Sel::Edge { body, .. }, Some(Sel::Face { body: face_body, .. })) = (&sel, woken.item.as_ref())
         && body == face_body
@@ -2413,6 +2419,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         .with_help(tr!(app, "joint.animate_placement_help")),
                 ]);
                 app.joint_match_faces = f.match_faces;
+                app.joint_animate_placement = f.animate_placement;
             }
             let face_match = f.matched_face_kind(app, inputs);
             if let Some(kind) = face_match {
@@ -4900,7 +4907,8 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     };
     let planar_pair = center || between_origin || joint_between.iter().any(|b| *b);
     let accepting = d.inputs.get(d.active).is_some_and(|i| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES) || aligning;
-    let under = app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting);
+    let under =
+        app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting).map(|sel| woken_pick(app, takes_snaps(d), sel));
     let center_frame = under
         .as_ref()
         .filter(|sel| {
