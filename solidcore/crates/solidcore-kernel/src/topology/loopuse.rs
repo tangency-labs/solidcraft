@@ -1687,19 +1687,22 @@ pub fn is_loopuse_side_in_surface(
     Ok(out)
 }
 
-/// Plane projection takes (point − origin) · axis / scale. Bound the world
-/// coordinates over the trim box by the origin and both scaled steps, then
-/// express that size in each parameter's units. A curved surface's parameters
-/// can be angles, so they keep their own scales.
+/// Plane projection takes (point − origin) · axis / scale. Bound each world
+/// coordinate over the trim box and weight it by the projection axis, so
+/// coordinates orthogonal to an axis do not inflate its rounding allowance.
+/// A curved surface's parameters can be angles, so they keep their own scales.
 fn projection_size(surface: &Surface, span: Extent2d) -> Vec2 {
     let SurfaceKind::Plane(plane) = surface.kind() else {
         return Vec2::ZERO;
     };
+    let (origin, x_axis, y_axis) = plane.position().canonical();
     let scale = plane.uv_scale();
-    let world = plane.position().origin().max_dimension()
-        + span.u_interval().max_dimension() * scale.x.abs()
-        + span.v_interval().max_dimension() * scale.y.abs();
-    Vec2::new(world / scale.x.abs(), world / scale.y.abs())
+    let abs = |v: Vec3| Vec3::new(v.x.abs(), v.y.abs(), v.z.abs());
+    let (ax, ay) = (abs(x_axis), abs(y_axis));
+    let world = abs(origin)
+        + ax * (span.u_interval().max_dimension() * scale.x.abs())
+        + ay * (span.v_interval().max_dimension() * scale.y.abs());
+    Vec2::new(world.dot(ax) / scale.x.abs(), world.dot(ay) / scale.y.abs())
 }
 
 /// A single edge may have zero width in one direction, but an inverted or

@@ -175,6 +175,45 @@ fn untrim_distant_plane_distinguishes_projection_from_a_cut() {
             assert_outside_surface(&wall, &order, in_place);
         }
     }
+
+    // Translating an XY plane along its normal adds no rounding to X or Y
+    // projection, so a real cut in U must still be rejected.
+    let shifted = Plane::new(
+        Point3::new(0.0, 0.0, 1e12),
+        Vec3::X,
+        Vec3::Y,
+        Vec2::new(1.0, 1.0),
+        &bounds(0.0),
+    );
+    let (mut b, f) = sheet_on(&mut k, Surface::from(shifted), 1e-5).unwrap();
+    clear_uv_trim_curves(&mut b, f).unwrap();
+    let shifted_wall = Body::new(b);
+    let shifted_order = shifted_wall.own_order();
+    for in_place in [true, false] {
+        let whole = untrim_face(
+            &shifted_wall,
+            &shifted_order,
+            0,
+            Holes::All,
+            Outer::Span,
+            in_place,
+        )
+        .unwrap();
+        one_face("normal-shifted wall", &whole, 90.0 * 20.0);
+    }
+    {
+        let mut b = shifted_wall.lock();
+        let face = b.face_mut(f).unwrap();
+        face.uv_domain = bounds(1e-3);
+        face.surface
+            .as_mut()
+            .unwrap()
+            .adjust_step_uv_domain(&k, &face.uv_domain)
+            .unwrap();
+    }
+    for in_place in [true, false] {
+        assert_outside_surface(&shifted_wall, &shifted_order, in_place);
+    }
 }
 
 /// A box across the bottom of a quarter cylinder removes a notch but leaves both
