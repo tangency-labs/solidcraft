@@ -14858,8 +14858,8 @@ mod tests {
         }
     }
 
-    /// A kink in the projected trim needs the caller's wall per span when
-    /// clipping the ends also fails the stored-curve check.
+    /// A spline cut across the dome leaves a multi-span free rim. The
+    /// side walls follow the individual spans of that rim.
     #[test]
     fn thicken_a_spline_trimmed_g2_patch() {
         let mut s = patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 10}), json!("XY"), json!([-10, 0, 15]), "g2", 15.0);

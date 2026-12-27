@@ -3399,25 +3399,33 @@ fn parts_between_breakpoints(
     Ok(false)
 }
 
-/// A tangent edge's own end when continuing past it makes the worst gap to
-/// the incident faces' offset vertices larger. At a fitted join their normals
-/// can differ slightly. A projection onto one neighbour alone can then leave
-/// a short piece of the surface extension past the boundary knot, with a
-/// different tangent on the dropped UV curve. Only discard a piece whose
-/// whole box fits within the corner search distance. A return to
-/// the same point after a turn is not such a piece.
+/// The edge's own interval on the extended lift and the combined
+/// tolerance of lifting its trim and dropping it onto the other face.
+#[derive(Clone, Copy)]
+struct LiftedSpan {
+    interval: Extent1d,
+    fit: f64,
+}
+
+/// At a fitted tangent join the faces can carry the same vertex to
+/// slightly different points. A projection onto one neighbour can run
+/// past the boundary knot and farther from the other incident faces.
+/// End at the knot only if it improves the worst gap and the entire
+/// extension lies within the corner search distance. A return to the
+/// same point after a turn is not such an extension.
 fn tangent_span_end(
     k: &Kernel,
     curve: &Curve,
-    span: Extent1d,
+    span: LiftedSpan,
     found: f64,
     images: &[Point3],
     same_tol: f64,
+    runs_to_rim: bool,
 ) -> Result<Option<f64>> {
-    let end = if found < span.min() {
-        span.min()
-    } else if found > span.max() {
-        span.max()
+    let end = if found < span.interval.min() {
+        span.interval.min()
+    } else if found > span.interval.max() {
+        span.interval.max()
     } else {
         return Ok(None);
     };
@@ -3425,16 +3433,33 @@ fn tangent_span_end(
     let b = curve.evaluate_point(k, found)?;
     let gap = |p: Point3| images.iter().map(|q| p.distance(*q)).fold(0.0, f64::max);
     let own = gap(a);
+    let projected = gap(b);
+    // At a free rim the side wall is ruled between the rim curves. Keep
+    // the projected rail intact when both its lift and its drop still
+    // fit every incident corner. Moving it can leave a sliver on the wall.
+    if runs_to_rim && projected + span.fit <= same_tol {
+        return Ok(None);
+    }
     // Resolve the improvement at the scale of the coordinates subtracted
     // in the distances, even when the gaps themselves are tiny.
     let margin = 64.0 * f64::EPSILON * (1.0 + a.length().max(b.length()));
-    if own > same_tol || own + margin >= gap(b) || a.distance(b) > same_tol {
+    if own + margin >= projected || a.distance(b) > same_tol {
         return Ok(None);
     }
+    // The images can already be farther apart than the search distance.
+    // Then remove only a piece within the fit tolerance at an actual
+    // image, without enlarging the search to span the gap.
+    let reach = if own <= same_tol {
+        same_tol
+    } else if images.iter().any(|q| a.distance(*q) <= span.fit) {
+        span.fit.min(same_tol)
+    } else {
+        return Ok(None);
+    };
     let extra = Extent1d::from_min_max(end.min(found), end.max(found));
     Ok(curve
         .certified_bounding_box(k, &extra)?
-        .filter(|bounds| bounds.size().length() <= same_tol)
+        .filter(|bounds| bounds.size().length() <= reach)
         .map(|_| end))
 }
 
@@ -6698,7 +6723,7 @@ impl OffsetGeometryCreation {
         curve_3d: O,
         uv_curve_base: Option<O>,
         uv_curve_other_base: Option<O>,
-        own_span: Option<Extent1d>,
+        own_span: Option<LiftedSpan>,
         mark: MarkType,
     ) -> Result<Option<TrimmedEdge<O>>> {
         // locals
@@ -6782,7 +6807,8 @@ impl OffsetGeometryCreation {
         // its middle is that span's (#38395): the drop's solve does not give every turn of a
         // curve that runs round more than once, and a middle on another turn than the edge
         // gave its two ends the rest of the circle between them.
-        let mut edge_middle: Option<Option<f64>> = own_span.map(|own| Some(own.evaluate(0.5)));
+        let mut edge_middle: Option<Option<f64>> =
+            own_span.map(|own| Some(own.interval.evaluate(0.5)));
         // for two iterations - find a one 3DCurve trim point
         for i in 0..2 {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
@@ -7843,35 +7869,28 @@ impl OffsetGeometryCreation {
                     }
                 }
             }
-            // A fitted join can project just beyond a boundary knot. Keep
-            // that trim unless the wall fails its check: a closer corner
-            // alone does not imply a smoother curve.
-            if found && !vertex_image && !images.is_empty() && off_adj_eus.is_empty() {
-                use crate::kernel::WallTrims;
-                if let Some(span) =
-                    own_span.filter(|s| found_param < s.min() || found_param > s.max())
-                {
-                    match k.wall_trims.get() {
-                        Some(WallTrims::Project) => k.wall_trims.set(Some(WallTrims::Extended)),
-                        Some(WallTrims::Clip { open, .. }) => {
-                            let curve = curve_of(brep, curve_3d)?;
-                            // A closed wall already meets at its corners.
-                            // Only search farther when closure itself failed.
-                            let reach = (0.5 * self.offset_distance.abs()).min(1e-3);
-                            let tol = if open { same_tol.max(reach) } else { same_tol };
-                            if let Some(t) =
-                                tangent_span_end(k, curve, span, found_param, &images, tol)?
-                            {
-                                if !at_first(t)? && !first_again(t)? {
-                                    found_param = t;
-                                    k.wall_trims.set(Some(WallTrims::Clip {
-                                        open,
-                                        changed: true,
-                                    }));
-                                }
-                            }
+            // A transverse cut, a seam twin or a common vertex image
+            // already fixes the end independently of the tangent trims.
+            if found && !found_twin && !vertex_image && !images.is_empty() && off_adj_eus.is_empty()
+            {
+                if let Some(span) = own_span {
+                    let runs_to_rim = match brep.edge_other_vertex(base_edge, base_vertex)? {
+                        Some(v) => brep.vertex_is_lamina(v)?,
+                        None => false,
+                    };
+                    let curve = curve_of(brep, curve_3d)?;
+                    if let Some(t) = tangent_span_end(
+                        k,
+                        curve,
+                        span,
+                        found_param,
+                        &images,
+                        same_tol,
+                        runs_to_rim,
+                    )? {
+                        if !at_first(t)? && !first_again(t)? {
+                            found_param = t;
                         }
-                        _ => {}
                     }
                 }
             }
@@ -9833,13 +9852,18 @@ impl OffsetGeometryCreation {
         // starts and where an edge that ends on its face's side runs onto the surface's
         // extension: a span across either was fitted only to the fit's shortest span, up to
         // 1.2e-4 mm off there, and its end missed the vertex's offset.
+        let lift_tol = thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance);
+        let mut span = LiftedSpan {
+            interval: ivl,
+            fit: lift_tol,
+        };
         let lifted = ext_surface
             .lift_curve_matching_parameterization_breaking_at(
                 k,
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
                 &ext_ivl,
-                thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
+                lift_tol,
                 false,
                 &[ivl.min(), ivl.max()],
             )?
@@ -9897,13 +9921,14 @@ impl OffsetGeometryCreation {
                 } else {
                     None
                 };
+                let drop_tol = off_tol / 3.0;
                 let dropped = other_ext.drop_and_trim_curve_in::<O, O>(
                     k,
                     face_cache.as_mut(),
                     &other_ext_domain,
                     &lifted_curve,
                     &lifted_curve.natural_interval(),
-                    off_tol / 3.0,
+                    drop_tol,
                     true,
                     true,
                     None,
@@ -9977,7 +10002,7 @@ impl OffsetGeometryCreation {
                     let copy = b_spline_overload_copy(curve_of(brep, other)?)?;
                     store_curve(brep, copy)?
                 } else {
-                    // When Lifted Curve dropped to OtherExtSurf
+                    span.fit += drop_tol;
 
                     // When LiftedCurve dropped in more than 1 piece to OtherExtSurf
                     if uv_curves.len() > 1 {
@@ -10043,7 +10068,7 @@ impl OffsetGeometryCreation {
             lifted_h,
             Some(uv_curve_extended_h),
             other_uv_h,
-            Some(ivl),
+            Some(span),
             mark,
         )?;
 
@@ -13808,15 +13833,74 @@ mod tests {
         let line = Curve::from(BSplineCurve::create_line_segment(3, at(-1.0), at(1.0)).unwrap());
         let full = line.natural_interval();
         let end = full.evaluate(0.5);
-        let span = Extent1d::from_min_max(full.min(), end);
+        let span = LiftedSpan {
+            interval: Extent1d::from_min_max(full.min(), end),
+            fit: 0.0,
+        };
         let d = 1e-5;
         let found = full.evaluate(0.5 + d * 0.5);
-        let trim =
-            |images: &[Point3]| tangent_span_end(&k, &line, span, found, images, 2.0 * d).unwrap();
+        let trim = |images: &[Point3]| {
+            tangent_span_end(&k, &line, span, found, images, 2.0 * d, false).unwrap()
+        };
         assert_eq!(trim(&[at(-d), at(0.0), at(d)]), Some(end));
         assert_eq!(trim(&[at(0.0), at(d), at(2.0 * d)]), None);
         // The end wins by only a rounding error.
         assert_eq!(trim(&[at(-1e-14), at(d)]), None);
+    }
+
+    #[test]
+    fn a_rail_to_a_free_rim_keeps_a_projection_with_room_for_both_fits() {
+        let k = Kernel::default();
+        let at = |x| Point3::new(x, 0.0, 0.0);
+        let line = Curve::from(BSplineCurve::create_line_segment(3, at(-1.0), at(1.0)).unwrap());
+        let full = line.natural_interval();
+        let end = full.evaluate(0.5);
+        let d = 1e-5;
+        let span = LiftedSpan {
+            interval: Extent1d::from_min_max(end, full.max()),
+            fit: d,
+        };
+        let images = [at(-d), at(0.0), at(d)];
+        // At -d the worst gap is 2d. At -2d it is 3d, so the
+        // lift and drop no longer fit inside the 3.5d search distance.
+        let trim = |x, rim| {
+            let found = full.evaluate(0.5 + x * 0.5);
+            tangent_span_end(&k, &line, span, found, &images, 3.5 * d, rim).unwrap()
+        };
+        assert_eq!(trim(-d, true), None);
+        assert_eq!(trim(-2.0 * d, true), Some(end));
+        assert_eq!(trim(-d, false), Some(end));
+        assert_eq!(trim(d, false), None);
+    }
+
+    #[test]
+    fn separated_corner_images_allow_only_a_fit_sized_extension_at_an_image() {
+        let k = Kernel::default();
+        let at = |x| Point3::new(x, 0.0, 0.0);
+        let line = Curve::from(BSplineCurve::create_line_segment(3, at(-1.0), at(1.0)).unwrap());
+        let full = line.natural_interval();
+        let end = full.evaluate(0.5);
+        let d = 1e-5;
+        let span = LiftedSpan {
+            interval: Extent1d::from_min_max(full.min(), end),
+            fit: d,
+        };
+        let trim = |x, near| {
+            let found = full.evaluate(0.5 + x * 0.5);
+            tangent_span_end(
+                &k,
+                &line,
+                span,
+                found,
+                &[at(near), at(-8.0 * d)],
+                4.0 * d,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(trim(0.5 * d, 0.0), Some(end));
+        assert_eq!(trim(2.0 * d, 0.0), None);
+        assert_eq!(trim(0.5 * d, -2.0 * d), None);
     }
 
     /// WR-673: an open edge's second trim point is passed over only where it is the first

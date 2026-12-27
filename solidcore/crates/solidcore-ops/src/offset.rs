@@ -67,7 +67,6 @@ use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceM
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -771,168 +770,6 @@ fn replace_closed(
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 
-const SHELL_CALL: &str = "SmApiShellBrepFull";
-
-/// A closed wall may carry its input's spline warnings. Compare each test
-/// and its multiplicity so a new cusp cannot replace another warning.
-/// Exclude the two tests for a curve that turns back on itself.
-/// The caller still checks the result against the history of the edit.
-fn inherited_curve_warnings(check: &BrepCheck, input: &BrepCheck) -> bool {
-    use solidcore::geom::assert_array::labels::B_SPLINE_CURVE_TYPE;
-
-    input.pointers.is_passed()
-        && check.pointers.is_passed()
-        && check.failures().next().is_some()
-        && check.failures().all(|r| {
-            matches!(
-                (r.reporting_type, r.list_index, r.test_index),
-                (B_SPLINE_CURVE_TYPE, 0, 3..=8 | 11..=15)
-            )
-        })
-        && check.failures_beyond(input).is_empty()
-}
-
-/// Read the wall as stored. The record round trip rebuilds its UV curves,
-/// so a closed wall can still have a kink or a cusp there. Discard any lazy
-/// edits made by the conversion.
-fn recorded_wall(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<Brep>> {
-    use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
-
-    b.with_rollback(
-        |b| match to_record(k, b).and_then(|(record, _)| to_kernel(k, &record, true)) {
-            Ok((mut wall, _)) => {
-                wall.set_validate_only(true);
-                Ok(Some(wall))
-            }
-            Err(Unsupported::Kernel(e)) if e.is_cancelled() => Err(e),
-            Err(_) => Ok(None),
-        },
-        |_| false,
-    )
-}
-
-/// A clipped wall must still be one solid facing out. The basic check
-/// inside the outward test reports inherited curve warnings too, so apply
-/// the same rule to both checks without losing the volume proof.
-fn valid_clipped_wall(
-    k: &mut Kernel,
-    wall: &mut Brep,
-    input: Option<&BrepCheck>,
-) -> solidcore::Result<bool> {
-    use solidcore::mass::enclosure::{volume_sign, VolumeSign};
-    use solidcore::mass::integrator::properties::no_unsure_region;
-
-    let accepts = |check: &BrepCheck| {
-        check.is_valid() || input.is_some_and(|before| inherited_curve_warnings(check, before))
-    };
-    if !is_manifold_solid(wall)? || !accepts(&check_brep(k, wall, CheckLevel::Level0)?) {
-        return Ok(false);
-    }
-    no_unsure_region(wall)?;
-    Ok(matches!(volume_sign(k, wall)?, VolumeSign::Positive(_))
-        && accepts(&check_brep(k, wall, CheckLevel::Level2)?))
-}
-
-fn wall_stands(result: &Result<()>) -> bool {
-    matches!(
-        result,
-        Ok(()) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)
-    )
-}
-
-/// The ordinary wall keeps its projections. Only a refused wall with a
-/// tangent extension can use the span ends. The edit wrapper rolls back
-/// the entire construction, including a symmetric wall's first offset.
-fn with_wall(
-    call: &'static str,
-    body: &Body,
-    contract: Contract,
-    mut build: impl FnMut(&mut Kernel, &mut Brep, Proof, &mut Proof) -> solidcore::Result<Result<()>>,
-) -> Result<()> {
-    use solidcore::kernel::WallTrims;
-    use solidcore::topology::brep::SolidTest;
-
-    let edits = body.edits_now();
-    let mut attempt = |mode, check_record, projected: Option<&BrepCheck>| -> Result<_> {
-        let mut extended = false;
-        let mut refused = None;
-        let result = with_body_proof(call, body, |k, b, proof, kept| {
-            // Only the retry needs the input's check. A projection with
-            // just inherited warnings keeps its trims over another such wall.
-            let input = if contract == Contract::Closed && matches!(mode, WallTrims::Clip { .. }) {
-                let before = b.with_rollback(
-                    |b| {
-                        b.set_validate_only(true);
-                        check_brep(k, b, CheckLevel::Level2)
-                    },
-                    |_| false,
-                )?;
-                Some(before).filter(|c| {
-                    !c.is_valid() && !projected.is_some_and(|p| inherited_curve_warnings(p, c))
-                })
-            } else {
-                None
-            };
-            let previous = k.wall_trims.replace(Some(mode));
-            let built = build(k, b, proof, kept);
-            let trims = k.wall_trims.replace(previous);
-            extended = trims == Some(WallTrims::Extended);
-            let result = built?;
-            if result.is_ok() && check_record && (extended || mode != WallTrims::Project) {
-                if matches!(trims, Some(WallTrims::Clip { changed: false, .. })) {
-                    return Ok(Err(Error::NotSolidBecause(SolidTest::Invalid)));
-                }
-                let valid = match (trims, recorded_wall(k, b)?) {
-                    (Some(WallTrims::Extended), None) => true,
-                    (Some(WallTrims::Extended), Some(mut wall)) => {
-                        let check = check_brep(k, &mut wall, CheckLevel::Level2)?;
-                        refused = (!check.is_valid()).then_some(check);
-                        refused.is_none()
-                    }
-                    (Some(WallTrims::Clip { changed: true, .. }), Some(mut wall)) => {
-                        valid_clipped_wall(k, &mut wall, input.as_ref())?
-                    }
-                    _ => false,
-                };
-                if !valid {
-                    return Ok(Err(Error::NotSolidBecause(SolidTest::Invalid)));
-                }
-            }
-            Ok(result)
-        })?;
-        Ok((result, extended, refused))
-    };
-    let (first, extended, projected) = attempt(WallTrims::Project, true, None)?;
-    let Err(ref e) = first else {
-        return first;
-    };
-    if !extended
-        || !(matches!(e, Error::NotSolid | Error::NotSolidBecause(_))
-            || e.is_generic_kernel_failure())
-    {
-        return first;
-    }
-    let clip = WallTrims::Clip {
-        open: matches!(e, Error::NotSolid),
-        changed: false,
-    };
-    crate::body::expecting_unchanged(body, edits, || {
-        let result = crate::session::settling_by(
-            first,
-            || attempt(clip, true, projected.as_ref()).and_then(|r| r.0),
-            wall_stands,
-        );
-        if projected.is_some() && !wall_stands(&result) {
-            // Only the record check refused the projection. Rebuild it
-            // for the caller's own validation contract.
-            crate::session::failure_back((None, None));
-            attempt(WallTrims::Project, false, None)?.0
-        } else {
-            result
-        }
-    })
-}
-
 /// The faces of `body` with record indices `open` (through `order`, its record's [`Order`])
 /// opened, the rest offset by `thickness` (negative: inward) into a wall; none opened gives a
 /// closed hollow body. A solid gives a solid.
@@ -975,6 +812,7 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
+    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
     let left = shells_leaving_a_closing_hair();
     let mut first = by(ShellRules::Usual);
     let invalid = matches!(
@@ -982,9 +820,9 @@ pub fn shell_with(
         Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
     );
     if invalid && shells_leaving_a_closing_hair() != left {
-        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), wall_stands);
+        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
     }
-    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), wall_stands)
+    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
 }
 
 std::thread_local! {
@@ -1036,7 +874,7 @@ pub fn shell_with_walls(
     let mut thick = Vec::new();
     let mut left = false;
     let touching = rules == ShellRules::TouchingWalls;
-    let done = with_wall(SHELL_CALL, body, contract, |k, b, proof, kept| {
+    let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
@@ -1090,7 +928,7 @@ pub fn shell_with_walls(
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
                 shell_brep_full_with_walls(k, b, thickness, &open)
             });
-            left |= hair_left;
+            left = hair_left;
             made
         };
         match made {
@@ -1119,7 +957,7 @@ pub fn shell_with_walls(
     if left {
         LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    done?;
+    done??;
     Ok(thick)
 }
 
@@ -2053,86 +1891,86 @@ fn thicken_sheet(
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_wall(SHELL_CALL, body, Contract::Closed, |k, b, _, _| {
-        let run = |k: &mut Kernel, b: &mut Brep| {
-            if is_manifold_solid(b)? {
-                return Ok(Err(Error::Argument));
+    let run = |k: &mut Kernel, b: &mut Brep| {
+        if is_manifold_solid(b)? {
+            return Ok(Err(Error::Argument));
+        }
+        if by_joints {
+            let joints: Vec<_> = rim_joints(k, b)?
+                .into_iter()
+                .map(|(e, p)| (e, KernelCutAt::Point(p)))
+                .collect();
+            if !cut_edges(k, b, &joints)?.made {
+                return Ok(Err(Error::NoEffect));
             }
-            if by_joints {
-                let joints: Vec<_> = rim_joints(k, b)?
-                    .into_iter()
-                    .map(|(e, p)| (e, KernelCutAt::Point(p)))
-                    .collect();
-                if !cut_edges(k, b, &joints)?.made {
-                    return Ok(Err(Error::NoEffect));
-                }
-            }
-            // a thickened sheet must be a closed solid, whatever the sheet
-            let expect = Expect::SOLID;
-            #[allow(
-                clippy::float_arithmetic,
-                reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
-            )]
-            let back = -0.5 * thickness;
-            if symmetric {
-                // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
-                // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
-                for f in b.face_list().to_vec() {
-                    if cone_tip_on_rim(k, b, f)?.is_some() {
-                        return Ok(Err(Error::NotSolid));
-                    }
-                }
-                match offset_brep_simple(k, b, offset_options(back)) {
-                    Ok(moved) => *b = moved,
-                    Err(e) => return Ok(Err(status(e, &in_list(b)))),
-                }
-                // the move can also fold a sheet cut short of a tip onto one
-                for f in b.face_list().to_vec() {
-                    if cone_tip_on_rim(k, b, f)?.is_some() {
-                        return Ok(Err(Error::NotSolid));
-                    }
+        }
+        // a thickened sheet must be a closed solid, whatever the sheet
+        let expect = Expect::SOLID;
+        #[allow(
+            clippy::float_arithmetic,
+            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+        )]
+        let back = -0.5 * thickness;
+        if symmetric {
+            // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
+            // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
                 }
             }
-            match shell_brep_full(k, b, thickness, &[]) {
-                Ok(made) => match replace_wall(k, b, made, expect)? {
-                    Err(refused) if !symmetric => {
-                        if thicken_back_from_moved(k, b, thickness, expect)? {
-                            Ok(Ok(()))
-                        } else {
-                            Ok(Err(refused))
-                        }
-                    }
-                    other => Ok(other),
-                },
-                Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
-                    // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
-                    // or past it, a half sphere to its centre) is mated across only by an inward
-                    // move: the same solid is the sheet turned over and thickened against its new
-                    // normals, which is tried once; the sheet is turned back when that fails too
-                    turn_over_sheet(k, b)?;
-                    #[allow(
-                        clippy::float_arithmetic,
-                        reason = "the same thickness against the turned sheet's normals: a sign"
-                    )]
-                    let against = -thickness;
-                    match shell_brep_full(k, b, against, &[]) {
-                        Ok(made) => replace_wall(k, b, made, expect),
-                        Err(again) if again.is_cancelled() => Err(again),
-                        Err(_) => {
-                            turn_over_sheet(k, b)?;
-                            Ok(Err(status(e, &in_list(b))))
-                        }
+            match offset_brep_simple(k, b, offset_options(back)) {
+                Ok(moved) => *b = moved,
+                Err(e) => return Ok(Err(status(e, &in_list(b)))),
+            }
+            // the move can also fold a sheet cut short of a tip onto one
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
+                }
+            }
+        }
+        match shell_brep_full(k, b, thickness, &[]) {
+            Ok(made) => match replace_wall(k, b, made, expect)? {
+                Err(refused) if !symmetric => {
+                    if thicken_back_from_moved(k, b, thickness, expect)? {
+                        Ok(Ok(()))
+                    } else {
+                        Ok(Err(refused))
                     }
                 }
-                Err(e) => Ok(Err(status(e, &in_list(b)))),
+                other => Ok(other),
+            },
+            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+                // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
+                // or past it, a half sphere to its centre) is mated across only by an inward
+                // move: the same solid is the sheet turned over and thickened against its new
+                // normals, which is tried once; the sheet is turned back when that fails too
+                turn_over_sheet(k, b)?;
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "the same thickness against the turned sheet's normals: a sign"
+                )]
+                let against = -thickness;
+                match shell_brep_full(k, b, against, &[]) {
+                    Ok(made) => replace_wall(k, b, made, expect),
+                    Err(again) if again.is_cancelled() => Err(again),
+                    Err(_) => {
+                        turn_over_sheet(k, b)?;
+                        Ok(Err(status(e, &in_list(b))))
+                    }
+                }
             }
-        };
+            Err(e) => Ok(Err(status(e, &in_list(b)))),
+        }
+    };
+    with_body("SmApiShellBrepFull", body, |k, b| {
         if exact {
             k.with_exact_plane_lift(|k| run(k, b))
         } else {
             run(k, b)
         }
-    })
+    })?
 }
 
 /// A sheet whose one-sided thicken leaves no closed solid, built from the other side: its faces
@@ -2200,7 +2038,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_wall("ThickenClosed", body, Contract::Closed, |k, b, _, _| {
+    with_body("ThickenClosed", body, |k, b| {
         let (mut work, flipped) = match orient_closed_sheet_outward(k, b) {
             Ok(Some(oriented)) => oriented,
             Ok(None) => return Ok(Err(Error::Argument)),
@@ -2244,7 +2082,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
             Ok(hollow) => replace_wall(k, b, hollow, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
-    })
+    })?
 }
 
 /// Every face of the sheet `body` moved onto its surface's offset by `distance` along its
