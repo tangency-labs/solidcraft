@@ -15390,6 +15390,76 @@ fn combining_the_placement_a_pattern_copies_takes_it_out_of_the_pattern() {
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == screw_first).map(|o| o.transform), Some(first_at));
 }
 
+/// #41887: once the placement a pattern copied, the part's first, is deleted or made a part of its
+/// own by Combine, the copies stay where they are: through Compute All, an edit that has nothing
+/// to do with them, saving and opening, and suppressing the pattern and back. The pattern stays in the timeline
+/// and says why its copies no longer follow it, and deleting it takes them. Before, the pattern
+/// copied its own first copy, so every edit moved all of them on.
+#[test]
+fn the_copies_of_a_pattern_stay_where_they_are_when_its_original_goes() {
+    let row = json!({"components": ["Latch"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15, "name": "Copies"});
+    let ring = json!({"components": ["Latch"], "axis": {"origin": [-40, 0, 0], "dir": [0, 0, 1]}, "count": 4, "name": "Copies"});
+    for (command, params) in [("solid.pattern.rectangular", row), ("solid.pattern.circular", ring)] {
+        for combine in [false, true] {
+            let when = format!("{command}, combine {combine}");
+            let mut s = Session::default();
+            placed_box_component(&mut s, "Latch");
+            let latch = s.doc.components.iter().find(|c| c.name == "Latch").map(|c| c.id).expect("Latch");
+            let first = s.doc.occurrence_of(latch).unwrap().id;
+            let pattern = run(&mut s, command, params.clone())["feature"].as_u64().expect("a timeline feature");
+            let copies = pattern_copies(&s.doc, pattern);
+            let stand = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == latch).map(|o| (o.id, o.transform)).collect::<Vec<_>>();
+            let mut before = stand(&s);
+            before.retain(|(id, _)| *id != first);
+            assert_eq!(before.iter().map(|(id, _)| *id).collect::<Vec<_>>(), copies, "{when}");
+
+            if combine {
+                // Overlaps the first placement alone: x -5 to 5, y 5 to 15.
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 5, 0], "body_name": "Base", "operation": "new"}),
+                );
+                let tool = super::combine_frames(&s).into_iter().find(|f| f.2 == latch && f.3 == [first]).map(|f| f.0).expect("the original's body");
+                run(&mut s, "solid.combine", json!({"target": "Base", "tools": [tool], "operation": "join"}));
+            } else {
+                run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+            }
+            assert_eq!(stand(&s), before, "{when}: the original gone");
+            let says = |s: &Session| s.model.result(pattern).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert!(says(&s).contains("the placement this pattern copied is gone"), "{when}: {}", says(&s));
+
+            run(&mut s, "parameters.add", json!({"name": "k", "expression": "5 mm"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": "k", "corner": [0, 200, 0], "operation": "new"}));
+            assert_eq!(stand(&s), before, "{when}: a box elsewhere");
+            run(&mut s, "parameters.change", json!({"name": "k", "expression": "6 mm"}));
+            assert_eq!(stand(&s), before, "{when}: a parameter of the box");
+            run(&mut s, "timeline.compute_all", json!({}));
+            assert_eq!(stand(&s), before, "{when}: Compute All");
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+            s.refresh();
+            assert_eq!(stand(&s), before, "{when}: saved and opened");
+            for suppressed in [true, false] {
+                run(&mut s, "timeline.suppress", json!({"feature": pattern, "suppressed": suppressed}));
+                assert_eq!(stand(&s), before, "{when}: suppressed {suppressed}");
+                assert_eq!(
+                    s.doc.active_occurrences().filter(|o| copies.contains(&o.id)).count(),
+                    if suppressed { 0 } else { copies.len() },
+                    "{when}"
+                );
+            }
+            // They are placements like any other now: one moved stays where it is put.
+            run(&mut s, "occurrence.move", json!({"occurrence": copies[0], "translate": [0, 0, 50], "capture": true}));
+            run(&mut s, "parameters.change", json!({"name": "k", "expression": "7 mm"}));
+            let z = |s: &Session| stand(s).iter().map(|(_, m)| m[3][2]).collect::<Vec<_>>();
+            assert_eq!(z(&s)[0], 50.0, "{when}");
+            assert!(z(&s)[1..].iter().all(|z| *z == 0.0), "{when}");
+            run(&mut s, "timeline.delete", json!({"feature": pattern}));
+            assert!(stand(&s).is_empty(), "{when}: the copies go with their pattern");
+        }
+    }
+}
+
 /// A pattern's copies are not other placements of the part they copy: with a pattern from the
 /// part's second placement and the first placement deleted, deleting the second deletes the part,
 /// as deleting the last placement of a part does, with the pattern and its copies. Before, the

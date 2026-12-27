@@ -1273,7 +1273,7 @@ impl Document {
 
     /// The placement a pattern of components copies `component` from: the one of its `seeds`
     /// that places it, else the component's first placement.
-    pub fn pattern_seed(&self, component: u64, seeds: &[u64]) -> Option<&Occurrence> {
+    fn pattern_seed(&self, component: u64, seeds: &[u64]) -> Option<&Occurrence> {
         let named = |o: &&Occurrence| o.component == component && seeds.contains(&o.id);
         let seeded = if seeds.is_empty() { None } else { self.occurrences.iter().find(named) };
         seeded.or_else(|| self.occurrence_of(component))
@@ -1286,7 +1286,28 @@ impl Document {
     /// first listing its first placement when none is. A pattern with no `seeds` (a component named
     /// twice by a script, as releases before #34451 kept it) copies every listing from the
     /// component's first placement, as those releases did.
+    ///
+    /// Never a copy that a pattern placed: a pattern copying its own copy would move it on at every
+    /// rebuild (#41887). `None` then, as when nothing places the component; the two are told apart
+    /// by [`Document::pattern_lost_seed_at`].
     pub fn pattern_seed_at(&self, components: &[u64], seeds: &[u64], index: usize) -> Option<&Occurrence> {
+        self.listed_pattern_seed(components, seeds, index).filter(|o| !self.is_pattern_copy(o.id))
+    }
+
+    /// Whether the placement a pattern of `components` copied its `index`th listed component from is
+    /// gone and only copies made by patterns are left in its place. Those copies stay where they
+    /// stand ([`crate::reconcile_component_patterns`]).
+    pub fn pattern_lost_seed_at(&self, components: &[u64], seeds: &[u64], index: usize) -> bool {
+        self.listed_pattern_seed(components, seeds, index).is_some_and(|o| self.is_pattern_copy(o.id))
+    }
+
+    /// Whether a pattern of components placed the occurrence `id`.
+    fn is_pattern_copy(&self, id: u64) -> bool {
+        self.features.iter().any(|f| matches!(&f.kind, crate::FeatureKind::Pattern { occurrences, .. } if occurrences.contains(&id)))
+    }
+
+    /// [`Document::pattern_seed_at`], also when it is a copy a pattern placed.
+    fn listed_pattern_seed(&self, components: &[u64], seeds: &[u64], index: usize) -> Option<&Occurrence> {
         let component = *components.get(index)?;
         let before = components.iter().take(index).filter(|c| **c == component).count();
         let after = components.iter().skip(index.saturating_add(1)).any(|c| *c == component);
@@ -1335,7 +1356,7 @@ impl Document {
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
     /// copies follows (else the one the component pattern it copies names); else the first
-    /// placement of its component.
+    /// placement of its component. Copies whose seed is gone follow nothing and are left out.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1347,6 +1368,17 @@ impl Document {
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
         }
+        // A copy is no other copy's seed.
+        let copies: std::collections::HashSet<u64> = self
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
         let mut out = std::collections::BTreeMap::new();
         // Each component pattern's placements, its seeds and its copies, in the order
         // `reconcile_component_patterns` gathers them: a chained pattern copies them in this order.
@@ -1447,7 +1479,7 @@ impl Document {
                     }
                 });
                 let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
-                if seed_id != copy_id {
+                if seed_id != copy_id && !copies.contains(&seed_id) {
                     out.entry(copy_id).or_insert(seed_id);
                 }
             }
