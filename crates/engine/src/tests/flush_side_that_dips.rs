@@ -248,6 +248,64 @@ fn a_box_cut_by_a_side_that_rises_before_it_dips_is_not_refused() {
     assert!(volume.as_ref().is_ok_and(|v| (v - 140.061494380979).abs() < 2e-6), "{volume:?}");
 }
 
+/// #37415: a 40 x 8 x 1 plate whose lower side waves through a box's top by up to 0.004 mm, joined to
+/// the box and a lid at once, and one joined to a box and a cube 9 mm away from it. Both unions are
+/// right and were refused: at the plate's lower edge the dip is 0.0017 deep, and the plate's flat face
+/// comes out of the union with a tolerance of 0.0034, so the check of the dips took a point in the
+/// material for one on that face. The volumes are those of the bodies less what two of them share: the
+/// plate is 320 less the integral of its side, 319.970250690 and 320.012848999 mm³. The first box
+/// (252) holds 0.009547709 of its plate and the lid (72) 24; the second box (378) holds 0.023534885.
+#[test]
+fn a_plate_whose_side_waves_through_a_box_is_joined_to_two_bodies_at_once() {
+    let one = [
+        0.0023970917930908296,
+        -0.004665439444396798,
+        0.003666651336964463,
+        -0.00016623633691389365,
+        -0.003407764476166045,
+        0.005824367056444193,
+        -0.0036842855098869584,
+        0.0017632913653513448,
+        0.005552328989163737,
+        -0.0011239151556916278,
+        0.0031662878056985546,
+    ];
+    let two = [
+        0.0013589204153233983,
+        -0.0026105838129512754,
+        -0.0006723792261101622,
+        -0.0010404939793138192,
+        0.0022207945453708686,
+        0.0002633094582004447,
+        0.0007878844037220875,
+        -0.0012542309189838763,
+        -0.0011759526416283716,
+        -0.002482321352085883,
+        0.0021047472949493515,
+        -0.0010400050183638778,
+    ];
+    let first_box = json!({"corner": [6, -3, -1], "length": 28, "width": 3, "height": 3, "operation": "new", "body_name": "Box"});
+    let lid = json!({"corner": [8, 7, 0], "length": 24, "width": 3, "height": 1, "operation": "new", "body_name": "Other"});
+    let second_box = json!({"corner": [-1, -3, -1], "length": 42, "width": 3, "height": 3, "operation": "new", "body_name": "Box"});
+    let cube = json!({"corner": [49, 0, 0], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Other"});
+    for (heights, others, want) in [(&one[..], [first_box, lid], 619.960702980868), (&two[..], [second_box, cube], 698.989314114860)] {
+        let volume = solidcraft_kernel::rigor::following_designs(|| {
+            let last = (heights.len() - 1) as f64;
+            let points: Vec<[f64; 2]> = heights.iter().enumerate().map(|(i, &y)| [40.0 * i as f64 / last, y]).collect();
+            let mut commands = plate_with_side(&points, 3, 1.0);
+            for (id, params) in &mut commands {
+                if *id == "sketch.line" {
+                    *params = json!({"points": [points[0], [0, 8], [40, 8], points[points.len() - 1]], "infer": false});
+                }
+            }
+            commands.extend(others.map(|other| ("solid.box", other)));
+            commands.push(("solid.combine", json!({"target": "Plate", "tools": ["Box", "Other"], "operation": "join"})));
+            combined(&commands)
+        });
+        assert!(volume.as_ref().is_ok_and(|v| (v - want).abs() < 2e-5), "{volume:?} for {want}");
+    }
+}
+
 /// #37415: a plate whose lower side waves through the box's top at a clear angle, joined to the box,
 /// to the box and a peg that stands 2 mm out of it (1 x 2 x 4 mm more) at once, and cut by a box. The
 /// first join and the cut came out with a rise or dip of the side lost, 0.0085 and 0.138 mm³ too large:

@@ -1860,6 +1860,52 @@ impl Body {
         .map(|Measured(found)| found)
     }
 
+    /// The point of this body's boundary (its faces as they are trimmed) nearest to each of
+    /// `points` and how far it is from it, in order, in one kernel call; `None` for a point whose
+    /// solve finds none.
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub(crate) fn nearest_of_boundary(
+        &self,
+        points: &[[f64; 3]],
+    ) -> Result<Vec<Option<MembersClosest>>> {
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("closest_to_points", self, |k, b| {
+            let faces = b.face_list().to_vec();
+            each_measured(q::closest_to_points(
+                k,
+                b,
+                BrepId::from_index(0),
+                &faces,
+                &points,
+            )?)
+        })
+        .map(|Measured(found)| found)
+    }
+
+    /// The tolerance of the edge or vertex of this body that `p` is on, as [`locate_points`] places
+    /// it; `None` where it is on no edge or vertex.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite; the kernel's status.
+    pub(crate) fn edge_tolerance_at(&self, p: [f64; 3]) -> Result<Option<f64>> {
+        let p = point(p)?;
+        read_body("locate_points", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let mut classifier = BrepClassifier::of_brep(b);
+            let at = classifier.point_3d_classify(k, p, tol, true)?;
+            Ok(match at.object() {
+                Some(EntityRef::Edge(e)) => Some(edge::tolerance(b, e)?),
+                Some(EntityRef::Vertex(v)) => Some(vertex::tolerance(b, v)?),
+                _ => None,
+            })
+        })
+    }
+
     /// [`Body::closest_to_point`] of each pair of `pairs`, its point against its one face, in
     /// order, in one kernel call: the search objects, which read the whole body, are made once
     /// for all the pairs (`query::api_queries::closest_on_faces`). `None` for a pair whose solve

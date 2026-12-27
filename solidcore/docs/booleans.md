@@ -1141,7 +1141,11 @@ What the port does today:
   or is wrong at a dip, the operation is done again without it (#37415). The body is held against
   the dips and rises of every side that goes through the flat, however steeply it crosses
   (`dips_through`): a rise between two clear crossings can be lost too. So is the union of many
-  bodies at once (`refuting_point_of_union`).
+  bodies at once (`refuting_point_of_union`). A union can leave a flat with a tolerance wider than
+  a dip is deep, and a point of the dip then counts as on that flat: the body is wrong there only
+  if its boundary's nearest point is where it can have no boundary (`first_refuting`), unless it is
+  on an edge or a vertex whose tolerance reaches to where the boundary may be (`may_be_loose_at`):
+  a union can leave an edge running through a dip it is as loose as.
 - **Circles a hair less than tangent.** Two coplanar circles that overlap past touching by δ
   cross at two points `2√(2δ r1 r2 / (r1 ± r2))` apart (`2√(rδ)` for equal radii from
   outside), far beyond δ, while the circles stay within δ of each other between them; each

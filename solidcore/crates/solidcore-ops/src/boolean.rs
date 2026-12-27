@@ -210,7 +210,7 @@ fn operation(op: BooleanOp) -> BooleanOperation {
 /// does not lie so, or that the kernel cannot place, shows nothing.
 ///
 /// # Errors
-/// Those of [`Body::locate_points`].
+/// Those of [`Body::locate_points`] and of the solve for the nearest points of the result.
 pub fn refuting_point(
     a: &Body,
     b: &Body,
@@ -218,46 +218,41 @@ pub fn refuting_point(
     result: Option<&Body>,
     points: &[[f64; 3]],
 ) -> Result<Option<[f64; 3]>> {
-    if points.is_empty() {
-        return Ok(None);
-    }
-    let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
-    let in_result = result.map(|r| r.locate_points(points)).transpose()?;
-    for (i, point) in points.iter().enumerate() {
-        let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
-            continue;
-        };
-        let (on_a, material) = match (of_a, of_b) {
-            (PointLocation::OnBoundary, PointLocation::Inside) => (true, true),
-            (PointLocation::OnBoundary, PointLocation::Outside) => (true, false),
-            (PointLocation::Inside, PointLocation::OnBoundary) => (false, true),
-            (PointLocation::Outside, PointLocation::OnBoundary) => (false, false),
-            _ => continue,
-        };
-        // the boundary of one is the result's where the other leaves it, and else the result
-        // is material (a union) or void there
-        let kept = match op {
-            BooleanOp::Union => !material,
-            BooleanOp::Intersect => material,
-            BooleanOp::Subtract => on_a != material,
-        };
-        let known = match (kept, op) {
-            (true, _) => PointLocation::OnBoundary,
-            (false, BooleanOp::Union) => PointLocation::Inside,
-            (false, _) => PointLocation::Outside,
-        };
-        let found = match &in_result {
-            None => &PointLocation::Outside,
-            Some(located) => match located.get(i) {
-                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => continue,
-                Some(Ok(found)) => found,
-            },
-        };
-        if *found != known {
-            return Ok(Some(*point));
-        }
-    }
-    Ok(None)
+    first_refuting(&[a, b], result, points, |at| {
+        let (in_a, in_b) = (a.locate_points(at)?, b.locate_points(at)?);
+        Ok(in_a
+            .iter()
+            .zip(&in_b)
+            .map(|both| match both {
+                (Ok(of_a), Ok(of_b)) => known_of_two(op, *of_a, *of_b),
+                _ => None,
+            })
+            .collect())
+    })
+}
+
+/// What `a` op `b` is at a point that lies so against the two: `None` where the two alone do not
+/// tell.
+fn known_of_two(op: BooleanOp, of_a: PointLocation, of_b: PointLocation) -> Option<PointLocation> {
+    let (on_a, material) = match (of_a, of_b) {
+        (PointLocation::OnBoundary, PointLocation::Inside) => (true, true),
+        (PointLocation::OnBoundary, PointLocation::Outside) => (true, false),
+        (PointLocation::Inside, PointLocation::OnBoundary) => (false, true),
+        (PointLocation::Outside, PointLocation::OnBoundary) => (false, false),
+        _ => return None,
+    };
+    // the boundary of one is the result's where the other leaves it, and else the result
+    // is material (a union) or void there
+    let kept = match op {
+        BooleanOp::Union => !material,
+        BooleanOp::Intersect => material,
+        BooleanOp::Subtract => on_a != material,
+    };
+    Some(match (kept, op) {
+        (true, _) => PointLocation::OnBoundary,
+        (false, BooleanOp::Union) => PointLocation::Inside,
+        (false, _) => PointLocation::Outside,
+    })
 }
 
 /// [`refuting_point`] of `result`, the union of all of `bodies`: the first of `points` on the
@@ -265,45 +260,128 @@ pub fn refuting_point(
 /// where all others leave it. A point on the boundary of two shows nothing.
 ///
 /// # Errors
-/// Those of [`Body::locate_points`].
+/// Those of [`refuting_point`].
 pub fn refuting_point_of_union(
     bodies: &[&Body],
     result: &Body,
     points: &[[f64; 3]],
 ) -> Result<Option<[f64; 3]>> {
+    first_refuting(bodies, Some(result), points, |at| {
+        let located = bodies
+            .iter()
+            .map(|b| b.locate_points(at))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((0..at.len())
+            .map(|i| {
+                let (mut on, mut inside) = (0_usize, false);
+                for of in &located {
+                    match of.get(i) {
+                        Some(Ok(PointLocation::OnBoundary)) => on += 1,
+                        Some(Ok(PointLocation::Inside)) => inside = true,
+                        Some(Ok(PointLocation::Outside)) => {}
+                        _ => return None,
+                    }
+                }
+                (on == 1).then_some(if inside {
+                    PointLocation::Inside
+                } else {
+                    PointLocation::OnBoundary
+                })
+            })
+            .collect())
+    })
+}
+
+/// The first of `points` that is not in `result` (`None`: the result is empty) where `known`, what the
+/// operands tell of each point asked, has it.
+///
+/// A point on the result's boundary that should not be there does not show it wrong for sure. The
+/// boundary's own nearest point is asked of too: it can be where a boundary may be, the point only
+/// held for on it within a tolerance. And a union leaves an edge as it was, with a tolerance as wide
+/// as a side dips through a face there, where the two meet along the face: the edge then runs through
+/// the dip, and the body is right within that tolerance ([`may_be_loose_at`]). A side the result
+/// kept inside the other body has its face there, which no such tolerance excuses.
+///
+/// # Errors
+/// Those of `known`, of [`Body::locate_points`] and of [`Body::nearest_of_boundary`].
+fn first_refuting(
+    bodies: &[&Body],
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+    known: impl Fn(&[[f64; 3]]) -> Result<Vec<Option<PointLocation>>>,
+) -> Result<Option<[f64; 3]>> {
     if points.is_empty() {
         return Ok(None);
     }
-    let located = bodies
-        .iter()
-        .map(|b| b.locate_points(points))
-        .collect::<Result<Vec<_>>>()?;
-    let in_result = result.locate_points(points)?;
-    for (i, point) in points.iter().enumerate() {
-        let (mut on, mut inside, mut known) = (0_usize, false, true);
-        for of in &located {
-            match of.get(i) {
-                Some(Ok(PointLocation::OnBoundary)) => on += 1,
-                Some(Ok(PointLocation::Inside)) => inside = true,
-                Some(Ok(PointLocation::Outside)) => {}
-                _ => known = false,
-            }
-        }
-        if !known || on != 1 {
+    let right = known(points)?;
+    let located = result.map(|r| r.locate_points(points)).transpose()?;
+    // the points on the result's boundary that should not be, up to the first that is wrong for sure
+    let (mut near, mut wrong) = (Vec::new(), None);
+    for (i, (point, right)) in points.iter().zip(right).enumerate() {
+        let Some(right) = right else { continue };
+        let found = match &located {
+            None => PointLocation::Outside,
+            Some(located) => match located.get(i) {
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => continue,
+                Some(Ok(found)) => *found,
+            },
+        };
+        if found == right {
             continue;
         }
-        let right = if inside {
-            PointLocation::Inside
-        } else {
-            PointLocation::OnBoundary
-        };
-        match in_result.get(i) {
-            Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => {}
-            Some(Ok(found)) if *found == right => {}
-            Some(Ok(_)) => return Ok(Some(*point)),
+        if found != PointLocation::OnBoundary {
+            wrong = Some(*point);
+            break;
+        }
+        near.push(*point);
+    }
+    let Some(result) = result.filter(|_| !near.is_empty()) else {
+        return Ok(wrong);
+    };
+    // (a point whose nearest one is not found shows nothing)
+    let (of, feet): (Vec<_>, Vec<_>) = near
+        .iter()
+        .zip(result.nearest_of_boundary(&near)?)
+        .filter_map(|(point, foot)| Some((*point, foot?.to)))
+        .unzip();
+    let no_boundary = |right: &Option<PointLocation>| {
+        matches!(right, Some(PointLocation::Inside | PointLocation::Outside))
+    };
+    for (point, right) in of.iter().zip(known(&feet)?) {
+        if no_boundary(&right) && !may_be_loose_at(bodies, result, *point, &known)? {
+            return Ok(Some(*point));
         }
     }
-    Ok(None)
+    Ok(wrong)
+}
+
+/// Whether `point`, on an edge or a vertex of `result`, is no farther than the tolerance of that edge
+/// or vertex from where the boundary of what `bodies` give can be: from the nearest point of one of
+/// their boundaries that is not inside or outside for sure, as `known` tells.
+///
+/// # Errors
+/// Those of `known`, of [`Body::edge_tolerance_at`] and of [`Body::nearest_of_boundary`].
+fn may_be_loose_at(
+    bodies: &[&Body],
+    result: &Body,
+    point: [f64; 3],
+    known: &impl Fn(&[[f64; 3]]) -> Result<Vec<Option<PointLocation>>>,
+) -> Result<bool> {
+    let Some(tolerance) = result.edge_tolerance_at(point)? else {
+        return Ok(false);
+    };
+    let mut near = Vec::new();
+    for body in bodies {
+        let foot = body.nearest_of_boundary(&[point])?.into_iter().next();
+        near.extend(
+            foot.flatten()
+                .and_then(|foot| (foot.distance <= tolerance).then_some(foot.to)),
+        );
+    }
+    let inside_or_outside = |right: &Option<PointLocation>| {
+        matches!(right, Some(PointLocation::Inside | PointLocation::Outside))
+    };
+    Ok(known(&near)?.iter().any(|right| !inside_or_outside(right)))
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1754,6 +1832,29 @@ mod tests {
         let no_second = union_all(copies(&[0, 2])).unwrap();
         assert_eq!(refuted(&no_second, &[clear, far, inside]), Some(inside));
         assert_eq!(refuted(&no_far, &[[0.7, 0.5, 0.0], [9.0; 3]]), None);
+    }
+
+    /// #37415: a bar stands 0.002 deep in a block and is joined to it. A point on the bar's foot is in
+    /// the union's material. The bar alone has its boundary there, inside the block, 0.002 from where
+    /// the two meet: far more than its edges' tolerance, so it is shown wrong, on the foot's edge and
+    /// on its face. The union has none there and passes.
+    #[test]
+    fn a_boundary_kept_inside_the_other_body_is_shown_wrong_however_shallow() {
+        all_fixes();
+        let block = cube([0.0; 3]);
+        let bar = make_box([0.25, 0.998, 0.25], [0.5, 1.0, 0.5]).unwrap();
+        let right = boolean(block.copy().unwrap(), bar.copy().unwrap(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for point in [[0.5, 0.998, 0.25], [0.5, 0.998, 0.5]] {
+            let refuted = |result: &Body| {
+                let two = refuting_point(&block, &bar, BooleanOp::Union, Some(result), &[point]);
+                let many = refuting_point_of_union(&[&block, &bar], result, &[point]);
+                (two.unwrap(), many.unwrap())
+            };
+            assert_eq!(refuted(&right), (None, None));
+            assert_eq!(refuted(&bar), (Some(point), Some(point)));
+        }
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
