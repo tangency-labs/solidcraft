@@ -1224,5 +1224,15 @@ mod tests {
             _ => false,
         });
         assert!(hits_exact_circle, "expected a horizontal hatch stroke at y=12.5 ending on the exact circle at x={expected_x}");
+
+        // Circular outer with a polygonal (rectangular) hole falls back cleanly to polygonal().
+        let circ_with_rect_hole = Region2 {
+            outer: Loop2::circle(Vec2::ZERO, 20.0),
+            holes: vec![Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(-5.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0)])],
+        };
+        assert!(circular_boundary(&circ_with_rect_hole).is_none());
+        let mixed_strokes = lines_across(std::slice::from_ref(&circ_with_rect_hole), FRAC_PI_4, 2.5, false)
+            .expect("circular outer with polygonal hole must hatch cleanly");
+        assert!(!mixed_strokes.is_empty());
     }
 }
