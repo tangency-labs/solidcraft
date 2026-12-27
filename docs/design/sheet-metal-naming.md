@@ -68,7 +68,7 @@ engine already has:
 | Face | Name |
 |---|---|
 | a base flange's caps | `F<b>:top`, `F<b>:bottom` (an extrude's vocabulary) |
-| a rim on a sketch line, on any panel a sketch made | `F<b>:side:<curve>` |
+| a rim on a sketch line, on any panel a sketch made; a base flange's rims on arcs, and the walls of its holes | `F<b>:side:<curve>` (the arcs and holes of a base flange saved before #29827 keep their numbers once a fold tilts them) |
 | a flange's caps | `F<f>:top:<rim>`, `F<f>:bottom:<rim>` |
 | a flange's far edge and ends | `F<f>:far:<rim>`, `F<f>:end0:<rim>`, `F<f>:end1:<rim>` (`end0` at the joint's anchor origin) |
 | a bend zone | `F<f>:bend.inner:<rim>`, `F<f>:bend.outer:<rim>`, `F<f>:bend.end0:<rim>`, `bend.end1` |

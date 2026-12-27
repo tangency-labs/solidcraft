@@ -1786,12 +1786,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
+    // A base flange made now names its curved sides and its holes' walls after their curves (#29827).
+    let curves_name_sides = matches!(kind, FeatureKind::SheetBase { .. });
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
+        f.curves_name_sides = curves_name_sides;
         // A cut or a join made now gives a body's name to its largest piece (#29302, #37253).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;
