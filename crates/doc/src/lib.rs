@@ -189,6 +189,7 @@ mod sheet_surface_tab;
 mod sheet_surface_through;
 mod size_places;
 pub mod sketch_equation;
+pub mod sketch_pmi;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
