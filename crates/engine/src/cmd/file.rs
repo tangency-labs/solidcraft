@@ -15178,13 +15178,14 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         opened.execute("doc.open", &json!({"path": path})).unwrap();
         let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
-        assert_eq!(body(&mut opened)["closed"].as_bool(), Some(false));
+        let saved = body(&mut opened);
+        assert_eq!((saved["kernel"]["faces"].as_u64(), saved["closed"].as_bool()), (Some(5), Some(false)), "{saved}");
         let said = opened.settle_recheck(true).join(" ");
         assert!(said.contains("came out differently"), "{said}");
-        assert_eq!(body(&mut opened)["closed"].as_bool(), Some(false), "kept as saved");
+        assert_eq!(body(&mut opened)["kernel"]["faces"], 5, "kept as saved");
         opened.execute("edit.undo", &json!({})).unwrap();
         let rebuilt = body(&mut opened);
-        assert_eq!((rebuilt["faces"].as_u64(), rebuilt["closed"].as_bool()), (Some(8), Some(true)), "{rebuilt}");
+        assert_eq!((rebuilt["kernel"]["faces"].as_u64(), rebuilt["closed"].as_bool()), (Some(8), Some(true)), "{rebuilt}");
         let volume = rebuilt["volume_mm3"].as_f64().unwrap();
         assert!((volume - 1000.1).abs() < 1e-6, "{volume}");
     }

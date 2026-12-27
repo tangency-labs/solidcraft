@@ -8250,9 +8250,25 @@ fn a_face_no_shell_lists_is_a_one_face_sheet() {
 /// are, comes in as the one closed solid it declares, also where sides of its POLY_LOOPs are
 /// shorter than the 0.1 mm its file states. A 10 mm cube whose top steps up by 0.002 mm along
 /// y = 5: 1000.1 mm³. It came in as an open surface without the riser and the two walls beside it.
+/// A step of 5e-13 mm, shorter than any edge the kernel keeps, is none: the cube, its top in two.
 #[test]
 fn a_faceted_solid_in_short_names_with_a_step_under_its_tolerance_is_closed() {
-    let h = 10.002;
+    for (step, faces, edges, vertices, volume) in [(0.002, 8, 18, 12, 1000.1), (5e-13, 7, 15, 10, 1000.0)] {
+        let imp = step_import(&stepped_cube_in_short_names(step)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let b = &imp.bodies[0];
+        assert!(b.closed && b.refused.is_none(), "{:?}", imp.warnings);
+        let r = b.body.record();
+        assert_eq!((r.faces.len(), r.edges.len(), r.vertices.len()), (faces, edges, vertices), "step {step}: {:?}", imp.warnings);
+        let measured = measure(&b.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "step {step}: {measured}");
+    }
+}
+
+/// A FACETED_BREP in the Part 21 short names, in a file stating 0.1 mm: a 10 mm cube whose top
+/// steps up by `step` along y = 5.
+fn stepped_cube_in_short_names(step: f64) -> String {
+    let h = 10.0 + step;
     let points: [(f64, f64, f64); 12] = [
         (0.0, 0.0, 0.0),
         (10.0, 0.0, 0.0),
@@ -8290,7 +8306,7 @@ fn a_faceted_solid_in_short_names_with_a_step_under_its_tolerance_is_closed() {
         data += &format!("#{}=A2PL3D('',{first},#{},#{});\n#{}=PLANE('',#{});\n", n + 4, n + 2, n + 3, n + 5, n + 4);
         data += &format!("#{}=FCSRF('',(#{}),#{},.T.);\n", n + 6, n + 1, n + 5);
     }
-    let text = format!(
+    format!(
         "{HEAD}{data}#200=CLSSHL('',(#106,#116,#126,#136,#146,#156,#166,#176));
 #201=FCTBR('Step',#200);
 #202=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
@@ -8298,14 +8314,7 @@ fn a_faceted_solid_in_short_names_with_a_step_under_its_tolerance_is_closed() {
 #204=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#203)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#202)) REPRESENTATION_CONTEXT('',''));
 #205=SHAPE_REPRESENTATION('',(#201),#204);
 {TAIL}"
-    );
-    let imp = step_import(&text).unwrap();
-    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    let b = &imp.bodies[0];
-    assert!(b.closed && b.refused.is_none(), "{:?}", imp.warnings);
-    assert_eq!((b.file_faces, b.body.face_count()), (8, 8), "{:?}", imp.warnings);
-    let volume = measure(&b.body).unwrap().volume;
-    assert!((volume - 1000.1).abs() < 1e-6, "{volume}");
+    )
 }
 
 /// SMLib's refusal of a face by its index in the record (NIST CTC 02's face whose NURBS form is
