@@ -24,7 +24,7 @@ use solidcore::offset::offset_executive::p2::{OffsetOptions, ShellOptions};
 use solidcore::surface::plane::p1::Plane;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
-use solidcore::topology::brep::validation::{check_brep, soundness, CheckLevel};
+use solidcore::topology::brep::validation::soundness;
 use solidcore::topology::edge::NotifyEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::topology_traverser::Marks;
@@ -153,8 +153,8 @@ fn an_inward_sheet_two_tolerances_thick_is_refused() {
 
 /// The rectangle has area 2 * 3 = 6 mm², so three tolerances give 18e-6 mm³ in
 /// either direction. The outward two-tolerance neighbour has 12e-6 mm³. The side walls of these
-/// are so narrow that the check of each surface takes their opposite sides for a seam, so only
-/// the topology and the volume are asked of them. A sheet of 1e-4 mm passes every check.
+/// are so narrow that the check of each surface takes their opposite sides for a seam: that is
+/// the only thing it may report of them. A sheet of 1e-4 mm passes every check.
 #[test]
 fn the_neighbouring_thin_sheets_are_whole_and_have_the_prism_volume() {
     for (distance, full) in [
@@ -166,14 +166,22 @@ fn the_neighbouring_thin_sheets_are_whole_and_have_the_prism_volume() {
     ] {
         let mut k = Kernel::default();
         let mut body = thicken_plane_sheet(&mut k, distance).unwrap();
-        let topology = check_brep(&mut k, &mut body, CheckLevel::Level0).unwrap();
-        assert!(topology.is_valid(), "distance {distance}: {topology:?}");
         let checked = soundness(&mut k, &mut body).unwrap();
         assert!(checked.manifold, "distance {distance}: {checked:?}");
         assert!(
             !full || checked.sound(true),
             "distance {distance}: {checked:?}"
         );
+        assert!(
+            checked.check.pointers.is_passed(),
+            "distance {distance}: {checked:?}"
+        );
+        for report in checked.check.failures() {
+            assert_eq!(
+                report.name, "Bad Surf Coincidence at Seam",
+                "distance {distance}: {report:?}"
+            );
+        }
         let expected = 6.0 * distance.abs();
         let got = volume(&k, &mut body).unwrap();
         // The faces are planes; 1e-12 mm³ allows accumulated rounding of the planes
