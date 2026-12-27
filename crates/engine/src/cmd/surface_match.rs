@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
@@ -748,6 +748,20 @@ mod tests {
         println!("C's net {was} -> {now}, Edit C: {said:?}");
         assert!(was.is_array() || was.is_object(), "{was}");
         assert_eq!(said.contains("its control net changed from"), was != now, "{was} -> {now}: {said}");
+        // The edit's shape is kept: the wall has the area it had (its kept side, built closer, moves by
+        // less than 1e-3 mm), and its end reaches as far; the floor under it is ¾ of a disc of radius
+        // 10 and a right triangle of 10 × 10, 75π + 50 mm².
+        assert_eq!(failing(&s), Vec::<String>::new(), "C keeps its floor");
+        let m = of(&mut s, "C");
+        assert_eq!(m["kernel"]["faces"], json!(2), "{m}");
+        let area = m["area_mm2"].as_f64().unwrap();
+        assert!((area - c - 75.0 * std::f64::consts::PI - 50.0).abs() < 0.02, "C has {area} mm²");
+        for (end, want) in [("min", [90.0, -10.0, 0.0]), ("max", [110.0 + 4.0 / 9.0, 10.0, 15.0])] {
+            for (k, want) in want.into_iter().enumerate() {
+                let at = m["bbox"][end][k].as_f64().unwrap();
+                assert!((at - want).abs() < 1e-3, "C's box {end} {k}: {at} for {want}");
+            }
+        }
         run(&mut s, "edit.undo", json!({}));
         as_saved(&mut s, "the edit of C undone");
     }
@@ -806,6 +820,21 @@ mod tests {
                 keep_others(&mut s, name);
             }
             holds(&mut s, "edited", 100.0);
+            // Each sheet faced up as it was stitched, so the target facing down turns its upright over
+            // with the rebuilt face, and the match says so: the upright of `E`, which faced +x (the
+            // 0.74.0 CLI offsets it that way before the match), is offset the other way then.
+            for name in ["Match A", "Match D", "Match E"] {
+                let said = keeps(&s, name).1;
+                assert_eq!(said.contains("were turned over with it"), side < 0.0, "{file} {name}: {said}");
+            }
+            run(&mut s, "surface.offset", json!({"faces": [[0, 85, 5]], "distance": 1, "body_name": "Off up"}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let up = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Off up")).unwrap_or_else(|| panic!("{m}"));
+            for end in ["min", "max"] {
+                let x = up["bbox"][end][0].as_f64().expect("a place");
+                assert!((x - 0.5 * side).abs() < 1e-6, "{file}: the upright's offset lies at x = {x}");
+            }
+            run(&mut s, "edit.undo", json!({}));
             holds(&mut from_nothing(&s), "edited and built from nothing", 100.0);
             for _ in 0..3 {
                 run(&mut s, "edit.undo", json!({}));

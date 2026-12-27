@@ -191,12 +191,26 @@ pub fn match_surface_with_warning(
         // Whether the rebuilt face, which has the target's sense, faces against the one it takes
         // the place of among the sheet's other faces, which are then turned to it: read at the
         // middle of the kept side, where the two share their tangent plane.
-        let sense = |r: &b::Brep, f: usize| {
-            let (n, _) = Patch::of(r, f).ok()?.normal_near(mid_far)?;
+        let sense = |r: &b::Brep, f: usize, at: Vec3| {
+            let (n, _) = Patch::of(r, f).ok()?.normal_near(at)?;
             Some(if crate::surfaces::face_sides(r).get(f) == Some(&false) { n * -1.0 } else { n })
         };
-        let turn = sense(sheet.record(), 0).is_some_and(|m| against(m, sense(record, face)));
-        let (out, notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
+        let turn = sense(sheet.record(), 0, mid_far).is_some_and(|m| against(m, sense(record, face, mid_far)));
+        let (out, mut notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
+        // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
+        // middle of an edge it shares with it.
+        let o = out.record();
+        let origins = crate::match_sheet::origins(&out).unwrap_or_default();
+        let turned = origins.iter().position(|f| *f == face).and_then(|now| {
+            crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
+                let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
+                let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
+                Some(against(sense(o, g, at)?, Some(sense(record, *origins.get(g)?, at)?)))
+            })
+        });
+        if turned == Some(true) {
+            notes.push(crate::match_sheet::TURNED.into());
+        }
         let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
         return Ok((out, (!said.is_empty()).then(|| said.join("; "))));
     }

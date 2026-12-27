@@ -39,7 +39,9 @@ pub struct MatchSurfaceParams {
     /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
     /// matches saved before the others were kept do. With the others kept, a face whose curved far
     /// side one of them shares can have more control points: an Edit Face made on it before then keeps
-    /// its shape on the new net and says so, or is refused and asks to be edited again.
+    /// its shape on the new net and says so, or is refused and asks to be edited again. Where the target
+    /// faces against the sheet, the faces joined to the rebuilt one are turned over with it, which the
+    /// warning says.
     #[serde(default)]
     pub keep_other_faces: Option<bool>,
     // Not `FeatureCommon`: a match makes no body, so `body_name` and `body_names` would do

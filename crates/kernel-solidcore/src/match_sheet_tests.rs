@@ -61,7 +61,9 @@ fn alone(b: &Body, f: usize) -> Body {
 /// `sheet` matched G1 at the face under `pick` to `target`'s edge at `edge`, checked for what holds
 /// of every match: each face of the sheet is a face of the result once, the picked one modified
 /// and every other kept with its own area (1e-9 relative); the sewn edges are held within the
-/// tolerance of a record check. Gives the result, the rebuilt face's area and the warning.
+/// tolerance of a record check; and the warning says that the faces joined to the rebuilt one were
+/// turned over exactly where their normals did ([`TURNED`]). Gives the result, the rebuilt face's
+/// area and the warning without that.
 fn matched(sheet: &Body, pick: Vec3, target: &Body, edge: Vec3) -> (Body, f64, Option<String>) {
     matched_within(sheet, pick, target, edge, 0.0)
 }
@@ -90,7 +92,17 @@ fn matched_within(sheet: &Body, pick: Vec3, target: &Body, edge: Vec3, slack: f6
             assert!((now - was).abs() <= (1e-9 * was).max(slack), "face {f} kept its shape: {now} vs {was}");
         }
     }
-    (out, rebuilt, warning)
+    let said: Vec<&str> = warning.iter().flat_map(|w| w.split("; ")).collect();
+    let now = of.iter().position(|f| *f == picked).unwrap();
+    for g in neighbours(out.record(), now) {
+        let e = &out.record().edges[shared_edges(out.record(), now, g)[0]];
+        let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
+        let p = c.point(0.4 * e.interval[0] + 0.6 * e.interval[1]).unwrap();
+        let over = normal(&out, g, p).dot(normal(sheet, of[g], p)) < 0.0;
+        assert_eq!(said.contains(&TURNED), over, "face {} turned over: {warning:?}", of[g]);
+    }
+    let rest: Vec<&str> = said.into_iter().filter(|s| *s != TURNED).collect();
+    (out, rebuilt, (!rest.is_empty()).then(|| rest.join("; ")))
 }
 
 /// #36287, the issue's sheet: the floor and an upright 10 × 10 face on its edge x = 0, 200 mm², the
@@ -420,13 +432,18 @@ fn a_pick_on_one_of_two_coplanar_faces_rebuilds_that_one() {
     }
 }
 
-/// The normal of face `f` of `b` at `p` on it, by the side the body uses the face on, along Z.
-fn faces_up(b: &Body, f: usize, p: Vec3) -> bool {
+/// The normal of face `f` of `b` at `p` on it, not of unit length, by the side the body uses it on.
+fn normal(b: &Body, f: usize, p: Vec3) -> Vec3 {
     let r = b.record();
     let s = solidcore_ops::eval_surface::ExactSurface::new(r.faces[f].parameters()).unwrap();
     let uv = s.project(p, None, f64::INFINITY).unwrap();
     let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
-    (su.cross(sv).z > 0.0) == face_sides(r)[f]
+    su.cross(sv) * if face_sides(r)[f] { 1.0 } else { -1.0 }
+}
+
+/// Whether face `f` of `b` faces up at `p` on it.
+fn faces_up(b: &Body, f: usize, p: Vec3) -> bool {
+    normal(b, f, p).z > 0.0
 }
 
 /// The rebuilt face of a sheet is the one the match makes of that face alone (which is what releases
@@ -434,7 +451,8 @@ fn faces_up(b: &Body, f: usize, p: Vec3) -> bool {
 /// so an Edit Face or an Offset saved on it still fits. Over the floor facing up and down, the target
 /// facing up and down, the upright on the kept side x = 0 and on the side y = 0 the match rebuilds,
 /// and either stitched first: 16 sheets. The face faces as the target does, and the upright faces
-/// one way with it, turned over where the target faces against the floor. In 0.74.0 (measured with
+/// one way with it, turned over where the target faces against the floor as sewn, which the warning says
+/// ([`matched`] checks it). In 0.74.0 (measured with
 /// its CLI) the face is used against its surface in 8 of the 16, which SMLib's sewing swaps.
 #[test]
 fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
@@ -592,42 +610,40 @@ fn an_edge_on_a_long_arc_is_told_from_one_off_it() {
     assert_ne!(on(&again), RunsOn::Off);
 }
 
-/// Points of a wavy curve of 160 cubic spans (a clamped B-spline over the knots 0 to 160, its 163
-/// control points 1 mm apart, 10 mm to either side by turns) lie on it: nothing between them is as
-/// far as 1e-6 mm. From 64 even samples the search settled up to 1.8 mm beside them, on another
-/// wave, which read as an edge that leaves the one it lies on. A point 20 mm to the side is at least
-/// 10 mm away, since the curve lies among its control points.
+/// An edge of many waves: the foot of a strip 10 high whose foot and top run through 161 stations 1 mm
+/// apart, 5 mm to either side by turns. The same curve with its parameter doubled is another record of
+/// it, which no proof has to settle: it is not said to be off, though 64 even samples along the edge
+/// settled on another wave than the point's. Raised by 1 mm it is off.
 #[test]
-fn a_point_on_an_edge_of_many_spans_is_found_there() {
-    let last = 160.0;
-    let knots: Vec<f64> = [0.0; 3].into_iter().chain((0..=160).map(f64::from)).chain([last; 3]).collect();
-    let points = (0..163).map(|i| [f64::from(i), if i % 2 == 0 { 10.0 } else { -10.0 }, 0.0]).collect();
-    let curve = b::Curve::Spline { knots, points };
-    let edge = crate::surface_extend::EdgeSearch::of(&curve, [0.0, last]).unwrap();
-    let exact = solidcore_ops::eval_curve::ExactCurve::read(&curve).unwrap();
-    for k in 0..=8 {
-        let p = exact.point(last * (0.013 + 0.974 * f64::from(k) / 8.0)).unwrap();
-        let d = edge.distance(p);
-        assert!(d < 1e-6, "station {k}: {d}");
-        let aside = edge.distance(v(p.x, 20.0, 0.0));
-        assert!((10.0..=30.0).contains(&aside), "station {k}: {aside}");
-    }
-}
-
-/// A polyline through (0, 0), (10, 0), (0, 1) and (9, 0) whose first two legs take a thousandth of its
-/// parameter interval each. A point on either leg, or at a corner, is found there; (5, 3) is
-/// 25/√101 = 2.4876 mm from the second leg (on x + 10y = 10, the foot at (4.752, 0.525)), 2.5399 from
-/// the third and 3 from the first. Even samples over the whole interval missed both legs, and gave 1 mm for
-/// the corner (10, 0).
-#[test]
-fn a_point_on_a_narrow_span_is_found_there() {
-    let knots = vec![0.0, 0.0, 0.001, 0.002, 1.0, 1.0];
-    let points = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 1.0, 0.0], [9.0, 0.0, 0.0]];
-    let edge = crate::surface_extend::EdgeSearch::of(&b::Curve::Spline { knots, points }, [0.0, 1.0]).unwrap();
-    for (x, y, want) in [(10.0, 0.0, 0.0), (3.3, 0.0, 0.0), (8.0, 0.2, 0.0), (9.0, 0.0, 0.0), (5.0, 3.0, 2.487_592_975_5)] {
-        let d = edge.distance(v(x, y, 0.0));
-        assert!((d - want).abs() < 1e-6, "({x}, {y}): {d} for {want}");
-    }
+fn an_edge_of_many_waves_is_not_off_itself() {
+    let row = |z: f64, leave: Vec3| -> Vec<crate::bridge::Frame> {
+        let at = |i: i32| v(f64::from(i), if i % 2 == 0 { 5.0 } else { -5.0 }, z);
+        (0..=160).map(|i| crate::bridge::Frame { p: at(i), leave, bend: Vec3::ZERO, bend_change: Vec3::ZERO }).collect()
+    };
+    let strip = crate::bridge::bridge(&row(0.0, Z), &row(10.0, Z * -1.0), [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap();
+    let r = strip.record();
+    let at_foot = |e: &b::Edge| edge_ends(e).iter().all(|p| p.z.abs() < 1e-9);
+    let foot = r.edges.iter().position(at_foot).unwrap();
+    let edge = r.edges[foot].clone();
+    let [t0, t1] = edge.interval;
+    let moved = |up: f64| {
+        let mut curve = edge.parameters().clone();
+        match &mut curve {
+            b::Curve::Spline { knots, points } => {
+                knots.iter_mut().for_each(|k| *k *= 2.0);
+                points.iter_mut().for_each(|p| p[2] += up);
+            }
+            b::Curve::RationalSpline { knots, homogeneous } => {
+                knots.iter_mut().for_each(|k| *k *= 2.0);
+                homogeneous.iter_mut().for_each(|p| p[2] += up * p[3]);
+            }
+            other => panic!("the foot is a spline: {other:?}"),
+        }
+        b::Edge { curve, nurbs: None, interval: [2.0 * t0, 2.0 * t1], ..edge.clone() }
+    };
+    let tol = 10.0 * strip.tolerance();
+    assert_ne!(runs_on(&strip, &[foot], &moved(0.0), tol).unwrap(), RunsOn::Off);
+    assert_eq!(runs_on(&strip, &[foot], &moved(1.0), tol).unwrap(), RunsOn::Off);
 }
 
 /// The two ends of an edge.

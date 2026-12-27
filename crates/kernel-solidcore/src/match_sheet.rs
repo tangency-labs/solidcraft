@@ -23,6 +23,9 @@ use crate::{KernelError, Result};
 /// A piece with its faces that are not proved ([`Body::unchecked_faces`]), by their index in it.
 type Marked = (Piece, Vec<usize>);
 
+/// What the user should know where the faces joined to the rebuilt one no longer face as they did.
+pub(crate) const TURNED: &str = "the faces joined to the rebuilt one were turned over with it, so that the sheet faces one way: an Offset or a Thicken made on one of them goes to its other side";
+
 /// Whether failure `e` ends the match: the work was stopped (cancelled, or its allowance spent).
 /// Any other, one inside the kernel too, only costs the sheet what it was for, which a note says:
 /// the rebuilt face and the faces beside it are made by then.
@@ -280,7 +283,7 @@ fn sewn(pieces: Vec<Marked>, beside: &[Marked], operands: &[&Body], reach: f64) 
 }
 
 /// The face of the matched body each face of `out` is, by its history.
-fn origins(out: &Body) -> Result<Vec<usize>> {
+pub(crate) fn origins(out: &Body) -> Result<Vec<usize>> {
     let lost = || KernelError::Failed("match: the sheet's faces can't be told apart".into());
     out.history()
         .ok_or_else(lost)?
