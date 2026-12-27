@@ -13575,7 +13575,8 @@ fn chamfer_sides_impl_in(
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
 /// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
-/// axis must not cost the chamfer its setback either. Then so with the seams cleared. Where that is
+/// axis must not cost the chamfer its setback either, nor must an end found on the other edge the
+/// two faces meet along. Then so with the seams cleared. Where that is
 /// refused too, the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
 fn held_or_one_offset<T>(

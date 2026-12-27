@@ -244,6 +244,8 @@ fn open_chains_one_offset() -> bool {
 /// last point it is led through (the rails' ends), not at the end of the faces' extension. That
 /// extension can reach where the ball's centre comes onto a cylinder's axis: the trace has no one
 /// way on there, and whether it ends well is down to the last bits (tangency-labs/solidcraft#41907).
+/// A lone edge's rails then end on its own edge's ball, never on another edge's of the same two faces
+/// (`FilletBrep::calc_rail_int_edgeuse`).
 pub fn with_traces_ending_at_the_edge<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

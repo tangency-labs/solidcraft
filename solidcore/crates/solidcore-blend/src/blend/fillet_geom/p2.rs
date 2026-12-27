@@ -1479,6 +1479,57 @@ fn rail_edgeuse_intersect(
     result
 }
 
+/// [`rail_edgeuse_intersect`] from `guess`. With `corner`, the corner's section the guess is of,
+/// the solve starts on the other face at that section's contact there, where it is known
+/// ([`CornerContact::other`]). With `own_end`, the corner's point, an end whose ball is not of this
+/// edge ([`lies_between`]) is not found, and `tsect` stays as it was.
+///
+/// # Errors
+///
+/// Those of [`rail_edgeuse_intersect`] and [`rail_surface_point`].
+#[allow(clippy::too_many_arguments)]
+fn own_rail_end(
+    fb: &mut FilletBrep,
+    k: &Kernel,
+    g: FilletGeomId,
+    solvers: &mut RailSolvers<'_>,
+    target: &mut Brep,
+    temp_radius_solver: Option<FilletSolverId>,
+    rail_index: usize,
+    side_eu: EdgeuseId,
+    guess: f64,
+    corner: Option<CornerGuess>,
+    own_end: Option<Point3>,
+    tsect: &mut TsectPnt,
+) -> Result<Option<f64>> {
+    let before = own_end.is_some().then(|| tsect.clone());
+    let si = RailSolvers::geom_solver(fb, g)?;
+    solvers.solver_mut(si)?.other_rail_start = corner.and_then(|corner| corner.other);
+    let found = rail_edgeuse_intersect(
+        fb,
+        k,
+        g,
+        solvers,
+        target,
+        temp_radius_solver,
+        rail_index,
+        side_eu,
+        guess,
+        tsect,
+    );
+    solvers.solver_mut(si)?.other_rail_start = None;
+    let found = found?;
+    if let (Some(_), Some(at), Some(before)) = (found, own_end, before) {
+        let this = rail_surface_point(fb, k, solvers, g, rail_index, tsect)?;
+        let other = rail_surface_point(fb, k, solvers, g, 1 - rail_index, tsect)?;
+        if !lies_between(at, this, other) {
+            *tsect = before;
+            return Ok(None);
+        }
+    }
+    Ok(found)
+}
+
 /// Side-edge metadata and initial curve-parameter guesses for `rail_edgeuse_intersect`
 /// along `side_eu` starting from its `cp_vertex` end (using `radius`, when present, for
 /// the first radius-based guess).
@@ -1586,6 +1637,9 @@ pub(crate) struct CornerContact {
     /// solver's tolerance. The solve lets that plane move where it finds no section in it
     /// (`FilletSolver::point_on_plane_solve`), and the section is then another station's.
     pub(crate) in_plane: bool,
+    /// The section's contact with the other support, as parameters on its surface, where the
+    /// section is shown to be of this edge ([`own_corner_section`]).
+    pub(crate) other: Option<Point2>,
 }
 
 /// Where a corner's section touches a side edge ([`corner_section_on_side_edge`]).
@@ -1595,6 +1649,8 @@ struct CornerGuess {
     t: f64,
     /// [`CornerContact::in_plane`].
     in_plane: bool,
+    /// [`CornerContact::other`].
+    other: Option<Point2>,
 }
 
 /// Where the rolling ball in the normal section at the vertex touches one support.
@@ -1659,7 +1715,11 @@ pub(crate) fn corner_section_contact(
         }
         _ => false,
     };
-    Ok(Some(CornerContact { point, in_plane }))
+    Ok(Some(CornerContact {
+        point,
+        in_plane,
+        other: None,
+    }))
 }
 
 /// A ball's section shown to be of the solver's own edge ([`own_section`]).
@@ -1754,8 +1814,8 @@ fn own_section(
 /// How many sections [`own_corner_section`] solves on its way along the edge before it gives up.
 const OWN_SECTION_SOLVES: usize = 64;
 
-/// The contacts of the ball's section at the corner `vertex`, of the ball that rolls along the
-/// solver's edge, on both faces continued past their ends as the trace continues them
+/// The ball's section at the corner `vertex`, of the ball that rolls along the solver's edge, on
+/// both faces continued past their ends as the trace continues them
 /// (`FilletSolverOps::setup_offset_extension`): where a face leans against the end face, the
 /// plane normal to the edge at its end leaves the part, and the ball touches the other face a
 /// little past its end.
@@ -1774,7 +1834,7 @@ fn own_corner_section(
     ops: &mut dyn FilletSolverOps,
     target: &mut Brep,
     vertex: Option<VertexId>,
-) -> Result<Option<[Point3; 2]>> {
+) -> Result<Option<OwnSection>> {
     let (Some(vertex), Some(edgeuse)) = (vertex, ops.solver().edgeuse(0)?) else {
         return Ok(None);
     };
@@ -1837,85 +1897,81 @@ fn own_corner_section(
             Ok(None) | Err(_) => step *= 0.5,
         }
     }
-    Ok((at == t).then_some(own.contacts))
+    Ok((at == t).then_some(own))
 }
 
-/// Rail `rail_index`'s contact at the corner `vertex`: [`corner_section_contact`]'s, unless there
-/// is none, or it is shown to be of another edge's ball ([`lies_between`]), and
-/// [`own_corner_section`] finds this edge's. A rail rolled over onto another face and a chamfer of
-/// two sizes, or of a size and an angle, keep the first ([`lies_between`]).
+/// Whether a ball's section of the solver's edge is told from another edge's by
+/// [`lies_between`]: not where a rail rolled over onto another face, nor for a chamfer of two
+/// sizes, or of a size and an angle.
 ///
 /// # Errors
 ///
-/// Those of [`corner_section_contact`]; a cancellation in the second look (another failure there
-/// finds nothing).
-fn corner_contact_of_own_edge(
+/// Those of the surface lookups.
+fn own_section_is_told(solver: &FilletSolver) -> Result<bool> {
+    // two sizes held along the edge, or two offsets where the faces' angle does not change
+    let offset = |rail: usize| -> Result<Option<f64>> {
+        let slot = solver.surface(rail)?;
+        Ok(slot.map(|slot| slot.surface.offset_distance().abs()))
+    };
+    let two_sizes =
+        offset(0)? != offset(1)? || solver.station_size().is_some_and(|size| !size.one_offset());
+    Ok(!two_sizes && solver.rolled_faces.iter().all(Option::is_none))
+}
+
+/// Rail `rail_index`'s contact at the corner `vertex`: with `own`, [`own_corner_section`]'s;
+/// without, or where that finds none, [`corner_section_contact`]'s.
+///
+/// # Errors
+///
+/// Those of [`corner_section_contact`]; a cancellation in [`own_corner_section`] (another
+/// failure there finds nothing).
+fn corner_contact(
     k: &Kernel,
     ops: &mut dyn FilletSolverOps,
     target: &mut Brep,
     vertex: Option<VertexId>,
     rail_index: usize,
+    own: bool,
 ) -> Result<Option<CornerContact>> {
-    let first = corner_section_contact(k, ops, target, vertex, rail_index)?;
-    // two sizes held along the edge, or two offsets where the faces' angle does not change
-    let offset = |rail: usize| -> Result<Option<f64>> {
-        let slot = ops.solver().surface(rail)?;
-        Ok(slot.map(|slot| slot.surface.offset_distance().abs()))
-    };
-    let two_sizes = offset(0)? != offset(1)?
-        || ops
-            .solver()
-            .station_size()
-            .is_some_and(|size| !size.one_offset());
-    if two_sizes || ops.solver().rolled_faces.iter().any(Option::is_some) {
-        return Ok(first);
-    }
-    if let (Some(contact), Some(vertex)) = (first, vertex) {
-        // (without the other rail's contact nothing is shown against this one)
-        let other = match corner_section_contact(k, ops, target, Some(vertex), 1 - rail_index) {
+    if own {
+        let mut offsets = [None; 2];
+        for (rail, offset) in offsets.iter_mut().enumerate() {
+            *offset = ops
+                .solver()
+                .surface(rail)?
+                .map(|slot| slot.surface.offset_distance());
+        }
+        let weights = ops.solver().station_weights;
+        let section = match own_corner_section(k, ops, target, vertex) {
             Err(e) if e.is_cancelled() => return Err(e),
             found => found.ok().flatten(),
         };
-        let at = target.vertex(vertex)?.point;
-        if other.is_none_or(|other| lies_between(at, contact.point, other.point)) {
-            return Ok(first);
+        if let Some(OwnSection { uvs, contacts }) = section {
+            // (`in_plane: false` keeps the search's other guesses, the radius-based one first,
+            // after it)
+            return Ok(contacts.get(rail_index).map(|&point| CornerContact {
+                point,
+                in_plane: false,
+                other: uvs.get(1 - rail_index).copied(),
+            }));
         }
-    }
-    // a second look that finds nothing leaves the solver as the first left it
-    let mut offsets = [None; 2];
-    for (rail, offset) in offsets.iter_mut().enumerate() {
-        *offset = ops
-            .solver()
-            .surface(rail)?
-            .map(|slot| slot.surface.offset_distance());
-    }
-    let weights = ops.solver().station_weights;
-    let own = match own_corner_section(k, ops, target, vertex) {
-        Err(e) if e.is_cancelled() => return Err(e),
-        found => found.ok().flatten(),
-    };
-    let Some(contacts) = own else {
+        // a look that finds nothing leaves the solver as it was
         ops.solver_mut().station_weights = weights;
         for (rail, offset) in offsets.into_iter().enumerate() {
             if let (Some(slot), Some(offset)) = (ops.solver_mut().surface_mut(rail)?, offset) {
                 slot.surface.set_offset_distance(offset);
             }
         }
-        return Ok(first);
-    };
-    // (`in_plane: false` keeps the search's other guesses, the radius-based one first, after it)
-    Ok(contacts.get(rail_index).map(|&point| CornerContact {
-        point,
-        in_plane: false,
-    }))
+    }
+    corner_section_contact(k, ops, target, vertex, rail_index)
 }
 
 /// Where the round of `ops`'s edge touches `side_edge` at the corner `vertex`: the rail
 /// `rail_index`'s contact of the ball's section in the plane through the edge's end at
 /// `vertex`, normal to the edge there ([`edge_section`]), dropped onto the side edge within
 /// `interval`. That section starts on the edge, so it is the ball of this round, not one the
-/// faces hold elsewhere ([`corner_contact_of_own_edge`]). `None` where `vertex` ends neither end of
-/// the solver's edge, or the section is not found.
+/// faces hold elsewhere; with `own` that is shown ([`corner_contact`]). `None` where `vertex` ends
+/// neither end of the solver's edge, or the section is not found.
 ///
 /// # Errors
 ///
@@ -1928,8 +1984,9 @@ fn corner_section_on_side_edge(
     rail_index: usize,
     side_edge: EdgeId,
     interval: &Extent1d,
+    own: bool,
 ) -> Result<Option<CornerGuess>> {
-    let contact = corner_contact_of_own_edge(k, ops, target, vertex, rail_index)?;
+    let contact = corner_contact(k, ops, target, vertex, rail_index, own)?;
     let Some(contact) = contact else {
         return Ok(None);
     };
@@ -1952,6 +2009,7 @@ fn corner_section_on_side_edge(
     Ok(t.map(|t| CornerGuess {
         t,
         in_plane: contact.in_plane,
+        other: contact.other,
     }))
 }
 
@@ -4955,6 +5013,23 @@ impl FilletBrep {
             let si = RailSolvers::geom_solver(self, g1)?;
             let orig_g1_ext = solvers.solver(si)?.extension_factor();
             let section_vertex = corners.corner(corner)?.filleted_vertex();
+            // Not upstream (tangency-labs/solidcraft#41907): in the attempt that ends the traces
+            // at the edge, the rail of a lone edge's end at this corner ends on its own edge's
+            // ball, never on another's: its section is found and followed to the corner
+            // ([`own_corner_section`]), the solve starts from both its contacts, and an end not of
+            // this edge ([`lies_between`]) is not taken. Where another blend goes on at the
+            // corner, the two rails meet elsewhere than in the edge's normal plane. The corner's
+            // point
+            let own_end = match section_vertex {
+                Some(vertex)
+                    if crate::blend::fillet_executive::session::traces_end_at_the_edge()
+                        && corners.corner(corner)?.ends_one_blend()
+                        && own_section_is_told(solvers.solver(si)?)? =>
+                {
+                    Some(target.vertex(vertex)?.point)
+                }
+                _ => None,
+            };
             let g1_rad = solvers
                 .offset_surface(self, g1, 0)?
                 .map(|off_srf| off_srf.offset_distance().abs());
@@ -4996,6 +5071,7 @@ impl FilletBrep {
                     rail_index,
                     curr_edge1,
                     &curr_ivl1,
+                    own_end.is_some(),
                 )?;
                 let at_corner = section_vertex == curr_near1;
                 if step1 == 0 {
@@ -5015,6 +5091,8 @@ impl FilletBrep {
                         edgeuse_parameter = t;
                     }
                 }
+                // (the corner's guess, where there is one, comes first)
+                let mut first_guess = true;
                 for guess in rail_end_guesses(corner_guess, at_corner, &curr_guesses1) {
                     if found {
                         break;
@@ -5029,7 +5107,8 @@ impl FilletBrep {
 
                     // rTsectPnt1 is the vertex use's own point: written in place also on a
                     // failure
-                    let r = rail_edgeuse_intersect(
+                    let first = std::mem::take(&mut first_guess);
+                    let r = own_rail_end(
                         self,
                         k,
                         g1,
@@ -5039,6 +5118,8 @@ impl FilletBrep {
                         rail_index,
                         curr_eu1,
                         guess,
+                        first.then_some(corner_guess).flatten(),
+                        own_end,
                         &mut tsect1,
                     );
                     if r.is_err() {
@@ -5064,9 +5145,11 @@ impl FilletBrep {
                     } else {
                         None
                     };
+                    let mut first_guess = true;
                     for guess in rail_end_guesses(corner_guess, at_corner, &curr_guesses1) {
                         let _ = solvers.solver(si)?;
-                        let r = rail_edgeuse_intersect(
+                        let first = std::mem::take(&mut first_guess);
+                        let r = own_rail_end(
                             self,
                             k,
                             g1,
@@ -5076,6 +5159,8 @@ impl FilletBrep {
                             rail_index,
                             curr_eu1,
                             guess,
+                            first.then_some(corner_guess).flatten(),
+                            own_end,
                             &mut tsect1,
                         );
                         if r.is_err() {
@@ -7937,7 +8022,13 @@ mod tests {
     #[test]
     fn a_side_edge_chain_keeps_every_default_guess_after_the_corner_section() {
         let defaults = [0.4, 0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99];
-        let corner = |in_plane| Some(CornerGuess { t: 0.7, in_plane });
+        let corner = |in_plane| {
+            Some(CornerGuess {
+                t: 0.7,
+                in_plane,
+                other: None,
+            })
+        };
         // further along a chain: the corner's guess first, then all nine defaults, the
         // radius-based one included
         let chain: Vec<f64> = rail_end_guesses(corner(true), false, &defaults).collect();
