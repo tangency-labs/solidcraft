@@ -364,7 +364,7 @@ fn why(e: &KernelError) -> String {
 fn lengthened(body: &Body, at: &[Vec3], picked: &[(usize, usize)], length: f64, mode: ExtendMode) -> Attempted<(Body, Vec<usize>)> {
     match continued(body, at, picked, length, mode, false) {
         Ok((long, grown, ..)) => {
-            let faces = face_origins(&long)?.into_iter().enumerate().filter(|(_, was)| grown.contains(was)).map(|(f, _)| f).collect();
+            let faces = face_origins(&long)?.into_iter().enumerate().filter(|(_, was)| grown.contains_key(was)).map(|(f, _)| f).collect();
             Ok((long, faces))
         }
         Err(Refusal::Other(KernelError::Invalid(m))) if mode == ExtendMode::Tangent && m.contains(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
