@@ -865,7 +865,7 @@ fn a_large_shafts_automatic_size_gives_way_to_the_next_faces_but_a_typed_one_sta
         for face in held.iter().chain([sel]) {
             pick_in_view(h, face);
         }
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, std::slice::from_ref(&sel));
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, std::slice::from_ref(sel));
     };
     h.app.session.selection = vec![big.clone()];
     h.app.start("solid.thread");
