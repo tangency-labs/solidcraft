@@ -7,6 +7,7 @@
     clippy::disallowed_methods // the closed form's oracle, not ops geometry
 )]
 
+use solidcore_ops::body::make_cylinder;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
@@ -215,59 +216,102 @@ fn a_crease_stays_where_a_steep_face_would_pass_the_corner_s_other_end() {
     assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
 }
 
-/// The first wall drafted 3 degrees each way about z = 0 at an inside corner where both end faces
-/// change slope.
+/// The volume of [`part`] with its first wall drafted by `angle` about z = 0.
 ///
 /// With `t` the angle's tangent the wall is y = t z, so at (x, z) the front is the lower of `t z`
-/// and the other wall's `w = -(x - 20) / 2`; they cross at `z = w / t`. Over the height at x the
+/// and the other wall's `w = slope (x - 20)`; they cross at `z = w / t`. Over the height at x the
 /// front adds up in closed form, a square in x between the crease and where that crossing passes
 /// an end face, so Simpson's rule on each piece is exact.
+fn by_hand_drafted(slope: f64, lower: [f64; 2], upper: [f64; 2], angle: f64) -> f64 {
+    let t = angle.tan();
+    let section = |x: f64| {
+        let (low, high) = (height(0.0, lower, x), height(40.0, upper, x));
+        let w = slope * (x - S);
+        let c = (w / t).clamp(low, high);
+        let front = if t > 0.0 {
+            t * (c * c - low * low) / 2.0 + w * (high - c)
+        } else {
+            w * (c - low) + t * (high * high - c * c) / 2.0
+        };
+        BACK * (high - low) - front
+    };
+    let mut ends = vec![0.0, S, END];
+    for (base, slopes) in [(0.0, lower), (40.0, upper)] {
+        for (k, half) in slopes.into_iter().zip([0.0..S, S..END]) {
+            // slope (x - 20) = t (base + k (x - 20))
+            let x = S + t * base / (slope - t * k);
+            if half.contains(&x) {
+                ends.push(x);
+            }
+        }
+    }
+    ends.sort_by(f64::total_cmp);
+    let piece =
+        |p: f64, q: f64| (q - p) / 6.0 * (section(p) + 4.0 * section((p + q) / 2.0) + section(q));
+    ends.windows(2).map(|e| piece(e[0], e[1])).sum()
+}
+
+/// The first wall of [`part`] drafted by `angle` about z = 0: the volume, or what is wrong.
+fn drafted(slope: f64, lower: [f64; 2], upper: [f64; 2], angle: f64) -> Result<f64, String> {
+    let up = [0.0, 0.0, 1.0];
+    let b = part(slope, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+    let wall = [f.expect("a wall")];
+    draft(&b, &order, &wall, [0.0; 3], up, up, angle).map_err(|e| e.to_string())?;
+    let report = b.check(CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok(b.volume(1e-10).unwrap())
+}
+
+/// The first wall drafted 3 degrees each way about z = 0 at an inside corner where both end faces
+/// change slope.
 #[test]
 fn a_crease_at_a_corner_stays_when_a_wall_beside_it_is_drafted() {
     let (slope, lower, upper) = (-0.5, [0.4, -0.2], [-0.2, 0.7]);
-    let up = [0.0, 0.0, 1.0];
     for angle in [3.0_f64.to_radians(), -3.0_f64.to_radians()] {
-        let b = part(slope, lower, upper);
-        let order = b.to_record().unwrap().1;
-        let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
-        draft(&b, &order, &[f.expect("a wall")], [0.0; 3], up, up, angle).unwrap();
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{}", report.text);
-
-        let t = angle.tan();
-        let section = |x: f64| {
-            let (low, high) = (height(0.0, lower, x), height(40.0, upper, x));
-            let w = slope * (x - S);
-            let c = (w / t).clamp(low, high);
-            let front = if t > 0.0 {
-                t * (c * c - low * low) / 2.0 + w * (high - c)
-            } else {
-                w * (c - low) + t * (high * high - c * c) / 2.0
-            };
-            BACK * (high - low) - front
-        };
-        let mut ends = vec![0.0, S, END];
-        for (base, slopes) in [(0.0, lower), (40.0, upper)] {
-            for (k, half) in slopes.into_iter().zip([0.0..S, S..END]) {
-                // slope (x - 20) = t (base + k (x - 20))
-                let x = S + t * base / (slope - t * k);
-                if half.contains(&x) {
-                    ends.push(x);
-                }
-            }
-        }
-        ends.sort_by(f64::total_cmp);
-        let mut want = 0.0;
-        for piece in ends.windows(2) {
-            let (p, q) = (piece[0], piece[1]);
-            want += (q - p) / 6.0 * (section(p) + 4.0 * section((p + q) / 2.0) + section(q));
-        }
-        let got = b.volume(1e-10).unwrap();
+        let got = drafted(slope, lower, upper, angle).unwrap();
+        let want = by_hand_drafted(slope, lower, upper, angle);
         assert!(
             (got - want).abs() < 1e-8 * want,
             "{angle}: {got}, not {want}"
         );
     }
+}
+
+/// The first wall drafted beside the folds of `a_steep_fold_beside_a_corner_stays_whichever_wall_moves`:
+/// it leans, so at the fold it moves by the height there times the angle's tangent.
+#[test]
+fn a_steep_fold_stays_when_a_wall_beside_it_is_drafted() {
+    let tan = |degrees: f64| degrees.to_radians().tan();
+    let flat = [0.0, 0.0];
+    let folds = [
+        [-35.0, 35.0],
+        [-56.0, 56.0],
+        [-70.0, 70.0],
+        [0.0, 68.0],
+        [-68.0, 0.0],
+        [20.0, 60.0],
+        [-60.0, -20.0],
+    ];
+    let mut wrong = Vec::new();
+    for turn in [15.0, 26.565] {
+        for fold in folds {
+            for degrees in [-3.0_f64, -0.5, 0.5, 3.0] {
+                let (slope, upper, angle) = (-tan(turn), fold.map(tan), degrees.to_radians());
+                let want = by_hand_drafted(slope, flat, upper, angle);
+                match drafted(slope, flat, upper, angle) {
+                    Ok(got) if (got - want).abs() < 1e-8 * want => {}
+                    other => wrong.push(format!(
+                        "turn {turn}, fold {fold:?}, {degrees} degrees: {other:?}, not {want}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The same corners as a pocket's: the part of [`part`] cut out of a block and open behind, each
@@ -412,4 +456,312 @@ fn a_step_level_with_a_step_across_the_corner_moves() {
     // first turned it, and an edge of the step closes to nothing on the way
     let list = [wrong.join("\n"), refused.join("\n")].join("\n");
     assert!(wrong.is_empty() && right >= 232, "{sums}\n{list}");
+}
+
+/// Moves the wall `wall` of `start` (0: y = 0, 1: the leaning one) by `d` and gives the volume, or
+/// what is wrong.
+fn moved(start: &Body, slope: f64, z: f64, wall: usize, d: f64) -> Result<f64, String> {
+    let b = start.copy().unwrap();
+    let order = b.to_record().unwrap().1;
+    let at = if wall == 0 {
+        [10.0, 0.0, z]
+    } else {
+        [30.0, 10.0 * slope, z]
+    };
+    let f = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
+    offset_faces(&b, &order, &[f], d).map_err(|e| e.to_string())?;
+    let report = b.check(CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok(b.volume(1e-10).unwrap())
+}
+
+/// The part of tangency-labs/solidcraft#41176: 40 + 1.5 |x - 20| high, its first wall moved out 3.
+/// The walls then meet at x = 26. The part is 33 deep up to there and 30 + (x - 20) / 2 beyond:
+/// `33 (20 * 55 + 6 * 44.5) + 30576 = 36300 + 8811 + 30576 = 75687`. Its two halves are cut at
+/// equal distances from the old corner, 9 above and 9 below, and the lower cut left 54 mm3 out.
+#[test]
+fn a_steep_fold_stays_when_a_wall_beside_it_moves_out() {
+    let (flat, upper) = ([0.0, 0.0], [-1.5, 1.5]);
+    let got = moved(&part(-0.5, flat, upper), -0.5, 20.0, 0, 3.0).unwrap();
+    assert!((got - 75_687.0).abs() < 1e-4, "{got}");
+    let want = by_hand(-0.5, flat, upper, [3.0, 0.0]);
+    assert!((want - 75_687.0).abs() < 1e-9, "{want}");
+}
+
+/// Folds from 35 to 70 degrees each way beside walls that turn by 15 to 45 degrees, on one side of
+/// the corner, on both or falling through it, on a solid and as a pocket's, each wall moved both
+/// ways. Two folds are left out at 45 degrees: the corner is one of two steps that lean each its own
+/// way too (`a_leaning_step_is_no_fold`).
+#[test]
+fn a_steep_fold_beside_a_corner_stays_whichever_wall_moves() {
+    let tan = |degrees: f64| degrees.to_radians().tan();
+    let (top, flat) = (40.0, [0.0, 0.0]);
+    let folds = [
+        [-35.0, 35.0],
+        [-56.0, 56.0],
+        [-70.0, 70.0],
+        [0.0, 68.0],
+        [-68.0, 0.0],
+        [20.0, 60.0],
+        [-60.0, -20.0],
+    ];
+    let whole = 60.0 * 130.0 * 500.0;
+    let mut wrong = Vec::new();
+    for turn in [15.0, 26.565, 45.0] {
+        let slope = -tan(turn);
+        for fold in folds {
+            if turn == 45.0 && fold[0] <= -60.0 && fold[1] <= 0.0 {
+                continue;
+            }
+            let upper = fold.map(tan);
+            let solid = part_to(top, slope, flat, upper);
+            let plan = [[-10.0, -100.0], [50.0, -100.0], [50.0, BACK], [-10.0, BACK]];
+            let block = prism(&Plane::XY, &plan, -200.0, 300.0);
+            let pocket = boolean(block, solid.copy().unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            for d in [-2.0, -0.3, 0.3, 2.0] {
+                for (wall, side) in [[1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
+                    let what = format!("turn {turn}, fold {fold:?}, wall {wall} by {d}");
+                    let want = by_hand_to(top, slope, flat, upper, side.map(|s| s * d));
+                    match moved(&solid, slope, 20.0, wall, d) {
+                        Ok(got) if (got - want).abs() < 1e-8 * want => {}
+                        other => wrong.push(format!("{what}: {other:?}, not {want}")),
+                    }
+                    let want = whole - by_hand_to(top, slope, flat, upper, side.map(|s| -s * d));
+                    match moved(&pocket, slope, 20.0, wall, d) {
+                        Ok(got) if (got - want).abs() < 1e-8 * want => {}
+                        other => wrong.push(format!("pocket, {what}: {other:?}, not {want}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The plane through the origin that falls by the slopes `p` along x and `q` along y, and how much
+/// larger than its shadow on z = 0 a piece of it is.
+fn leaning([p, q]: [f64; 2]) -> (Plane, f64) {
+    let long = (1.0 + p * p).sqrt();
+    let area = (1.0 + p * p + q * q).sqrt();
+    // x along the plane, y = normal x x
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0 / long, 0.0, -p / long),
+        y: Vec3::new(-p * q / long / area, long / area, -q / long / area),
+    };
+    (plane, area)
+}
+
+/// The prism over the rectangle `x` by `y`, from `z[0]` to `z[1]`.
+fn block(x: [f64; 2], y: [f64; 2], z: [f64; 2]) -> Body {
+    let plan = [[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]];
+    prism(&Plane::XY, &plan, z[0], z[1])
+}
+
+/// Two steps of one block, up and down, that meet in a corner: x < 0 below a tread that rises
+/// towards the block's middle by `lean` degrees along x and y, and y < 0 above an underside that
+/// leans by `under` the same way. The corner has two inside and two outside edges by turns too, and
+/// a fold as steep looks much like it. Each is a prism's end, its walls upright, so moving it by `d`
+/// adds its area times `d`.
+#[test]
+fn a_leaning_step_is_no_fold() {
+    let (mut wrong, mut refused) = (Vec::new(), 0);
+    for (lean, under) in [
+        ([0.0, 0.0], [0.0, 0.0]),
+        ([20.0, 0.0], [0.0, 0.0]),
+        ([0.0, 35.0], [0.0, 0.0]),
+        ([35.0, 15.0], [0.0, 0.0]),
+        ([45.0, 0.0], [0.0, 0.0]),
+        ([60.0, 0.0], [0.0, 0.0]),
+        ([0.0, 60.0], [0.0, 0.0]),
+        ([60.0, 30.0], [0.0, 0.0]),
+        ([30.0, 60.0], [0.0, 0.0]),
+        // both lean, each its own way: 15 against 27, and up to 50
+        ([33.0, 39.0], [20.0, 0.0]),
+        ([38.0, 27.0], [28.0, 0.0]),
+        ([41.0, 42.0], [0.0, 20.0]),
+        ([0.0, -49.0], [-6.0, 0.0]),
+        ([47.0, 14.0], [27.0, 0.0]),
+    ] {
+        let tan = |lean: [f64; 2]| lean.map(|a: f64| a.to_radians().tan());
+        let ([p, q], [a, c]) = (tan(lean), tan(under));
+        let sheet = [
+            [-200.0, -200.0],
+            [200.0, -200.0],
+            [200.0, 200.0],
+            [-200.0, 200.0],
+        ];
+        let (tread, tread_area) = leaning([p, q]);
+        let (bottom, bottom_area) = leaning([a, c]);
+        let cut = |b: Body, by: Body| boolean(b, by, BooleanOp::Intersect).unwrap().unwrap();
+        let low = cut(
+            block([-10.0, 0.0], [0.0, 10.0], [-60.0, 60.0]),
+            prism(&tread, &sheet, -300.0, 0.0),
+        );
+        let high = cut(
+            block([0.0, 10.0], [-10.0, 0.0], [-30.0, 60.0]),
+            prism(&bottom, &sheet, 0.0, 300.0),
+        );
+        let both = block([-10.0, 0.0], [-10.0, 0.0], [-60.0, 60.0]);
+        let join = |b: Body, by: Body| boolean(b, by, BooleanOp::Union).unwrap().unwrap();
+        let steps = join(join(both, low), high);
+        // the tread's prism is 60 + 5 p - 5 q high in the middle, the underside's 60 + 5 a - 5 c
+        let was = 12_000.0 + 100.0 * (120.0 + 5.0 * (p - q + a - c));
+        let got = steps.volume(1e-10).unwrap();
+        assert!(
+            (got - was).abs() < 1e-8 * was,
+            "{lean:?} {under:?}: {got}, not {was}"
+        );
+        let faces = [
+            ([-5.0, 5.0, 5.0 * (p - q)], tread_area),
+            ([5.0, -5.0, 5.0 * (c - a)], bottom_area),
+        ];
+        for (at, area) in faces {
+            for d in [-1.0, -0.2, 0.2, 1.0] {
+                let b = steps.copy().unwrap();
+                let order = b.to_record().unwrap().1;
+                let f = b.face_at(&order, at, 1e-3).unwrap().expect("a step");
+                let done = offset_faces(&b, &order, &[f], d);
+                let want = was + 100.0 * area * d;
+                let got = b.volume(1e-10).unwrap();
+                // where both lean, the upper one moved up may be refused, but never comes out wrong
+                if done.is_err() && under != [0.0, 0.0] && d > 0.0 {
+                    refused += 1;
+                } else if done.is_err()
+                    || !b.check(CheckLevel::All).unwrap().is_valid()
+                    || (got - want).abs() > 1e-8 * want
+                {
+                    wrong.push(format!(
+                        "{lean:?} {under:?} at {at:?} by {d}: {got}, not {want}, {done:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(refused <= 2, "{refused} moves of two leaning steps refused");
+}
+
+/// The same steps with a tread that is part of a cylinder along x, hollow or domed: at the corner it
+/// has the slope of `lean` degrees, and its radius is 40 or 66. The other step leans along x. The tread,
+/// the underside and the lower block's wall are moved in turn. Read as flat faces only, the corner
+/// was a fold's.
+///
+/// With `u = y - y0` from the axis the arc is `z0 +- sqrt(r^2 - u^2)`, and the area under the root is
+/// `(u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2`; moving the tread changes `r` alone.
+#[test]
+fn a_step_with_a_curved_top_moves() {
+    let (mut wrong, mut right) = (Vec::new(), 0);
+    for domed in [true, false] {
+        for radius in [40.0_f64, 66.0] {
+            for lean in [-35.0_f64, -22.0, -10.0, 10.0, 22.0, 35.0] {
+                // (a hollow tread that climbs from the corner is refused or cut wrong, as it was
+                // before the creases were told)
+                if !domed && lean > 0.0 {
+                    continue;
+                }
+                let side = if domed { 1.0 } else { -1.0 };
+                // z = z0 + side sqrt(r^2 - (y - y0)^2) passes the corner y = z = 0 at the slope
+                let (sin, cos) = lean.to_radians().sin_cos();
+                let (y0, z0) = (side * radius * sin, -side * radius * cos);
+                let under = |r: f64| {
+                    let root = |y: f64| {
+                        let u = y - y0;
+                        (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0
+                    };
+                    10.0 * z0 + side * (root(10.0) - root(0.0))
+                };
+                let axis = Plane {
+                    origin: Vec3::new(0.0, y0, z0),
+                    x: Vec3::new(0.0, 1.0, 0.0),
+                    y: Vec3::new(0.0, 0.0, 1.0),
+                };
+                let rod = make_rod(&axis, radius);
+                let low = block(
+                    [-10.0, 0.0],
+                    [0.0, 10.0],
+                    [-20.0, if domed { 20.0 } else { z0 }],
+                );
+                let op = if domed {
+                    BooleanOp::Intersect
+                } else {
+                    BooleanOp::Subtract
+                };
+                let low = boolean(low, rod, op).unwrap().unwrap();
+                let slope = UNDER.to_radians().tan();
+                let (bottom, bottom_area) = leaning([slope, 0.0]);
+                let sheet = [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]];
+                let high = boolean(
+                    block([-10.0, 10.0], [-10.0, 0.0], [-20.0, 30.0]),
+                    prism(&bottom, &sheet, 0.0, 100.0),
+                    BooleanOp::Intersect,
+                )
+                .unwrap()
+                .unwrap();
+                let foot = block([-10.0, 0.0], [-10.0, 0.0], [-20.0, 10.0]);
+                let back = boolean(high, foot, BooleanOp::Union).unwrap().unwrap();
+                let steps = boolean(back, low, BooleanOp::Union).unwrap().unwrap();
+                let was = 8_000.0 + 500.0 * slope + 10.0 * (200.0 + under(radius));
+                let got = steps.volume(1e-10).unwrap();
+                assert!(
+                    (got - was).abs() < 1e-8 * was,
+                    "{lean} {radius}: {got}, not {was}"
+                );
+                let middle = z0 + side * (radius * radius - (5.0 - y0).powi(2)).sqrt();
+                for d in [-0.7, -0.1, 0.1, 0.7] {
+                    let tread = 10.0 * (under(radius + side * d) - under(radius));
+                    let wall = d * (200.0 - 5.0 * slope * d + 200.0 + under(radius));
+                    for (at, adds) in [
+                        ([-5.0, 5.0, middle], tread),
+                        ([5.0, -5.0, -5.0 * slope], 100.0 * bottom_area * d),
+                        ([0.0, 5.0, -15.0], wall),
+                    ] {
+                        let b = steps.copy().unwrap();
+                        let order = b.to_record().unwrap().1;
+                        let f = b.face_at(&order, at, 1e-3).unwrap().expect("a face");
+                        let done = offset_faces(&b, &order, &[f], d);
+                        let want = was + adds;
+                        let got = b.volume(1e-10).unwrap();
+                        let what = format!("domed {domed} r {radius} lean {lean} at {at:?} by {d}");
+                        if done.is_err() {
+                            wrong.push(format!("REFUSED {what}: {done:?}"));
+                        } else if !b.check(CheckLevel::All).unwrap().is_valid()
+                            || (got - want).abs() > 1e-8 * want
+                        {
+                            wrong.push(format!("WRONG {what}: {got}, not {want}"));
+                        } else {
+                            right += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "right {right}\n{}", wrong.join("\n"));
+}
+
+/// How far the underside beside the curved tread leans, in degrees.
+const UNDER: f64 = 5.0;
+
+/// The cylinder of `radius` about the normal of `plane` through its origin, 30 long each way.
+fn make_rod(plane: &Plane, radius: f64) -> Body {
+    let rod = make_cylinder([0.0, 0.0, -30.0], radius, 60.0).unwrap();
+    let (x, y, o) = (plane.x, plane.y, plane.origin);
+    let n = [
+        x.y * y.z - x.z * y.y,
+        x.z * y.x - x.x * y.z,
+        x.x * y.y - x.y * y.x,
+    ];
+    rod.transform(&[
+        [x.x, x.y, x.z, 0.0],
+        [y.x, y.y, y.z, 0.0],
+        [n[0], n[1], n[2], 0.0],
+        [o.x, o.y, o.z, 1.0],
+    ])
+    .unwrap();
+    rod
 }
