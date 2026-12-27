@@ -1476,7 +1476,18 @@ fn a_reference_on_another_placement_does_not_follow_the_one_that_moved() {
     let read = read_above(&mut s);
     assert_eq!((&read["status"], &read["record"]), (&json!("lost"), &before["record"]), "{read}");
 
+    // Moved out to the design and undone, what is on the second placement is on the second again, and not
+    // on the first.
+    in_the_model(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": 0, "from_path": [second]}));
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], alike(&read["layout"], &before["layout"])), (&json!("ok"), true), "{read}");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], alike(&read["layout"], &before["layout"]), &read["record"]), (&json!("ok"), true, &before["record"]), "{read}");
+
     // Deleted, the part takes its references with it as before.
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "Asm"}));
     in_the_model(&mut s, "component.delete", json!({"component": "Asm"}));
     on.lost(&mut s, "deleted");
 }

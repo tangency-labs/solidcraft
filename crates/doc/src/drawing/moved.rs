@@ -70,7 +70,8 @@ fn same_place(a: &Mat, b: &Mat) -> bool {
 
 impl Moved<'_> {
     /// The new path of a placement, or of body `body` placed by it, when it moved: `None` when it
-    /// did not, is gone, or can't be told from another placement of the same part.
+    /// did not, is gone, or can't be told from another placement of the same part. An empty path to a
+    /// body of a part is that part's first placement, and stays so.
     fn path(&self, body: Option<&str>, path: &[u64]) -> Option<Vec<u64>> {
         let (component, frame) = self.from.stored_path_placement(path)?;
         if let Some(body) = body {
@@ -129,8 +130,7 @@ impl Document {
         let moved = Moved { from: self, to: other, named };
         let mut out = drawing.clone();
         out.each_body(&mut |body, path| {
-            // An empty path is the body's own component, wherever that is.
-            if let Some(path) = path.filter(|path| !path.is_empty())
+            if let Some(path) = path
                 && let Some(new) = moved.path(Some(body), path)
             {
                 *path = new;
