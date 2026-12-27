@@ -4034,9 +4034,10 @@ pub fn face_intersect_breps_cached(
             if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
                 return Err(SolidError::intersect(
                     "FaceIntersect",
-                    crate::error::intersect::IntersectFailure::Inconsistent(
-                        "a crossing beside a seam cannot be followed",
-                    ),
+                    crate::error::intersect::IntersectFailure::Defect {
+                        why: "a point beside a seam was found on both faces, so they cross there, \
+                              and the trace from it lost that crossing",
+                    },
                 ));
             }
         }
