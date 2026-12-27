@@ -3468,6 +3468,50 @@ fn a_loft_sheet_between_an_arc_and_a_curve_cut_apart_is_skinned_on_the_knots_the
     }
 }
 
+/// A sheet loft whose wall runs through itself is made again (tangency-labs/solidcraft#38194) on the
+/// rows as given, not on the common knots of tangency-labs/solidcraft#34057: the wall made again leans
+/// by how far the sections' control points move, which fewer knots change. Round sections of
+/// four cubics, each cut at places of its own: with the radii and heights of
+/// `a_loft_between_close_circles_of_very_different_size_does_not_fold_back` the net is the exact
+/// union's, point for point; with radii that change little it is lighter than the union's.
+#[test]
+fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
+    use solidcore_ops::sweep::{loft_sheet_leaving, UnitedKnots};
+    rig_fixes();
+    let section = |i: usize, z: f64, r: f64| -> Vec<Curve> {
+        let handle = r * 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        let cuts = [[0.25, 0.75], [0.3, 0.6], [0.35, 0.7], [0.2, 0.55]][i];
+        [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+            .map(|[c, s]| {
+                let at = |x: f64, y: f64| [c * x - s * y, s * x + c * y, z];
+                let quarter = [at(r, 0.0), at(r, handle), at(handle, r), at(0.0, r)];
+                cut_cubic(quarter, &cuts)
+            })
+            .to_vec()
+    };
+    let nets = |z: [f64; 4], r: [f64; 4], united: UnitedKnots| {
+        let sections: Vec<Vec<Curve>> = (0..4).map(|i| section(i, z[i], r[i])).collect();
+        let leaves = [LoftLeave::default(); 2];
+        let (b, _) = loft_sheet_leaving(&sections, 3, leaves, false, united).unwrap();
+        let (record, _) = b.to_record().unwrap();
+        (0..record.faces.len())
+            .map(|f| {
+                let net = solidcore_ops::surface_cvs::face_net(&record, f).unwrap();
+                (net.rows, net.cols, net.points)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (z, r) = (
+        [0.0, 1.184637, 2.395514, 5.098547],
+        [8.471436, 26.839209, 4.137695, 7.776229],
+    );
+    assert_eq!(nets(z, r, UnitedKnots::No), nets(z, r, UnitedKnots::Every));
+    let (z, r) = ([0.0, 10.0, 20.0, 30.0], [10.0, 9.0, 8.5, 9.0]);
+    let points = |united| nets(z, r, united).iter().map(|n| n.2.len()).sum::<usize>();
+    let (fewer, every) = (points(UnitedKnots::No), points(UnitedKnots::Every));
+    assert!(fewer < every, "{fewer}");
+}
+
 /// tangency-labs/solidcraft#34057: sections whose joints nearly agree, which a loft has moved
 /// onto one knot, make one face. Two C2 cubics with x = 10 t, one with inner knots 0.2, 0.5 and
 /// 0.8, the other with 0.4, 0.5 + 8e-7 and 0.6, are given as `loft_runs` hands them on: Bezier
@@ -5261,6 +5305,284 @@ fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
     let b = loft(&sections, 3, true).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+}
+
+/// Circles of radii `r` about the z axis at heights `z`, lofted smooth, with its volume.
+#[track_caller]
+fn stacked_circles(z: &[f64], r: &[f64]) -> (Body, f64) {
+    rig_fixes();
+    let sections: Vec<Vec<Curve>> = z
+        .iter()
+        .zip(r)
+        .map(|(&z, &r)| vec![circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)])
+        .collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = b.volume(1e-9).unwrap();
+    (b, v)
+}
+
+/// The volume of the solid of revolution whose rim passes radius `r[i]` at height `z[i]`, and
+/// between two heights runs as a cubic in both, with the derivatives there `s` times 1 in the
+/// height and `m` in the radius (over the height's own parameter). `m` is at an inner height
+/// the harmonic mean of the slopes `d` of the straight lines on either side, or 0 where one rises
+/// and the other falls, and at an end `(3 d - m) / 2`, `m` the slope at the next height. `s` is
+/// 1 at the ends and, at an inner height, the root of the steeper slope there (of the corners of
+/// the circles' squares, which move sqrt 2 times as far), from 1 to 2.4 and to 3 times the flatter
+/// slope over `m`. Simpson's rule in 2000 steps a piece.
+fn hermite_revolution(z: &[f64], r: &[f64]) -> f64 {
+    let n = z.len();
+    let d: Vec<f64> = (1..n)
+        .map(|i| (r[i] - r[i - 1]) / (z[i] - z[i - 1]))
+        .collect();
+    let (mut m, mut s) = (vec![0.0; n], vec![1.0; n]);
+    for i in 1..n - 1 {
+        let (a, b) = (d[i - 1], d[i]);
+        let mut most = 2.4;
+        if a * b > 0.0 {
+            m[i] = 2.0 * a * b / (a + b);
+            most = f64::min(most, 3.0 * a.abs().min(b.abs()) / m[i].abs());
+        }
+        s[i] = (2.0_f64.sqrt() * a.abs().max(b.abs()))
+            .sqrt()
+            .clamp(1.0, most);
+    }
+    m[0] = (3.0 * d[0] - m[1]) / 2.0;
+    m[n - 1] = (3.0 * d[n - 2] - m[n - 2]) / 2.0;
+    let mut volume = 0.0;
+    for i in 1..n {
+        let h = z[i] - z[i - 1];
+        let (r0, r1, a, b) = (r[i - 1], r[i], s[i - 1] * h, s[i] * h);
+        let ring = |t: f64| {
+            let u = 1.0 - t;
+            let radius = r0 * (1.0 + 2.0 * t) * u * u
+                + m[i - 1] * a * t * u * u
+                + r1 * t * t * (3.0 - 2.0 * t)
+                - m[i] * b * t * t * u;
+            let rise = 6.0 * h * t * u + a * u * (1.0 - 3.0 * t) - b * t * (2.0 - 3.0 * t);
+            radius * radius * rise
+        };
+        let steps = 2000;
+        for j in 0..steps {
+            let (a, b) = (
+                f64::from(j) / f64::from(steps),
+                f64::from(j + 1) / f64::from(steps),
+            );
+            volume += PI * (b - a) / 6.0 * (ring(a) + 4.0 * ring(0.5 * (a + b)) + ring(b));
+        }
+    }
+    volume
+}
+
+/// tangency-labs/solidcraft#38194: circles of very different radii close above each other. The
+/// skin spaced by the sections' motion went up, down and up again between them, through the
+/// planes of the sections and itself, so the middles of the sections lay outside the body, and
+/// nothing said so. Now every section's middle is inside, just past its rim is outside, and the
+/// volume is that of the solid of revolution the skin is meant to be ([`hermite_revolution`]).
+#[test]
+fn a_loft_between_close_circles_of_very_different_size_does_not_fold_back() {
+    let z = [0.0, 1.184637, 2.395514, 5.098547];
+    let r = [8.471436, 26.839209, 4.137695, 7.776229];
+    let (b, v) = stacked_circles(&z, &r);
+    let truth = hermite_revolution(&z, &r);
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+    for i in [1, 2] {
+        for (x, inside) in [(0.0, true), (0.99 * r[i], true), (1.01 * r[i], false)] {
+            let class = b.classify_point([x, 0.0, z[i]]).unwrap();
+            assert_eq!(
+                class == solidcore_ops::PointClass::Inside,
+                inside,
+                "{x} at section {i}: {class:?}"
+            );
+        }
+    }
+}
+
+/// Between the second and third of these circles the radius of the skin spaced by the sections'
+/// motion fell below 0 and came back: the wall shrank to a point twice, and was a solid that
+/// hung together there by nothing. The radius now stays between those of the two sections.
+#[test]
+fn a_loft_does_not_shrink_to_a_point_between_circles() {
+    let z = [0.0, 20.0, 30.0, 31.0, 41.0];
+    let r = [5.0, 5.0, 10.0, 2.0, 10.0];
+    let (_, v) = stacked_circles(&z, &r);
+    let truth = hermite_revolution(&z, &r);
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+}
+
+/// A thin tube through four circles that move far sideways between close planes. The wall made
+/// again leaned at the sections, where the tube thins from 2.8 to 0.4 mm in the first step: between
+/// the second and third it thinned on to nothing and past it, and the bore lay 0.19 mm outside
+/// the block all round. Walls that meet the sections square keep the thickness between those of
+/// the sections. Between two of them a radius is then `r0 + (r1 - r0) (3 t^2 - 2 t^3)`, the
+/// height the cubic whose derivatives are the gap at the ends of the stack and 2.4 times it at an
+/// inner section (the root of the steepest step, 16 and 22 times as far sideways as up, is over
+/// that limit), and the volume `PI` times the integral of `R^2 - r^2` over the height. Every slice
+/// is a ring about one middle, which the sideways way does not change.
+#[test]
+fn a_thin_tube_s_bore_stays_inside_it_between_circles_far_apart() {
+    rig_fixes();
+    let at = [
+        [0.0, 0.0, 0.0],
+        [37.452, 3.353, 2.3418],
+        [5.494, 12.972, 15.6782],
+        [34.778, 19.073, 17.0248],
+    ];
+    let outer = [6.774, 9.6355, 11.3348, 10.9746];
+    let inner = [4.015425, 9.25008, 10.881408, 10.535616];
+    let sections: Vec<Vec<Curve>> = (0..4)
+        .map(|i| {
+            [outer[i], inner[i]]
+                .map(|r| circle(at[i], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r))
+                .to_vec()
+        })
+        .collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let rises = [1.0, 2.4, 2.4, 1.0];
+    let mut truth = 0.0;
+    for i in 0..3 {
+        let gap = at[i + 1][2] - at[i][2];
+        let slab = |t: f64| {
+            let u = 1.0 - t;
+            let part = t * t * (3.0 - 2.0 * t);
+            let size = |r: [f64; 4]| r[i] + (r[i + 1] - r[i]) * part;
+            let rise =
+                6.0 * t * u + rises[i] * u * (1.0 - 3.0 * t) - rises[i + 1] * t * (2.0 - 3.0 * t);
+            PI * (size(outer).powi(2) - size(inner).powi(2)) * rise * gap
+        };
+        let steps = 1000;
+        for j in 0..steps {
+            let at = |j: f64| slab(j / f64::from(steps));
+            let j = f64::from(j);
+            truth += (at(j) + 4.0 * at(j + 0.5) + at(j + 1.0)) / (6.0 * f64::from(steps));
+        }
+    }
+    let v = b.volume(1e-9).unwrap();
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+}
+
+/// A loft whose skin does neither keeps it: the cubic through the sections, spaced by the lengths
+/// of the straight steps between the circles' rims. The volume is `PI` times the integral of
+/// `r(t)^2 z'(t)` over that spline in `r` and `z`, solved apart from the kernel.
+#[test]
+fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
+    let (_, v) = stacked_circles(&[0.0, 10.0, 20.0, 21.0, 31.0], &[10.0, 3.0, 8.0, 10.0, 8.0]);
+    let truth = 5524.476234249724;
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+}
+
+/// A square bore half as wide as the square block round it, both on the same three planes, the
+/// block's middle moving far sideways. The skin spaced by the sections' motion or by the planes
+/// passes an end plane or turns inside out, so both walls are made again. Leaning each by its
+/// own steps, the bore ran out of the block between the planes by up to a tenth of its size.
+/// Leaning alike, every slice is one mix of the whole sections, so the bore takes a quarter of
+/// the area of each: the volume is 3/4 of the integral of `(2 h)^2 dz` over the block's half
+/// side `h` and the height `z`, both cubics between two planes. Their derivatives over the
+/// height are, at the middle plane, the mean of the steps' `d` on either side, each weighted by
+/// the other's speed (that of the block's farthest corner), and `(3 d - m) / 2` at an end, `m`
+/// the middle one. The middle one is taken longer by the root of the greater speed, to 2.4
+/// times and to 3 times the lesser speed over that of the middle derivative.
+#[test]
+fn a_loft_s_bore_stays_inside_its_block_between_sections() {
+    rig_fixes();
+    // Each plane's height, the block's middle along x there and its half side.
+    for sections in [
+        [[0.0, 0.0, 12.0], [1.0, -10.0, 3.0], [11.0, 3.0, 3.0]],
+        [[0.0, 0.0, 12.0], [1.0, 12.0, 3.0], [16.0, -1.0, 3.0]],
+    ] {
+        let loops: Vec<Vec<Curve>> = sections
+            .iter()
+            .map(|&[z, x, h]| {
+                let mut both = square(x - h, -h, 2.0 * h, z);
+                both.extend(square(x - 0.5 * h, -0.5 * h, h, z));
+                both
+            })
+            .collect();
+        let b = loft(&loops, 3, true).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+
+        // Over the height: how fast the middle and the half side change, and the farthest corner.
+        let step = |i: usize| {
+            let ([z0, x0, h0], [z1, x1, h1]) = (sections[i], sections[i + 1]);
+            [(x1 - x0) / (z1 - z0), (h1 - h0) / (z1 - z0)]
+        };
+        let speed = |[x, h]: [f64; 2]| f64::hypot(x.abs() + h.abs(), h);
+        let (d, e) = (step(0), step(1));
+        let (g, l) = (speed(d), speed(e));
+        let middle = [0, 1].map(|c| (d[c] * l + e[c] * g) / (g + l));
+        let longer = g
+            .max(l)
+            .sqrt()
+            .min(2.4)
+            .min(3.0 * g.min(l) / speed(middle))
+            .max(1.0);
+        let slopes = [
+            1.5 * d[1] - 0.5 * middle[1],
+            middle[1] * longer,
+            1.5 * e[1] - 0.5 * middle[1],
+        ];
+        let rises = [1.0, longer, 1.0];
+        let mut truth = 0.0;
+        for i in [0, 1] {
+            let ([z0, _, h0], [z1, _, h1]) = (sections[i], sections[i + 1]);
+            let gap = z1 - z0;
+            let slab = |t: f64| {
+                let u = 1.0 - t;
+                let half = h0 * (1.0 + 2.0 * t) * u * u
+                    + h1 * (3.0 - 2.0 * t) * t * t
+                    + gap * t * u * (slopes[i] * u - slopes[i + 1] * t);
+                let rise = 6.0 * t * u + rises[i] * u * (1.0 - 3.0 * t)
+                    - rises[i + 1] * t * (2.0 - 3.0 * t);
+                3.0 * half * half * rise * gap
+            };
+            let steps = 1000;
+            for j in 0..steps {
+                let at = |j: f64| slab(j / f64::from(steps));
+                let j = f64::from(j);
+                truth += (at(j) + 4.0 * at(j + 0.5) + at(j + 1.0)) / (6.0 * f64::from(steps));
+            }
+        }
+        let v = b.volume(1e-9).unwrap();
+        assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+    }
+}
+
+/// A thin zigzag band of 142 corners on five planes, each section the same outline times its half
+/// width `h`. With every second corner left out the outline crosses itself 40 times, and a wall
+/// looked at so was taken for one that runs through itself. This one does not, and keeps the
+/// skin it had: the outline's area at half width 1, `0.144`, times the integral of `h(t)^2 z'(t)`
+/// over the cubic through the five `h` and `z`, spaced by the mean distance the corners move,
+/// solved apart from the kernel (main built 8131.98 of the corners rounded to 1e-6).
+#[test]
+fn a_loft_of_thin_sections_with_many_corners_is_as_it_was() {
+    rig_fixes();
+    let z = [0.0, 32.5913, 68.7281, 89.97, 118.7136];
+    let h = [12.4595, 19.7268, 30.4562, 17.0861, 27.4571];
+    let middle = |i: u32| {
+        let i = f64::from(i);
+        [-1.0 + i / 35.0, 0.7 * det::sin(1.3 * i)]
+    };
+    let outline: Vec<[f64; 2]> = (0..=70)
+        .map(|i| (i, 0.036))
+        .chain((0..=70).rev().map(|i| (i, -0.036)))
+        .map(|(i, up)| [middle(i)[0], middle(i)[1] + up])
+        .collect();
+    assert_eq!(outline.len(), 142);
+    let sections: Vec<Vec<Curve>> = z
+        .iter()
+        .zip(h)
+        .map(|(&z, h)| {
+            let corners: Vec<[f64; 3]> = outline.iter().map(|p| [h * p[0], h * p[1], z]).collect();
+            polygon(&corners)
+        })
+        .collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let v = b.volume(1e-9).unwrap();
+    let truth = 8132.0248;
+    assert!((v - truth).abs() < 2e-5 * truth, "{v} against {truth}");
 }
 
 /// The sections of tangency-labs/solidcore#3457 on the planes x = 0, 100, 200 and 300, each
