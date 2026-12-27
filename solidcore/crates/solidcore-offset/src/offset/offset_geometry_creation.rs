@@ -87,7 +87,7 @@
 //!   end candidate, as for a lamina edge, at a vertex where every edge is a tangent sector
 //!   or a sheet's free edge
 //!   and every face moves by the one distance (no local operation, no face the shell keeps
-//!   unmoved: `smooth_vertex`): every face's offset passes through that one image, and a
+//!   unmoved: `tangent_vertex_images`): every face's offset passes through that one image, and a
 //!   neighbour's offset meets the curve there tangentially, so its crossing is only found
 //!   to about the square root of the residual along the curve. Solidcore-native, no fork
 //!   commit.
@@ -3388,6 +3388,45 @@ fn parts_between_breakpoints(
     Ok(false)
 }
 
+/// A tangent edge's own end when continuing past it makes the worst gap to
+/// the incident faces' offset vertices larger. At a fitted join their normals
+/// can differ slightly. A projection onto one neighbour alone can then leave
+/// a short piece of the surface extension past the boundary knot, with a
+/// different tangent on the dropped UV curve. Only discard a piece whose
+/// whole box fits within the corner search distance. A return to
+/// the same point after a turn is not such a piece.
+fn tangent_span_end(
+    k: &Kernel,
+    curve: &Curve,
+    span: Extent1d,
+    found: f64,
+    images: &[Point3],
+    same_tol: f64,
+) -> Result<Option<f64>> {
+    let end = if found < span.min() {
+        span.min()
+    } else if found > span.max() {
+        span.max()
+    } else {
+        return Ok(None);
+    };
+    let a = curve.evaluate_point(k, end)?;
+    let b = curve.evaluate_point(k, found)?;
+    let gap = |p: Point3| images.iter().map(|q| p.distance(*q)).fold(0.0, f64::max);
+    let own = gap(a);
+    // Resolve the improvement at the scale of the coordinates subtracted
+    // in the distances, even when the gaps themselves are tiny.
+    let margin = 64.0 * f64::EPSILON * (1.0 + a.length().max(b.length()));
+    if own > same_tol || own + margin >= gap(b) || a.distance(b) > same_tol {
+        return Ok(None);
+    }
+    let extra = Extent1d::from_min_max(end.min(found), end.max(found));
+    Ok(curve
+        .certified_bounding_box(k, &extra)?
+        .filter(|bounds| bounds.size().length() <= same_tol)
+        .map(|_| end))
+}
+
 /// Not upstream (#24961): the parameter at which the lifted curve `lifted` passes the point the
 /// UV curve `uv` has at `t` on `surface`, `None` where it does not. A lift keeps its UV curve's
 /// interval, not always its parameter: an iso curve runs at one speed, a UV curve continued past
@@ -5720,7 +5759,9 @@ impl OffsetGeometryCreation {
                 continue;
             };
             for next in brep.vertex_edges(far)? {
-                if next == edge {
+                // A free rim's radial is its mate on the same sheet. There is no
+                // third support to intersect there, so keep the ordinary seam trim.
+                if next == edge || brep.edge_is_lamina(next)? {
                     continue;
                 }
                 for use_ in brep.edge_edgeuses(next)? {
@@ -7019,16 +7060,27 @@ impl OffsetGeometryCreation {
             // their corner, which the validity check refuses as a cusp. A sheet's free edges
             // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
             // the sheet's border): they bound one face each and end at the image themselves.
-            let vertex_image = !tan_eus.is_empty()
-                && (brep.edge_is_lamina(base_edge)?
-                    || Self::runs_on_between_planes(
-                        brep,
-                        base_edge,
-                        base_edgeuse,
-                        other_base_edgeuse,
-                        &tan_eus,
-                    )?
-                    || self.smooth_vertex(k, brep, executive, base_vertex, tan_tol_deg)?);
+            let (vertex_image, images) = if tan_eus.is_empty() {
+                (false, Vec::new())
+            } else if brep.edge_is_lamina(base_edge)?
+                || Self::runs_on_between_planes(
+                    brep,
+                    base_edge,
+                    base_edgeuse,
+                    other_base_edgeuse,
+                    &tan_eus,
+                )?
+            {
+                (true, Vec::new())
+            } else {
+                let images =
+                    self.tangent_vertex_images(k, brep, executive, base_vertex, tan_tol_deg)?;
+                let tol = brep.brep_tolerance(base_vertex)?;
+                let agree = images
+                    .first()
+                    .is_some_and(|p| images.iter().all(|q| p.distance(*q) <= tol));
+                (agree, images)
+            };
             if vertex_image {
                 let tol_3d = brep.brep_tolerance(base_edge)?;
                 let image = self.offset_vertex_image(k, brep, base_edgeuse, base_vertex)?;
@@ -7621,6 +7673,38 @@ impl OffsetGeometryCreation {
                         found = true;
                         found_at = Some(ix);
                         found_twin = false;
+                    }
+                }
+            }
+            // A fitted join can project just beyond a boundary knot. Keep
+            // that trim unless the wall fails its check: a closer corner
+            // alone does not imply a smoother curve.
+            if found && !vertex_image && !images.is_empty() && off_adj_eus.is_empty() {
+                use crate::kernel::WallTrims;
+                if let Some(span) =
+                    own_span.filter(|s| found_param < s.min() || found_param > s.max())
+                {
+                    match k.wall_trims.get() {
+                        Some(WallTrims::Project) => k.wall_trims.set(Some(WallTrims::Extended)),
+                        Some(WallTrims::Clip { open, .. }) => {
+                            let curve = curve_of(brep, curve_3d)?;
+                            // A closed wall already meets at its corners.
+                            // Only search farther when closure itself failed.
+                            let reach = (0.5 * self.offset_distance.abs()).min(1e-3);
+                            let tol = if open { same_tol.max(reach) } else { same_tol };
+                            if let Some(t) =
+                                tangent_span_end(k, curve, span, found_param, &images, tol)?
+                            {
+                                if !at_first(t)? && !first_again(t)? {
+                                    found_param = t;
+                                    k.wall_trims.set(Some(WallTrims::Clip {
+                                        open,
+                                        changed: true,
+                                    }));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -8610,81 +8694,63 @@ impl OffsetGeometryCreation {
         solve_corner(guess)?.map_or(Ok(None), project)
     }
 
-    /// Not upstream: whether `vertex` is smooth and every face at it moves by the one
-    /// distance to the one point: it has edges, it joins two faces or more
+    /// The images V + d n(V) of a vertex whose faces all move by the same distance.
+    /// Return an empty list unless it joins two faces or more
     /// (a vertex of one face only, a sphere's pole or a seam's end, has no neighbour's offset
     /// to graze), every use of each edge that is no sheet's free (lamina) edge is a tangent
     /// sector within `tol_deg` (a free edge bounds one face, so a cut of a sheet that ends on
     /// the sheet's border is smooth there too, #23139), the operation is no local operation (whose faces move by
-    /// their own distances, or not at all), no face at it is one the shell keeps unmoved,
-    /// and every face's own image of it, `V + d n(V)` with that face's normal
-    /// ([`Self::offset_vertex_image`]), lies within the body's tolerance at the vertex of
-    /// the first. Faces tangent only within `tol_deg` have images up to about `d` times
-    /// the angle apart, no one point for the offset edges to end at; only where the images
-    /// meet is that image the end of each offset edge at the vertex.
+    /// their own distances, or not at all), no face at it is one the shell keeps unmoved.
+    /// The images agree to the body tolerance at a smooth vertex. At a join
+    /// tangent only within `tol_deg` they may differ by about d times the angle.
     ///
     /// # Errors
     ///
     /// Those of the topology queries, the tangent sector test and the images.
-    fn smooth_vertex<O: ClassObject + SolutionObject>(
+    fn tangent_vertex_images<O: ClassObject + SolutionObject>(
         &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &impl OffsetExecutive<O>,
         vertex: O,
         tol_deg: f64,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Point3>> {
         if executive.is_local_operation() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let edges = brep.vertex_edges(vertex)?;
         if edges.is_empty() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let shell_faces = executive.shell_faces();
+        let mut faces = Vec::new();
         let mut uses = Vec::new();
         for edge in edges {
-            // a sheet's free edge bounds one face and has no sector to be tangent; its own
-            // offset ends at the vertex's image as it is
+            // A sheet's free edge bounds one face and has no sector to be tangent.
             let lamina = brep.edge_is_lamina(edge)?;
             for eu in brep.edge_edgeuses(edge)? {
-                let unmoved = brep
-                    .edgeuse_face(eu)?
-                    .is_some_and(|face| contains(&shell_faces, &face));
-                if unmoved || !(lamina || brep.edgeuse_is_tangent_sector(k, eu, tol_deg)?) {
-                    return Ok(false);
+                let face = brep.edgeuse_face(eu)?;
+                if face.is_some_and(|f| contains(&shell_faces, &f))
+                    || !(lamina || brep.edgeuse_is_tangent_sector(k, eu, tol_deg)?)
+                {
+                    return Ok(Vec::new());
                 }
-                // the uses the offset carries (a face's other use, below it, has the image
-                // on the other side)
-                if executive.offset_edgeuse(eu).is_some() {
+                // One image per face, on the side the offset carries.
+                if executive.offset_edgeuse(eu).is_none() {
+                    continue;
+                }
+                if let Some(f) = face.filter(|f| !contains(&faces, f)) {
+                    faces.push(f);
                     uses.push(eu);
                 }
             }
         }
-        // a vertex of one face only (a sphere's pole, a seam's end) has no two faces whose
-        // offsets could graze each other there
-        let mut faces: Vec<O> = Vec::new();
-        for &eu in &uses {
-            if let Some(face) = brep.edgeuse_face(eu)? {
-                if !contains(&faces, &face) {
-                    faces.push(face);
-                }
-            }
-        }
         if faces.len() < 2 {
-            return Ok(false);
+            return Ok(Vec::new());
         }
-        let tol = brep.brep_tolerance(vertex)?;
-        let mut first: Option<Point3> = None;
-        for eu in uses {
-            let image = self.offset_vertex_image(k, brep, eu, vertex)?;
-            match first {
-                None => first = Some(image),
-                Some(p) if p.distance(image) > tol => return Ok(false),
-                Some(_) => {}
-            }
-        }
-        Ok(true)
+        uses.into_iter()
+            .map(|eu| self.offset_vertex_image(k, brep, eu, vertex))
+            .collect()
     }
 
     /// Not upstream (WR-736, #2611, #2769): the
@@ -9655,21 +9721,21 @@ impl OffsetGeometryCreation {
                     }
                 }
                 // Not upstream (#24961): where the two offset edges part at a vertex, only an edge
-                // raised to the second UV curve's own distance spans the gap there. Where they
-                // meet, the edge's middle is on both faces, and only a dropped piece that holds it
-                // is the edge's trim: the trace stops where the curve leaves the surface it started
-                // on, so a lifted curve along that surface's side can end a piece before the edge
-                // begins.
+                // raised to the second UV curve's own distance spans the gap there.
                 let mut uv_curves = dropped.uv_curves;
                 let other = other_uv_curve.ok_or(dangling("null other UV curve"))?;
-                if offset_edges_meet(
+                let meet = offset_edges_meet(
                     k,
                     &ext_surface,
                     curve_of(brep, uv_curve)?,
                     &other_ext,
                     curve_of(brep, other)?,
                     edge_tol,
-                )? {
+                )?;
+                // Even when the ends part, the drop must cover the edge's middle.
+                // On a periodic face the trace can start on the previous turn and
+                // stop before reaching the edge, leaving only a piece of its extension.
+                if !uv_curves.is_empty() {
                     if let Some(middle) = lifted_parameter_at(
                         k,
                         &lifted_curve,
@@ -9683,6 +9749,8 @@ impl OffsetGeometryCreation {
                             over.min() <= middle && middle <= over.max()
                         });
                     }
+                }
+                if meet {
                     extended = Some(uv_curves.is_empty());
                 }
                 let mut closest_idx = 0usize;
@@ -13517,6 +13585,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The end at x = 0 is closer to the farthest offset corner than the
+    /// projection at x = d. If the corner lies ahead, the extension is needed.
+    #[test]
+    fn tangent_extension_must_improve_the_corner_fit() {
+        let k = Kernel::default();
+        let at = |x| Point3::new(x, 0.0, 0.0);
+        let line = Curve::from(BSplineCurve::create_line_segment(3, at(-1.0), at(1.0)).unwrap());
+        let full = line.natural_interval();
+        let end = full.evaluate(0.5);
+        let span = Extent1d::from_min_max(full.min(), end);
+        let d = 1e-5;
+        let found = full.evaluate(0.5 + d * 0.5);
+        let trim =
+            |images: &[Point3]| tangent_span_end(&k, &line, span, found, images, 2.0 * d).unwrap();
+        assert_eq!(trim(&[at(-d), at(0.0), at(d)]), Some(end));
+        assert_eq!(trim(&[at(0.0), at(d), at(2.0 * d)]), None);
+        // The end wins by only a rounding error.
+        assert_eq!(trim(&[at(-1e-14), at(d)]), None);
     }
 
     /// WR-673: an open edge's second trim point is passed over only where it is the first

@@ -768,6 +768,87 @@ fn replace_closed(
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 
+/// Check the wall as stored. The record round trip rebuilds its UV curves,
+/// so a closed wall can still have a kink or a cusp there. Discard any lazy
+/// edits made by the conversion.
+fn valid_recorded_wall(k: &mut Kernel, b: &mut Brep, clipped: bool) -> solidcore::Result<bool> {
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
+
+    b.with_rollback(
+        |b| {
+            let decoded = to_record(k, b).and_then(|(record, _)| to_kernel(k, &record, true));
+            let (mut wall, _) = match decoded {
+                Ok(wall) => wall,
+                Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(!clipped),
+            };
+            wall.set_validate_only(true);
+            if clipped && solidcore::topology::brep::outward_solid_failure(k, &mut wall)?.is_some()
+            {
+                return Ok(false);
+            }
+            Ok(check_brep(k, &mut wall, CheckLevel::Level2)?.is_valid())
+        },
+        |_| false,
+    )
+}
+
+/// The ordinary wall keeps its projections. Only a refused wall with a
+/// tangent extension can use the span ends. The edit wrapper rolls back
+/// the entire construction, including a symmetric wall's first offset.
+fn with_wall(
+    call: &'static str,
+    body: &Body,
+    mut build: impl FnMut(&mut Kernel, &mut Brep, Proof, &mut Proof) -> solidcore::Result<Result<()>>,
+) -> Result<()> {
+    use solidcore::kernel::WallTrims;
+    use solidcore::topology::brep::SolidTest;
+
+    let edits = body.edits_now();
+    let mut attempt = |mode, check_record| -> Result<(Result<()>, bool, bool)> {
+        let mut extended = false;
+        let mut built_wall = false;
+        let result = with_body_proof(call, body, |k, b, proof, kept| {
+            let previous = k.wall_trims.replace(Some(mode));
+            let built = build(k, b, proof, kept);
+            let trims = k.wall_trims.replace(previous);
+            extended = trims == Some(WallTrims::Extended);
+            let result = built?;
+            built_wall = result.is_ok();
+            if built_wall && check_record && (extended || mode != WallTrims::Project) {
+                let clipped = matches!(trims, Some(WallTrims::Clip { changed: true, .. }));
+                if (!extended && !clipped) || !valid_recorded_wall(k, b, clipped)? {
+                    return Ok(Err(Error::NotSolidBecause(SolidTest::Invalid)));
+                }
+            }
+            Ok(result)
+        })?;
+        Ok((result, extended, built_wall))
+    };
+    let (first, extended, project_built_wall) = attempt(WallTrims::Project, true)?;
+    let Err(ref e) = first else {
+        return first;
+    };
+    if !extended
+        || !(matches!(e, Error::NotSolid | Error::NotSolidBecause(_))
+            || e.is_generic_kernel_failure())
+    {
+        return first;
+    }
+    let clip = WallTrims::Clip {
+        open: matches!(e, Error::NotSolid),
+        changed: false,
+    };
+    crate::body::expecting_unchanged(body, edits, || match attempt(clip, true)?.0 {
+        r @ (Err(Error::Cancelled | Error::OutOfFuel { .. }) | Ok(())) => r,
+        // The record check selects a better trim. If it alone rejected the
+        // projection, rebuild it for the caller's own validation contract.
+        Err(_) if project_built_wall => attempt(WallTrims::Project, false)?.0,
+        Err(_) => first,
+    })
+}
+
 /// The faces of `body` with record indices `open` (through `order`, its record's [`Order`])
 /// opened, the rest offset by `thickness` (negative: inward) into a wall; none opened gives a
 /// closed hollow body. A solid gives a solid.
@@ -844,7 +925,7 @@ pub fn shell_with_walls(
     }
     let mut thick = Vec::new();
     let touching = rules == ShellRules::TouchingWalls;
-    with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
+    with_wall("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
@@ -918,7 +999,7 @@ pub fn shell_with_walls(
             }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
-    })??;
+    })?;
     Ok(thick)
 }
 
@@ -1804,7 +1885,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_body("SmApiShellBrepFull", body, |k, b| {
+    with_wall("SmApiShellBrepFull", body, |k, b, _, _| {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
@@ -1876,7 +1957,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
             }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
-    })?
+    })
 }
 
 /// A sheet whose one-sided thicken leaves no closed solid, built from the other side: its faces
@@ -1944,7 +2025,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_body("ThickenClosed", body, |k, b| {
+    with_wall("ThickenClosed", body, |k, b, _, _| {
         let (mut work, flipped) = match orient_closed_sheet_outward(k, b) {
             Ok(Some(oriented)) => oriented,
             Ok(None) => return Ok(Err(Error::Argument)),
@@ -1988,7 +2069,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
             Ok(hollow) => replace_wall(k, b, hollow, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
-    })?
+    })
 }
 
 /// Every face of the sheet `body` moved onto its surface's offset by `distance` along its

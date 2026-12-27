@@ -2781,3 +2781,59 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
         "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
 }
+
+/// The dome meets the tube tangentially. Its meridians split the shared rim into
+/// arcs, while the tube's own seam runs down to a free edge at the open base.
+#[test]
+fn thicken_tube_with_a_split_hemisphere() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_ops::{thicken, trim, BooleanOp, CheckLevel};
+
+    all_fixes();
+    for r in [10.0, 20.0] {
+        let tube = make_cylinder([0.0; 3], r, 30.0).unwrap();
+        let ball = make_sphere([0.0, 0.0, 30.0], r).unwrap();
+        let solid = boolean(tube, ball, BooleanOp::Union).unwrap().unwrap();
+        let order = solid.own_order();
+        let bottom = face_at(&solid, &order, [0.0; 3]);
+        let open = trim::remove_faces(&solid, &order, &[bottom]).unwrap();
+        let (record, order) = open.to_record().unwrap();
+        let dome: Vec<_> = record
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| matches!(f.surface, Surface::Sphere { .. }).then_some(i))
+            .collect();
+        let planes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|u_axis| Tool {
+            surface: Surface::Plane {
+                origin: [0.0, 0.0, 30.0],
+                u_axis,
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-30.0, 30.0]; 2],
+        });
+        let (sheet, _) = split_faces(&open, &order, &dome, &planes).unwrap().unwrap();
+        let (record, _) = sheet.to_record().unwrap();
+        for (t, both) in [
+            (1.0, false),
+            (-1.0, false),
+            (0.1, false),
+            (5.0, false),
+            (1.0, true),
+        ] {
+            let (wall, _) = Body::from_record(&record, false).unwrap();
+            thicken(&wall, t, both).unwrap();
+            wall.check_solid().unwrap();
+            let report = wall.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{report}");
+            // Subtract the two capped cylinders. A symmetric wall extends t/2 each way.
+            let volume = |a: f64| PI * a * a * (30.0 + 2.0 * a / 3.0);
+            let start = if both { r - t * 0.5 } else { r };
+            let want = (volume(start + t) - volume(start)).abs();
+            let got = wall.volume(1e-8).unwrap();
+            assert!(rel(got, want) < 1e-6, "{r} {t} {both}: {got} vs {want}");
+        }
+        assert!(thicken(&sheet, -r - 1.0, false).is_err());
+    }
+}

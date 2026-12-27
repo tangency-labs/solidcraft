@@ -1,0 +1,1 @@
+offset: Thicken and Shell keep tangent trims at smooth patch joins, and Thicken follows the tube seam to its free rim

@@ -3400,6 +3400,23 @@ pub struct MemoKeyText(
     #[allow(dead_code)] pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>,
 );
 
+/// A wall's tangent trims, scoped to one construction. Outside a wall the
+/// offset always keeps the projected ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallTrims {
+    /// Keep every projected end and note any extension at a fitted join.
+    Project,
+    /// A projection ran past a tangent span.
+    Extended,
+    /// Rebuild a refused wall, testing the ends of those spans.
+    Clip {
+        /// The untrimmed wall did not close.
+        open: bool,
+        /// At least one extension was clipped.
+        changed: bool,
+    },
+}
+
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
@@ -3444,6 +3461,9 @@ pub struct Kernel {
     /// away (`false` by default). A chamfer's distance and angle held at every station, proved
     /// whatever [`Self::certify_geometry`], is sampled then. A caller sets it per call.
     pub trying_size: bool,
+    /// Tangent extensions seen while building a wall, including the first
+    /// offset of a symmetric wall.
+    pub wall_trims: Cell<Option<WallTrims>>,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -3735,6 +3755,7 @@ impl Kernel {
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
             trying_size: k.trying_size,
+            wall_trims: k.wall_trims.clone(),
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -3894,6 +3915,7 @@ impl Kernel {
             memoize_curve_caches: true,
             certify_geometry: true,
             trying_size: false,
+            wall_trims: Cell::new(None),
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
