@@ -53,6 +53,7 @@ const PROFILE_KEYS: &[&str] = &[
     "browser_eye_left",
     "browser_indent_guides",
     "browser_scroll_wheel",
+    "catia_edge_roll",
     "center_arc_follows_cursor",
     "color_vision",
     "command_search_centred",
@@ -177,7 +178,7 @@ const PROFILE_KEYS: &[&str] = &[
 
 /// The preferences a profile holds, by their stored key.
 pub fn keys() -> impl Iterator<Item = &'static str> {
-    prefs::FIELD_PAGES.iter().map(|(key, _)| *key).filter(|key| PROFILE_KEYS.contains(key))
+    prefs::field_pages().into_iter().map(|(key, _)| key).filter(|key| PROFILE_KEYS.contains(key))
 }
 
 /// The kept profiles, which one was applied or saved last, and the Preferences section's state.
