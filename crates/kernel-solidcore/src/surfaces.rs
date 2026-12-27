@@ -2171,7 +2171,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             };
         }
     }
-    let whole = |wall: Body| with_every_face(body, wall);
+    let whole = |wall: Body| with_every_face(body, thickness, symmetric, wall);
     imp::thicken(body, thickness, symmetric).and_then(whole).or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
@@ -2180,7 +2180,11 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
-        flat_walls(body, thickness, symmetric).and_then(|walls| whole(walls).ok()).ok_or(refused)
+        match flat_walls(body, thickness, symmetric).map(whole) {
+            Some(Err(stopped @ KernelError::Stopped(_))) => Err(stopped),
+            Some(Ok(walls)) => Ok(walls),
+            Some(Err(_)) | None => Err(refused),
+        }
     })
 }
 
@@ -2189,30 +2193,59 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 const ASKED_A_FACE: usize = 8;
 const ASKED_A_SHEET: usize = 2048;
 
-/// `wall`, thickened from `sheet`, or its refusal where part of the sheet is left out of it
-/// (#41938: a floor beside one with walls went missing from a valid solid). To one side the sheet
-/// is the wall's own skin, half each way it runs through the middle, so no point of it is ever
-/// outside a whole wall, however short a face or sharp a fold. Points spread over every face are
-/// asked, larger faces more of them, off its rim. A wall that can't be asked passes: nothing
-/// shows it is wrong.
-fn with_every_face(sheet: &Body, wall: Body) -> Result<Body> {
+/// `wall`, thickened from `sheet` by `thickness` (half each way where `symmetric`), or its refusal
+/// where part of the sheet is left out of it (#41938: a floor beside one with walls went missing
+/// from a valid solid). To one side the sheet is the wall's own skin, half each way it runs through
+/// the middle, so no point of it is ever outside a whole wall, however short a face or sharp a
+/// fold. Points spread over every face are asked, larger faces more of them, off its rim. One that
+/// reads as outside is no proof: on a curved wall the kernel can misread every point of a patch.
+/// So the wall's skins are looked for there too, and the part is missing only where they aren't on
+/// both sides of it ([`skins_at`]). A wall that can't be asked passes: nothing shows it is wrong.
+fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) -> Result<Body> {
+    match missing_part(sheet, thickness, symmetric, &wall) {
+        Ok(None) => Ok(wall),
+        Ok(Some(at)) => {
+            let mm = crate::blend::trimmed_mm;
+            Err(failed(format!(
+                "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
+                mm(at.x),
+                mm(at.y),
+                mm(at.z)
+            )))
+        }
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
+        Err(_) => Ok(wall),
+    }
+}
+
+/// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it.
+fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
     let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
     // (a spacing this small is coarsened to give the most points allowed)
-    let asked = sheet.area_samples(1e-3, most).map(|made| made.points.into_iter().filter(|p| p.area > 0.0).map(|p| v3(p.point)).collect::<Vec<_>>());
-    let answers = asked.and_then(|at| Ok(wall.classify_points(&at)?.into_iter().zip(at).collect::<Vec<_>>()));
-    let missing = match answers {
-        Ok(answers) => answers.into_iter().find(|(class, _)| *class == crate::PointClass::Outside).map(|(_, at)| at),
-        Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
-        Err(_) => None,
-    };
-    let Some(at) = missing else { return Ok(wall) };
-    let mm = crate::blend::trimmed_mm;
-    Err(failed(format!(
-        "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
-        mm(at.x),
-        mm(at.y),
-        mm(at.z)
-    )))
+    let asked: Vec<(usize, Vec3)> =
+        sheet.area_samples(1e-3, most)?.points.into_iter().filter(|p| p.area > 0.0).map(|p| (p.face, v3(p.point))).collect();
+    let classes = wall.classify_points(&asked.iter().map(|&(_, at)| at).collect::<Vec<_>>())?;
+    let skin: Vec<usize> = (0..wall.face_count()).collect();
+    for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
+        // (no normal at a pole or an apex: the face's other points say)
+        let normal = match sheet.face_normal_at(face, at) {
+            Ok(Some(normal)) => normal,
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Ok(None) | Err(_) => continue,
+        };
+        let near = wall.closest_to_points(&skin, &skins_at(at, normal, thickness, symmetric))?;
+        if !near.iter().all(|near| near.is_some_and(|near| near.distance <= 0.1 * thickness.abs())) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the two skins of a sheet's wall are at its point `at`, where it faces `normal`: on the
+/// sheet and `thickness` from it, or half of that to either side of it.
+fn skins_at(at: Vec3, normal: Vec3, thickness: f64, symmetric: bool) -> [[f64; 3]; 2] {
+    let parts = if symmetric { [0.5, -0.5] } else { [0.0, 1.0] };
+    parts.map(|part| a3(at + normal * (part * thickness)))
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
