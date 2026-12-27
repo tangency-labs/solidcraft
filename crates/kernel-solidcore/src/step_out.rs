@@ -1,5 +1,5 @@
 //! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
-//! colours, layers and physical materials, written by solidcore-step
+//! colours, layers, physical materials and the curves of sketches, written by solidcore-step
 //! ([`solidcore_step::write::product`]) from each body's record, paint and material.
 
 use solidcore_step::write::product::{self, Colour, ExportError, Material};
@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, SetCurve, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -55,7 +55,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
 
 fn kernel_error(e: ExportError) -> KernelError {
     match e {
-        ExportError::Body { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
+        ExportError::Body { .. } | ExportError::Curves { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
         ExportError::Nothing
         | ExportError::BadReference
         | ExportError::Recursive
@@ -70,15 +70,28 @@ fn kernel_error(e: ExportError) -> KernelError {
 /// STEP text (AP242) for products with bodies and assembly placements; `root` is the top product.
 /// A mesh body is refused before anything is written.
 pub fn step_export_products(products: &[ExportProduct], root: usize, header: &StepHeader) -> Result<String> {
-    step_export_products_with_pmi(products, root, header, &[])
+    step_export_products_with_curves(products, &[], root, header)
 }
 
-/// [`step_export_products`] with AP242 semantic PMI: `pmi[i]` on the bodies of product `i`,
-/// addressed by body and source record index, written once however often the product is placed. A
-/// product past the end of `pmi` has none. Datum letters are each product's own. Refused, with
+/// [`step_export_products`] with curves: `curves` holds each product's sets, in the product's
+/// coordinates and in the order of `products` (a product past its end has none), so that a set is
+/// at each place its product is. A product may have curves and no body.
+pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
+    step_export_products_with_pmi(products, curves, root, header, &[])
+}
+
+/// [`step_export_products_with_curves`] with AP242 semantic PMI: `pmi[i]` on the bodies of product
+/// `i`, addressed by body and source record index, written once however often the product is placed.
+/// A product past the end of `pmi` has none. Datum letters are each product's own. Refused, with
 /// nothing written, when a product with PMI is not one `root` reaches or a PMI record cannot be
 /// written as given ([`pmi::write_pmi`]).
-pub fn step_export_products_with_pmi(products: &[ExportProduct], root: usize, header: &StepHeader, pmi: &[StepPmi]) -> Result<String> {
+pub fn step_export_products_with_pmi(
+    products: &[ExportProduct],
+    curves: &[Vec<CurveSet>],
+    root: usize,
+    header: &StepHeader,
+    pmi: &[StepPmi],
+) -> Result<String> {
     let _span = solidcraft_profile::span("kernel", "step_export_products");
     for b in products.iter().flat_map(|p| &p.bodies) {
         b.body.require_brep("STEP export")?;
@@ -96,7 +109,8 @@ pub fn step_export_products_with_pmi(products: &[ExportProduct], root: usize, he
     let records: Vec<Vec<&Brep>> = products.iter().map(|p| p.bodies.iter().map(|b| b.body.record()).collect()).collect();
     let kept: Vec<_> = records.iter().zip(pmi).map(|(records, pmi)| pmi::edges_named(records, pmi)).collect();
     let keep = |product: usize, body, edge| kept.get(product).is_some_and(|edges| edges.contains(&(body, edge)));
-    let written = product::products_keeping_edges(&list, root, &product_header(header), |_, _, _| String::new(), keep).map_err(kernel_error)?;
+    let written =
+        product::products_keeping_edges(&list, curves, root, &product_header(header), |_, _, _| String::new(), keep).map_err(kernel_error)?;
     Ok(pmi::write_pmi(written, &records, pmi)?.text)
 }
 
@@ -120,9 +134,20 @@ pub fn step_export_bodies_with_face_names(
 }
 
 /// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
-/// index) written even where it is a whole sphere's seam ([`product::bodies_keeping_edges`]).
+/// index) written even where it is a whole sphere's seam ([`product::bodies_with_curves`]).
 fn export_bodies_keeping(
     bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<product::Exported> {
+    export_part(bodies, &[], header, face_name, keep_edge)
+}
+
+/// [`export_bodies_keeping`] with `curves` beside the bodies.
+fn export_part(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
@@ -131,7 +156,8 @@ fn export_bodies_keeping(
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge).map_err(kernel_error)
+    let list = bodies.iter().map(export_body).collect();
+    product::bodies_with_curves(list, curves.to_vec(), &product_header(header), face_name, keep_edge).map_err(kernel_error)
 }
 
 /// The text and the ids of the one product of a flat export.
@@ -152,9 +178,21 @@ pub fn step_export_bodies_with_pmi(
     face_name: impl Fn(usize, usize) -> String,
     pmi: &StepPmi,
 ) -> Result<StepExport> {
+    step_export_bodies_with_curves(bodies, &[], header, face_name, pmi)
+}
+
+/// [`step_export_bodies_with_pmi`] with the sets `curves` beside the bodies, in the coordinates of
+/// the bodies. There may be curves and no body; with neither the export is refused.
+pub fn step_export_bodies_with_curves(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+) -> Result<StepExport> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
     let kept = pmi::edges_named(&records, pmi);
-    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
+    let written = export_part(bodies, curves, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     first_part(pmi::write_pmi(written, &[records], std::slice::from_ref(pmi))?)
 }
@@ -1356,8 +1394,8 @@ mod tests {
         };
         let pmi = [parallel(&block, "of the block"), parallel(&pin, "of the pin"), parallel(&pin, "of the bent pin"), StepPmi::default()];
         let plain = step_export_products(&products, 0, &header).unwrap();
-        assert!(plain == step_export_products_with_pmi(&products, 0, &header, &[StepPmi::default(), StepPmi::default()]).unwrap());
-        let text = step_export_products_with_pmi(&products, 0, &header, &pmi).unwrap();
+        assert!(plain == step_export_products_with_pmi(&products, &[], 0, &header, &[StepPmi::default(), StepPmi::default()]).unwrap());
+        let text = step_export_products_with_pmi(&products, &[], 0, &header, &pmi).unwrap();
         let data_end = plain.rfind("ENDSEC;").unwrap();
         assert!(text[..data_end] == plain[..data_end] && text.ends_with(&plain[data_end..]), "{text}");
         let ex = p21::parse(&text).unwrap();
@@ -1383,7 +1421,7 @@ mod tests {
         assert!(read.bodies.len() == 4 && read.warnings.is_empty(), "{:?}", read.warnings);
 
         let unused = [StepPmi::default(), StepPmi::default(), StepPmi::default(), parallel(&pin, "of nothing")];
-        let refused = step_export_products_with_pmi(&products, 0, &header, &unused).unwrap_err().to_string();
+        let refused = step_export_products_with_pmi(&products, &[], 0, &header, &unused).unwrap_err().to_string();
         assert!(refused.contains("product 3 was not written"), "{refused}");
     }
 

@@ -4,7 +4,7 @@
 // The refusals answer without reading their arguments.
 #![allow(unused_variables)]
 
-use solidcraft_kernel_api::step_export::{RoundFeature, StepExport, StepHeader, StepPmi};
+use solidcraft_kernel_api::step_export::{CurveSet, RoundFeature, StepExport, StepHeader, StepPmi};
 
 use super::NO_KERNEL;
 use crate::{Body, KernelError, Result};
@@ -39,6 +39,28 @@ pub fn step_export_bodies_with_pmi(
     refused("STEP export")
 }
 
+/// Bodies and curves as STEP text with semantic PMI on the bodies' faces and edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export_bodies_with_curves(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+) -> Result<StepExport> {
+    refused("STEP export")
+}
+
+/// Products, their curves and their placements as STEP text.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
+    refused("STEP export")
+}
+
 /// Products and their placements as STEP text.
 ///
 /// # Errors
@@ -51,7 +73,13 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn step_export_products_with_pmi(products: &[ExportProduct], root: usize, header: &StepHeader, pmi: &[StepPmi]) -> Result<String> {
+pub fn step_export_products_with_pmi(
+    products: &[ExportProduct],
+    curves: &[Vec<CurveSet>],
+    root: usize,
+    header: &StepHeader,
+    pmi: &[StepPmi],
+) -> Result<String> {
     refused("STEP export")
 }
 
@@ -60,6 +88,14 @@ pub fn step_export_products_with_pmi(products: &[ExportProduct], root: usize, he
 /// # Errors
 /// Always, in the stub build.
 pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<String> {
+    refused("IGES export")
+}
+
+/// Bodies and the curves of sketches as IGES text.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn iges_export_bodies_with_curves(bodies: &[ExportBody], curves: &[CurveSet], header: &StepHeader) -> Result<String> {
     refused("IGES export")
 }
 
@@ -105,7 +141,7 @@ mod tests {
         let header = StepHeader::default();
         assert!(step_export_bodies(&[], &header).is_err_and(|e| e.to_string().contains(NO_KERNEL)));
         assert!(step_export_products(&[], 0, &header).is_err());
-        assert!(step_export_products_with_pmi(&[], 0, &header, &[]).is_err());
+        assert!(step_export_products_with_pmi(&[], &[], 0, &header, &[]).is_err());
         assert!(step_export_bodies_with_pmi(&[], &header, |_, _| String::new(), &StepPmi::default()).is_err());
         assert!(iges_export_bodies(&[], &header).is_err());
         assert!(iges_to_step_bytes(b"", &|_| String::new()).is_err_and(|e| e.contains(NO_KERNEL)));
