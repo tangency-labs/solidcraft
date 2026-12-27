@@ -39232,8 +39232,14 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
 ///
 /// The edge runs over x = 4..9 at y^2 = 13.5^2 - x^2, z^2 = 18.9^2 - y^2, where the outward normals
 /// (x, y, 0) / 13.5 and -(0, y, z) / 18.9 are `turn` apart, cos turn = -y^2 / (13.5 * 18.9). A round of
-/// radius r takes r^2 (tan(turn / 2) - turn / 2) off each section. The walls' own curvature changes
-/// that by about r over their radius, under 2 %.
+/// radius r takes r^2 (tan(turn / 2) - turn / 2) off each section, 0.15404 in all, were the walls flat
+/// across it. They curve towards the round, the post's by r / 13.5 and the bar's by r / 18.9, and it
+/// takes 1.15 % less: 0.152270. That is the volume between the walls and the balls, summed over
+/// slices across x. In each, along rays from the edge at angles f in the plane of the depths (u, v)
+/// under the two walls, y^2 = (13.5 - u)^2 - x^2 and z^2 = (18.9 + v)^2 - y^2, up to the first of the
+/// balls whose centres lie u = v = r deep in the plane square to the edge at each of its points. 6
+/// slices and 32 rays, half as many rays, twice as many slices and balls read twice as far apart
+/// differ by 0.0035 % at most, so the limit is 0.01 %.
 #[test]
 fn issue_32976_a_knife_edge_round_is_proved_with_its_radius_straight() {
     use solidcore_ops::cancel::{within, CancelToken};
@@ -39284,28 +39290,9 @@ fn issue_32976_a_knife_edge_round_is_proved_with_its_radius_straight() {
     .unwrap();
     assert!(part.check(CheckLevel::All).unwrap().is_valid());
 
-    let (steps, mut length, mut pieces) = (500, 0.0, vec![]);
-    for i in 0..steps {
-        let x = |i: i32| 9.0 - 5.0 * f64::from(i) / f64::from(steps);
-        let (a, b) = (on(x(i)), on(x(i + 1)));
-        let piece = (0..3)
-            .map(|k| (b[k] - a[k]) * (b[k] - a[k]))
-            .sum::<f64>()
-            .sqrt();
-        let y = (a[1] + b[1]) / 2.0;
-        let half = det::acos(-y * y / (post * bar)) / 2.0;
-        pieces.push((length + piece / 2.0, piece * (det::tan(half) - half)));
-        length += piece;
-    }
-    let want: f64 = pieces
-        .iter()
-        .map(|&(at, taken)| {
-            let r = 0.211 + (0.154 - 0.211) * at / length;
-            r * r * taken
-        })
-        .sum();
     let taken = before - part.volume(1.0e-9).unwrap();
-    assert!((taken - want).abs() < 0.02 * want, "{taken} vs {want}");
+    let want = 0.152_270;
+    assert!((taken - want).abs() < 1.0e-4 * want, "{taken} vs {want}");
 }
 
 /// #32976: a chain on a knife edge that was refused before its rounds could be tried (its edges'
