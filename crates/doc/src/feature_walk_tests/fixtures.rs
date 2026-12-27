@@ -441,6 +441,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "surface_rebuild", "body": "B", "faces": [o], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
                 "tolerance": "srebuild.tolerance"}),
         ),
+        ("surface_convert_to_nurbs", json!({"type": "surface_convert_to_nurbs", "body": "B", "faces": [o]})),
         (
             "surface_from_net",
             json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
