@@ -757,18 +757,19 @@ fn state_before(doc: &Document, idx: usize, model: &mut Model) -> Option<std::sy
 /// the reader's name, and is skipped when a new insert would skip it. A stored body `imp`
 /// doesn't have keeps its name in a slot after `imp`'s bodies, which nothing builds, so its
 /// name goes to no other body and comes back with the solid when a reader reads it again.
-/// Returns whether anything changed, or `None` when the trees have other products, or a product
-/// of the same name in another place, for [`realign_by_solid`].
+/// Returns whether anything changed, or `None` when a change to the reading of assembly
+/// records calls for [`realign_by_solid`].
 fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) -> Option<bool> {
     let FeatureKind::Import { components, skip, .. } = &f.kind else { return Some(false) };
     if components.is_empty() || *components == imp.tree {
         return Some(false);
     }
     let count = imp.bodies.len();
-    let matched = matched_bodies(components, imp, &f.body_names)?;
-    if !in_place(components, imp, &matched) {
+    let matched = matched_bodies(components, imp, &f.body_names);
+    if f.may_have_legacy_step_placements() && matched.as_ref().is_none_or(|m| !in_place(components, imp, m)) {
         return None;
     }
+    let Some(matched) = matched else { return Some(false) };
     let stored_count = {
         let mut all = Vec::new();
         for n in components {
@@ -924,14 +925,9 @@ fn realign_feature(doc: &mut Document, idx: usize, imp: Option<std::sync::Arc<St
     imp
 }
 
-/// The records this reader takes otherwise than an older one did, so that a file with one of them
-/// can have other products or places now (#40820).
-const READ_OTHERWISE: [&str; 3] =
-    ["SPECIFIED_HIGHER_USAGE_OCCURRENCE", "QUANTIFIED_ASSEMBLY_COMPONENT_USAGE", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"];
-
 /// [`realign_feature`] for every Import feature of `doc`, read with the reader that will build it.
-/// One that is suppressed builds nothing yet, but nothing realigns it when a configuration, a rule
-/// or an undo brings it back: it is read too, only when its file has one of [`READ_OTHERWISE`].
+/// Only a file affected by #40820 needs a selected body renumbered or a suppressed import
+/// realigned before a configuration, rule or undo brings it back.
 /// The reads are returned so the caller can hold them while it evaluates `doc` on `model`: the
 /// evaluation then finds each file read already instead of reading it again.
 pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document, model: &mut Model) -> Vec<std::sync::Arc<StepImport>> {
@@ -940,11 +936,10 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document, model: &mut Mo
         .iter()
         .enumerate()
         .filter_map(|(i, f)| match &f.kind {
-            // Records hold one chosen body itself, whatever its index in the file.
             FeatureKind::Import { step, components, records, body_index, .. }
                 if !components.is_empty()
-                    && if records.is_some() { body_index.is_none() } else { !step.is_empty() }
-                    && (!f.suppressed || READ_OTHERWISE.iter().any(|name| step.contains(name))) =>
+                    && (!step.is_empty() || records.is_some())
+                    && ((!f.suppressed && body_index.is_none()) || f.may_have_legacy_step_placements()) =>
             {
                 Some(i)
             }

@@ -4534,6 +4534,16 @@ impl SolvedSketch {
         h.finish()
     }
 
+    /// The curves `ids` in order along the open chain they make, as [`Self::chain_order`], from the
+    /// chain's end on the curve the sketch has first (the one drawn first): the same chain, run the
+    /// same way, in whatever order the curves were picked.
+    pub fn chain_as_drawn(&self, ids: &[String]) -> Result<Vec<String>> {
+        let place: std::collections::HashMap<&str, usize> = self.sketch.curves.iter().enumerate().rev().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let mut ids = ids.to_vec();
+        ids.sort_by_key(|id| place.get(id.as_str()).copied());
+        self.chain_order(&ids)
+    }
+
     /// The curves `ids` in order along the open chain they make, from one free end to the other,
     /// whatever order they were given in. Refused unless they join end to end into one open chain.
     pub fn chain_order(&self, ids: &[String]) -> Result<Vec<String>> {
@@ -5600,6 +5610,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.
         "hem-stops-at-bend-29606".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetContour { .. }) {
+        // Saved contour flanges predating a chain that runs the same way in whatever order its
+        // curves were picked rebuild once, so a design that comes out differently says so.
+        "sheet-contour-chain-as-drawn".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
@@ -7140,6 +7155,9 @@ fn chain_fingerprint(
     // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
     // without chamfered ends or without `cone_tip` keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp };
+    // A cable solved from its lengths is solved in its first anchor's part, not the world: it
+    // rebuilds once, as it can bow to its other side.
+    let fp = if !rolled_back && !f.suppressed && cable_body::solved_in_part_frame(doc, f) { fp ^ cable_part_frame_salt() } else { fp };
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
     // the floor (#6307), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
@@ -8831,6 +8849,15 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
 }
 
 impl Feature {
+    /// Only these assembly records changed how the reader counts or places parts (#40820).
+    /// Other trees can still hold inverse placements from before 0.64, even in a design
+    /// saved since then with its parts where the file puts them.
+    pub fn may_have_legacy_step_placements(&self) -> bool {
+        const READ_OTHERWISE: [&str; 3] =
+            ["SPECIFIED_HIGHER_USAGE_OCCURRENCE", "QUANTIFIED_ASSEMBLY_COMPONENT_USAGE", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"];
+        matches!(&self.kind, FeatureKind::Import { step, records: None, .. } if READ_OTHERWISE.iter().any(|name| step.contains(name)))
+    }
+
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
     /// coil (or a rectangular or circular pattern of them) on the bodies it names or its
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
@@ -11089,6 +11116,17 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.placed_body(st, body);
             if let Some(st) = st {
                 let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
+        // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
+        // as a reduced copy does: both are read.
+        FeatureKind::MeshConvert { body, keep_mesh: true, .. } => {
+            reads.placed_body(st, body);
+            if let Some(st) = st {
+                let name = mesh_convert_copy_name(st, f, body);
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
             } else {
                 reads.all = true;
@@ -16311,6 +16349,13 @@ fn join_pattern_copies(
     joined_threads(st, &sources, &outputs)
 }
 
+/// The name of the solid Convert Mesh adds beside a kept mesh: its stored name unless that is
+/// the mesh's own, else `<mesh> Solid`, made unique. The evaluation and the fingerprint share it.
+fn mesh_convert_copy_name(state: &ModelState, f: &Feature, body: &str) -> String {
+    let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != body);
+    unique_body_name(state, stored.map_or_else(|| format!("{body} Solid"), str::to_owned).as_str())
+}
+
 /// Where in `f.body_names` the names of the `made` separate pieces a pattern's Join leaves are
 /// stored, for a pattern of `sources` picked bodies: the places the session stored them at
 /// (`Feature::pattern_pins`, marked `pattern_names_by_place`), past those of skipped copies
@@ -19334,7 +19379,7 @@ fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &
 }
 
 /// How far `p` is from body `b`'s exact box (0 inside it).
-fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
+pub(crate) fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
     #[cfg(test)]
     cost_tests::count(|c| c.tight_boxes += 1);
     match b.body.exact_bounds() {
@@ -32132,17 +32177,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             None if f.kind.spline_start_slot(k) => {
                 notes.push(format!("the face the teeth start from, `{n}`, was not found again: they start at the end nearest where it was"))
             }
-            // A deleted face is picked by its point as well: when its name is gone (a design saved by
-            // an older version names merged faces differently), the face is the one face of the same
-            // body that holds the point. With none, or with several (the point on an edge they share),
-            // nothing is deleted: the feature asks for the face to be picked again (#14206).
+            // A deleted face is picked by its point as well. Where that finds no face either, nothing
+            // is deleted: the feature asks for the face to be picked again (#14206).
             None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
-                let mut holders = state
-                    .bodies
-                    .iter()
-                    .filter(|b| !b.body.is_mesh() && f.kind.face_body().is_none_or(|name| b.name == name))
-                    .flat_map(|b| crate::appearance::faces_within(b, *p, b.body.size() * 1e-3 + 1e-6));
-                if holders.next().is_none() || holders.next().is_some() {
+                if deleted_face_at_point(state, &f.kind, *p).is_none() {
                     return Err(DocError::reselect(n.as_str()));
                 }
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
@@ -36696,7 +36734,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{installation_now, solved_shape, swept_cable_body};
+pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
@@ -42172,7 +42210,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair, parts_apart } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, parts_apart } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -42271,18 +42309,32 @@ fn eval_feature_kind(
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
                 }
             };
+            let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != source.name);
+            if *keep_mesh {
+                // The mesh stays, so the solid is a new body beside it. As Reduce Mesh's copy
+                // does, a stored placement for the new body wins; otherwise the mesh's placement
+                // is materialized in the solid's geometry, so the solid shows where the mesh does.
+                let name = mesh_convert_copy_name(st, f, body);
+                let converted = match doc.model_body_offset(source).copied().filter(|_| !doc.body_offsets.contains_key(&name)) {
+                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&converted.body, offset)?, ..converted },
+                    None => converted,
+                };
+                st.bodies.push(ModelBody::traced_new(name, converted, f.id));
+                return Ok(());
+            }
             // The solid takes the mesh's place, so the mesh's own name is free for it.
-            let name = match f.body_names.first().map(|n| n.trim()) {
-                Some(stored) if !stored.is_empty() && stored != source.name => unique_body_name(st, stored),
-                _ => source.name.clone(),
+            let name = match stored {
+                Some(stored) => unique_body_name(st, stored),
+                None => source.name.clone(),
             };
             let result = ModelBody::traced_new(name, converted, f.id);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
             Ok(())
         }
-        FeatureKind::MeshReduce { body, triangle_count, percentage } => {
-            let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+        FeatureKind::MeshReduce { body, triangle_count, percentage, replace_source } => {
+            let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the mesh body's component before reducing it".into()));
             }
@@ -42320,6 +42372,15 @@ fn eval_feature_kind(
                     Some(other) => format!("{cleanup}; {other}"),
                     None => cleanup,
                 });
+            }
+            if *replace_source {
+                // The reduced mesh takes the source's place and name, as Repair does: no name is
+                // freed for a later body, and the source's placement and component keep applying
+                // to it. The source stays in the timeline only.
+                let reduced = ModelBody::new(source.name.clone(), result, source.feature);
+                let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *target = reduced;
+                return Ok(());
             }
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
@@ -42409,7 +42470,7 @@ fn eval_feature_kind(
             let last = if last.iter().map(|b| b.name.as_str()).eq(names.iter().flatten().map(String::as_str)) { last } else { Vec::new() };
             let mut last = last.into_iter();
             let mut kept: Vec<kernel::ImportIssue> = Vec::new();
-            let moves = import_moves(components, &imp);
+            let moves = import_moves(f, &imp);
             for (k, (b, name)) in imp.bodies.iter().zip(names).enumerate() {
                 let Some(name) = name else { continue };
                 let carried = f.link_faces.get(k).map_or(&[][..], Vec::as_slice);
@@ -42940,8 +43001,9 @@ pub fn import_tree_bodies(tree: &[kernel::StepNode]) -> Option<Vec<(usize, u64, 
 /// the place can be another usage's. Made from the import alone, for its own bodies: an offset the
 /// design has for one of them (`Document::body_offsets`) goes on from there, and no other body of
 /// that name is moved. A difference of rounding moves nothing.
-fn import_moves(components: &[kernel::StepNode], imp: &kernel::StepImport) -> BTreeMap<usize, Mat> {
-    if components.is_empty() || components == imp.tree {
+fn import_moves(f: &Feature, imp: &kernel::StepImport) -> BTreeMap<usize, Mat> {
+    let FeatureKind::Import { components, .. } = &f.kind else { return BTreeMap::new() };
+    if components.is_empty() || *components == imp.tree || !f.may_have_legacy_step_placements() {
         return BTreeMap::new();
     }
     let (Some(was), Some(now)) = (import_tree_bodies(components), import_tree_bodies(&imp.tree)) else { return BTreeMap::new() };
@@ -43505,6 +43567,23 @@ pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
         FeatureKind::Revolve { .. } | FeatureKind::Form { .. } => state_in_frame(doc, st, comp),
         _ => Ok(std::borrow::Cow::Borrowed(st)),
     }
+}
+
+/// The face a Delete Face (`kind`) takes by its saved point `p` when the name saved with it finds
+/// none in `st` (a design saved by an older version names merged faces differently, #14206): the
+/// one face of the feature's body that holds the point, as its body's index and its own. `None`
+/// where no face holds it or several do (the point on an edge they share), and for other features.
+pub fn deleted_face_at_point(st: &ModelState, kind: &FeatureKind, p: Vec3) -> Option<(usize, usize)> {
+    if !matches!(kind, FeatureKind::DeleteFace { .. }) {
+        return None;
+    }
+    let mut holders = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.body.is_mesh() && kind.face_body().is_none_or(|name| b.name == name))
+        .flat_map(|(i, b)| crate::appearance::faces_within(b, p, b.body.size() * 1e-3 + 1e-6).into_iter().map(move |face| (i, face)));
+    holders.next().filter(|_| holders.next().is_none())
 }
 
 /// The model face point `slot` of `kind` is named and found again in, when the slot names its own
