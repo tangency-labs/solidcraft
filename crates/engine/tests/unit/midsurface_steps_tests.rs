@@ -723,6 +723,24 @@ fn four_thicknesses_that_meet_at_a_point_are_sewn_there() {
     }
 }
 
+/// Two pads that touch, 40 x 40 x 2 and 40 x 40 x 4, on a plate 100 x 60 x 2: three thicknesses meet
+/// at both ends of the line they touch on, on the rim of one opening. The pads' sides there are flush,
+/// one face, so the opening's sides are cut where the faces between end. 2800 + 1600 + 1600, with
+/// 120 x 1 and 120 x 2 up from the plate and 40 x 1 from pad to pad. Only the plate's outline is free.
+#[test]
+fn two_pads_that_touch_are_sewn_to_their_plate_and_to_each_other() {
+    let part = || {
+        design(&[
+            block([0.0, 0.0, 0.0], [100.0, 60.0, 2.0], "new"),
+            block([10.0, 10.0, 0.0], [40.0, 40.0, 4.0], "join"),
+            block([50.0, 10.0, 0.0], [40.0, 40.0, 6.0], "join"),
+        ])
+    };
+    check_connected(part(), 6400.0, 10, [1.0, 3.0], 320.0);
+    let made = midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap();
+    check(&made, 6000.0, 1, [1.0, 1.0]);
+}
+
 /// Three thicknesses at a point where the side of the thickest leans, from x = 50 at the top to 56 at
 /// the flat side: the 2 and the 4 start where it has come down to them, at x = 54 and 52. Sheets of
 /// 50 x 60, 46 x 40 and 48 x 20; between them 40 times the root of 20, 20 times the root of 5, and,
