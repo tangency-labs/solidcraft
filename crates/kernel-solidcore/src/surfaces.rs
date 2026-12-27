@@ -2171,7 +2171,8 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             };
         }
     }
-    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+    let whole = |wall: Body| with_every_face(body, wall);
+    imp::thicken(body, thickness, symmetric).and_then(whole).or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
         // too is built face by face. Its answer isn't this refusal, so this one isn't final.
@@ -2179,8 +2180,39 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
-        flat_walls(body, thickness, symmetric).ok_or(refused)
+        flat_walls(body, thickness, symmetric).and_then(|walls| whole(walls).ok()).ok_or(refused)
     })
+}
+
+/// How many points of each face [`with_every_face`] asks for, taken over the sheet, and how many
+/// of a sheet of many faces (each still gives one at least).
+const ASKED_A_FACE: usize = 8;
+const ASKED_A_SHEET: usize = 2048;
+
+/// `wall`, thickened from `sheet`, or its refusal where part of the sheet is left out of it
+/// (#41938: a floor beside one with walls went missing from a valid solid). To one side the sheet
+/// is the wall's own skin, half each way it runs through the middle, so no point of it is ever
+/// outside a whole wall, however short a face or sharp a fold. Points spread over every face are
+/// asked, larger faces more of them, off its rim. A wall that can't be asked passes: nothing
+/// shows it is wrong.
+fn with_every_face(sheet: &Body, wall: Body) -> Result<Body> {
+    let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
+    // (a spacing this small is coarsened to give the most points allowed)
+    let asked = sheet.area_samples(1e-3, most).map(|made| made.points.into_iter().filter(|p| p.area > 0.0).map(|p| v3(p.point)).collect::<Vec<_>>());
+    let answers = asked.and_then(|at| Ok(wall.classify_points(&at)?.into_iter().zip(at).collect::<Vec<_>>()));
+    let missing = match answers {
+        Ok(answers) => answers.into_iter().find(|(class, _)| *class == crate::PointClass::Outside).map(|(_, at)| at),
+        Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+        Err(_) => None,
+    };
+    let Some(at) = missing else { return Ok(wall) };
+    let mm = crate::blend::trimmed_mm;
+    Err(failed(format!(
+        "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )))
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
@@ -8857,6 +8889,35 @@ mod tests {
         let t = thicken(&s, 3.0, true).unwrap();
         let v = measure(&t).unwrap().volume;
         assert!(!t.is_surface() && rel(v, 38550.0) < 1e-9 && t.validity().is_empty(), "{v}");
+    }
+
+    /// Two square floors of side s beside each other, the second with a wall of height h up from
+    /// each of its two edges square to their seam, thickened by t half each way (#41938: the first
+    /// floor was left out, s²t too little, without a word). Half each way the mitres cancel along both
+    /// creases: V = 2(s² + sh)t. A refusal that names the missing part is as true.
+    #[test]
+    fn thicken_two_floors_half_each_way_leaves_neither_out() {
+        for s in [30.0, 50.0, 400.0] {
+            let h = 0.4 * s;
+            let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+            let faces = [
+                open_rectangle(Vec3::ZERO, y, x, s, s),
+                open_rectangle(x * s, y, x, s, s),
+                open_rectangle(x * s, x, z, s, h),
+                open_rectangle(Vec3::new(s, s, 0.0), x, z, s, h),
+            ];
+            let sheet = stitch(&faces.iter().rev().collect::<Vec<_>>(), 1e-6).unwrap();
+            assert_eq!((sheet.face_count(), sheet.shell_count()), (4, 1), "side {s}");
+            for t in [0.01 * s, 0.04 * s] {
+                match thicken(&sheet, t, true) {
+                    Ok(wall) => {
+                        let (v, want) = (measure(&wall).unwrap().volume, 2.0 * (s * s + s * h) * t);
+                        assert!(rel(v, want) < 1e-9 && wall.validity().is_empty(), "side {s}, by {t}: {v}, not {want}");
+                    }
+                    Err(e) => assert!(e.to_string().contains("missing the part of the sheet"), "side {s}, by {t}: {e}"),
+                }
+            }
+        }
     }
 
     #[test]
