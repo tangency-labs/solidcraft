@@ -6975,9 +6975,7 @@ dependencies = [
 name = "solidcraft-engine-app"
 version = "0.75.0"
 dependencies = [
- "serde",
  "serde_json",
- "serde_path_to_error",
  "solidcraft-engine",
  "solidcraft-engine-cam",
 ]

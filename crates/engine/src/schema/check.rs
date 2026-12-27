@@ -1,13 +1,10 @@
 //! Contracts, the unknown-key check and the adapter that runs a converted command.
 
 use std::any::TypeId;
-#[cfg(not(target_arch = "wasm32"))]
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(not(target_arch = "wasm32"))]
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
@@ -54,117 +51,16 @@ impl ParamCheck {
     }
 }
 
-/// Precomputed JSON Schemas keyed by `std::any::type_name::<T>()` so `wasm32` builds serve the
-/// exact same schemas without compiling ~1,600 `schemars::JsonSchema` generators into the binary.
-#[doc(hidden)]
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PrecomputedSchemas {
-    pub input: BTreeMap<String, Value>,
-    pub output: BTreeMap<String, Value>,
-}
-
-#[doc(hidden)]
-pub fn encode_precomputed_schemas(schemas: &PrecomputedSchemas) -> std::result::Result<Vec<u8>, String> {
-    let raw = serde_json::to_vec(schemas).map_err(|e| e.to_string())?;
-    let mut out = (raw.len() as u64).to_le_bytes().to_vec();
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-    std::io::Write::write_all(&mut enc, &raw).map_err(|e| e.to_string())?;
-    out.extend(enc.finish().map_err(|e| e.to_string())?);
-    Ok(out)
-}
-
-#[doc(hidden)]
-pub fn decode_precomputed_schemas(packed: &[u8]) -> std::result::Result<PrecomputedSchemas, String> {
-    let raw = crate::packed_text::unpack(packed)?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn precomputed_lookup(is_input: bool, type_name: &str) -> Schema {
-    static BUNDLE: OnceLock<PrecomputedSchemas> = OnceLock::new();
-    let bundle = BUNDLE.get_or_init(|| {
-        const PACKED: &[u8] = include_bytes!("precomputed_schemas.json.z");
-        match decode_precomputed_schemas(PACKED) {
-            Ok(schemas) => schemas,
-            Err(error) => {
-                log::error!("invalid embedded precomputed command schemas: {error}");
-                PrecomputedSchemas::default()
-            }
-        }
-    });
-    let map = if is_input { &bundle.input } else { &bundle.output };
-    match map.get(type_name) {
-        Some(value) => Schema::try_from(value.clone()).unwrap_or_default(),
-        None => {
-            log::error!("missing precomputed {} schema for `{type_name}`", if is_input { "input" } else { "output" });
-            Schema::default()
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-thread_local! {
-    static CAPTURED_SCHEMAS: RefCell<Option<PrecomputedSchemas>> = const { RefCell::new(None) };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn record_captured_schema(is_input: bool, type_name: &str, schema: &Schema) {
-    CAPTURED_SCHEMAS.with(|slot| {
-        if let Some(bundle) = slot.borrow_mut().as_mut() {
-            let map = if is_input { &mut bundle.input } else { &mut bundle.output };
-            map.entry(type_name.to_string()).or_insert_with(|| schema.clone().to_value());
-        }
-    });
-}
-
-/// Runs `f` while recording every `input_schema_for::<T>()` and `output_schema_for::<T>()` call
-/// on this thread so tests and regeneration stay in lockstep with live `schemars`.
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub fn capture_precomputed_schemas(f: impl FnOnce()) -> PrecomputedSchemas {
-    struct Restore(Option<PrecomputedSchemas>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CAPTURED_SCHEMAS.with(|slot| {
-                *slot.borrow_mut() = self.0.take();
-            });
-        }
-    }
-    let previous = CAPTURED_SCHEMAS.with(|slot| slot.borrow_mut().replace(PrecomputedSchemas::default()));
-    let _restore = Restore(previous);
-    f();
-    CAPTURED_SCHEMAS.with(|slot| slot.borrow_mut().take()).unwrap_or_default()
-}
-
 /// The JSON Schema (2020-12) of what deserializes into `T`: a command's parameters.
 pub fn input_schema_for<T: JsonSchema>() -> Schema {
-    #[cfg(target_arch = "wasm32")]
-    {
-        precomputed_lookup(true, std::any::type_name::<T>())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let schema = SchemaSettings::draft2020_12().for_deserialize().into_generator().into_root_schema_for::<T>();
-        record_captured_schema(true, std::any::type_name::<T>(), &schema);
-        schema
-    }
+    SchemaSettings::draft2020_12().for_deserialize().into_generator().into_root_schema_for::<T>()
 }
 
 /// The JSON Schema (2020-12) of what `T` serializes to: a command's result.
 pub fn output_schema_for<T: JsonSchema>() -> Schema {
-    #[cfg(target_arch = "wasm32")]
-    {
-        precomputed_lookup(false, std::any::type_name::<T>())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let schema = add_common_output_fields(SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<T>());
-        record_captured_schema(false, std::any::type_name::<T>(), &schema);
-        schema
-    }
+    add_common_output_fields(SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<T>())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn add_common_output_fields(schema: Schema) -> Schema {
     let mut value = schema.clone().to_value();
     // All object replies share optional command-dispatch metadata. Describe it here rather
