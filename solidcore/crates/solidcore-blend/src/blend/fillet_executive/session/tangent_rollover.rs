@@ -405,7 +405,7 @@ impl FilletSession<'_> {
                 }
                 rolled
             };
-            if apart == Apart::No && rollovers.iter().all(Option::is_none) && ids.len() >= 3 {
+            if apart == Apart::No && rollovers.iter().any(Option::is_none) && ids.len() >= 3 {
                 if let Some(pair) = probe(crossed_contacts(
                     k,
                     self.objects.target,
@@ -413,7 +413,15 @@ impl FilletSession<'_> {
                     &all_inputs,
                 ))?
                 .flatten()
-                {
+                .filter(|pair| {
+                    // A side its sections roll already rolls over the same seam. Where the order
+                    // of the two crossings is reversed, no ball touches the face beyond that seam
+                    // and the other side's own face, so rolling the one side alone is no round.
+                    rollovers
+                        .iter()
+                        .zip(pair)
+                        .all(|(rolled, r)| rolled.as_ref().is_none_or(|o| o.edge == r.edge))
+                }) {
                     let base = self.objects.solver_mut(id)?.base_mut();
                     base.crossed_seams = Some(pair.map(|r| r.edge));
                     base.rollover_proof = RolloverProof::AfterTrace;
@@ -3641,10 +3649,11 @@ fn rail_end_touches_face(
 /// moved strictly clear of `other` (certified lower bound `> 1.5 * ctx.gap`) while staying
 /// strictly inside `ctx.face` along the departure stub. Returns `None` if no inset up to 5% of
 /// the rail's parameter span clears `other` cleanly inside `ctx.face`; in a seam split session
-/// (`ctx.seam_split`), up to nine tenths of it. A piece of an edge split where its ball's
-/// contact crosses a tangent seam ([`crate::blend::contact_crossings`]) may be short, its rail
-/// running from near the seam to the seam itself: a twentieth of its span does not leave the
-/// seam's gap, while the rail lies on `ctx.face` there (each stub point is checked on it), so it
+/// (`ctx.seam_split`) and at the seam of a transferred contact, up to nine tenths of it. A piece
+/// of an edge split where its ball's contact crosses a tangent seam
+/// ([`crate::blend::contact_crossings`]) may be short, its rail running from near the seam to the
+/// seam itself: a twentieth of its span does not leave the seam's gap, while the rail lies on
+/// `ctx.face` there (each stub point is checked on it), so it
 /// cannot cross into `other`, whose boundary with `ctx.face` the seam is. The stub is then checked
 /// at sixteen points, not three.
 ///
@@ -3667,7 +3676,12 @@ fn end_inset_clear_of(
     }
     let clear_want = END_CLEARANCE * ctx.gap;
     let bound_want = 2.0 * ctx.gap;
-    let seam: &[f64] = if ctx.seam_split { &SEAM_FRACTIONS } else { &[] };
+    let transferred = ctx.transferred.is_some() && ctx.orig_face == Some(other);
+    let seam: &[f64] = if ctx.seam_split || transferred {
+        &SEAM_FRACTIONS
+    } else {
+        &[]
+    };
     for &frac in FRACTIONS.iter().chain(seam) {
         let delta = frac * span;
         let t_in = if at_start {
@@ -3718,10 +3732,14 @@ fn end_inset_clear_of(
             else {
                 return Ok(None);
             };
-            let Some(normal) =
-                crate::blend::carried_face::plane_normal(k, target, other, ctx.tolerance)?
-            else {
-                return Ok(None);
+            // the faces are tangent along the seam: either one's plane holds the direction
+            let plane = |f| crate::blend::carried_face::plane_normal(k, target, f, ctx.tolerance);
+            let normal = match plane(other)? {
+                Some(normal) => normal,
+                None => match plane(ctx.face)? {
+                    Some(normal) => normal,
+                    None => return Ok(None),
+                },
             };
             let Ok(mut inward) = normal.cross(b - a).unitize() else {
                 return Ok(None);
@@ -4445,7 +4463,7 @@ fn crossed_contacts(
         link.offsets,
     )?
     else {
-        return Ok(None);
+        return crossed_onto_planes(k, b, link, picks, [a, z]);
     };
     let mut plan = [None, None];
     let mut stations = [0.; 2];
@@ -4551,6 +4569,152 @@ fn crossed_contacts(
         }
     }
     Ok(Some([left.0, right.0]))
+}
+
+/// One side of [`crossed_onto_planes`]: a rail that goes on on a plane beyond its seam.
+struct OntoPlane {
+    rollover: Rollover,
+    /// The plane's normal, and the ball's centre's distance along it from the plane.
+    normal: Vec3,
+    offset: f64,
+    /// The straight seam's ends.
+    seam: [Point3; 2],
+    /// Which end of the link the seam is at.
+    end: usize,
+}
+
+/// [`crossed_contacts`] of a link between curved faces whose neighbours' faces beyond are both
+/// planes: a rim that runs over a round onto a slope just before the wall under it turns round a
+/// corner. The ball between the two planes moves along a line, and its contact on each of them
+/// along a parallel line, so where that contact crosses the seam to the link's own face is
+/// exact. Where it is off one of the link's faces before it comes onto the other, no ball
+/// touches both, and it rolls on the two planes between the seams.
+fn crossed_onto_planes(
+    k: &Kernel,
+    b: &mut Brep,
+    link: &Inputs,
+    picks: &[Option<Inputs>],
+    ends: [VertexId; 2],
+) -> Result<Option<[Rollover; 2]>> {
+    let Some(radius) = link.offsets.first().map(|r| r.abs()) else {
+        return Ok(None);
+    };
+    // at each end of the link, the rail whose face ends there and the plane it goes on on
+    let mut plan: [Option<OntoPlane>; 2] = [None, None];
+    for (end, v) in ends.into_iter().enumerate() {
+        let incident = crate::topology::vertex::edges(b, v, None)?;
+        let mut neighbours = picks
+            .iter()
+            .flatten()
+            .filter(|p| p.edge != link.edge && incident.contains(&p.edge));
+        let (Some(next), None) = (neighbours.next(), neighbours.next()) else {
+            return Ok(None);
+        };
+        if incident.len() != 3 || next.chamfer || next.offsets.iter().any(|x| x.abs() != radius) {
+            return Ok(None);
+        }
+        let rail = match link.faces.map(|face| next.faces.contains(&face)) {
+            [false, true] => 0,
+            [true, false] => 1,
+            _ => return Ok(None),
+        };
+        let (Some(seam), Some(face)) = (
+            incident
+                .iter()
+                .copied()
+                .find(|&e| e != next.edge && e != link.edge),
+            next.faces.iter().copied().find(|f| !link.faces.contains(f)),
+        ) else {
+            return Ok(None);
+        };
+        let Some((true, opposite_normals)) =
+            probe(test_manifold_tangent_rollover(k, b, seam, link.tangency))?
+        else {
+            return Ok(None);
+        };
+        let Some(curve) = edge::curve(b, seam)? else {
+            return Ok(None);
+        };
+        let Some((start, stop)) =
+            super::straight_seam(k, curve, &edge::interval(b, seam)?, CURVE_TOL)?
+        else {
+            return Ok(None);
+        };
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(None);
+        };
+        if !surface.is_planar(k, b.tolerance())?.is_planar {
+            return Ok(None);
+        }
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let drop =
+            surface.drop_point::<NoObject>(k, start, &domain, &DropPointOptions::default())?;
+        if !drop.success {
+            return Ok(None);
+        }
+        let normal = surface.evaluate_normal(k, drop.result_uv, KnotSide::Left, KnotSide::Left)?;
+        let (Some(slot), Some(&offset)) = (plan.get_mut(rail), link.offsets.get(rail)) else {
+            return Ok(None);
+        };
+        if slot.is_some() {
+            return Ok(None);
+        }
+        let signed = if opposite_normals { -offset } else { offset };
+        let rollover = Rollover {
+            edge: seam,
+            face,
+            opposite_normals,
+            prismatic_beyond: false,
+            onto_edge: false,
+        };
+        *slot = Some(OntoPlane {
+            rollover,
+            normal,
+            offset: signed,
+            seam: [start, stop],
+            end,
+        });
+    }
+    let [Some(first), Some(second)] = plan else {
+        return Ok(None);
+    };
+    let (n, m) = (first.normal, second.normal);
+    let Ok(d) = n.cross(m).unitize() else {
+        return Ok(None);
+    };
+    // the ball's centre in the section through the first seam's start: on both planes' offsets
+    let origin = first.seam[0];
+    let (h, g) = (
+        first.offset,
+        (second.seam[0] - origin).dot(m) + second.offset,
+    );
+    let (cos, det) = (n.dot(m), n.cross(m).length_squared());
+    let centre = origin + n * ((h - g * cos) / det) + m * ((g - h * cos) / det);
+    let mut stations = [0.0; 2];
+    for side in [&first, &second] {
+        let [start, stop] = side.seam;
+        let contact = centre - side.normal * side.offset;
+        let across = d.cross(side.normal);
+        let u = (start - contact).dot(across);
+        let w = (stop - contact).dot(across);
+        if !(u.min(w) < -b.tolerance() && u.max(w) > b.tolerance()) {
+            return Ok(None);
+        }
+        let point = start + (stop - start) * (u / (u - w));
+        if let Some(station) = stations.get_mut(side.end) {
+            *station = (point - origin).dot(d);
+        }
+    }
+    let [from, to] = [
+        crate::topology::vertex::point(b, ends[0])?,
+        crate::topology::vertex::point(b, ends[1])?,
+    ];
+    let along = (to - from).dot(d);
+    let reversed = (stations[0] - stations[1]) * along.signum() > b.tolerance();
+    if along.abs() <= b.tolerance() || first.rollover.face == second.rollover.face || !reversed {
+        return Ok(None);
+    }
+    Ok(Some([first.rollover, second.rollover]))
 }
 
 /// Bound the distance to the actual trim, since the unbounded tangent

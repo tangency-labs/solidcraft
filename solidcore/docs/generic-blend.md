@@ -1195,6 +1195,15 @@ The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
 end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+
+Where both rails of a short edge in a chain cross a smooth seam, one at each end, a larger ball
+can cross them in the other order than the edge runs: it is on the face beyond one seam before it
+leaves the face before the other. No ball then touches the edge's own two faces, and between the
+seams it rolls on the faces beside them, which share no edge
+(`fillet_executive/session/tangent_rollover.rs`, `crossed_contacts`). Between two planes both
+crossings are exact. Tests: `blend.rs` `short_planar_links_transfer_both_contacts_to_rounds`,
+`tangent_rollover.rs` `a_rim_round_that_leaves_the_crease_after_it_reaches_the_corner_builds`.
+
 Where the rail of a constant round of circular section leaves its face only partway, between
 the edge's ends, and comes back onto it across the same sharp edge, convex where the rail
 crosses it, whose face beyond carries on as no plane, cylinder or cone (so no wall carried on

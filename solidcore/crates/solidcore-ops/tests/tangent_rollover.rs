@@ -5316,76 +5316,70 @@ fn the_chain_round_oracle_gives_the_volumes_its_cases_state() {
 }
 
 /// A plate on which a round of 4.25 touches its own face at a joint of its chain and still has to
-/// roll onto the next face.
+/// roll onto the next face: its ball reaches the chamfer's face before it leaves the flat top.
 const ROLLS_OVER_AT_A_JOINT: ChainPlate = ChainPlate {
     corner: [7.01, 11.68],
     bevel: [9.36, 2.93],
     rounds: [16.08, 8.22, 6.05],
 };
 
-/// solidcraft#20018: kept on its own face at the joint, this round is refused as larger than the
-/// faces beside its edges, so it is built again with that side rolled over.
+/// solidcraft#20018, solidcraft#42342: the short edge between the side's round and the top's round
+/// joins two faces that this ball never touches together, so its strip lies on the faces beside
+/// them, the chamfer's face and the flat top.
 ///
 /// The body has the plate's 11 faces (top, bottom, four walls, the chamfer's face, the bevel and
-/// three rounds) and 9 of the round. The round has a face for each pair of faces the ball touches
-/// on its way, and two of those pairs are cut in two. In plan, moved in by
-/// r = 4.25, its centre leaves the side wall at y = 56.043, the side's round for the chamfer's
-/// face at 58.086, that face for the back's round at 64.876 and that round for the back wall at
-/// 65.750; moved down by r, it leaves the flat top for the top's round at 58.182 and that round
-/// for the bevel at 61.716. In that order: side wall and top, side's round and top, chamfer's
-/// face and top (0.112 long), chamfer's face and top's round, chamfer's face and bevel, back's
-/// round and bevel, back wall and bevel. These are 7 pairs.
+/// three rounds) and one face of the round for each pair of faces the ball touches on its way. In
+/// plan, moved in by r = 4.25, its centre leaves the side wall at y = 56.043, the side's round for
+/// the chamfer's face at 58.086, that face for the back's round at 64.876 and that round for the
+/// back wall at 65.750; moved down by r, it leaves the flat top for the top's round at 58.182 and
+/// that round for the bevel at 61.716. In that order: side wall and top, side's round and top,
+/// chamfer's face and top (0.112 long), chamfer's face and top's round, chamfer's face and bevel,
+/// back's round and bevel, back wall and bevel. These are 7 pairs, one for each edge of the chain.
 ///
-/// The round is made edge by edge along the chain, and the faces of neighbouring edges meet in the
-/// plane square to the chain at their joint. At two joints the ball has the same pair on both
-/// sides of that plane, so the pair has two faces:
-/// - side's round and top. The side's round's edge with the flat top ends where the top's round
-///   starts, at y = 58.182. Square to the chain there the ball is 15.1 degrees round the side's
-///   round (8.22 sin 15.1 = 58.182 - 56.043) and stays on this pair to 30.97 degrees.
-/// - chamfer's face and top's round. The chamfer face's edge with the top's round ends where that
-///   round meets the bevel, at y = 62.986. Square to the chain there the ball's centre is at
-///   y = 59.959 and stays on this pair to 61.716.
+/// The round of 5.12 touches the same pairs in the same order.
 #[test]
 fn a_chain_round_that_has_to_roll_over_at_a_joint_builds() {
     use solidcore_ops::tangent_chain;
     fixes();
-    let b = ROLLS_OVER_AT_A_JOINT.body();
-    let sharp = b.volume(1e-9).unwrap();
-    let pick = edge_at(&b, [40.0, 10.0, 25.0]);
-    let chain = tangent_chain(&b, None, &[pick], &[], 2.0 * PI / 180.0)
-        .unwrap()
-        .members;
-    assert_eq!(chain.len(), 7, "{chain:?}");
-    blend(&b, Blend::Round, &chain, &[4.25], &[], Corners::Filled)
-        .unwrap_or_else(|err| panic!("the round on the chain {chain:?}: {err:?}"));
-    let report = b.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    // each face's kind, area and centre, made only where the count is wrong
-    let faces = || {
-        let order = b.to_record().unwrap().1;
-        (0..order.faces.len())
-            .map(|i| {
-                let kind = match b.face_plane_normal(&order, i) {
-                    Ok(Some(_)) => "plane",
-                    Ok(None) => "curved",
-                    Err(_) => "unknown",
-                };
-                match b.face_centroid(&order, i, 1e-10) {
-                    Ok(c) => format!("{i}: {kind}, area {}, centre {:?}\n", c.area, c.centroid),
-                    Err(e) => format!("{i}: {kind}, {e:?}\n"),
-                }
-            })
-            .collect::<String>()
-    };
-    let removed = sharp - b.volume(1e-9).unwrap();
-    let expected = chain_round_volume(&ROLLS_OVER_AT_A_JOINT, 4.25);
-    assert!(
-        (removed - expected).abs() < 1e-6,
-        "{removed} against {expected}; the faces:\n{}",
-        faces()
-    );
-    let count = b.counts().unwrap()[0];
-    assert_eq!(count, 20, "the faces:\n{}", faces());
+    for radius in [4.25, 5.12] {
+        let b = ROLLS_OVER_AT_A_JOINT.body();
+        let sharp = b.volume(1e-9).unwrap();
+        let pick = edge_at(&b, [40.0, 10.0, 25.0]);
+        let chain = tangent_chain(&b, None, &[pick], &[], 2.0 * PI / 180.0)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 7, "{chain:?}");
+        blend(&b, Blend::Round, &chain, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("the round on the chain {chain:?}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report}");
+        // each face's kind, area and centre, made only where the count is wrong
+        let faces = || {
+            let order = b.to_record().unwrap().1;
+            (0..order.faces.len())
+                .map(|i| {
+                    let kind = match b.face_plane_normal(&order, i) {
+                        Ok(Some(_)) => "plane",
+                        Ok(None) => "curved",
+                        Err(_) => "unknown",
+                    };
+                    match b.face_centroid(&order, i, 1e-10) {
+                        Ok(c) => format!("{i}: {kind}, area {}, centre {:?}\n", c.area, c.centroid),
+                        Err(e) => format!("{i}: {kind}, {e:?}\n"),
+                    }
+                })
+                .collect::<String>()
+        };
+        let removed = sharp - b.volume(1e-9).unwrap();
+        let expected = chain_round_volume(&ROLLS_OVER_AT_A_JOINT, radius);
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{removed} against {expected}; the faces:\n{}",
+            faces()
+        );
+        let count = b.counts().unwrap()[0];
+        assert_eq!(count, 18, "the faces:\n{}", faces());
+    }
 }
 
 /// Lone curved-edge round (R = 3 mm) rolling wholly over a 1.5 mm narrow cylindrical band onto
@@ -10327,6 +10321,264 @@ mod seam_beside_a_slanted_end {
                 );
                 assert_eq!(b.volume(1e-9).unwrap().to_bits(), v0.to_bits());
                 assert_eq!(faces(&b), n);
+            }
+        }
+    }
+}
+
+/// A rim that runs over a rounded crease onto a slope, just before the wall under it turns round
+/// a rounded inward corner.
+///
+/// The solid lies beside the wall `x = 0`, under `z = 0`. At `y = -s0` the top turns down by
+/// `slope`, and that crease is rounded `R`. The wall turns by `TURN` round a corner of radius
+/// `Q`, which starts where a ball of radius `limit` under the top leaves the crease's round. A
+/// smaller ball is on the slope before it reaches the corner. A larger one reaches the slope
+/// while it still touches the flat wall, and rolls for a while on the slope and on that wall,
+/// which share no edge.
+mod rim_over_a_crease_into_a_corner {
+    use super::*;
+    use solidcore_ops::blend::tangent_chain_with;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_ops::tangent::ChainAngles;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+
+    /// The crease's round, the corner's round, the corner's vertex and the wall beyond it.
+    const R: f64 = 4.0;
+    const Q: f64 = 3.0;
+    const CORNER: f64 = 20.0;
+    const BEYOND: f64 = 20.0;
+
+    #[derive(Clone, Copy, Debug)]
+    struct Rim {
+        turn: f64,
+        slope: f64,
+        limit: f64,
+    }
+
+    impl Rim {
+        /// The length of the flat wall before the corner's round.
+        fn wall(self) -> f64 {
+            CORNER - Q * (self.turn / 2.0).tan()
+        }
+
+        /// Where the crease's round starts on the flat top: the centre of the ball of radius
+        /// `limit` goes round the crease's axis at `R - limit`, and is over the slope from
+        /// `(R - limit) sin(slope)` past it.
+        fn round_from(self) -> f64 {
+            self.wall() - (R - self.limit) * self.slope.sin()
+        }
+
+        fn crease(self) -> f64 {
+            self.round_from() + R * (self.slope / 2.0).tan()
+        }
+
+        fn part(self) -> Body {
+            let region = |p: &[[f64; 2]]| Region2 {
+                outer: Loop2 {
+                    segs: p
+                        .iter()
+                        .zip(p.iter().cycle().skip(1))
+                        .map(|(a, b)| Seg2::Line {
+                            a: Vec2::new(a[0], a[1]),
+                            b: Vec2::new(b[0], b[1]),
+                        })
+                        .collect(),
+                },
+                holes: vec![],
+            };
+            let (s, c) = self.turn.sin_cos();
+            let end = [BEYOND * s, -CORNER - BEYOND * c];
+            let outline = [
+                [0.0, 0.0],
+                [-20.0, 0.0],
+                [-20.0, -65.0],
+                [end[0] - 20.0 * c, end[1] - 20.0 * s],
+                end,
+                [0.0, -CORNER],
+            ];
+            let b = extrude_planar_regions(&Plane::XY, &[region(&outline)], -120.0, 0.0).unwrap();
+            let corner = edge_at(&b, [0.0, -CORNER, -60.0]);
+            blend(&b, Blend::Round, &[corner], &[Q], &[], Corners::Filled).unwrap();
+            // the slope is cut along x, in the plane of y and z
+            let across = Plane {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                x: Vec3::new(0.0, 1.0, 0.0),
+                y: Vec3::new(0.0, 0.0, 1.0),
+            };
+            let from = self.crease();
+            let above = [
+                [-from, 0.0],
+                [-from, 5.0],
+                [-70.0, 5.0],
+                [-70.0, -(70.0 - from) * self.slope.tan()],
+            ];
+            let tool = extrude_planar_regions(&across, &[region(&above)], -60.0, 60.0).unwrap();
+            let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let crease = edge_at(&b, [-5.0, -from, 0.0]);
+            blend(&b, Blend::Round, &[crease], &[R], &[], Corners::Filled).unwrap();
+            b
+        }
+
+        /// The height at `v = -y` of the top moved down by `r` along its normal; the top itself
+        /// for `r = 0`.
+        fn height(self, v: f64, r: f64) -> f64 {
+            let (from, q) = (self.round_from(), R - r);
+            if v <= from {
+                -r
+            } else if v < from + q * self.slope.sin() {
+                -R + (q * q - (v - from) * (v - from)).sqrt()
+            } else {
+                -(v - self.crease()) * self.slope.tan() - r / self.slope.cos()
+            }
+        }
+
+        /// The point `w` inside the wall at the length `t` along it, as `[x, v]`.
+        fn beside(self, t: f64, w: f64) -> [f64; 2] {
+            let past = t - self.wall();
+            if past <= 0.0 {
+                return [-w, t];
+            }
+            let (s, c) = (past / Q).min(self.turn).sin_cos();
+            let on = (past - Q * self.turn).max(0.0);
+            [Q - (Q + w) * c + on * s, self.wall() + (Q + w) * s + on * c]
+        }
+
+        /// How far the point `[x, v]` is inside the wall.
+        fn inside(self, [x, v]: [f64; 2]) -> f64 {
+            let past = v - self.wall();
+            if past <= 0.0 {
+                return -x;
+            }
+            if past.atan2(Q - x) <= self.turn {
+                return past.hypot(Q - x) - Q;
+            }
+            (Q - x) * self.turn.cos() + past * self.turn.sin() - Q
+        }
+
+        /// The volume a round `r` along the rim takes, by integration: over every point of the
+        /// top within reach, the height of the top above the highest ball there. The balls have
+        /// their centres `r` inside the wall and `r` under the top. The width is taken as
+        /// `s^2`, which takes the root out of the depth at the wall.
+        fn taken(self, r: f64) -> f64 {
+            const GAUSS: [(f64, f64); 3] = [
+                (0.238_619_186_083_196_9, 0.467_913_934_572_691),
+                (0.661_209_386_466_264_5, 0.360_761_573_048_138_6),
+                (0.932_469_514_203_152_1, 0.171_324_492_379_170_4),
+            ];
+            let nodes = |n: u32, len: f64| {
+                let half = len / f64::from(2 * n);
+                (0..n).flat_map(move |i| {
+                    let mid = half * f64::from(2 * i + 1);
+                    GAUSS.into_iter().flat_map(move |(x, w)| {
+                        [(mid - half * x, half * w), (mid + half * x, half * w)]
+                    })
+                })
+            };
+            let length = self.wall() + Q * self.turn + BEYOND - Q * (self.turn / 2.0).tan();
+            let lean = |v: f64| ((v - self.round_from()) / R).clamp(0.0, self.slope.sin());
+            let width = r * (1.0 + self.slope.sin());
+            let mut volume = 0.0;
+            for (t, dt) in nodes(240, length) {
+                let round = t > self.wall() && t < self.wall() + Q * self.turn;
+                for (s, ds) in nodes(18, 1.0) {
+                    let w = width * s * s;
+                    let [x, v] = self.beside(t, w);
+                    // past the ball's contact with the top
+                    if self.inside([x, v - r * lean(v)]) >= r {
+                        continue;
+                    }
+                    let ball = |at: f64| {
+                        let c = self.beside(at, r);
+                        let d = r * r - (x - c[0]) * (x - c[0]) - (v - c[1]) * (v - c[1]);
+                        if d < 0.0 {
+                            d - 1e9
+                        } else {
+                            self.height(c[1], r) + d.sqrt()
+                        }
+                    };
+                    let depth = self.height(v, 0.0) - highest(ball, t, 2.5 * r + 0.5);
+                    let stretch = if round { (Q + w) / Q } else { 1.0 };
+                    volume += depth.max(0.0) * stretch * 2.0 * width * s * ds * dt;
+                }
+            }
+            volume
+        }
+    }
+
+    /// The largest value of `f` within `reach` of `at`: the best of a row, then a golden section.
+    fn highest(f: impl Fn(f64) -> f64, at: f64, reach: f64) -> f64 {
+        let step = reach / 80.0;
+        let best = (-80..=80)
+            .map(|i| at + step * f64::from(i))
+            .max_by(|a, b| f(*a).total_cmp(&f(*b)))
+            .unwrap();
+        let golden = (5.0_f64.sqrt() - 1.0) / 2.0;
+        let (mut lo, mut hi) = (best - step, best + step);
+        for _ in 0..40 {
+            let (p, q) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+            if f(p) > f(q) {
+                hi = q;
+            } else {
+                lo = p;
+            }
+        }
+        f(best).max(f((lo + hi) / 2.0))
+    }
+
+    /// Below the limit the round built before. Above it the round was refused: for want of room
+    /// on the crease's round or on the corner, whose sections no ball of that size touches.
+    #[test]
+    fn a_rim_round_that_leaves_the_crease_after_it_reaches_the_corner_builds() {
+        fixes();
+        let [t45, t90, s30, s45] = [45.0_f64, 90.0, 30.0, 45.0].map(f64::to_radians);
+        let small = Rim {
+            turn: t45,
+            slope: s45,
+            limit: 0.5,
+        };
+        let large = Rim {
+            turn: t90,
+            slope: s30,
+            limit: 1.0,
+        };
+        for (rim, r) in [
+            (small, 0.4),
+            (small, 0.51),
+            (small, 0.55),
+            (small, 1.0),
+            (large, 1.1),
+            (large, 1.3),
+        ] {
+            let want = rim.taken(r);
+            for mirrored in [false, true] {
+                let what = format!("{rim:?} r {r} mirrored {mirrored}");
+                let b = rim.part();
+                let mut pick = [0.0, -0.5, 0.0];
+                if mirrored {
+                    let m = solidcore_ops::affine::reflection([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+                    b.transform(&m).unwrap();
+                    pick[1] = 0.5;
+                }
+                let angles = ChainAngles {
+                    join: 2_f64.to_radians(),
+                    smooth: 0.5_f64.to_radians(),
+                    stop_where_creases_close: true,
+                };
+                let chain = tangent_chain_with(&b, None, &[edge_at(&b, pick)], &[], angles)
+                    .unwrap()
+                    .members;
+                assert_eq!(chain.len(), 5, "{what}");
+                let before = b.volume(1e-10).unwrap();
+                blend(&b, Blend::Round, &chain, &[r; 5], &[], Corners::Filled)
+                    .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{what}: {report}");
+                // the sum itself changes by less than 2e-4 of its value on a finer grid
+                let taken = before - b.volume(1e-10).unwrap();
+                assert!(
+                    (taken - want).abs() <= 3e-4 * want,
+                    "{what}: takes {taken}, not {want}"
+                );
             }
         }
     }
