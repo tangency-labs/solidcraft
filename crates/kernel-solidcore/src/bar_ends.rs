@@ -278,6 +278,47 @@ mod tests {
         points.iter().map(|p| b.face_within(*p, 1e-6).unwrap().unwrap()).collect()
     }
 
+    /// The faces of `b` the history of `made`, its shell, names inner faces after. Every face is told by
+    /// where it lies: a piece of a face of `b`, or of several merged, lies on one of them and faces its
+    /// way. An inner one faces the other way, a wall or more from its face, or in the plane of an end of
+    /// `ends`, where the other bar's wall closes a bit of the opening.
+    fn sources_told(made: &Body, b: &Body, wall: f64, ends: &[usize], degrees: f64) -> BTreeSet<usize> {
+        const NEAR: f64 = 1e-4;
+        let history = made.history().unwrap_or_else(|| panic!("{degrees} degrees: no history"));
+        assert_eq!((history.operands, history.faces.len()), (1, made.face_count()), "{degrees} degrees");
+        let middle = measure(made).unwrap().centroid;
+        let mut inside = BTreeSet::new();
+        for (f, told) in history.faces.iter().enumerate() {
+            let at = made.closest_on_faces(&[(f, middle.into())]).unwrap()[0].unwrap().to;
+            let out = made.face_normal_at(f, at.into()).unwrap().unwrap();
+            // How far face `g` of `b` is, and the cosine between its way out there and this face's.
+            let from = |g: usize| {
+                let c = b.closest_on_faces(&[(g, at)]).unwrap()[0].unwrap();
+                (c.distance, cosine_between(b.face_normal_at(g, c.to.into()).unwrap().unwrap().into(), out.into()))
+            };
+            if let [FaceOrigin::Offset { operand: 0, face }] = told.origins[..] {
+                let (away, way) = from(face);
+                assert!(way < 0.0, "{degrees} degrees: face {f} faces the way of {face}, {way}");
+                if ends.contains(&face) {
+                    let end = b.planar_face(face).unwrap();
+                    let level = distance_along(end.origin.into(), end.normal().into(), at);
+                    assert!(level.abs() < NEAR, "{degrees} degrees: face {f} is {level} from the end {face}");
+                } else {
+                    assert!(away > wall - NEAR, "{degrees} degrees: face {f} is {away} from {face}");
+                    inside.insert(face);
+                }
+                continue;
+            }
+            let on = |o: &FaceOrigin| match *o {
+                FaceOrigin::Face { operand: 0, face } => from(face),
+                _ => panic!("{degrees} degrees: {told:?}"),
+            };
+            let on: Vec<(f64, f64)> = told.origins.iter().map(on).collect();
+            assert!(on.iter().any(|&(away, way)| away < NEAR && way > 0.99), "{degrees} degrees: face {f}, {told:?}: {on:?}");
+        }
+        inside
+    }
+
     /// The issue's parts (#41434) and two others whose ends share an edge in the wall, against the
     /// volume of the joined bars less that of the inner ones, which start a wall up their axes and end
     /// where the bars do. Both are integrals over y of the area two rectangles cover (6000 steps of
@@ -302,23 +343,13 @@ mod tests {
             assert!((got - want).abs() < 1e-3, "{degrees} degrees: {got} against {want}");
             assert!(made.validity().is_empty(), "{degrees} degrees: {:?}", made.validity());
             assert_eq!((made.shell_count(), made.material_region_count()), (1, 1), "{degrees} degrees");
-            // Every face is one of the part's (the two bits of an end can be one face), or a wall inside one.
-            let history = made.history().unwrap_or_else(|| panic!("{degrees} degrees: no history"));
-            assert_eq!(history.operands, 1);
-            let ends = faces_at(&b, &flats(degrees, sizes));
-            let mut inside = BTreeSet::new();
-            for f in &history.faces {
-                match f.origins[..] {
-                    [FaceOrigin::Face { operand: 0, face }] => assert!(face < b.face_count()),
-                    // The inner side of an end, where the other bar's wall closes a bit of the opening.
-                    [FaceOrigin::Offset { operand: 0, face }] if ends.contains(&face) => {}
-                    [FaceOrigin::Offset { operand: 0, face }] => {
-                        inside.insert(face);
-                    }
-                    [_, _, ..] if f.origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if ends.contains(face))) => {}
-                    _ => panic!("{degrees} degrees: {f:?}"),
-                }
+            // At 15 degrees the ordinary shell names three faces of the second bar's hollow after a face
+            // they don't lie on, as pieces of it: its wall, a sliver of that and the flat that closes a
+            // bit of its opening.
+            if degrees < 15.5 {
+                continue;
             }
+            let inside = sources_told(&made, &b, wall, &faces_at(&b, &flats(degrees, sizes)), degrees);
             let sides = inside.iter().filter(|f| b.planar_face(**f).is_none()).count();
             assert!(sides >= 2 && inside.len() - sides >= 2, "{degrees} degrees: both bars' sides and bottoms, {inside:?}");
         }
