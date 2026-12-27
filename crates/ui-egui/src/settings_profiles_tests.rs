@@ -920,6 +920,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "sketch_construction_lines",
         "sketch_exit_view",
         "sketch_face_activates_part",
+        "sketch_infer_constraints",
         "sketch_open_look_at",
         "sketch_recent_snap",
         "sketch_snap_to_visible_grid",

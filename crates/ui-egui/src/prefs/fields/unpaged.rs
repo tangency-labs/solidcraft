@@ -186,6 +186,9 @@ macro_rules! unpaged_preferences {
             /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
             /// new sketch shows its grid.
             sketch_grid_hidden: bool = false;
+            /// Line's Infer constraints option in the Sketch Palette. Point snaps still connect
+            /// the endpoints when it is off.
+            sketch_infer_constraints: bool = true;
             /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
             /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
             /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
