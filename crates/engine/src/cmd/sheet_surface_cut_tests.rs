@@ -4118,6 +4118,46 @@ fn a_cut_that_ends_where_a_bend_does_takes_the_bend() {
     }
 }
 
+/// #39977: once a cut has taken a flange's bend whole, the slots of its bend relief stay open. The first
+/// of two boxes takes the 1 mm the bend starts in from the plate, between the slots, and the second one
+/// of the slots with the plate's corner round it: that filled the other slot again, without a message.
+/// The slots are 2 wide and 2 deep in the plate, the obround ones with a half round 1 deep at the end.
+#[test]
+fn the_slots_beside_a_bend_a_cut_took_stay_open() {
+    for (shape, slot) in [("rectangular", 4.0), ("obround", 2.0 + PI / 2.0)] {
+        let mut s = session();
+        rule(&mut s, "Q", 2.0, 0.44, 1.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-150, -39], "p1": [150, 39]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true, "body_name": "Plate"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, -39, -2]], "height": 12, "position": "material_outside", "start_setback": 30,
+                "end_setback": 30, "bend_relief_shape": shape}),
+        );
+        let cut = |s: &mut Session, x: f64, length: f64, width: f64| {
+            run(s, "solid.box", json!({"corner": [x, -60, -20], "length": length, "width": width, "height": 40, "operation": "cut"}));
+        };
+        let near = |s: &Session, want: f64, what: &str| {
+            let v = exact_volume(s);
+            assert!((v - want).abs() < 1e-3, "{shape}, {what}: {v} vs {want}");
+        };
+        let left = 2.0 * (300.0 * 78.0 - 240.0 - 2.0 * slot);
+        cut(&mut s, -120.0, 240.0, 22.0);
+        near(&s, left, "the bend taken");
+        // The box from x = 115 takes 35 by 14 less what is gone there already.
+        cut(&mut s, 115.0, 50.0, 35.0);
+        let left = left - 2.0 * (35.0 * 14.0 - 5.0 - slot);
+        near(&s, left, "one slot cut away");
+        run(&mut s, "sheet.unfold", json!({}));
+        near(&s, left, "unfolded");
+        run(&mut s, "sheet.refold", json!({}));
+        near(&s, left, "refolded");
+    }
+}
+
 /// `sheet-cut-flush-with-a-bend-0.71.0.sc` is the part of #39520 as the 0.71.0 release saved it,
 /// its bend still there after the cut that took it (100 mm of the quarter ring between radius 1 and
 /// 4): it opens as saved, says that it came out differently, and Undo shows it without the bend.

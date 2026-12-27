@@ -870,7 +870,7 @@ fn area(regions: &[Region2]) -> f64 {
     regions.iter().map(Region2::area).sum()
 }
 
-fn perimeter(regions: &[Region2]) -> f64 {
+pub(crate) fn perimeter(regions: &[Region2]) -> f64 {
     regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|s| s.length()).sum()
 }
 
@@ -2817,6 +2817,8 @@ fn onto_panels(
     // and what each panel's own reading takes from it, in its chart.
     let mut whole: Option<(Fold, Vec<(Piece, Region2)>)> = None;
     let mut gone_from: Vec<(usize, Vec<Region2>)> = Vec::new();
+    // The panels the cut parted, one part of each with the panel's joints and the rest loose.
+    let mut split: Vec<Split> = Vec::new();
     // Folded, the pieces of the flat (by their places in its list) that some wall of the cut
     // reaches.
     let mut touched: BTreeSet<usize> = BTreeSet::new();
@@ -3214,10 +3216,15 @@ fn onto_panels(
                     own.push(across_laps(sk, p, g, &rips, tol)?);
                 }
             }
+            let before = (region.clone(), origins.clone());
             let left = if own.is_empty() { Left::Kept(region, origins, Vec::new()) } else { left(&region, origins, &own, &holders(sk, p), tol)? };
             match left {
                 Left::Kept(kept, origins, parted) => {
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
+                    if !parted.is_empty() {
+                        let (region, origins) = before;
+                        split.push(Split { panel: p, region, origins, through: own, loose: out.loose.len() });
+                    }
                     out.loose.extend(parted.into_iter().map(|region| Loose { panel: p, region }));
                 }
                 Left::Apart => {
@@ -3296,10 +3303,98 @@ fn onto_panels(
             taken.bend_gone = true;
         }
     }
+    leave_open(sk, &dev, whole.as_ref().map_or(&laid, |(_, pieces)| pieces), &mut out, tol)?;
+    whole_again(&mut out, split)?;
     if strict {
         keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
     }
     Ok((out, taken))
+}
+
+/// A panel a cut parted: its outline before the cut, what went through it, and where its loose parts
+/// start among the sheet's.
+struct Split {
+    panel: usize,
+    region: Region2,
+    origins: crate::sheet_surface::RegionOrigins,
+    through: Vec<Region2>,
+    loose: usize,
+}
+
+/// Puts back whole each panel of `split` whose part with its joints is only what lies under bends the
+/// cut took and their open slots ([`leave_open`]): that part holds no material, and with it the panel
+/// would be gone, its loose parts with no sheet to lie in (a tool drawn from the end of a tear relief's slit touches it there at a point,
+/// #39977). What went through it is a cut of the sheet's then, as where each part holds a joint.
+fn whole_again(out: &mut SurfaceSheet, split: Vec<Split>) -> std::result::Result<(), String> {
+    if split.is_empty() || out.sheet.cuts.is_empty() {
+        return Ok(());
+    }
+    let dev = out.develop().map_err(|e| e.to_string())?;
+    if crate::sheet_surface::bends_cut_away(&dev).map_err(|e| e.to_string())?.is_empty() {
+        return Ok(());
+    }
+    let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
+    // Last first, so that each one's loose parts are still where they were added.
+    for s in split.into_iter().rev() {
+        if pieces.iter().any(|(piece, r)| *piece == Piece::Panel(s.panel) && !r.outer.segs.is_empty()) {
+            continue;
+        }
+        let mut k = 0;
+        out.loose.retain(|l| {
+            k += 1;
+            k <= s.loose || l.panel != s.panel
+        });
+        out.set_panel_region(s.panel, s.region, s.origins).map_err(|e| e.to_string())?;
+        out.sheet.cuts.extend(s.through.into_iter().map(|region| Cut { panel: s.panel, region }));
+    }
+    Ok(())
+}
+
+/// Keeps open what the bends a cut took whole had cut from the panels beside them: the slots of their
+/// bend reliefs, which a panel's region runs on across. Once nothing of the panel runs on past such a
+/// slot, the layout cuts none there, and the slot would fill in again (#39977). `dev` and `pieces` are
+/// the flat of `sk`, before the cut, and `out` the sheet with it. What was open before and would be
+/// material in `out` is a cut of its; what the layout keeps open anyway is left to it, so that nothing
+/// stands in the way of a flange made there later.
+fn leave_open(
+    sk: &SurfaceSheet,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    out: &mut SurfaceSheet,
+    tol: f64,
+) -> std::result::Result<(), String> {
+    if out.sheet.cuts.is_empty() || pieces.is_empty() || (out.sheet == sk.sheet && out.loose == sk.loose) {
+        return Ok(());
+    }
+    let laid = out.develop().map_err(|e| e.to_string())?;
+    let gone = crate::sheet_surface::bends_cut_away(&laid).map_err(|e| e.to_string())?;
+    if gone.is_empty() {
+        return Ok(());
+    }
+    // The flat as the sheet would be built.
+    let mut settled = out.clone();
+    settled.settle(&laid).map_err(|e| e.to_string())?;
+    let next = settled.develop().map_err(|e| e.to_string())?;
+    let next = crate::sheet_surface::pieces(&next, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
+    let of = |pieces: &[(Piece, Region2)]| pieces.iter().filter(|p| !p.1.outer.segs.is_empty()).map(|p| p.1.clone()).collect::<Vec<_>>();
+    let (before, after) = (of(pieces), of(&next));
+    for trim in dev.trims.iter().filter(|t| gone.contains(&t.joint)) {
+        let Some(at) = dev.placements.get(trim.panel).copied().flatten() else { continue };
+        let mut filled = vec![trim.region.clone()];
+        for (other, op) in [(&after, BoolOp::Intersect), (&before, BoolOp::Cut)] {
+            if !filled.is_empty() {
+                filled = planar_regions_boolean(&filled, other, op, tol).map_err(|e| e.to_string())?;
+            }
+        }
+        let back = at.inverse();
+        for r in filled {
+            // (a sliver the booleans leave along a shared edge is no slot)
+            if r.area() > tol * 10.0 * perimeter(std::slice::from_ref(&r)).max(1.0) {
+                out.sheet.cuts.push(Cut { panel: trim.panel, region: back.region(&r) });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Marks where the cut that made `out` of `sk` left material past a bend's

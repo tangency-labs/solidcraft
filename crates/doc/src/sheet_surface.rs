@@ -5,6 +5,8 @@
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
+use std::collections::BTreeSet;
+
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 pub(crate) use solidcraft_feature_sheet_metal::ConvertedEdge;
@@ -16,7 +18,7 @@ use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
 
 use crate::sheet::FlatWork;
-use crate::sheet_surface_cuts::{holds, near_each_other, region_holds};
+use crate::sheet_surface_cuts::{holds, near_each_other, perimeter, region_holds};
 use crate::{DocError, Result};
 
 /// Entry `index` of `list`, the `what` (say "face") an id read from a record or from a sheet's
@@ -385,6 +387,30 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], joints: &[Joint
     }
     let cut = cut_from(out, &late, work)?;
     Ok(halved(sort_zones(dev, cut, work)?, work))
+}
+
+/// The joints of the bends of `dev` that its cuts take whole, leaving nothing of their zones: what
+/// their panels leave out under them, and what is cut from the flat.
+pub(crate) fn bends_cut_away(dev: &Development) -> Result<BTreeSet<usize>> {
+    let mut out = BTreeSet::new();
+    if dev.cuts.is_empty() {
+        return Ok(out);
+    }
+    let cut_area: f64 = dev.cuts.iter().map(Region2::area).sum();
+    for zone in &dev.zones {
+        // Cuts that together cover less than the zone leave some of it: most need no boolean.
+        let under: f64 = zone.cuts.iter().map(Region2::area).sum();
+        let sliver = ON_LINE * perimeter(std::slice::from_ref(&zone.region));
+        if cut_area + under + sliver < zone.region.area() {
+            continue;
+        }
+        let cuts: Vec<Region2> = zone.cuts.iter().chain(&dev.cuts).map(on_grid).collect();
+        let left = solidcraft_kernel::planar_regions_boolean(&[on_grid(&zone.region)], &cuts, BoolOp::Cut, ON_GRID)?;
+        if left.iter().map(Region2::area).sum::<f64>() <= sliver {
+            out.insert(zone.joint);
+        }
+    }
+    Ok(out)
 }
 
 /// The pieces with each arc of more than three quarters of a turn (a hole's whole circle) halved

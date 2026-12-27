@@ -3176,7 +3176,7 @@ fn read_surfaces(
         model.cuts.push(Cut { panel, region });
     }
     let reliefs = Reliefs::of(rule);
-    let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
+    let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, &|_| false, tol, &at, &mut Vec::new())?;
     notes.extend(coverage_notes);
     // Where walls round an opening were cut on its corners' diagonals, say so.
     if let Some((panel, corner)) = opening_corners.first() {
@@ -3668,7 +3668,9 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
 /// [`outline_ends`]); where both panels' sides run on across their tangent lines, neither runs on,
 /// and both stop at their tangent lines past the end. Elsewhere the rule's bend relief
 /// ([`Reliefs::bend_end`], or the shape `shaped` gives the bend's joint, a feature's own) is cut
-/// in whichever panel runs on past the end. A bend's edge is its
+/// in whichever panel runs on past the end. A bend the sheet's cuts took whole (`gone`, by its
+/// joint) keeps its free ends as they were with the cut: what is left of the panels beside it may
+/// run through where it ended, and bounds a bend no longer (#39977). A bend's edge is its
 /// anchors' first [`Bend::length`], so a sheet settled again ends its bends where it did; the
 /// corners are the sheet's again. Why any relief asked for was not cut comes back; `at` names a
 /// point in what is said.
@@ -3679,6 +3681,7 @@ pub(crate) fn settle(
     chosen: &dyn Fn([usize; 2]) -> Option<(CornerRelief, f64)>,
     shaped: &dyn Fn(usize) -> Option<BendReliefShape>,
     butt: &dyn Fn(usize, bool) -> bool,
+    gone: &dyn Fn(usize) -> bool,
     tol: f64,
     at: &dyn Fn(Vec3) -> String,
     torn: &mut Vec<(usize, usize, bool)>,
@@ -3839,6 +3842,14 @@ pub(crate) fn settle(
                     *slot = (a, a, Relief::Notch);
                 }
             } else if let Some(Joint { kind: JointKind::Bend(bend), .. }) = sheet.joints.get(b.joint) {
+                if gone(b.joint) {
+                    let (near, far, relief) =
+                        if e == 0 { (bend.ends.near.0, bend.ends.far.0, bend.relief.0) } else { (bend.ends.near.1, bend.ends.far.1, bend.relief.1) };
+                    if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
+                        *slot = (near, far, relief);
+                    }
+                    continue;
+                }
                 // A free end: the zone carries on each panel's edge that runs through it.
                 let end = if e == 0 { 0.0 } else { b.len };
                 let (n, f) = outline_ends(sheet, b, bend, end, tol);
@@ -6268,8 +6279,10 @@ impl SurfaceSheet {
         let shaped = move |joint: usize| shapes.iter().rev().find(|(j, _)| *j == joint).map(|(_, shape)| *shape);
         let junctions = self.junctions.clone();
         let butt = move |joint: usize, at_end: bool| butts(&junctions, joint, at_end);
+        let cut_away = crate::sheet_surface::bends_cut_away(dev)?;
+        let gone = move |joint: usize| cut_away.contains(&joint);
         let mut torn = Vec::new();
-        self.notes = settle(&mut self.sheet, &places, &self.reliefs, &chosen, &shaped, &butt, (reach * 1e-6).max(1e-6), &at, &mut torn)?;
+        self.notes = settle(&mut self.sheet, &places, &self.reliefs, &chosen, &shaped, &butt, &gone, (reach * 1e-6).max(1e-6), &at, &mut torn)?;
         self.torn = torn;
         Ok(())
     }

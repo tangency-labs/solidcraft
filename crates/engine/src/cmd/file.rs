@@ -15280,14 +15280,21 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((vol - 28984.071852553825).abs() < 1e-3, "volume {vol}: {measured}");
     }
 
-    /// #36777: what a plate with a relieved flange has in common with a slanted tool drawn from the
-    /// bend's end is the tool's part in the plate, 340 mm^2 by 2 mm. The bend goes whole. Beside a tear
-    /// the sheet kept a sliver of it (689.7655 mm^3), and beside a slot it filled the slot again: such an
-    /// intersect is refused, or it comes out right. A slot 2 wide ends 2 mm above the plate's edge and
-    /// takes the tool's part there: on the slanted side y = -39 + 0.2 (x - 200), 4 - 0.4 mm^2.
+    /// #36777, #39977: what a plate with a relieved flange has in common with a tool drawn from the
+    /// bend's end is the tool's part in the plate, by 2 mm. The bend goes whole. Beside a tear the sheet
+    /// kept a sliver of it (689.7655 mm^3 of 680) or lost a wedge of the plate, and beside a slot it
+    /// filled the slot again. A slot 2 wide ends 2 mm above the plate's edge and takes the tool's part
+    /// there: on the slanted side y = -39 + 0.2 (x - 200), 4 - 0.4 mm^2; on the triangle's side
+    /// y = -39 + 4.3 / 23.03 (x - 200), 4 less half of 2 by 2 * 4.3 / 23.03. Unfolded, what is left is
+    /// flat already, and stays as it is.
     #[test]
     fn an_intersect_from_a_reliefs_corner_keeps_nothing_beside_the_tool() {
-        for (shape, want) in [("tear", 680.0), ("rectangular", 680.0 - 2.0 * 3.6)] {
+        let (quad, triangle): (&[[f64; 2]], &[[f64; 2]]) =
+            (&[[200.0, -39.0], [200.0, -20.5], [230.0, -20.5], [210.0, -37.0]], &[[200.0, -39.0], [200.0, -19.93], [223.03, -34.7]]);
+        let (whole, beside) = (19.07 * 23.03, 2.0 * (4.0 - 2.0 * 4.3 / 23.03));
+        for (shape, tool, want) in
+            [("tear", quad, 680.0), ("rectangular", quad, 680.0 - 2.0 * 3.6), ("tear", triangle, whole), ("rectangular", triangle, whole - beside)]
+        {
             let mut s = Session::default();
             s.execute("sheet.manage_rules", &json!({"name":"Sheet","thickness":2,"bend_radius":1,"k_factor":0.44,"active":true})).unwrap();
             s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
@@ -15296,15 +15303,17 @@ Shape { geometry Box { size 2 2 2 } }",
             s.execute("sheet.flange", &json!({"type":"base","sketch":"Plate","flip":true,"name":"Base"})).unwrap();
             s.execute("sheet.flange", &json!({"type":"edge","edges":[[0,-39,-2]],"height":12,"position":"material_outside","start_setback":50,"end_setback":50,"bend_relief_shape":shape,"name":"Flange"})).unwrap();
             s.execute("sketch.create", &json!({"plane":"XY","name":"C"})).unwrap();
-            s.execute("sketch.line", &json!({"points":[[200,-39],[200,-20.5],[230,-20.5],[210,-37],[200,-39]]})).unwrap();
+            let outline: Vec<[f64; 2]> = tool.iter().chain(tool.first()).copied().collect();
+            s.execute("sketch.line", &json!({"points": outline})).unwrap();
             s.execute("sketch.finish", &json!({})).unwrap();
             s.execute("solid.extrude", &json!({"sketch":"C","operation":"new","distance":1,"two_sided":true,"distance2":9,"name":"Tool"})).unwrap();
-            match s.execute("solid.combine", &json!({"target":"Body1","tools":["Body2"],"operation":"intersect"})) {
-                Ok(_) => {
-                    let v = s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
-                    assert!((v - want).abs() < 1e-3, "{shape}: {v}, not {want}");
+            s.execute("solid.combine", &json!({"target":"Body1","tools":["Body2"],"operation":"intersect"})).unwrap();
+            for step in ["", "sheet.unfold", "sheet.refold"] {
+                if !step.is_empty() {
+                    s.execute(step, &json!({})).unwrap();
                 }
-                Err(e) => assert!(e.to_string().contains("can't be kept in the sheet yet"), "{shape}: {e}"),
+                let v = s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((v - want).abs() < 1e-3, "{shape} {step}: {v}, not {want}");
             }
         }
     }
