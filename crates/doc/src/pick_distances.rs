@@ -57,6 +57,10 @@ pub struct SavedWith {
     /// with any distances (which side of the sheet, an Angle extension's angle) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
+    /// The one sheet the picks are on, as [`sheet_id`] tells it: the same points may be on another one
+    /// that the feature was given instead. `None` where nothing says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Value>,
     /// `None` in a file that doesn't say: its distances are taken as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<SavedInputs>,
@@ -92,6 +96,8 @@ struct Own<'a> {
     picks: Vec<Vec3>,
     /// [`SavedWith::settings`], as they are now.
     settings: BTreeMap<String, Value>,
+    /// [`SavedWith::sheet`], as it is now.
+    sheet: Option<Value>,
     /// Whether the feature goes by a distance at all (an extension that goes up to a target doesn't).
     by_distance: bool,
     /// How many of the feature's inputs are its other distances: the last ones.
@@ -102,7 +108,7 @@ struct Own<'a> {
 /// `None` for a feature with one distance. `earlier`: the features before it in the design.
 fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
     match &feature.kind {
-        FeatureKind::SurfaceExtend { edges, distance, edge_distances, varying, distances_saved_with, up_to, mode, neighbours, .. }
+        FeatureKind::SurfaceExtend { body, edges, distance, edge_distances, varying, distances_saved_with, up_to, mode, neighbours, .. }
             if !(edge_distances.is_empty() && varying.is_empty()) =>
         {
             let settings = [("mode", (!mode.is_natural()).then(|| json!(mode))), ("neighbours", (!neighbours).then_some(json!(false)))];
@@ -110,6 +116,7 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance,
                 picks: crate::plain(edges),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                sheet: Some(sheet_id(&body.0, earlier)),
                 by_distance: up_to.is_none(),
                 sizes: varying.iter().fold(edge_distances.len(), |count, v| count.saturating_add(v.places.then.len())),
                 saved_with: distances_saved_with.as_ref(),
@@ -128,6 +135,8 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance: thickness,
                 picks: Vec::new(),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                // (its sheets are among the settings)
+                sheet: None,
                 by_distance: true,
                 sizes: places.then.len(),
                 saved_with: distances_saved_with.as_ref(),
@@ -250,6 +259,7 @@ impl Own<'_> {
             distance: self.distance.clone(),
             picks: self.picks.iter().copied().map(Position).collect(),
             settings: self.settings.clone(),
+            sheet: self.sheet.clone(),
             inputs: Some(saved_inputs(feature, self.sizes, units)),
         }
     }
@@ -260,6 +270,7 @@ impl Own<'_> {
         self.saved_with.is_none_or(|was| {
             self.by_distance
                 && was.settings == self.settings
+                && (was.sheet.is_none() || was.sheet == self.sheet)
                 && shown(&was.distance) == shown(self.distance)
                 && was.picks.len() == self.picks.len()
                 && was.picks.iter().zip(&self.picks).all(|(a, b)| !distinct_points(a.0, *b, SAME_PICK))
@@ -377,7 +388,9 @@ fn sizes_it_had(kind: &FeatureKind) -> String {
 /// what the file says its distances go with. What to say of those dropped, which a feature read as
 /// a design of its own would lose with that design's warnings.
 ///
-/// The distances of a Surface Extend's edges go with its picks, which it has with it. A varying
+/// The distances of a Surface Extend's edges go with its picks, which it has with it. Its sheet is not
+/// compared: the note tells it by the feature that made it, and nothing says that this is a step of
+/// the design that feature is in. A varying
 /// thickness always is dropped: its sheets are told by the ids of the features that made them,
 /// every design counts those from 1, and nothing says which design they are of.
 pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<String> {
@@ -385,7 +398,7 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<S
         FeatureKind::Thicken { thickness, varying: Some(_), .. } => Some(shown(thickness)),
         _ => None,
     };
-    put_note(&mut feature.kind, saved_with);
+    put_note(&mut feature.kind, SavedWith { sheet: None, ..saved_with });
     let Some(everywhere) = everywhere else { return settle_one(feature, &[]) };
     let sizes = sizes_it_had(&feature.kind);
     take(&mut feature.kind, true);

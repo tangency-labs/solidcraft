@@ -37,7 +37,7 @@ fn distances_of_picks_are_saved_with_what_they_go_with() {
     let file = saved(&d);
     let names = &d.features[0].param_names[1..];
     assert_eq!(names.len(), 2);
-    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]], "inputs": {"units": "mm", "names": names}});
+    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]], "sheet": "Sheet", "inputs": {"units": "mm", "names": names}});
     assert_eq!(file["features"][0]["distances_saved_with"], note);
     let opened = through_an_older_build(|_| {});
     assert_eq!(opened.features[0].kind, d.features[0].kind);
@@ -225,6 +225,36 @@ fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
     let back = back["features"][0].as_object().unwrap();
     assert_eq!(back["glow"], json!(3));
     assert!(["edge_distances", "varying", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
+}
+
+/// An older build that gives the extension another sheet, with edges at the same points, moves every edge
+/// of that one by the one distance: the others were for the other sheet's edges, and are dropped with a
+/// warning. The same sheet under a new name keeps them.
+#[test]
+fn distances_an_older_build_took_to_another_sheet_are_dropped() {
+    let mut d = Document::new("Sheets");
+    for sheet in ["Sheet", "Other"] {
+        let made = d.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some(sheet)).unwrap();
+        d.feature_mut(made).unwrap().body_names = vec![sheet.into()];
+    }
+    d.add_feature(each().features[0].kind.clone(), Some("Each")).unwrap();
+    let file = saved(&d);
+    assert_eq!(file["features"][2]["distances_saved_with"]["sheet"], json!([d.features[0].id, 0]));
+    let through = |edit: fn(&mut Value)| {
+        let mut file = file.clone();
+        edit(&mut file);
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &opened.features[2].kind else { panic!("an extension") };
+        (edge_distances.len(), varying.len(), opened.load_warnings.join(" "))
+    };
+    assert_eq!(through(|_| {}), (1, 1, String::new()));
+    let renamed = through(|file| {
+        file["features"][0]["body_names"] = json!(["Shell"]);
+        file["features"][2]["body"] = json!("Shell");
+    });
+    assert_eq!(renamed, (1, 1, String::new()));
+    let (edges, varying, said) = through(|file| file["features"][2]["body"] = json!("Other"));
+    assert!((edges, varying) == (0, 0) && said.contains("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm to 12 mm)"), "{said}");
 }
 
 /// A Surface Extend given on its own (`timeline.add`), as its file has it, keeps its distances in
