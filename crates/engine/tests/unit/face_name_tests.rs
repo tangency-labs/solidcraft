@@ -660,6 +660,87 @@ fn an_extrude_to_a_face_keeps_its_names_when_only_the_distance_is_edited() {
     assert_eq!(shell_error(&s, id), None);
 }
 
+/// A Fillet's or Chamfer's saved edge points sent again by `timeline.edit` after an earlier change
+/// mean the edges it is on, as they do for its window (#31498). On a 100 × 80 × 20 box, a round on
+/// the far top edge picked at (70, 80, 20): with the box then 70 wide and 100 deep, that point lies
+/// on the right edge, and 130 wide and 70 deep, on no edge. The round stays on the far edge. It
+/// moved to the right edge, or the edit was refused ("no longer exists as it was picked").
+#[test]
+fn a_blends_saved_edge_points_sent_again_keep_it_on_its_edges() {
+    let part = |width: &str, depth: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": depth}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+        s
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let pick = json!([70, 80, 20]);
+    for (cmd, size_key) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        for (width, depth) in [("70", "100"), ("130", "70")] {
+            let mut s = part("100", "80");
+            let id = run(&mut s, cmd, json!({"edges": [pick], size_key: 3}))["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let saved = |s: &Session| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.edge_refs.clone())).unwrap();
+            let (before, was) = (saved(&s), volume(&mut s));
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick]}}));
+            assert_eq!(saved(&s), before, "{cmd} {width} x {depth}");
+            assert_eq!(volume(&mut s), was, "{cmd} {width} x {depth}");
+            // With a new size, as a script re-sends the definition it read: the same as the far edge made so.
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick], size_key: 5}}));
+            assert_eq!(saved(&s), before, "{cmd} {width} x {depth}");
+            let far = [35.0, depth.parse::<f64>().unwrap(), 20.0];
+            let mut fresh = part(width, depth);
+            run(&mut fresh, cmd, json!({"edges": [far], size_key: 5}));
+            let (got, want) = (volume(&mut s), volume(&mut fresh));
+            assert!((got - want).abs() < 1e-6 * want, "{cmd} {width} x {depth}: {got} vs {want}");
+            // With a second edge picked where it is now: the first is still the far edge.
+            let near = [35.0, 0.0, 20.0];
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick, near]}}));
+            let mut fresh = part(width, depth);
+            run(&mut fresh, cmd, json!({"edges": [far, near], size_key: 5}));
+            let (got, want) = (volume(&mut s), volume(&mut fresh));
+            assert!((got - want).abs() < 1e-6 * want, "{cmd} {width} x {depth}, two edges: {got} vs {want}");
+        }
+        // A point the edit moved is its own pick: the right edge.
+        let mut s = part("100", "80");
+        let id = run(&mut s, cmd, json!({"edges": [pick], size_key: 3}))["feature"].as_u64().unwrap();
+        let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [[100, 40, 20]]}}));
+        assert_ne!(s.doc.feature(id).map(|f| f.edge_names.clone()), names, "{cmd}");
+    }
+}
+
+/// An older build named every edge of a blend over two bodies on the first one. The build does not
+/// trust such a name (its reference box does not hold the pick), and sending the saved point again
+/// still names the edge it lies on.
+#[test]
+fn a_blends_name_of_another_bodys_edge_is_made_anew_when_its_point_is_sent_again() {
+    let mut s = crate::session();
+    for x in [0, 100] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 20, "width": 20, "height": 10}));
+    }
+    let (other, pick) = ([10, 0, 10], json!([110, 0, 10]));
+    let meta = |s: &Session, id: u64| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.edge_refs.clone())).unwrap();
+    let id = run(&mut s, "solid.fillet", json!({"edges": [other], "radius": 2}))["feature"].as_u64().unwrap();
+    let wrong = meta(&s, id);
+    run(&mut s, "edit.undo", json!({}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 2}))["feature"].as_u64().unwrap();
+    let real = meta(&s, id);
+    assert_ne!(real, wrong);
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        (f.edge_names, f.edge_refs) = wrong;
+        // Those builds saved no body for the blend either.
+        if let solidcraft_doc::FeatureKind::Fillet { body, .. } = &mut f.kind {
+            *body = None;
+        }
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick]}}));
+    assert_eq!(meta(&s, id), real);
+    assert_eq!(shell_error(&s, id), None);
+}
+
 /// Regression (#21380): an edit to a Fillet or Chamfer that omits `edges` (such as changing
 /// `radius` or `distance`) keeps its stored `edge_names` and `edge_refs`, whereas sending `edges`
 /// — even at the exact same coordinates (#16661) — reselects broken edge references now.

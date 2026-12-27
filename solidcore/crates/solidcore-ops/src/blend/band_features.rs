@@ -418,6 +418,8 @@ pub(super) fn round_over(
             },
         ) if concave
             && options.wall_boss != super::WallBoss::Loose
+            // (a second try makes no other inside it)
+            && !super::trimming_at_end_rims()
             && watch.probes.iter().any(|w| w.kind == BandFeatureKind::Boss) =>
         {
             let (kept, kept_order, kept_seen) = body.copy_counted_with_order(&order)?;

@@ -353,8 +353,8 @@ impl Brep {
 
     /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
     /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
-    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
-        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]], reach: f64) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points, reach)
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
@@ -1066,6 +1066,14 @@ impl Brep {
     /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
     pub fn has_rim_joints(&self) -> Result<bool> {
         core::offset::has_rim_joints(self.core())
+    }
+
+    /// [`Self::thicken`] with the sheet's trims lifted onto its planes exactly, for a sheet that
+    /// is refused without it. The walls can come out in fewer faces.
+    pub fn thicken_lifting_exactly(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_lifting_exactly(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_lifting_exactly", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
     }
 
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
