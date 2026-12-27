@@ -10803,7 +10803,6 @@ fn a_corner_s_rounds_past_a_flat_strip_run_on_through_its_width() {
     }
 }
 
-
 // ---- A boss on a curved face whose rounded foot the ball rolls over onto ----
 
 /// The ball of [`rim_past_a_leg`], the height its flat is at, and the leg's radius and the height
