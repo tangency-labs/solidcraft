@@ -15320,3 +15320,158 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
     let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
     assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
+
+/// A 20 x 10 x 5 mm block (volume 1000) whose corner at (20, 0) is cut by a side `leg` * sqrt(2)
+/// long, the two top corners of that side `off` above the top PLANE, in a file stating `accuracy`.
+fn block_with_a_narrow_side_off_its_top(leg: f64, off: f64, accuracy: f64) -> String {
+    let outline = [[0.0, 0.0], [20.0 - leg, 0.0], [20.0, leg], [20.0, 10.0], [0.0, 10.0]];
+    let n = outline.len();
+    let at = |i: usize| -> [f64; 3] {
+        let [x, y] = outline[i % n];
+        [
+            x,
+            y,
+            if i < n {
+                0.0
+            } else if i == n + 1 || i == n + 2 {
+                5.0 + off
+            } else {
+                5.0
+            },
+        ]
+    };
+    let mut s = String::from(HEAD);
+    let mut next = 200;
+    let mut add = |line: String| {
+        next += 1;
+        s += &format!("#{next}={line};\n");
+        next
+    };
+    let xyz = |p: [f64; 3]| format!("({:.17E},{:.17E},{:.17E})", p[0], p[1], p[2]);
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let vertices: Vec<u64> = (0..2 * n)
+        .map(|i| {
+            let point = add(format!("CARTESIAN_POINT('',{})", xyz(at(i))));
+            add(format!("VERTEX_POINT('',#{point})"))
+        })
+        .collect();
+    let mut edges = std::collections::HashMap::new();
+    let mut cycles: Vec<Vec<usize>> = vec![(0..n).rev().collect(), (n..2 * n).collect()];
+    cycles.extend((0..n).map(|i| vec![i, (i + 1) % n, (i + 1) % n + n, i + n]));
+    let mut faces = Vec::new();
+    for (f, cycle) in cycles.iter().enumerate() {
+        let mut uses = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let edge = *edges.entry((lo, hi)).or_insert_with(|| {
+                let point = add(format!("CARTESIAN_POINT('',{})", xyz(at(lo))));
+                let way = add(format!("DIRECTION('',{})", xyz(minus(at(hi), at(lo)))));
+                let vector = add(format!("VECTOR('',#{way},1.)"));
+                let line = add(format!("LINE('',#{point},#{vector})"));
+                add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[lo], vertices[hi]))
+            });
+            uses.push(format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{edge},{})", if a == lo { ".T." } else { ".F." }))));
+        }
+        let along = minus(at(cycle[1]), at(cycle[0]));
+        let (normal, x) = match f {
+            0 => ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+            1 => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            _ => ([along[1], -along[0], 0.0], along),
+        };
+        let origin = add(format!("CARTESIAN_POINT('',{})", xyz(at(cycle[0]))));
+        let (z, x) = (add(format!("DIRECTION('',{})", xyz(normal))), add(format!("DIRECTION('',{})", xyz(x))));
+        let axes = add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"));
+        let plane = add(format!("PLANE('',#{axes})"));
+        let ring = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{ring},.T.)"));
+        faces.push(format!("#{}", add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))));
+    }
+    let shell = add(format!("CLOSED_SHELL('',({}))", faces.join(",")));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('Block',#{shell})"));
+    s += &format!("#1={MILLIMETRES};\n#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n");
+    s += &format!("#3=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({accuracy:.17E}),#1,'distance_accuracy_value','');\n");
+    s += "#4=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#3))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2))REPRESENTATION_CONTEXT('',''));\n";
+    s += &format!("#5=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#4);\n");
+    s + TAIL
+}
+
+/// The healed bodies of `text`'s import, with its checks' notes.
+fn healed_import(text: &str) -> (Vec<ImportedBody>, Vec<ImportIssue>) {
+    let imp = step_import(text).unwrap();
+    let issues = (*imp.report.checks.wait().expect("ended")).clone();
+    let mut bodies = imp.bodies.clone();
+    if let Some(heals) = imp.report.checks.heals() {
+        heals.apply(&mut bodies);
+    }
+    (bodies, issues)
+}
+
+/// #42563: a part with a side narrower than twice its edge's distance from the top face failed SMLib's
+/// check with "Bad UVTrimCurve" and "Edge Length less than Edge tolerance", and nothing could be done
+/// to it. It comes in as the plain block now, and the import says so. Only the edges at that side's
+/// two ends (five, once it is gone) are wider than the reader left them: every other edge and the body
+/// keep theirs.
+#[test]
+fn a_part_with_a_side_narrower_than_its_gap_comes_in_healed() {
+    // The last side is longer than its gap (0.0113 mm, 0.008 mm), but not than the tolerance over it.
+    let blocks = [(3e-3, 1e-2, 1e-3), (3e-3, 1e-2, 5e-3), (8e-4, 2e-3, 5e-3), (8e-4, 1e-2, 1e-3), (3e-3, 1e-2, 1e-5), (8e-3, 8e-3, 1e-3)];
+    for (leg, off, accuracy) in blocks {
+        let text = block_with_a_narrow_side_off_its_top(leg, off, accuracy);
+        let read = step_import(&text).unwrap().bodies[0].body.record().clone();
+        let (bodies, issues) = healed_import(&text);
+        assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{leg} {off} {accuracy}: {issues:?}");
+        assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made one edge")), "{leg} {off} {accuracy}: {issues:?}");
+        let body = &bodies[0].body;
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8));
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
+        let volume = measure(body).unwrap().volume;
+        assert!((volume - 1000.0).abs() < 1e-3, "{leg} {off} {accuracy}: {volume}");
+        // four times the gap and how far a corner moves (half the side, at most the gap)
+        let record = body.record();
+        let widest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+        assert!(widest <= 8.0 * off * (1.0 + 1e-6), "{leg} {off} {accuracy}: {widest}");
+        let least = read.tolerance.max(widest / 990.0);
+        assert!(record.tolerance <= least * (1.0 + 1e-9), "{leg} {off} {accuracy}: {} from {}", record.tolerance, read.tolerance);
+        let as_read = read.edges.iter().map(|e| e.tolerance).fold(f64::INFINITY, f64::min).max(least);
+        assert!(
+            record.edges.iter().filter(|e| e.tolerance > as_read * (1.0 + 1e-9)).count() <= 5,
+            "{leg} {off} {accuracy}: {:?}",
+            record.edges.iter().map(|e| e.tolerance).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A block whose narrow side is healed takes a cut, away from that side and across it.
+#[test]
+fn a_part_healed_of_a_narrow_side_takes_a_cut() {
+    let (bodies, _) = healed_import(&block_with_a_narrow_side_off_its_top(3e-3, 1e-2, 1e-3));
+    let v = Vec3::new;
+    for (from, to, left) in [(v(8.0, 3.0, -2.0), v(12.0, 7.0, 8.0), 920.0), (v(18.0, -1.0, 2.0), v(22.0, 3.0, 12.0), 982.0)] {
+        let tool = box_solid(from, to).unwrap();
+        let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        let volume = measure(&cut).unwrap().volume;
+        assert!((volume - left).abs() < 0.05, "{volume}, not {left}");
+    }
+}
+
+/// A gap that would take more than 0.1 mm of tolerance to cover stays as it was read: the part comes in
+/// with its narrow side, and the import still says it needs repair.
+#[test]
+fn a_part_whose_gap_is_too_wide_for_a_tolerance_still_needs_repair() {
+    let (bodies, issues) = healed_import(&block_with_a_narrow_side_off_its_top(3e-3, 3e-2, 1e-3));
+    assert!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{issues:?}");
+    assert!(issues.iter().all(|i| !i.detail.contains("made one edge")), "{issues:?}");
+    assert_eq!(bodies[0].body.face_count(), 7);
+}
+
+/// A narrow side whose edges lie on their faces, or off them by less than half its width, passes the
+/// check and stays.
+#[test]
+fn a_sound_narrow_side_stays() {
+    for (leg, off) in [(3e-3, 0.0), (1.2e-2, 8e-3)] {
+        let (bodies, issues) = healed_import(&block_with_a_narrow_side_off_its_top(leg, off, 1e-3));
+        assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair && !i.detail.contains("made one edge")), "{leg} {off}: {issues:?}");
+        assert_eq!(bodies[0].body.face_count(), 7, "{leg} {off}");
+    }
+}
