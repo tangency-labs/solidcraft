@@ -155,6 +155,10 @@ fn an_edit_keeps_the_place_until_the_edge_is_picked_again() {
     run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"distance": "5 mm"}}));
     assert_eq!(refs(&s), picked);
     assert_eq!(said(&mut s, "Extend1"), FLIPPED);
+    // The saved point sent again means the pick's own edge: its name, its place and the warning stay.
+    run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 60]]}}));
+    assert_eq!(refs(&s), picked);
+    assert_eq!(said(&mut s, "Extend1"), FLIPPED);
     run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 140]]}}));
     assert_eq!(place(&s), [[0.0, 140.0, 1.0]]);
     assert_eq!(said(&mut s, "Extend1"), "");
@@ -410,7 +414,7 @@ fn an_edge_with_one_end_lowered_is_still_the_picked_one() {
     assert_eq!(said(&mut s, "Extend1"), "");
 }
 
-/// 0.72.0 names an edge picked again and leaves the place of the one before. A pick outside its
+/// 0.75.0 names an edge picked again and leaves the place of the one before. A pick outside its
 /// place's box, or places that aren't one a name, are not judged by.
 #[test]
 fn a_place_left_from_an_earlier_pick_is_not_used() {
@@ -491,4 +495,86 @@ fn a_piece_of_the_picked_edge_is_not_another_edge() {
     set(&mut s, "L", "120 mm");
     assert_bounds(&mut s, "Strip", [0.0, 0.0, 40.0, 70.0, 0.0, 200.0]);
     assert_eq!(said_last(&mut s), "");
+}
+
+/// The loop of a patch sent again as it was saved, after the tube under it became higher, keeps each edge's
+/// place with its name (#41739), and an edge given a continuity of its own has those of the loop's
+/// pick. Another loop has its own: the foot, in the box of a tube 20 high.
+#[test]
+fn a_patch_redefined_with_its_saved_loop_keeps_the_places() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "C", "expression": "3 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 6], [0, 6]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"}));
+    let rim = |z: f64| json!([[5, 0, z], [10, 3, z], [5, 6, z], [0, 3, z]]);
+    run(&mut s, "surface.patch", json!({"edges": rim(3.0), "body": "Walls", "body_name": "Top", "name": "Top"}));
+    let kept = |s: &Session| {
+        let f = s.doc.features.iter().find(|f| f.name == "Top").unwrap();
+        (f.edge_refs.clone(), f.edge_names.clone())
+    };
+    let redefine = |s: &mut Session, edges: Value, continuity: Value| {
+        let params = json!({"edges": edges, "body": "Walls", "body_name": "Top", "continuity": continuity});
+        run(s, "timeline.redefine", json!({"feature": "Top", "command": "surface.patch", "params": params}));
+    };
+    let made = kept(&s);
+    assert_eq!((made.0.len(), made.1.len()), (4, 4));
+    set(&mut s, "C", "20 mm");
+    redefine(&mut s, rim(3.0), json!({"all": "g0", "edges": [{"edge": [10, 3, 3], "g": "g0"}]}));
+    let (refs, names) = kept(&s);
+    assert_eq!((&refs[..4], &refs[4..]), (&made.0[..], &made.0[1..2]));
+    assert_eq!((&names[..4], &names[4..]), (&made.1[..], &made.1[1..2]));
+    assert_bounds(&mut s, "Top", [0.0, 0.0, 20.0, 10.0, 6.0, 20.0]);
+    assert_eq!(said(&mut s, "Top"), "");
+    redefine(&mut s, rim(0.0), json!("g0"));
+    let (refs, names) = kept(&s);
+    assert_eq!((refs.len(), names.len()), (4, 4));
+    assert!(refs.iter().all(|r| (r.max.z - 20.0).abs() < 1e-6), "{refs:?}");
+    assert_bounds(&mut s, "Top", [0.0, 0.0, 0.0, 10.0, 6.0, 0.0]);
+}
+
+/// A design saved by SolidCraft 0.75.0, whose picks have names and no places: the upright sheet, 100 by
+/// 60, with a strip from its top edge to a line at z = 200 and then 10 mm added past that edge, and a
+/// tube 3 high with a patch over it. It opens, builds again, and comes back from Undo as it was
+/// saved, with nothing said. At 140 high and the tube 20, 0.75.0 gives the shapes checked here: the
+/// strip and the 10 mm are on the right-hand edge. An edit of a length names no edge anew.
+#[test]
+fn a_design_saved_by_0_75_0_builds_as_it_did() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/picked-edges-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let recheck = s.settle_recheck(true).join(" ");
+    assert!(!recheck.contains("differently"), "{recheck}");
+    let holds = |s: &mut Session, sheet: [f64; 2], strip: f64, top: f64| {
+        assert_bounds(s, "Sheet", [0.0, 0.0, 0.0, sheet[0], 0.0, sheet[1]]);
+        assert_bounds(s, "Strip", [0.0, 0.0, strip, 100.0, 30.0, 200.0]);
+        assert_bounds(s, "Top", [300.0, 0.0, top, 310.0, 6.0, top]);
+        for name in ["Strip", "Extend", "Top"] {
+            assert_eq!(said(s, name), "", "{name}");
+        }
+    };
+    let saved = |s: &mut Session| holds(s, [100.0, 70.0], 60.0, 3.0);
+    let picks = |s: &Session| s.doc.features.iter().map(|f| (f.edge_refs.clone(), f.edge_names.clone())).collect::<Vec<_>>();
+    let was = picks(&s);
+    assert!(was.iter().all(|(refs, _)| refs.is_empty()) && was.iter().filter(|(_, names)| !names.is_empty()).count() == 3);
+    saved(&mut s);
+    for name in ["Strip", "Extend", "Top"] {
+        for suppressed in [true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": suppressed}));
+        }
+    }
+    saved(&mut s);
+    run(&mut s, "timeline.edit", json!({"feature": "Extend", "set": {"distance": "5 mm"}}));
+    holds(&mut s, [100.0, 65.0], 60.0, 3.0);
+    assert_eq!(picks(&s), was);
+    run(&mut s, "edit.undo", json!({}));
+    saved(&mut s);
+    set(&mut s, "C", "20 mm");
+    set(&mut s, "H", "140 mm");
+    holds(&mut s, [110.0, 140.0], 0.0, 20.0);
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    saved(&mut s);
 }
