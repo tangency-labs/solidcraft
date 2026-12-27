@@ -4024,6 +4024,33 @@ fn the_least_wall_follows_parameters_and_other_cuts() {
     assert_eq!(said(&s, "H"), "", "the pilot hole is bored away");
 }
 
+/// The floor is measured from the drill point, and a shaft bored across the block is a wall beside the
+/// hole. Under a hole 15 mm deep with a point of 118°, 5 / tan 59° = 3.0043 mm high, 1.9957 mm of the
+/// 20 are left; the bore of radius 3 across the block at x = 40, half way down, comes to x = 37, 2 mm
+/// from the hole's wall. At x = 42 it leaves 4.
+#[test]
+fn the_least_wall_counts_the_drill_point_and_a_shaft_across_the_hole() {
+    let beside = "the wall beside the hole is 2 mm";
+    let floor = "the floor under the hole is 1.995 mm";
+    let asked = "and 4 mm was asked for";
+    for (shaft, extra, want) in [
+        (None, json!({"depth": 15, "tip_angle": 118}), format!("{floor}, {asked}")),
+        (Some(40.0), json!({}), format!("{beside}, {asked}")),
+        (Some(42.0), json!({}), String::new()),
+        (Some(40.0), json!({"depth": 15, "tip_angle": 118}), format!("{beside}, {floor}, {asked}")),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        if let Some(x) = shaft {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 0, 10], "axis": [0, 1, 0], "radius": 3, "height": 40, "operation": "cut"}));
+        }
+        let mut hole = json!({"position": [30, 20, 20], "diameter": 10, "min_wall": 4, "name": "H"});
+        hole.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert_eq!(said(&s, "H"), want, "shaft {shaft:?}, {extra}");
+    }
+}
+
 /// Two holes of one feature, 12 mm apart: 2 mm stand between them, and both are counted. A third
 /// one far off leaves enough. Holes that meet say so.
 #[test]

@@ -19257,6 +19257,38 @@ mod refused_ok_tests {
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["head_clearance"], "2 mm");
     }
 
+    /// The Hole window has the least wall to leave (#12378) for a plain hole too. Empty by default, it
+    /// is not sent; a length over nought is, as typed; anything else is refused before the command
+    /// runs. A hole opened again shows its own.
+    #[test]
+    fn the_least_wall_is_sent_as_typed_and_shown_again() {
+        let mut h = hole_dialog();
+        h.frames(2);
+        let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        assert!(crate::scenario::rect_of("dialog:widget:Least wall").is_some());
+        assert!(commands(&h).unwrap()[0].1.get("min_wall").is_none(), "empty by default: no check");
+        let mut type_in = |text: &str| {
+            let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not the Hole window") };
+            opts.min_wall = text.into();
+            h.frames(2);
+            commands(&h)
+        };
+        assert_eq!(type_in("1.6 mm").unwrap()[0].1["min_wall"], "1.6 mm");
+        for bad in ["0 mm", "-1 mm", "abc", "30 deg"] {
+            assert!(type_in(bad).is_err_and(|why| why.to_string().contains("least wall")), "{bad:?}");
+        }
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 20, 20], "diameter": 6, "min_wall": "2.5 mm", "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(1);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!(opts.min_wall, "2.5 mm");
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["min_wall"], "2.5 mm");
+    }
+
     /// What the dialog shows in red once the live preview has finished: its own error, else the
     /// preview's.
     fn shown(h: &mut Harness) -> Option<String> {
