@@ -119,6 +119,16 @@ impl Aabb2 {
         Vec2::new(dx, dy).len()
     }
 
+    /// The square of [`Aabb2::distance_to`], without its root.
+    pub fn distance2_to(&self, p: Vec2) -> f64 {
+        if self.is_empty() || !p.is_finite() {
+            return f64::INFINITY;
+        }
+        let dx = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
+        let dy = (self.min.y - p.y).max(p.y - self.max.y).max(0.0);
+        dx * dx + dy * dy
+    }
+
     /// The box of `size` centred on `centre`, shrunk evenly (never grown) until it fits inside
     /// `limit`, as a picture is placed on a sheet. `None` unless `centre` is finite and `size`,
     /// `limit` and the box are finite and above zero on both axes.

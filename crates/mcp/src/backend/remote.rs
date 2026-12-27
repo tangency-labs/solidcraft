@@ -68,6 +68,10 @@ struct OptionalCapabilities {
     body_labels: bool,
     /// `ui.render` takes `isolate`, `hide` and `opacity` for that one picture.
     picture_shown: bool,
+    /// `ui.render` takes `threads`.
+    threads: bool,
+    /// `ui.render` takes `transparent`.
+    transparent: bool,
 }
 
 /// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
@@ -208,6 +212,16 @@ impl Remote {
         if picture_shown && !self.optional_capabilities()?.picture_shown {
             return Err(CallError::Refused(super::PICTURE_SHOWN_NOT_ADVERTISED.into()));
         }
+        // An older app ignores `threads` and draws the marks, so only leaving them out needs it.
+        let no_threads = method == "ui.render" && params.get("threads").and_then(Value::as_bool) == Some(false);
+        if no_threads && !self.optional_capabilities()?.threads {
+            return Err(CallError::Refused(super::THREADS_NOT_ADVERTISED.into()));
+        }
+        // An older app ignores it and would answer with a background.
+        let transparent = method == "ui.render" && params.get("transparent") == Some(&Value::Bool(true));
+        if transparent && !self.optional_capabilities()?.transparent {
+            return Err(CallError::Refused(super::TRANSPARENT_NOT_ADVERTISED.into()));
+        }
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
             Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
@@ -231,7 +245,7 @@ impl Remote {
             params: Self::scoped(params),
         };
         // Sent on the connection whose app said it takes them, never on a new one to another app.
-        let reply = if body_labels || picture_shown {
+        let reply = if body_labels || picture_shown || no_threads || transparent {
             self.conn.exchange_on_current(request, retry_busy)?
         } else {
             self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?
@@ -394,6 +408,8 @@ impl Remote {
                 picture_shown: c["screenshot_shown"]
                     .as_array()
                     .is_some_and(|keys| solidcraft_engine::view::PICTURE_SHOWN_KEYS.iter().all(|k| keys.iter().any(|key| key == k))),
+                threads: c["screenshot_threads"] == true,
+                transparent: c["screenshot_transparent"] == true,
             },
             Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
             Err(e) => return Err(e),
@@ -738,8 +754,8 @@ impl Auto {
         self.remote = Some(remote);
     }
 
-    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
-    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    /// The bridged app stopped listening: when the app is now found on another port (from each
+    /// app's own files, as at the first bridge), bridge there instead (#24255). True when it moved.
     fn follow_app(&mut self) -> bool {
         let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
         match (self.discover)() {
@@ -754,6 +770,10 @@ impl Auto {
 }
 
 impl Backend for Auto {
+    /// The session of its own, if it has one, holds the design until the app takes over.
+    fn holds_work(&self) -> bool {
+        self.headless.as_ref().is_some_and(Backend::holds_work)
+    }
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         if self.remote.is_none() {
             self.look_for_app();

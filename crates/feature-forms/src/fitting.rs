@@ -1,5 +1,6 @@
 //! Tensor B-spline fitting of original logical subdivision patches.
-//! Reported deviation is a sampled check on the next refinement level, not a bound.
+//! Reported deviation is a sampled check on the next refinement level, not a bound: between points
+//! at the same parameters, or to the nearest point of the patch where no fit passes that way.
 use super::{Cage, Result, bad};
 use cad_values::Vec3;
 use solidcraft_geom::bspline::NurbsSurface;
@@ -186,20 +187,19 @@ impl RootBasis {
     }
 }
 
-impl Cage {
-    /// Limit positions, using closed masks for smooth/fully sharp corners and bounded
-    /// local refinement for semi-sharp corners and darts.
-    pub fn limit_vertices(&self) -> Result<Vec<Vec3>> {
-        if self.faces.iter().any(|f| f.len() != 4) {
-            return Ok(self.step()?.limit_vertices()?.into_iter().take(self.points.len()).collect());
-        }
-        let topology = self.topology()?;
+fn at(points: &[Vec3], i: usize) -> Result<Vec3> {
+    points.get(i).copied().ok_or_else(|| bad("invalid vertex"))
+}
+
+impl super::Net<'_> {
+    /// [`Cage::limit_vertices`] of an all-quad net with its points at `points`.
+    pub(super) fn limit_vertices(&self, points: &[Vec3], topology: &super::Topology) -> Result<Vec<Vec3>> {
         let sharp_edges: BTreeSet<_> = self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| super::key(c.edge[0], c.edge[1])).collect();
         let sharp_vertices: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect();
         let edge_values: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (super::key(c.edge[0], c.edge[1]), c.sharpness)).collect();
         let vertex_values: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        let mut out = Vec::with_capacity(self.points.len());
-        for (v, &p) in self.points.iter().enumerate() {
+        let mut out = Vec::with_capacity(points.len());
+        for (v, &p) in points.iter().enumerate() {
             let edges = topology.incident.get(v).ok_or_else(|| bad("invalid vertex"))?;
             let mut boundary = Vec::new();
             let mut neighbors = Vec::with_capacity(edges.len());
@@ -209,7 +209,7 @@ impl Cage {
             let mut positive_edges = 0;
             for &ei in edges {
                 let edge = topology.edges.get(ei).ok_or_else(|| bad("invalid edge"))?;
-                let q = self.point(if edge.a == v { edge.b } else { edge.a })?;
+                let q = at(points, if edge.a == v { edge.b } else { edge.a })?;
                 let s = if edge.faces.len() == 1 { 10.0 } else { edge_values.get(&super::key(edge.a, edge.b)).copied().unwrap_or(0.0) };
                 if s > 0.0 {
                     positive_edges += 1;
@@ -227,7 +227,7 @@ impl Cage {
                 }
             }
             if has_finite || positive_edges == 1 {
-                out.push(self.corner_limit(v)?);
+                out.push(self.corner_limit(points, v)?);
                 continue;
             }
             if sharp_neighbors.len() > 2 || sharp_vertices.contains(&v) {
@@ -246,7 +246,7 @@ impl Cage {
             for f in faces {
                 let face = self.faces.get(f).ok_or_else(|| bad("invalid face"))?;
                 let corner = face.iter().position(|&i| i == v).ok_or_else(|| bad("vertex is not on its face"))?;
-                diagonals.push(self.point(face[(corner + 2) % 4])?);
+                diagonals.push(at(points, face[(corner + 2) % 4])?);
             }
             out.push(smooth_limit(p, neighbors, diagonals, edges.len()));
         }
@@ -256,15 +256,15 @@ impl Cage {
     // Refining only the incident fan preserves exactly the next incident fan: its
     // vertices are the old corner, radial edge points and incident face centres.
     // Outer vertices are discarded before their artificial boundary rules can reach it.
-    fn corner_fan(&self, vertex: usize) -> Result<(Cage, usize)> {
-        self.point(vertex)?;
+    fn corner_fan(&self, points: &[Vec3], vertex: usize) -> Result<(Cage, usize)> {
+        at(points, vertex)?;
         let faces: Vec<_> = self.faces.iter().filter(|f| f.contains(&vertex)).cloned().collect();
         let used: BTreeSet<_> = faces.iter().flatten().copied().collect();
         if used.len() > 256 || faces.is_empty() {
             return Err(bad("corner fan budget exceeded"));
         }
         let ids: BTreeMap<_, _> = used.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-        let points = used.into_iter().map(|v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let points = used.into_iter().map(|v| at(points, v)).collect::<Result<Vec<_>>>()?;
         let faces = faces.into_iter().map(|f| f.into_iter().map(|v| ids[&v]).collect()).collect();
         let edge_creases = self
             .edge_creases
@@ -280,8 +280,8 @@ impl Cage {
             .collect();
         Ok((Cage { points, faces, edge_creases, vertex_creases }, ids[&vertex]))
     }
-    fn corner_limit(&self, vertex: usize) -> Result<Vec3> {
-        let (mut fan, mut index) = self.corner_fan(vertex)?;
+    fn corner_limit(&self, points: &[Vec3], vertex: usize) -> Result<Vec3> {
+        let (mut fan, mut index) = self.corner_fan(points, vertex)?;
         let mut previous = fan.point(index)?;
         for step in 0..96 {
             let next = fan.step()?;
@@ -289,12 +289,23 @@ impl Cage {
             if step > 12 && converged_limit(point, previous) {
                 return Ok(point);
             }
-            (fan, index) = next.corner_fan(index)?;
+            (fan, index) = next.net().corner_fan(&next.points, index)?;
             previous = point;
         }
         Err(bad("crease corner limit did not converge within its evaluation budget"))
     }
+}
 
+impl Cage {
+    /// Limit positions, using closed masks for smooth/fully sharp corners and bounded
+    /// local refinement for semi-sharp corners and darts.
+    pub fn limit_vertices(&self) -> Result<Vec<Vec3>> {
+        if self.faces.iter().any(|f| f.len() != 4) {
+            return Ok(self.step()?.limit_vertices()?.into_iter().take(self.points.len()).collect());
+        }
+        let topology = self.topology()?;
+        self.net().limit_vertices(&self.points, &topology)
+    }
     fn patch_grids(&self, level: usize) -> Result<Vec<Vec<Vec3>>> {
         if self.faces.iter().any(|f| f.len() != 4) {
             return Err(bad("CAD fitting currently requires quad root patches"));
@@ -339,6 +350,11 @@ impl Cage {
         let tiled = self.fit_tiled_patches(tolerance, 2..=6);
         if tiled.is_err()
             && let Ok(Some(fit)) = regular::fit_neighborhood(self, tolerance)
+        {
+            return Ok(fit);
+        }
+        if tiled.is_err()
+            && let Ok(fit) = self.fit_root_patches_across_surface(tolerance)
         {
             return Ok(fit);
         }
@@ -630,7 +646,7 @@ mod tests {
     #[test]
     fn a_form_fit_budget_error_names_a_tolerance_that_passes() {
         for (kind, size, requested, reason) in
-            [("sphere", 50.0, 0.01, "CAD fit validation budget"), ("box", 2_000.0, 0.05, "supported refinement budget")]
+            [("sphere", 50.0, 0.001, "CAD fit validation budget"), ("box", 2_000.0, 0.001, "supported refinement budget")]
         {
             let cage = super::super::primitives::Parameters { kind: kind.into(), dimensions: [size; 3], ..Default::default() }.build().unwrap();
             let error = cage.fit_patches(requested).unwrap_err().to_string();
@@ -640,6 +656,39 @@ mod tests {
             assert!(retry > requested && retry <= 1.0, "{error}");
             let fit = cage.fit_patches(retry).unwrap();
             assert!(fit.sampled_deviation <= retry, "{fit:?}");
+        }
+    }
+
+    /// 0.01 mm is refused at the same parameters (0.035 mm apart at best), though the patches lie
+    /// closer than that to the surface.
+    #[test]
+    fn a_form_whose_fit_only_slides_along_its_surface_is_not_refused() {
+        let sphere = super::super::primitives::Parameters { kind: "sphere".into(), dimensions: [50.0; 3], ..Default::default() };
+        let cage = sphere.build().unwrap();
+        let fit = cage.fit_patches(0.01).unwrap();
+        assert!(fit.sampled_deviation <= 0.01, "{}", fit.sampled_deviation);
+        // Neither a common root basis nor level 5's four tiles a face.
+        assert!(fit.root_basis.is_none() && fit.subdivision_level == 5 && fit.patches.len() == cage.faces.len());
+    }
+
+    /// #37130: a cylinder's 16-sided opening filled by quads that meet at one point, and by quads
+    /// that all start at one rim point.
+    #[test]
+    fn a_filled_cylinder_end_fits_at_the_default_tolerance_with_shared_seams() {
+        use super::super::topology_tools::FillMode;
+        let cylinder = super::super::primitives::Parameters { kind: "cylinder".into(), dimensions: [40.0, 40.0, 60.0], ..Default::default() };
+        let open = cylinder.build().unwrap().delete_faces(&(32..48).collect::<Vec<_>>()).unwrap();
+        let [rim] = <[_; 1]>::try_from(open.boundary_loops().unwrap()).unwrap();
+        assert_eq!(rim.len(), 16);
+        for mode in [FillMode::Automatic, FillMode::Minimal] {
+            let cage = open.fill_boundaries(&[[rim[0], rim[1]]], mode).unwrap();
+            let fit = cage.fit_patches(0.05).unwrap();
+            assert!(fit.sampled_deviation <= 0.05 && fit.patches.len() == cage.faces.len(), "{}", fit.sampled_deviation);
+            for charts in cage.edge_charts_many(&cage.edges().unwrap()).unwrap() {
+                let [a, b] = charts.as_slice() else { panic!("a closed cage has two charts at each edge") };
+                let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
+                assert!(gap < 1e-10, "{gap}");
+            }
         }
     }
 
@@ -865,14 +914,8 @@ mod tests {
         }
         for charts in cage.edge_charts_many(&cage.edges().unwrap()).unwrap() {
             let [a, b] = charts.as_slice() else { panic!("closed Sphere needs both source charts") };
-            let point = |chart: &super::EdgeChart, t: f64| {
-                let [u, v] = std::array::from_fn(|axis| chart.uv[0][axis] * (1.0 - t) + chart.uv[1][axis] * t);
-                fit.patches[chart.face].eval(u, v).unwrap()
-            };
-            for i in 0..=32 {
-                let t = i as f64 / 32.0;
-                assert!(point(a, t).dist(point(b, t)) < 1e-10);
-            }
+            let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
+            assert!(gap < 1e-10, "{gap}");
         }
     }
     #[test]

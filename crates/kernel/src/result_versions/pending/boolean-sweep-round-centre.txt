@@ -1,0 +1,1 @@
+boolean: cuts and joins with sweeps touching a circular bend axis may change (#32362)

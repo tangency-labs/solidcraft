@@ -70,6 +70,9 @@ pub struct RailLoft {
     /// Whether stations warped along three or more rails lean, as in lofts made before that was
     /// mended ([`RailLoftOptions::leaning_warp`]).
     pub leaning_warp: bool,
+    /// Whether the sections and stations are spaced as before tangency-labs/solidcraft#33625
+    /// ([`super::LoftOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoft {
@@ -83,6 +86,7 @@ impl RailLoft {
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
             leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -150,6 +154,7 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             tolerance: how.tolerance,
             max_wires: how.max_wires,
             leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -221,6 +226,7 @@ pub fn loft_rails_space(
             tolerance: how.tolerance,
             max_wires: how.max_wires,
             leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -358,6 +364,37 @@ pub fn move_rail_station(
         &planes,
     )
     .map_err(refused)
+}
+
+/// The unit normal along which a railed loft's span advances from one section's plane to the
+/// next's, each a point and unit normal of the plane
+/// ([`solidcore::sweep::loft_rails::span_normal`]): `None` where the planes are not parallel or
+/// are one plane within `tol`.
+#[must_use]
+pub fn loft_span_normal(
+    from: ([f64; 3], [f64; 3]),
+    to: ([f64; 3], [f64; 3]),
+    tol: f64,
+) -> Option<[f64; 3]> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let plane = |(p, n): ([f64; 3], [f64; 3])| (v(p), v(n));
+    solidcore::sweep::loft_rails::span_normal(plane(from), plane(to), tol).map(|n| [n.x, n.y, n.z])
+}
+
+pub use solidcore::sweep::loft_rails::Fold as LoftFold;
+
+/// Whether a span's sections and stations (`rows`, in order) go back along `normal` anywhere by
+/// more than `tol`, as far as it is proven ([`solidcore::sweep::loft_rails::folds_back`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_fold_back(
+    rows: &[Vec<super::LoftCurve>],
+    normal: [f64; 3],
+    tol: f64,
+) -> Result<LoftFold> {
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
 }
 
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through

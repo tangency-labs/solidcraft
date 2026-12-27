@@ -19,6 +19,9 @@ pub(crate) struct State {
     /// A late folder picker answer belongs only to the review that opened it.
     generation: u64,
     pub(crate) url: Option<String>,
+    /// The URL form's field asks for the keyboard until it has it, once per opening: asked on
+    /// every frame, it would take the keyboard back from Tab (#35802).
+    pub(crate) url_focus: bool,
 }
 
 pub(crate) struct Ask {
@@ -65,14 +68,34 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let valid = !url.trim().is_empty() && !crate::plugins::busy(app);
+    let mut focus = app.plugin_install.url_focus;
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install_url"), "import", tr!("plugin_install.url_title"))
         .actions(tr!("plugin_install.url_fetch"), tr!("plugin_install.cancel"), None)
         .show(ctx, valid, |ui| {
             ui_kit::text(ui, tr!("plugin_install.url_label"), ui_kit::Text::Report("plugin_url_label", false));
-            let response = ui.scope(|ui| ui_kit::text_field(ui, &mut url, tr!("plugin_install.url_hint")));
-            crate::scenario::publish_target("prefs:plugins:url", response.response.rect);
+            let (_, field) = ui_kit::text_field_reserving(ui, &mut url, tr!("plugin_install.url_hint"), 0.0);
+            // The field takes the keyboard when the form opens, asked until it has it (over a modal
+            // egui drops the first frame's request), then never again, so Tab reaches the buttons
+            // (#35802). egui's own focus, not the response's, which also wants the window focused.
+            if focus {
+                if ui.memory(|m| m.has_focus(field.id)) {
+                    focus = false;
+                } else {
+                    field.request_focus();
+                    ui.ctx().request_repaint();
+                }
+            }
+            crate::scenario::publish_target("prefs:plugins:url", field.rect);
             ui_kit::text(ui, tr!("plugin_install.url_hint"), ui_kit::Text::Hint("plugin_url_hint"));
         });
+    app.plugin_install.url_focus = focus;
+    if !closed && action == ui_kit::Action::None {
+        // The open form owns the keys, as Preferences' profile rename does: Preferences types into
+        // its own search only while nothing else takes them, and a field's own check misses an
+        // unfocused window (#35802). Not on the frame it closes, or the next frame's typing,
+        // drawn after Preferences on Home, would go nowhere.
+        crate::ui_kit::settings_search::note_key_sink(ctx);
+    }
     match action {
         ui_kit::Action::Ok => {
             let source = url.trim().to_string();
@@ -88,6 +111,9 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Action::Cancel => {}
         _ if closed => {}
         _ => app.plugin_install.url = Some(url),
+    }
+    if app.plugin_install.url.is_none() {
+        app.plugin_install.url_focus = false;
     }
 }
 

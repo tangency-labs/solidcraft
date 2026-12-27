@@ -205,7 +205,7 @@ fn clicking_a_hot_point_sets_the_anchor_and_drops_locate() {
     assert!(near(tl, marker), "the top left corner is on the line now: {tl:?} {marker:?}");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["anchor"], json!("top_left"), "{}", c[0].1);
-    assert!(c[0].1.get("locate").is_none(), "{}", c[0].1);
+    assert!(c[0].1.get("locate").is_none() && c[0].1.get("offset").is_none(), "{}", c[0].1);
 }
 
 /// Dragging the marker to a free point of the section puts that point on the line (`locate`, as
@@ -263,7 +263,7 @@ fn offset_fields_move_the_member_from_its_anchor() {
     assert!((point(&v, Anchor::Bottom).y - v.at.y - 50.0).abs() < 1e-9, "the tube's bottom is 50 mm from the line");
     assert!((point(&v, Anchor::Bottom).x - v.at.x).abs() < 1e-9, "and not moved sideways");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(c[0].1["locate"], json!([0.0, -70.0]), "{}", c[0].1);
+    assert_eq!(c[0].1["offset"], json!([0.0, 50.0]), "{}", c[0].1);
 
     // A drag rewrites the offset: the line 10 mm left of the bottom middle moves the tube 10 mm right.
     let p = Vec2::new(point(&v, Anchor::Bottom).x - 10.0, point(&v, Anchor::Bottom).y - 30.0);
@@ -303,7 +303,7 @@ fn an_offset_typed_before_a_line_is_picked_applies_once_one_is() {
     h.settle();
     assert_eq!(member(&mut h).offset, [String::new(), "50 mm".to_string()], "the typed offset stays");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(c[0].1["locate"], json!([0.0, -70.0]), "{}", c[0].1);
+    assert_eq!(c[0].1["offset"], json!([0.0, 50.0]), "{}", c[0].1);
 }
 
 /// The A and B arrows move the section along its own axes: each sets its own offset, rounded to
@@ -342,7 +342,7 @@ fn the_a_and_b_arrows_move_the_section_along_its_axes() {
     let a = mm(&h, &a[0]);
     assert!((a - 24.3).abs() < 1e-9, "A in 0.1 mm steps: {a}");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert!(c[0].1.get("locate").is_some(), "{}", c[0].1);
+    assert!(c[0].1.get("offset").is_some(), "{}", c[0].1);
 }
 
 /// The arc turns the section about the point on the line in 15° steps, writing the dialog's
@@ -408,31 +408,32 @@ fn a_typed_offset_is_kept_when_the_size_anchor_mirror_or_angle_changes() {
     let left = point(&v, Anchor::Left);
     assert!((left.x - v.at.x - 10.0).abs() < 1e-9 && (left.y - v.at.y - 50.0).abs() < 1e-9, "{left:?} {:?}", v.at);
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(c[0].1["locate"], json!(v.locate_of(v.at)), "{}", c[0].1);
+    assert_eq!(c[0].1["offset"], json!([10.0, 50.0]), "{}", c[0].1);
 }
 
-/// Typed offsets that cannot be applied (the point on the line beyond the largest profile) are
+/// Typed offsets as large as the command takes run, whatever the section's size; larger ones are
 /// refused at OK, naming the fields, never run with the `locate` they had before.
 #[test]
 fn ok_is_refused_when_the_typed_offsets_cannot_be_applied() {
     let mut h = post();
     member(&mut h).anchor = index("left");
-    member(&mut h).offset = ["9975 mm".into(), String::new()];
+    let most = 2.0 * solidcraft_engine::doc::frame::MAX_PROFILE_SIZE;
+    member(&mut h).offset = [format!("{most} mm"), String::new()];
     h.settle();
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(c[0].1["locate"], json!([-9995.0, 0.0]), "{}", c[0].1);
-    // Wider, the left side is 10 mm further out: 10005 mm, past the largest profile.
+    assert_eq!(c[0].1["offset"], json!([most, 0.0]), "{}", c[0].1);
+    // Wider, the left side is 10 mm further out: the offset is measured from it all the same.
     let m = member(&mut h);
     m.dims[m.kind][0] = "60 mm".into();
     h.settle();
-    assert_eq!(offset(&mut h)[0], "9975 mm", "the offset stays as typed");
-    let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
-    assert!(err.contains("Offset A") && err.contains("Offset B"), "{err}");
+    assert_eq!(offset(&mut h)[0], format!("{most} mm"), "the offset stays as typed");
+    let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["offset"], json!([most, 0.0]), "{}", c[0].1);
     assert!(h.at(&json!({"handle": "frame_anchor:position"})).is_ok(), "the section stays in view");
-    // Typed straight past the limit, refused too.
+    // Typed past the limit, refused.
     let m = member(&mut h);
     m.dims[m.kind][0] = "40 mm".into();
-    m.offset = [format!("{} mm", solidcraft_engine::doc::frame::MAX_PROFILE_SIZE), String::new()];
+    m.offset = [format!("{} mm", most + 1.0), String::new()];
     h.settle();
     let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(err.contains("Offset A"), "{err}");
@@ -579,7 +580,7 @@ fn an_edit_of_an_unlocated_member_shows_empty_offsets() {
     assert_eq!(offset(&mut h), [String::new(), String::new()], "no located point: no offsets");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let p = if c[0].0 == "timeline.redefine" { &c[0].1["params"] } else { &c[0].1 };
-    assert!(p.get("locate").is_none(), "{}", c[0].1);
+    assert!(p.get("locate").is_none() && p.get("offset").is_none(), "{}", c[0].1);
 }
 
 /// A drag that goes a step out and comes back to its press puts back the value as typed at the
@@ -654,13 +655,13 @@ fn the_owned_area_goes_with_the_section() {
     release(&mut h, to);
 }
 
-/// An offset whose point on the line would be past the largest profile is refused by OK, naming
-/// the fields, rather than run without it.
+/// An offset larger than the command takes is refused by OK, naming the fields, rather than run
+/// without it.
 #[test]
-fn an_offset_past_the_largest_profile_is_refused() {
+fn an_offset_too_large_is_refused() {
     let mut h = post();
     member(&mut h).anchor = index("bottom");
-    member(&mut h).offset = [String::new(), format!("{} mm", solidcraft_engine::doc::frame::MAX_PROFILE_SIZE)];
+    member(&mut h).offset = [String::new(), format!("{} mm", 2.0 * solidcraft_engine::doc::frame::MAX_PROFILE_SIZE + 1.0)];
     h.settle();
     let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(err.contains("Offset A") && err.contains("Offset B"), "{err}");
@@ -773,8 +774,8 @@ fn offsets_and_hot_points_act_on_the_group_shown() {
     assert!((point(&v, Anchor::Bottom).y - v.at.y - 50.0).abs() < 1e-9, "the shown group's section is laid out");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let groups = c[0].1["groups"].as_array().expect("two groups").clone();
-    assert_eq!(groups[1]["locate"], json!([0.0, -70.0]), "{}", c[0].1);
-    assert!(groups[0].get("locate").is_none(), "the other group is not moved: {}", c[0].1);
+    assert_eq!(groups[1]["offset"], json!([0.0, 50.0]), "{}", c[0].1);
+    assert!(groups[0].get("locate").is_none() && groups[0].get("offset").is_none(), "the other group is not moved: {}", c[0].1);
 
     // Showing group 1 shows its own (empty) offset; back on group 2 the offset is read from its locate.
     let show = |h: &mut Harness, k: usize| {
@@ -802,9 +803,9 @@ fn offsets_and_hot_points_act_on_the_group_shown() {
     h.settle();
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let groups = c[0].1["groups"].as_array().expect("two groups").clone();
-    assert!(groups[1].get("locate").is_none(), "{}", c[0].1);
+    assert!(groups[1].get("locate").is_none() && groups[1].get("offset").is_none(), "{}", c[0].1);
     assert_eq!(groups[1]["anchor"], json!("top_left"), "{}", c[0].1);
-    assert!(groups[0].get("locate").is_none(), "{}", c[0].1);
+    assert!(groups[0].get("locate").is_none() && groups[0].get("offset").is_none(), "{}", c[0].1);
 }
 
 /// Two posts in one 3D sketch with Frame Member open on two groups: group 1 the post away from
@@ -848,8 +849,8 @@ fn the_arrows_act_on_the_group_shown() {
     assert_eq!(offset(&mut h)[0], "20 mm", "A rounded to 1 mm on the shown group");
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let groups = c[0].1["groups"].as_array().expect("two groups").clone();
-    assert!(groups[1].get("locate").is_some(), "the shown group is located: {}", c[0].1);
-    assert!(groups[0].get("locate").is_none(), "the other group is not moved: {}", c[0].1);
+    assert!(groups[1].get("offset").is_some(), "the shown group is located: {}", c[0].1);
+    assert!(groups[0].get("locate").is_none() && groups[0].get("offset").is_none(), "the other group is not moved: {}", c[0].1);
     let v = view(&h);
     let o = point(&v, Anchor::Origin);
     assert!((o.x - v.at.x - 20.0).abs() < 1e-9, "the shown group's tube is 20 mm along A: {o:?} {:?}", v.at);

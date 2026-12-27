@@ -36,6 +36,7 @@ pub struct AnalysisState {
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
     pub clear: Option<bool>,
 }
@@ -333,19 +334,29 @@ pub struct BodyThickness {
     pub thinnest: Option<ThicknessPlace>,
     /// The thickest of the points measured.
     pub thickest: Option<ThicknessPlace>,
-    /// How many of the points measured are thinner than `min`.
-    pub below_min: usize,
+    /// How many of the points measured are thinner than `min`, or `null` when none were measured.
+    pub below_min: Option<usize>,
     /// With `places`: where they are, one entry for each face that has such points, thinnest
     /// first (cut at `places`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thin_places: Vec<ThinPlace>,
-    /// How many of the points measured are thicker than `max`, when there is one.
+    /// How many of the points measured are thicker than `max`, when there is one, or `null` when
+    /// `max` is set and none were measured.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub above_max: Option<usize>,
+    pub above_max: Option<Option<usize>>,
 }
 /// What `inspect.thickness` returns.
 #[derive(Serialize, JsonSchema)]
 pub struct ThicknessResult {
+    /// Whether every shown body was checked at every point the analysis has on it. False: a wall
+    /// thinner than `min` may be there with `below_min` 0, so the reply is no pass (#36377);
+    /// `incomplete` says what was not checked. Left out when the analysis is turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// What was not checked, one sentence for each reason with its bodies' names, when `complete`
+    /// is false.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
     pub analysis: Option<Analysis>,
     /// Which measurement method produced these numbers (`ray` or `ball`).
     pub method: crate::ThicknessMethod,
