@@ -82,6 +82,7 @@ use crate::topology::edge::NotifyEnv;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::classify_free_curve_on_face;
 use crate::topology::{edge, face, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId, VertexId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "blend::fillet_overflow";
 
@@ -927,7 +928,7 @@ fn side_lines_through(
     // share the foot are told apart by which holds the point (the other's distance from it
     // is the point's run past the vertex, seen across that line): the nearer by more than a
     // hundredth of `tol`. Two lines as near as that are still two.
-    found.sort_by(|x, y| x.0.total_cmp(&y.0));
+    found.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     match found.as_slice() {
         [] => Ok(Vec::new()),
         [(_, e, foot)] => Ok(vec![(*e, *foot)]),

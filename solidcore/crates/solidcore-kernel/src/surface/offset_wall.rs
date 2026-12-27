@@ -560,7 +560,7 @@ fn knots_to_add(knots: &[f64], to: &[f64]) -> Vec<f64> {
             out.push(x);
         }
     }
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out
 }
 

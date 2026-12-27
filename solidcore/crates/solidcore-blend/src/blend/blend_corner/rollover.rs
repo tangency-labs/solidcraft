@@ -42,6 +42,7 @@
 //! Deviations: none (not a port). No recursion; [`concave_chain`] walks at most the body's
 //! edge count of steps.
 
+use solidcore_kernel::sort::CollectBTree as _;
 pub mod crease;
 pub mod geometry;
 
@@ -1084,8 +1085,8 @@ pub fn chain_off_seams(
     if turned.is_empty() {
         return Ok(None);
     }
-    let now: BTreeSet<EdgeId> = b.edge_list().iter().copied().collect();
-    let live_verts: BTreeSet<VertexId> = b.vertex_list().iter().copied().collect();
+    let now: BTreeSet<EdgeId> = b.edge_list().iter().copied().collect_btree_set();
+    let live_verts: BTreeSet<VertexId> = b.vertex_list().iter().copied().collect_btree_set();
     let walk_end = |start_idx: usize, mut v: Option<VertexId>| -> (usize, Option<VertexId>) {
         let mut cur = start_idx;
         for _ in 0..all.len() {

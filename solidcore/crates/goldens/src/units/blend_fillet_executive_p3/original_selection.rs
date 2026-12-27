@@ -106,7 +106,14 @@ pub(super) fn run(
             let mate = session
                 .executive()
                 .intersector
-                .other_mate(Some(FilletObject::Topology(FilletBody::Target, entity)));
+                .other_mate(
+                    solidcore::blend::fillet_executive::p3::IntersectorObject::into_intersector(
+                        FilletObject::Topology(FilletBody::Target, entity),
+                    ),
+                )
+                .and_then(
+                    solidcore::blend::fillet_executive::p3::IntersectorObject::from_intersector,
+                );
             let other = match (entity, mate) {
                 (_, None) => -1.0,
                 (

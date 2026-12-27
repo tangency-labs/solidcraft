@@ -19,6 +19,7 @@
 //! occurrence, a figure of faces or curves, a figure in a unit that cannot be read. Nothing here
 //! fails.
 
+use solidcore::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::geom::vector3d::Vec3;
@@ -227,7 +228,7 @@ pub struct Part {
 /// does not compose, so it is not compared, rather than compared with the assembly's own bodies
 /// alone.
 fn checked<'p>(stated: &[Stated], parts: &'p [Part]) -> BTreeMap<u64, &'p Part> {
-    let wanted: BTreeSet<u64> = stated.iter().map(|s| s.definition).collect();
+    let wanted: BTreeSet<u64> = stated.iter().map(|s| s.definition).collect_btree_set();
     let mut first: BTreeMap<u64, &Part> = BTreeMap::new();
     for part in parts.iter().filter(|p| wanted.contains(&p.definition)) {
         first.entry(part.definition).or_insert(part);
@@ -239,7 +240,7 @@ fn checked<'p>(stated: &[Stated], parts: &'p [Part]) -> BTreeMap<u64, &'p Part> 
 /// The bodies [`check`] needs measured for `stated`: those of the parts its figures are about, in
 /// index order.
 pub fn covered(stated: &[Stated], parts: &[Part]) -> Vec<usize> {
-    let bodies: BTreeSet<usize> = checked(stated, parts).values().flat_map(|p| p.items.iter().filter_map(|i| i.body)).collect();
+    let bodies: BTreeSet<usize> = checked(stated, parts).values().flat_map(|p| p.items.iter().filter_map(|i| i.body)).collect_btree_set();
     bodies.into_iter().collect()
 }
 

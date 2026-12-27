@@ -1,11 +1,11 @@
 //! Existing notified topology edits on the provider's actual bodies.
 
-use super::{invalid, EntityRef, FilletObject, InsertionBody, InsertionGeometry, Result};
+use super::{invalid, EntityRef, InsertionBody, InsertionGeometry, OperandObject, Result};
 use crate::topology::proto_topology::p3::BrepGlue;
 use crate::topology::{EdgeId, VertexId};
 use crate::Kernel;
 
-pub(super) fn body_role(object: FilletObject) -> Result<InsertionBody> {
+pub(super) fn body_role(object: OperandObject) -> Result<InsertionBody> {
     let (role, EntityRef::Brep(_)) =
         InsertionGeometry::topology(object).ok_or_else(|| invalid("unknown body role"))?
     else {
@@ -13,7 +13,7 @@ pub(super) fn body_role(object: FilletObject) -> Result<InsertionBody> {
     };
     Ok(role)
 }
-pub(super) fn vertex(role: InsertionBody, object: FilletObject) -> Result<VertexId> {
+pub(super) fn vertex(role: InsertionBody, object: OperandObject) -> Result<VertexId> {
     let (actual, EntityRef::Vertex(id)) =
         InsertionGeometry::topology(object).ok_or_else(|| invalid("unknown Vertex role"))?
     else {
@@ -24,7 +24,7 @@ pub(super) fn vertex(role: InsertionBody, object: FilletObject) -> Result<Vertex
     }
     Ok(id)
 }
-fn edge(role: InsertionBody, object: FilletObject) -> Result<EdgeId> {
+fn edge(role: InsertionBody, object: OperandObject) -> Result<EdgeId> {
     let (actual, EntityRef::Edge(id)) =
         InsertionGeometry::topology(object).ok_or_else(|| invalid("unknown Edge role"))?
     else {
@@ -40,7 +40,7 @@ impl InsertionGeometry<'_> {
     /// Native p7 `SetCurve(TRUE, TRUE, TRUE)`, followed by `SetOwner` on the actual copy.
     pub(super) fn replace_filleting_curve(
         &mut self,
-        object: FilletObject,
+        object: OperandObject,
         mut curve: super::Curve,
     ) -> Result<()> {
         let (role, EntityRef::Edge(edge)) = Self::topology(object)
@@ -105,9 +105,9 @@ impl InsertionGeometry<'_> {
     pub fn brep_squeeze_edge(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        object: FilletObject,
-        survivor: FilletObject,
+        body: OperandObject,
+        object: OperandObject,
+        survivor: OperandObject,
     ) -> Result<()> {
         let role = body_role(body)?;
         let object = edge(role, object)?;
@@ -118,14 +118,14 @@ impl InsertionGeometry<'_> {
     }
 }
 
-impl BrepGlue<FilletObject> for InsertionGeometry<'_> {
+impl BrepGlue<OperandObject> for InsertionGeometry<'_> {
     fn glue_vertices(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        first: FilletObject,
-        second: FilletObject,
-        wires: Option<&[FilletObject]>,
+        body: OperandObject,
+        first: OperandObject,
+        second: OperandObject,
+        wires: Option<&[OperandObject]>,
     ) -> Result<()> {
         let role = body_role(body)?;
         let first = vertex(role, first)?;
@@ -154,8 +154,8 @@ impl BrepGlue<FilletObject> for InsertionGeometry<'_> {
     fn delete_edge(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        object: FilletObject,
+        body: OperandObject,
+        object: OperandObject,
     ) -> Result<()> {
         let role = body_role(body)?;
         let id = edge(role, object)?;
@@ -175,8 +175,8 @@ impl BrepGlue<FilletObject> for InsertionGeometry<'_> {
     fn collapse_closed_edge(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        object: FilletObject,
+        body: OperandObject,
+        object: OperandObject,
     ) -> Result<()> {
         let role = body_role(body)?;
         let id = edge(role, object)?;
@@ -186,18 +186,19 @@ impl BrepGlue<FilletObject> for InsertionGeometry<'_> {
     }
 }
 
-impl crate::intersect::curve_class::p6::MergeIntervalBrep<FilletObject> for InsertionGeometry<'_> {
+impl crate::intersect::curve_class::p6::MergeIntervalBrep<OperandObject> for InsertionGeometry<'_> {
     fn merge_context(
         &mut self,
-        _object: FilletObject,
-    ) -> Option<crate::intersect::curve_class::p6::MergeContext<'_, FilletObject>> {
+        _object: OperandObject,
+    ) -> Option<crate::intersect::curve_class::p6::MergeContext<'_, OperandObject>> {
         // The legacy infallible callback cannot represent an actual new Curve identity.
         None
     }
     fn merge_context_with_curve_identity(
         &mut self,
-        object: FilletObject,
-    ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, FilletObject>> {
+        object: OperandObject,
+    ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, OperandObject>>
+    {
         let (role, target) = Self::topology(object)?;
         if !matches!(
             target,

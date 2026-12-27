@@ -22,7 +22,7 @@ use super::{
     EFF_ZERO_SQRT, OP, SM_ERR_NULL_POINTER,
 };
 use crate::blend::fillet_executive::session::classification::classify_free_curve_on_face;
-use crate::blend::fillet_geom::p1::CliffHandle;
+use crate::blend::fillet_geom::p1::cliff_curve_handle;
 use crate::blend::fillet_intersector::FilletIntersector;
 use crate::blend::fillet_solver::p4::IntersectorSolver;
 use crate::intersect::surface_intersector::p1::SrfIndex;
@@ -483,7 +483,7 @@ impl Recovery<'_> {
             EFF_ZERO_SQRT,
             SolutionRequested::Single,
             &GlobalPointSolveOptions {
-                handle: Some(CliffHandle::Curve(curve)),
+                handle: Some(cliff_curve_handle(curve)),
                 ..GlobalPointSolveOptions::default()
             },
         )?;

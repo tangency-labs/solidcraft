@@ -35,6 +35,7 @@ use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
 use crate::surface::surface::Surface;
+use cad_geom::sort::SliceSort as _;
 use core::cmp::Ordering;
 use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -119,7 +120,7 @@ pub fn model_rounds(
     let mut ordered: Vec<_> = edges.iter().enumerate().collect();
     let unequal = unequal_radii(edges);
     if unequal {
-        ordered.sort_by(|(_, a), (_, b)| compare_direction(b.away, a.away));
+        ordered.sort_by_erased(|(_, a), (_, b)| compare_direction(b.away, a.away));
     }
     for (i, edge) in ordered {
         let [mut f, mut g] = edge.faces;

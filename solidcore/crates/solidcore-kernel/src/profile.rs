@@ -83,6 +83,7 @@ pub use crate::profile_scope;
 
 #[cfg(feature = "profile")]
 mod enabled {
+    use cad_geom::sort::SliceSort as _;
     use core::sync::atomic::{AtomicU64, Ordering};
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -487,7 +488,7 @@ mod enabled {
                     *e = e.saturating_add(*s);
                 }
             }
-            summary.sort_by(|a, b| b.self_ns.cmp(&a.self_ns).then(a.name.cmp(b.name)));
+            summary.sort_by_erased(|a, b| b.self_ns.cmp(&a.self_ns).then(a.name.cmp(b.name)));
             Self { scopes, summary }
         }
 

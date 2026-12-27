@@ -11,6 +11,7 @@ use crate::threads::oracle::{fill_catalogue_row, Cell, Row, CATALOGUE_TAP_DRILL_
 use crate::threads::types::{Limits, Side};
 use crate::threads::ThreadFailure;
 use crate::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The operation the failures of this module name.
 const OP: &str = "threads::acme::oracle";
@@ -110,7 +111,7 @@ pub fn centralizing_note(l: &ClassLimits) -> Option<String> {
             ),
         ));
     }
-    cells.sort_by_key(|(o, _)| *o);
+    cells.sort_by_key_erased(|(o, _)| *o);
     parts.extend(cells.into_iter().map(|(_, t)| t));
     Some(parts.join("; "))
 }
@@ -266,7 +267,7 @@ pub fn catalogue_rows() -> crate::Result<Vec<Row>> {
         for t in series.threads() {
             threads.push((t, catalogue_dimensions(t)?));
         }
-        threads.sort_by(|a, b| {
+        threads.sort_by_erased(|a, b| {
             a.1.major_diameter_mm
                 .total_cmp(&b.1.major_diameter_mm)
                 .then(b.1.pitch_mm.total_cmp(&a.1.pitch_mm))

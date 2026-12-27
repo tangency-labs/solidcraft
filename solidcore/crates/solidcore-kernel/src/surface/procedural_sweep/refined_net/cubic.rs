@@ -187,7 +187,7 @@ pub(super) fn subdivisions(
         .try_reserve_exact(taus.len())
         .map_err(|_| bad("cannot allocate screw subdivision inputs"))?;
     distinct.extend_from_slice(taus);
-    distinct.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut distinct);
     distinct.dedup();
     // Larger parent arcs usually provide the limiting bound, so test them first.
     for n in 1..=max_pieces {

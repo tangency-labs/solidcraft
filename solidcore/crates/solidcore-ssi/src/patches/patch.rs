@@ -555,7 +555,7 @@ fn decompose_curve(
         .copied()
         .filter(|&t| t >= start && t <= end)
         .collect();
-    values.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut values);
     values.dedup();
     for t in values {
         let mut multiplicity = knots.iter().filter(|&&knot| knot == t).count();

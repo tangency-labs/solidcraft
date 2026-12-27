@@ -1072,7 +1072,7 @@ fn try_split_3d_cusp_edge(
     if split_params.is_empty() {
         return Ok(None);
     }
-    split_params.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut split_params);
     split_3d_edge_at(k, b, e, &split_params, env)
 }
 

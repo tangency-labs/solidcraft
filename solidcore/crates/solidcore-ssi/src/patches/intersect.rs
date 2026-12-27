@@ -32,6 +32,7 @@
 //! Ported from Form Studio's `src/kernel/intersect.js` (same author) as of its
 //! 2026-10-22 fixes, and grown past it since.
 
+use solidcore::sort::SliceSort as _;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -304,7 +305,7 @@ pub(crate) fn intersect_bodies_with_exact(
                 .filter(|(_, _, p)| p.analytic.is_none())
                 .filter_map(|(in_a, i, p)| Fitter::new(p, i).map(|f| (in_a, i, f)))
                 .collect();
-            fitters.sort_by_key(|(in_a, i, _)| {
+            fitters.sort_by_key_erased(|(in_a, i, _)| {
                 (
                     !(if *in_a {
                         body_a.get(*i)

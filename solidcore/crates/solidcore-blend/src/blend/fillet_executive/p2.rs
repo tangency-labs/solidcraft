@@ -71,6 +71,7 @@
 //! - Calls into units that are not ported return [`SolidError::Unported`] through the
 //!   adapter defaults of [`ExecutiveAccess`].
 
+use super::p3::IntersectorObject;
 use crate::blend::fillet_executive::p1::{SmoothSequenceAccess, SolverLoadingAccess};
 use crate::blend::fillet_executive::p3::{
     ContextMark, ErrorInfo, ExecutionOptions, ExecutiveAccess, FilletExecutive,
@@ -86,10 +87,8 @@ use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::SolutionObject;
 use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::Point3;
-use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -97,7 +96,7 @@ use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::Surface;
 
 /// Actual retained objects used by the native fillet-edge mapping algorithm.
-pub trait EdgeMapAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait EdgeMapAccess<O: IntersectorObject> {
     /// Body edges in native order.
     /// # Errors
     /// Invalid or missing object.
@@ -167,7 +166,7 @@ pub trait EdgeMapAccess<O: ClassObject + SolutionObject + Ord> {
 }
 impl<O, A> EdgeMapAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn mapping_edges(&self, body: O) -> Result<Vec<O>> {
@@ -356,9 +355,7 @@ pub enum SolverSpec<'a, O> {
 
 /// Live construction and topology operations used by `SetFilletParameters`.
 /// Full executive adapters retain their behavior through exact delegation.
-pub trait FilletParametersAccess<O: ClassObject + SolutionObject + Ord>:
-    SolverLoadingAccess<O>
-{
+pub trait FilletParametersAccess<O: IntersectorObject>: SolverLoadingAccess<O> {
     /// The actual B-rep tolerance (or its approximation tolerance).
     ///
     /// # Errors
@@ -460,7 +457,7 @@ pub struct RunOn<O> {
 
 impl<O, A> FilletParametersAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn parameters_tolerance(&self, k: &Kernel, brep: O, approx: bool) -> Result<f64> {
@@ -547,7 +544,7 @@ fn single(len: usize, n: usize) -> Option<bool> {
     }
 }
 
-impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// `CheckEdgesAreInBrep`: every edge must be a live edge of `brep`; otherwise a
     /// foreign edge's own B-rep would be modified before the fillet fails.
     ///
@@ -1098,12 +1095,20 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // context) first, then the fillet object (the executive's context).
             let mut mates = Vec::new();
             for vertex in access.vertices(fillet)? {
-                if let Some(original) = self.intersector.brep_mate(Some(vertex)) {
+                if let Some(original) = self
+                    .intersector
+                    .brep_mate(vertex.into_intersector())
+                    .and_then(O::from_intersector)
+                {
                     mates.push((original, vertex));
                 }
             }
             for edge in access.edges(fillet)? {
-                if let Some(original) = self.intersector.brep_mate(Some(edge)) {
+                if let Some(original) = self
+                    .intersector
+                    .brep_mate(edge.into_intersector())
+                    .and_then(O::from_intersector)
+                {
                     mates.push((original, edge));
                 }
             }
@@ -1491,7 +1496,7 @@ struct SmoothSolverIndex<O: Ord> {
     active_laws: std::collections::BTreeSet<usize>,
 }
 
-impl<O: ClassObject + SolutionObject + Ord> SmoothSolverIndex<O> {
+impl<O: IntersectorObject> SmoothSolverIndex<O> {
     fn new<A>(solvers: &[Option<O>], law_sequence_edges: &[Vec<O>], access: &A) -> Result<Self>
     where
         A: SmoothSequenceAccess<O> + ?Sized,
@@ -1657,7 +1662,7 @@ pub fn surface_surface_fillet<O, A>(
     options: &SurfaceFilletOptions,
 ) -> Result<Option<O>>
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     // Create temporary offset surfaces
@@ -1829,7 +1834,7 @@ pub struct TemporaryRadiusChange<O> {
     rail_idx: usize,
 }
 
-impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
+impl<O: IntersectorObject> TemporaryRadiusChange<O> {
     /// The constructor: records the solver, rail and side edge use and runs
     /// [`TemporaryRadiusChange::set_up`], reporting its failure (upstream ignores it).
     ///
@@ -2047,7 +2052,7 @@ pub fn with_temporary_radius_change<O, A, T>(
     body: impl FnOnce(&mut A) -> Result<T>,
 ) -> Result<T>
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     let change = TemporaryRadiusChange::new(access, fs, rail_index, side_eu)?;
@@ -2331,8 +2336,8 @@ mod tests {
     }
 
     use crate::blend::fillet_executive::p1::ExecutiveObjects;
-    use crate::geom::solution_array::ObjectKind;
-    use crate::intersect::point_class::ClassObjectKind;
+    use crate::geom::solution_array::{ObjectKind, SolutionObject};
+    use crate::intersect::point_class::{ClassObject, ClassObjectKind};
     use crate::topology::{Brep, EdgeId};
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -2347,6 +2352,16 @@ mod tests {
     impl SolutionObject for TestId {
         fn kind(&self) -> ObjectKind {
             ObjectKind::Other
+        }
+    }
+
+    impl IntersectorObject for TestId {
+        type Handle = Self;
+        fn into_intersector(self) -> Option<Self> {
+            Some(self)
+        }
+        fn from_intersector(handle: Self) -> Option<Self> {
+            Some(handle)
         }
     }
 

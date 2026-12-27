@@ -34,6 +34,7 @@
     clippy::doc_markdown
 )]
 
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 pub mod body;
 pub(crate) mod curve;
 mod silhouette;
@@ -601,7 +602,7 @@ fn prepare_until(
     for (ei, (c, acc)) in curves.into_iter().enumerate() {
         let list = users.get(ei).cloned().unwrap_or_default();
         let mut distinct = list.clone();
-        distinct.sort_unstable();
+        distinct.sort_erased();
         distinct.dedup();
         let kind = if list.len() >= 2 && distinct.len() == 1 {
             // A face's own seam is a crease where the face's two sides meet at an angle there:
@@ -675,7 +676,7 @@ fn prepare_until(
         .enumerate()
         .filter_map(|(j, a)| size(a).map(|(k, v)| (k, v, j)))
         .collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    sorted.sort_by_erased(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut compared = 0usize;
     let mut groups = Vec::new();
     for (i, analytic) in analytics.iter().enumerate() {
@@ -710,7 +711,7 @@ fn prepare_until(
                 }
             }
         }
-        group.sort_unstable();
+        group.sort_erased();
         groups.push(group);
     }
     if stop_at_freeform && !report.freeform_faces.is_empty() {
@@ -1508,8 +1509,11 @@ fn lines_of_within(
             list.push(found);
         }
     }
-    let traced: std::collections::BTreeMap<_, _> =
-        uses.into_iter().map(|(k, _)| k).zip(traced).collect();
+    let traced: std::collections::BTreeMap<_, _> = uses
+        .into_iter()
+        .map(|(k, _)| k)
+        .zip(traced)
+        .collect_btree_map();
     let mut tracks: Vec<Track> = Vec::new();
     for (pi, p) in scene.iter().enumerate() {
         if ctx.cancelled() {
@@ -2102,7 +2106,7 @@ fn screen_samples(t: &Track, ctx: &Ctx) -> Result<(Vec<(f64, [f64; 2])>, Vec<f64
         .collect();
     ts.push(t.range[0]);
     ts.push(t.range[1]);
-    ts.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut ts);
     let per = match c {
         C3::Line { .. } => 1,
         C3::Polyline(_) => 1,
@@ -2284,7 +2288,7 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
     cuts.push(t.range[0]);
     cuts.push(t.range[1]);
     cuts.retain(|x| *x >= t.range[0] && *x <= t.range[1]);
-    cuts.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut cuts);
     let span = t.range[1] - t.range[0];
     // Cuts merge when their parameters and their points are both close: nearby parameters
     // alone do not tell (a knot span narrower than 1e-10 of the range can carry most of a
@@ -2502,7 +2506,7 @@ fn split_folded(
         all.extend((0..3).map(|k| at + (first + f64::from(k)) * period));
     }
     all.retain(|t| t.is_finite());
-    all.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut all);
     let mut out = Vec::new();
     for (i, piece) in pieces.into_iter().enumerate() {
         if i % 4096 == 4095 && ctx.cancelled() {
@@ -2779,7 +2783,7 @@ impl ShadowIndex {
                 }
             }
         }
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
     }
 }
@@ -2976,7 +2980,7 @@ fn join_edge_on(line: &mut Line, tol: f64) {
     // Each visibility's union, runs closer than `tol` joined, each run with the piece that lies
     // most along it (whose other fields it keeps).
     fn union<'a>(mut list: Vec<Span<'a>>, tol: f64) -> Vec<Span<'a>> {
-        list.sort_by(|x, y| x.0.total_cmp(&y.0));
+        list.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         let mut out: Vec<(f64, f64, &'a Piece, f64)> = Vec::new();
         for (lo, hi, piece) in list {
             match out.last_mut() {
@@ -3081,7 +3085,7 @@ fn join_edge_on(line: &mut Line, tol: f64) {
                 }
             }),
     );
-    pieces.sort_by(|x, y| x.t[0].total_cmp(&y.t[0]));
+    pieces.sort_by_erased(|x, y| x.t[0].total_cmp(&y.t[0]));
     line.pieces = pieces;
 }
 
@@ -3362,7 +3366,7 @@ fn crossings_past_of(
                 }
             }
             if !single && out.len() > 1 {
-                out.sort_unstable();
+                out.sort_erased();
             }
         }
 
@@ -4109,7 +4113,7 @@ fn crossings_past_of(
                 if ctx.cancelled() {
                     return Err(HlrError::Cancelled);
                 }
-                list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
+                list.sort_by_erased(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
                 // Collapse only when the curves stay within their sag of each other between every
                 // pair of consecutive crossings (one curve seen twice); a curve that weaves across
                 // another keeps all its crossings.

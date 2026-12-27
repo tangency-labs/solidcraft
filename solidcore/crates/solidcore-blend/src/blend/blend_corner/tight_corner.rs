@@ -50,6 +50,7 @@
 //!
 //! Not upstream. No recursion.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -859,7 +860,7 @@ pub fn classify_tight_corners<'s>(
     let overcrowded: BTreeSet<EdgeId> = edge_demand
         .into_iter()
         .filter_map(|(fe, (sum, len, tol))| (sum >= len - tol).then_some(fe))
-        .collect();
+        .collect_btree_set();
 
     for bridge in found {
         if bridge.flank_edges.iter().any(|fe| overcrowded.contains(fe)) {

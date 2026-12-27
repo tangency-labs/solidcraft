@@ -9,6 +9,7 @@
 //! it ([`EvalSurface::derivs`]). So is a revolution along a profile closed on itself (a torus's
 //! whole circle).
 
+use cad_geom::sort::SliceSort as _;
 use super::EvalSurface;
 use crate::plan::vec::VecExt as _;
 use cad_values::Vec3;
@@ -367,7 +368,7 @@ fn nearest(
         near.select_nth_unstable_by(NEWTON_STARTS, by_distance);
         near.truncate(NEWTON_STARTS);
     }
-    near.sort_by(by_distance);
+    near.sort_by_erased(by_distance);
     for start in near
         .iter()
         .filter_map(|(_, i)| grid.get(*i).map(|(_, uv)| uv))
@@ -428,7 +429,7 @@ fn starts_along(s: &EvalSurface, d: usize, (a, b): (f64, f64)) -> Vec<f64> {
         }
     }
     out.retain(|x| x.is_finite());
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out.dedup();
     out
 }

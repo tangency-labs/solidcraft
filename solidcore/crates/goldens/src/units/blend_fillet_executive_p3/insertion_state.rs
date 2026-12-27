@@ -2,6 +2,7 @@
 use super::{
     edge_map_state, intermediate_faces, section, stitch_state, FilletSession, SolidResult,
 };
+use solidcore::blend::fillet_executive::p3::IntersectorObject;
 use solidcore::blend::fillet_executive::session::{FilletBody, FilletObject};
 use solidcore::kernel::Kernel;
 use solidcore::topology::{brep::p1, Brep};
@@ -26,9 +27,10 @@ pub(super) fn snapshot(
         f64::from(k.context.doing_boolean()),
         f64::from(ti.doing_fillets),
         f64::from(target.editing_enabled()),
-        f64::from(ti.primary_brep() == Some(FilletObject::Body(FilletBody::Target))),
+        f64::from(ti.primary_brep() == FilletObject::Body(FilletBody::Target).into_intersector()),
         f64::from(
-            intermediate.is_some() && ti.other_brep() == Some(FilletObject::IntermediateBrep),
+            intermediate.is_some()
+                && ti.other_brep() == FilletObject::IntermediateBrep.into_intersector(),
         ),
         f64::from(ti.topology_deleted),
     ];

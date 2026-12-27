@@ -32,6 +32,7 @@
 //! - **Tolerances:** each edge's and vertex's own (the largest of its own, the body's and its
 //!   faces'), the body's the least of them.
 
+use solidcore::sort::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use solidcore::curve::from_parameters::{intersection_tolerance, record_of, record_trim};
@@ -477,7 +478,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                         edges.push(index(data_index(u.edge)?)?);
                     }
                 }
-                edges.sort_unstable();
+                edges.sort_erased();
                 edges.dedup();
                 Kind::Wire(edges)
             }

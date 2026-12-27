@@ -9,6 +9,7 @@
 use super::geometry::signed_area;
 use crate::math::det;
 use crate::Vec3;
+use solidcore_kernel::sort::SliceSort as _;
 
 type P2 = [f64; 2];
 
@@ -53,7 +54,7 @@ pub fn triangulate(outer: &[P2], holes: &[Vec<P2>]) -> (Vec<P2>, Vec<[u32; 3]>) 
     let at = |i: usize| points.get(i).copied().unwrap_or([f64::NAN; 2]);
     let corner = |ids: &[usize], k: usize| ids.get(k).map_or([f64::NAN; 2], |&i| at(i));
     let reach = |ids: &Vec<usize>| ids.iter().map(|&i| at(i)[0]).fold(f64::MIN, f64::max);
-    loops.sort_by(|a, b| reach(b).total_cmp(&reach(a)));
+    loops.sort_by_erased(|a, b| reach(b).total_cmp(&reach(a)));
     for next in 0..loops.len() {
         let Some(hole) = loops.get(next) else {
             break;
@@ -65,7 +66,7 @@ pub fn triangulate(outer: &[P2], holes: &[Vec<P2>]) -> (Vec<P2>, Vec<[u32; 3]>) 
         // The nearest ring vertex the bridge reaches without crossing an edge.
         let mut order: Vec<usize> = (0..ring.len()).collect();
         let far = |i: usize| far2(from, corner(&ring, i));
-        order.sort_by(|&a, &b| far(a).total_cmp(&far(b)));
+        order.sort_by_erased(|&a, &b| far(a).total_cmp(&far(b)));
         let blocked = |to: P2| {
             let crosses =
                 |ids: &[usize]| sides(ids).any(|(p, q)| segments_cross(from, to, at(p), at(q)));

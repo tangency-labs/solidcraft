@@ -8,6 +8,7 @@ use solidcore::query::offset_wall::{
     read_wall, sheet_offset_bound, wall_candidates, wall_holds as kernel_wall_holds,
     wall_mid_revolution, SideReading, WallLimits as KernelLimits, WallReading,
 };
+use solidcore::sort::SliceSort as _;
 use solidcore::surface::offset_wall::{Profile, Relation};
 use solidcore::{FaceId, Point3};
 
@@ -246,7 +247,7 @@ pub fn offset_walls(
                 Err(e) => out.push(refused(faces, e.to_string())),
             }
         }
-        out.sort_by_key(|p| p.faces);
+        out.sort_by_key_erased(|p| p.faces);
         Ok(out)
     })
 }

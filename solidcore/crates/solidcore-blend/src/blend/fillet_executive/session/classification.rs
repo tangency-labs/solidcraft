@@ -183,35 +183,65 @@ impl CurveOnClassifyObjects<FilletClassObject> for Objects<'_> {
     }
 }
 
-/// Mutable target adapter for classifying directly on `target` without snapshotting
-/// and diffing the whole B-rep on each rail classification.
-struct ObjectsMut<'a> {
-    target: &'a mut Brep,
+/// Mutable base-body adapter for classifying directly on the classified base B-rep
+/// (target, or second base for a surface/surface fillet's second rail) without
+/// snapshotting and diffing the whole B-rep on each rail classification.
+pub(super) struct ObjectsMut<'a> {
+    classified_brep: &'a mut Brep,
+    other_base: Option<&'a Brep>,
     pseudo: &'a Brep,
+    classified: FilletBody,
     free: [Option<&'a Curve>; 2],
 }
 
 impl<'a> ObjectsMut<'a> {
     fn new(target: &'a mut Brep, pseudo: &'a Brep) -> Self {
         Self {
-            target,
+            classified_brep: target,
+            other_base: None,
             pseudo,
+            classified: FilletBody::Target,
+            free: [None, None],
+        }
+    }
+
+    pub(super) fn for_second_base(
+        second: &'a mut Brep,
+        target: &'a Brep,
+        pseudo: &'a Brep,
+    ) -> Self {
+        Self {
+            classified_brep: second,
+            other_base: Some(target),
+            pseudo,
+            classified: FilletBody::SecondBase,
             free: [None, None],
         }
     }
 
     fn body(&self, body: FilletBody) -> &Brep {
-        match body {
-            FilletBody::Target | FilletBody::SecondBase => self.target,
-            FilletBody::Pseudo => self.pseudo,
+        if body == self.classified {
+            self.classified_brep
+        } else if body == FilletBody::Pseudo {
+            self.pseudo
+        } else {
+            self.other_base.unwrap_or(self.classified_brep)
         }
     }
 
     fn body_of(&self, brep: &Brep) -> Option<FilletBody> {
-        if std::ptr::eq(brep, &raw const *self.target) {
-            Some(FilletBody::Target)
+        if std::ptr::eq(brep, &raw const *self.classified_brep) {
+            Some(self.classified)
         } else if std::ptr::eq(brep, self.pseudo) {
             Some(FilletBody::Pseudo)
+        } else if self
+            .other_base
+            .is_some_and(|other| std::ptr::eq(brep, other))
+        {
+            Some(match self.classified {
+                FilletBody::SecondBase => FilletBody::Target,
+                FilletBody::Target | FilletBody::Pseudo => FilletBody::SecondBase,
+            })
         } else {
             None
         }
@@ -267,7 +297,7 @@ impl ClassGeometry<FilletClassObject> for ObjectsMut<'_> {
         Some((self.body(body), entity))
     }
     fn topology_handle(&self, entity: EntityRef) -> Option<FilletClassObject> {
-        Some(FilletClassObject::Topology(FilletBody::Target, entity))
+        Some(FilletClassObject::Topology(self.classified, entity))
     }
     fn topology_handle_in(&self, brep: &Brep, entity: EntityRef) -> Option<FilletClassObject> {
         Some(FilletClassObject::Topology(self.body_of(brep)?, entity))
@@ -279,7 +309,14 @@ impl ClassGeometry<FilletClassObject> for ObjectsMut<'_> {
         ))
     }
     fn owner_entity(&self, owner: ObjectRef) -> Option<(&Brep, EntityRef)> {
-        for brep in [&*self.target, self.pseudo] {
+        for brep in [
+            Some(&*self.classified_brep),
+            Some(self.pseudo),
+            self.other_base,
+        ]
+        .into_iter()
+        .flatten()
+        {
             let Some(serial) = brep.notify_serial() else {
                 continue;
             };
@@ -299,48 +336,53 @@ impl ClassGeometryMut<FilletClassObject> for ObjectsMut<'_> {
         None
     }
     fn topology_entity_mut(&mut self, object: FilletClassObject) -> Option<(&mut Brep, EntityRef)> {
-        let FilletClassObject::Topology(FilletBody::Target, entity) = object else {
+        let FilletClassObject::Topology(body, entity) = object else {
             return None;
         };
-        Some((self.target, entity))
+        if body != self.classified {
+            return None;
+        }
+        Some((self.classified_brep, entity))
     }
 }
 
 impl FaceBrep for ObjectsMut<'_> {
     fn brep(&self) -> &Brep {
-        self.target
+        self.classified_brep
     }
 }
 
 impl CurveOnClassifyObjects<FilletClassObject> for ObjectsMut<'_> {
     fn face(&self, id: FaceId) -> FilletClassObject {
-        FilletClassObject::Topology(FilletBody::Target, EntityRef::Face(id))
+        FilletClassObject::Topology(self.classified, EntityRef::Face(id))
     }
     fn vertex(&self, id: VertexId) -> FilletClassObject {
-        FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(id))
+        FilletClassObject::Topology(self.classified, EntityRef::Vertex(id))
     }
     fn edge(&self, id: EdgeId) -> FilletClassObject {
-        FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(id))
+        FilletClassObject::Topology(self.classified, EntityRef::Edge(id))
     }
     fn vertexuse(&self, id: VertexuseId) -> FilletClassObject {
-        FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertexuse(id))
+        FilletClassObject::Topology(self.classified, EntityRef::Vertexuse(id))
     }
     fn edgeuse(&self, id: EdgeuseId) -> FilletClassObject {
-        FilletClassObject::Topology(FilletBody::Target, EntityRef::Edgeuse(id))
+        FilletClassObject::Topology(self.classified, EntityRef::Edgeuse(id))
     }
     fn edge_curve(&self, id: EdgeId) -> FilletClassObject {
-        FilletClassObject::Curve(FilletBody::Target, id)
+        FilletClassObject::Curve(self.classified, id)
     }
     fn trim_curve(&self, id: EdgeuseId) -> FilletClassObject {
-        FilletClassObject::TrimCurve(FilletBody::Target, id)
+        FilletClassObject::TrimCurve(self.classified, id)
     }
     fn face_surface(&self, id: FaceId) -> Option<FilletClassObject> {
-        self.target.face(id).ok()?.surface.as_ref()?;
-        Some(FilletClassObject::Surface(FilletBody::Target, id))
+        self.classified_brep.face(id).ok()?.surface.as_ref()?;
+        Some(FilletClassObject::Surface(self.classified, id))
     }
     fn loop_id(&self, object: FilletClassObject) -> Option<LoopId> {
         match object {
-            FilletClassObject::Topology(FilletBody::Target, EntityRef::Loop(id)) => Some(id),
+            FilletClassObject::Topology(body, EntityRef::Loop(id)) if body == self.classified => {
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -348,7 +390,7 @@ impl CurveOnClassifyObjects<FilletClassObject> for ObjectsMut<'_> {
 
 impl CurveOnClassifyBrep<FilletClassObject> for ObjectsMut<'_> {
     fn brep_mut(&mut self) -> &mut Brep {
-        self.target
+        self.classified_brep
     }
 }
 

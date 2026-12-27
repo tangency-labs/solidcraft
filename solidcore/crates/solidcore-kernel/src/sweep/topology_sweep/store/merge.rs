@@ -40,6 +40,7 @@ use crate::topology::brep::{p1 as bp, p2 as bp2};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::topology::Topology;
 use crate::topology::{Brep, BrepId, FaceId};
+use cad_geom::sort::CollectBTree as _;
 use std::collections::BTreeMap;
 
 /// Why the merge's primary operand missing at a merge call is the kernel's fault (a
@@ -427,7 +428,7 @@ fn curve_keys(
                 }
             })
         })
-        .collect()
+        .collect_btree_map()
 }
 fn curve_key(
     curves: &BTreeMap<crate::topology::EdgeId, ObjectRef>,

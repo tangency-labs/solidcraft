@@ -1,6 +1,8 @@
 //! Where an emboss on a freeform face offsets it (#21347), on plain numbers: the box an emboss
 //! cuts the face down to, and which pieces of the face under the boxes it raises.
 
+use crate::sort::SliceSort as _;
+
 /// The outline, on the sketch plane, of the box an emboss cuts its face down to: the bounds of
 /// the profiles' `points`, widened by `reach`, the farthest any point of the emboss's slab lies
 /// from the face. Counter-clockwise from the lowest corner; `None` for no points, a point or a
@@ -88,7 +90,7 @@ pub fn picked_pieces(
             .filter_map(|(i, _)| group.get(i).copied())
             .map(|g| (group_distance(g), g))
             .collect();
-        under.sort_by(|a, b| a.0.total_cmp(&b.0));
+        under.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         under.dedup_by_key(|(_, g)| *g);
         match under.as_slice() {
             [] => {}
@@ -96,7 +98,7 @@ pub fn picked_pieces(
             [(_, g), ..] => out.extend((0..inside.len()).filter(|j| group.get(*j) == Some(g))),
         }
     }
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     Some(out)
 }

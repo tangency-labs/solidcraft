@@ -49,6 +49,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{vertex, Brep, EdgeId, FaceId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The plane face `f` of `b` lies on, by a point and its unit normal facing out of the body;
 /// `None` for a face on any other surface.
@@ -179,7 +180,7 @@ pub(super) fn overhang_on_opening(
         let tol = b.tolerance();
         for v in face4::vertices(b, o, None, false, None)? {
             let mut at = vertex::faces(b, v)?;
-            at.sort_unstable();
+            at.sort_erased();
             at.dedup();
             for &p in &at {
                 if p == o || open.contains(&p) {

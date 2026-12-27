@@ -127,7 +127,7 @@ pub fn stretches(q: &Query, view: Vec3, size: f64, tolerance: &[f64]) -> Result<
     for e in 0..q.record().edges.len() {
         let uses = q.edge_faces(e);
         let mut faces = uses.clone();
-        faces.sort_unstable();
+        cad_geom::sort::usize_ord(&mut faces);
         faces.dedup();
         if faces.is_empty() || (faces.len() == 1 && uses.len() > 1) {
             continue;

@@ -3,6 +3,7 @@
 
 use super::geometry::{bounds_of, boxes_overlap};
 use crate::Vec3;
+use solidcore_kernel::sort::SliceSort as _;
 
 type Tri = [u32; 3];
 type P = [f64; 3];
@@ -39,7 +40,7 @@ pub fn orient(points: &[P], triangles: &mut [Tri]) -> Result<()> {
                 return Ok(false);
             }
             // Use source order both for choosing the reference point and summing.
-            members.sort_unstable();
+            members.sort_erased();
             let mut origin = None;
             let mut volume = 0.;
             for &i in members.iter() {

@@ -42,6 +42,7 @@
 //! Reference: M. Forsyth, "Shelling and offsetting bodies", Proc. Third ACM Symposium on Solid
 //! Modeling and Applications (1995) 373–381.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeSet;
 
 use super::p1::{forget_seconds, OffsetExecutive};
@@ -101,10 +102,10 @@ fn lens(original: &Brep, p: FaceId) -> Result<Option<[(EdgeId, FaceId); 2]>> {
     ] {
         let v = v.ok_or_else(|| missing("edge without vertex"))?;
         let mut at = vertex::faces(original, v)?;
-        at.sort();
+        at.sort_erased();
         at.dedup();
         let mut want = vec![p, *n1, *n2];
-        want.sort();
+        want.sort_erased();
         if at != want {
             return Ok(None);
         }

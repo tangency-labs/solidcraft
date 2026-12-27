@@ -33,6 +33,7 @@
 //! an edge of `a` can, so they are found from an index of edge to faces and the same test
 //! decides each; the answer is the same for any order of faces, as the test is an `any`.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use super::p2::PlanarWall;
@@ -236,7 +237,7 @@ impl<'a> MeetingIndex<'a> {
                 }
             }
         }
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
         out
     }

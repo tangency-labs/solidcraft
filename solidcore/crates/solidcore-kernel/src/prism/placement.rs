@@ -20,6 +20,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
 use crate::math::det;
+use cad_geom::sort::SliceSort as _;
 use std::f64::consts::TAU;
 
 use super::profile::{cross2, Loop2, Seg2, MAX_SEGMENTS};
@@ -323,7 +324,7 @@ fn covered(a: &Seg2, others: &[Seg2], tol: f64) -> bool {
             spans.push((lo + TAU, hi + TAU));
         }
     }
-    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    spans.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut reach = 0.0_f64;
     for (lo, hi) in spans {
         if lo > reach + slack {

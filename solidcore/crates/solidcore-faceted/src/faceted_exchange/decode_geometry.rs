@@ -7,6 +7,7 @@
 use super::geometry::{Bounds, Placement};
 use crate::geom::extent3d::Extent3d;
 use crate::math::{circumcentre_2d, det, Vec2, Vec3};
+use solidcore_kernel::sort::CollectBTree as _;
 use std::f64::consts::TAU;
 
 /// One profile or face boundary, without its closing vertex repeated.
@@ -594,7 +595,7 @@ fn end_boundary(triangles: &[[u32; 3]]) -> Option<Vec<u32>> {
     }
     let start = edges.first()?.0;
     let n = edges.len();
-    let onward: BTreeMap<_, _> = edges.into_iter().collect();
+    let onward: BTreeMap<_, _> = edges.into_iter().collect_btree_map();
     if n < 3 || onward.len() != n {
         return None;
     }

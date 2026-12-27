@@ -86,7 +86,6 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BoundingBoxRequest, BoundingBoxes};
@@ -126,21 +125,7 @@ fn curve_of<'b>(brep: &'b Brep, edge: EdgeId, operation: &'static str) -> Result
 
 /// The handle naming an edge's curve (`id` 0) or its cache's analytic replacement
 /// (`id` 1) in point solutions.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct CurveHandle {
-    pub(super) id: u8,
-    pub(super) ivl: Extent1d,
-}
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.ivl)
-    }
-}
+pub(super) type CurveHandle = crate::geom::solution_array::OperandObject;
 
 // ---- co-ported from topology.edge -------------------------------------------------------
 
@@ -395,8 +380,8 @@ pub fn closest_point(
     let e = brep.edge(edge)?;
     let ivl = curve.natural_interval();
     let opts = GlobalPointSolveOptions {
-        handle: Some(CurveHandle { id: 0, ivl }),
-        analytic_handle: Some(CurveHandle { id: 1, ivl }),
+        handle: Some(CurveHandle::Curve(0, ivl)),
+        analytic_handle: Some(CurveHandle::Curve(1, ivl)),
         ..GlobalPointSolveOptions::default()
     };
 

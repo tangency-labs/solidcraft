@@ -1,6 +1,7 @@
 //! Stable quad extrusion with explicit cap controls and oriented side faces.
 
 use super::{bad, finite, CageGeometry, MAX_FACES, MAX_POINTS};
+use solidcore_kernel::sort::CollectBTree as _;
 use solidcore_kernel::{Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,7 +96,7 @@ pub fn extrude(
             if ids.is_empty() || ids.len() > faces.len() {
                 return Err(bad("select distinct existing faces"));
             }
-            let selected: BTreeSet<_> = ids.iter().copied().collect();
+            let selected: BTreeSet<_> = ids.iter().copied().collect_btree_set();
             if selected.len() != ids.len() {
                 return Err(bad("select distinct existing faces"));
             }
@@ -110,7 +111,7 @@ pub fn extrude(
             let vertices = region
                 .iter()
                 .flat_map(|f| f.iter().copied())
-                .collect::<BTreeSet<_>>();
+                .collect_btree_set();
             let boundary = boundary_of(region.into_iter())
                 .into_values()
                 .flatten()
@@ -121,7 +122,7 @@ pub fn extrude(
             if ids.is_empty() || ids.len() > points.len() {
                 return Err(bad("select distinct free evaluator edges to extrude"));
             }
-            let unique: BTreeSet<_> = ids.iter().copied().map(key).collect();
+            let unique: BTreeSet<_> = ids.iter().copied().map(key).collect_btree_set();
             if unique.len() != ids.len() {
                 return Err(bad("duplicate extrusion edge"));
             }
@@ -140,7 +141,7 @@ pub fn extrude(
             (BTreeSet::new(), boundary, vertices)
         }
     };
-    let rim: BTreeSet<_> = boundary.iter().flatten().copied().collect();
+    let rim: BTreeSet<_> = boundary.iter().flatten().copied().collect_btree_set();
     if !selected_faces.is_empty() {
         let mut incidence = BTreeMap::<usize, usize>::new();
         for &vertex in boundary.iter().flatten() {

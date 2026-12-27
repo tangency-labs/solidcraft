@@ -353,6 +353,14 @@ impl Default for LocalSolve1d {
     }
 }
 
+struct RefEval<'a, E: ?Sized>(&'a mut E);
+
+impl<E: EvalFunction + ?Sized> EvalFunction for RefEval<'_, E> {
+    fn evaluate(&mut self, t: f64, out: &mut FunctionValue, signal_errors: bool) -> Result<()> {
+        self.0.evaluate(t, out, signal_errors)
+    }
+}
+
 impl LocalSolve1d {
     /// A Newton solver on the whole real line (`SmLocalSolve1d(rFunctionEvaluator)`).
     #[must_use]
@@ -456,6 +464,19 @@ impl LocalSolve1d {
     pub fn solve_by_brent<E: EvalFunction + ?Sized>(
         &self,
         eval: &mut E,
+        ax: f64,
+        bx: f64,
+        cx: f64,
+        tol: f64,
+        maximize: bool,
+    ) -> Result<(f64, f64)> {
+        self.solve_by_brent_dyn(&mut RefEval(eval), ax, bx, cx, tol, maximize)
+    }
+
+    #[inline(never)]
+    fn solve_by_brent_dyn(
+        &self,
+        eval: &mut dyn EvalFunction,
         ax: f64,
         bx: f64,
         cx: f64,
@@ -638,6 +659,26 @@ impl LocalSolve1d {
         &self,
         eval: &mut E,
         max_division_level: u64,
+        lower_t: f64,
+        upper_t: f64,
+        lower_f: f64,
+        upper_f: f64,
+    ) -> Result<(f64, f64)> {
+        Self::solve_by_bisection_dyn(
+            &mut RefEval(eval),
+            max_division_level,
+            lower_t,
+            upper_t,
+            lower_f,
+            upper_f,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::manual_clamp)] // keep upstream's comparisons
+    fn solve_by_bisection_dyn(
+        eval: &mut dyn EvalFunction,
+        max_division_level: u64,
         mut lower_t: f64,
         mut upper_t: f64,
         mut lower_f: f64,
@@ -706,8 +747,8 @@ impl LocalSolve1d {
     /// evaluator that zeroes them first (`SmCurvePropertyEFO::Evaluate`) therefore hands
     /// the iteration a zero of `F` where its objective cannot be evaluated at all
     /// (WR-253, #2574).
-    fn eval_into<E: EvalFunction + ?Sized>(
-        eval: &mut E,
+    fn eval_into(
+        eval: &mut dyn EvalFunction,
         value: &mut IterationValue,
         found: &mut bool,
         signal_errors: bool,
@@ -727,9 +768,10 @@ impl LocalSolve1d {
     /// Resolves an oscillating Newton iteration between `prev1` and `curr`: look
     /// for a sign change in between and bisect, else Brent (min/max modes) or the
     /// best interior value (`SolveOscillating`). Leaves the result in `curr`.
-    fn solve_oscillating<E: EvalFunction + ?Sized>(
+    #[inline(never)]
+    fn solve_oscillating(
         &mut self,
-        eval: &mut E,
+        eval: &mut dyn EvalFunction,
         guess_t: f64,
     ) -> Result<SolveOutcome> {
         const GUESSES: [f64; 8] = [0.25, 0.75, 0.13, 0.38, 0.82, 0.87, 0.01, 0.99];
@@ -885,6 +927,16 @@ impl LocalSolve1d {
     pub fn solve_it<E: EvalFunction + ?Sized>(
         &mut self,
         eval: &mut E,
+        guess_t: f64,
+        acceptable_accuracy: f64,
+    ) -> Result<SolveOutcome> {
+        self.solve_it_dyn(&mut RefEval(eval), guess_t, acceptable_accuracy)
+    }
+
+    #[inline(never)]
+    fn solve_it_dyn(
+        &mut self,
+        eval: &mut dyn EvalFunction,
         guess_t: f64,
         acceptable_accuracy: f64,
     ) -> Result<SolveOutcome> {

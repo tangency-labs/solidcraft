@@ -8,6 +8,7 @@
 //! Deviations: no recursion or retries; each planar boolean runs the existing
 //! kernel pipeline.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use super::attributes;
@@ -144,7 +145,7 @@ fn share_an_original(exec: &OffsetExecutive, a: FaceId, b: FaceId) -> bool {
 /// cavity on the same plane it therefore reads as opposite, though the two close it from the
 /// same side: cancelling them would open the cavity there (solidcraft#32439).
 fn open_face_copies(exec: &OffsetExecutive, original: &Brep) -> Result<BTreeSet<FaceId>> {
-    let open: BTreeSet<FaceId> = exec.shell_faces().iter().copied().collect();
+    let open: BTreeSet<FaceId> = exec.shell_faces().iter().copied().collect_btree_set();
     let mut copies = BTreeSet::new();
     if open.is_empty() {
         return Ok(copies);
@@ -379,7 +380,7 @@ pub(super) fn coincident_opposites(
             if bp1::faces(&sheet.brep, None)?.is_empty() {
                 exec.replace_face_relations(sheet.source.id, &[])?;
             } else {
-                let before: BTreeSet<FaceId> = bp1::faces(b, None)?.into_iter().collect();
+                let before: BTreeSet<FaceId> = bp1::faces(b, None)?.into_iter().collect_btree_set();
                 bp3::merge_brep(
                     k,
                     env,

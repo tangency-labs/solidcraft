@@ -13,8 +13,6 @@ use solidcore_failure::ErrorKind;
 
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, SolidError, SM_ERR};
-use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::math::Point3;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, face, EdgeId, FaceId, VertexId};
@@ -96,17 +94,7 @@ pub fn refused(operation: &'static str, refusal: RoundRefusal) -> SolidError {
 }
 
 /// The curve objects of the intersections' solutions: their natural intervals.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type CurveHandle = crate::geom::solution_array::OperandObject;
 
 /// The points where the boundary of the planar face `f` meets itself other than at a vertex
 /// its two edges share: every pair of the face's edges (of all its loops) intersected by the

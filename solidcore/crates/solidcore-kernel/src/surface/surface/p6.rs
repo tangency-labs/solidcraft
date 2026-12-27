@@ -2409,6 +2409,7 @@ impl<O: SolutionObject> SsGlobalSolver<'_, '_, O> {
 /// `SM_ERR_INVALID_INPUT` for an operation other than minimize, maximize, normalize
 /// or signed directed minimize (an `SM_ASSERT` upstream); those of the evaluations
 /// and solves, including [`SolidError::Unported`] from their missing downstream callees.
+#[allow(clippy::too_many_arguments)]
 pub fn sc_local_solve<O: SolutionObject>(
     k: &Kernel,
     nodes: &ScLocalSolveNodes<'_>,
@@ -2424,6 +2425,41 @@ pub fn sc_local_solve<O: SolutionObject>(
     skip_normalize: bool,
     process_boundary_curves: bool,
 ) -> Result<SolutionArray<O>> {
+    Ok(sc_local_solve_inner(
+        k,
+        nodes,
+        uv_domain,
+        u_conts,
+        v_conts,
+        curve,
+        interval,
+        t_conts,
+        tol_3d,
+        opt_vectors,
+        op,
+        skip_normalize,
+        process_boundary_curves,
+    )?
+    .without_objects())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn sc_local_solve_inner(
+    k: &Kernel,
+    nodes: &ScLocalSolveNodes<'_>,
+    uv_domain: &Extent2d,
+    u_conts: [ContinuityType; 2],
+    v_conts: [ContinuityType; 2],
+    curve: &Curve,
+    interval: &Extent1d,
+    t_conts: [ContinuityType; 2],
+    tol_3d: f64,
+    opt_vectors: &[Vec3],
+    op: SolverOperation,
+    skip_normalize: bool,
+    process_boundary_curves: bool,
+) -> Result<SolutionArray<crate::geom::solution_array::OperandObject>> {
+    type NoObj = crate::geom::solution_array::OperandObject;
     use SolverOperation as S;
 
     // check input
@@ -2438,12 +2474,12 @@ pub fn sc_local_solve<O: SolutionObject>(
         ));
     }
 
-    let mut solutions = SolutionArray::new();
+    let mut solutions = SolutionArray::<NoObj>::new();
     let bss = nodes.patch_surface;
     let srf_eval = nodes.eval_surface;
     let c0 = code(ContinuityType::C0);
     let discontinuous = ContinuityType::Discontinuous;
-    let set = |s: &mut Solution<O>, i: usize, v: f64| -> Result<()> {
+    let set = |s: &mut Solution<NoObj>, i: usize, v: f64| -> Result<()> {
         *s.start.param_mut(i)? = v;
         Ok(())
     };
@@ -2469,7 +2505,7 @@ pub fn sc_local_solve<O: SolutionObject>(
             };
 
             let pnt = curve.evaluate_point(k, t)?;
-            let point_sols = sp_local_solve::<O>(
+            let point_sols = sp_local_solve::<NoObj>(
                 k,
                 nodes,
                 uv_domain,
@@ -2518,7 +2554,7 @@ pub fn sc_local_solve<O: SolutionObject>(
                 let v_ivl = Extent1d::from_min_max(uv_domain.min().y, uv_domain.max().y);
                 // point/surface is already taken care of in above section.
                 let tmp_conts = [ContinuityType::C1C2, ContinuityType::C1C2];
-                let cc = super::p2::cc_local_solve::<O>(
+                let cc = super::p2::cc_local_solve::<NoObj>(
                     k, curve, interval, tmp_conts, &ic, &v_ivl, v_conts, op, tol_3d,
                 )?;
                 for sol in cc.as_slice() {
@@ -2551,7 +2587,7 @@ pub fn sc_local_solve<O: SolutionObject>(
                 let u_ivl = Extent1d::from_min_max(uv_domain.min().x, uv_domain.max().x);
                 // point/surface is already taken care of in above section.
                 let tmp_conts = [ContinuityType::C1C2, ContinuityType::C1C2];
-                let cc = super::p2::cc_local_solve::<O>(
+                let cc = super::p2::cc_local_solve::<NoObj>(
                     k, curve, interval, tmp_conts, &ic, &u_ivl, u_conts, op, tol_3d,
                 )?;
                 for sol in cc.as_slice() {
@@ -2588,15 +2624,21 @@ pub fn sc_local_solve<O: SolutionObject>(
         if surf_box_size > 3.0 * curve_box_size {
             // Drop point from center of curve to surface
             let curve_pnt = curve.evaluate_point(k, interval.evaluate(0.5))?;
-            let (found, sol) =
-                local_point_solve::<O>(k, bss, uv_domain, S::Minimize, curve_pnt, uv_guesses[0])?;
+            let (found, sol) = local_point_solve::<NoObj>(
+                k,
+                bss,
+                uv_domain,
+                S::Minimize,
+                curve_pnt,
+                uv_guesses[0],
+            )?;
 
             if found {
                 // Drop point back to curve & replace the first guesses
                 uv_guesses[0] = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
                 let surf_pnt = bss.evaluate_point(k, uv_guesses[0])?;
 
-                let (found, sol) = curve.local_point_solve::<O>(
+                let (found, sol) = curve.local_point_solve::<NoObj>(
                     k,
                     interval,
                     S::Minimize,
@@ -2614,7 +2656,7 @@ pub fn sc_local_solve<O: SolutionObject>(
         if curve_box_size > 3.0 * surf_box_size {
             // Drop point from center of surface to curve
             let surf_pnt = bss.evaluate_point(k, uv_domain.evaluate(0.5, 0.5))?;
-            let (found, sol) = curve.local_point_solve::<O>(
+            let (found, sol) = curve.local_point_solve::<NoObj>(
                 k,
                 interval,
                 S::Minimize,
@@ -2627,7 +2669,7 @@ pub fn sc_local_solve<O: SolutionObject>(
                 // Drop point back to surface
                 t_guesses[0] = sol.start.param(0)?;
                 let curve_pnt = curve.evaluate_point(k, t_guesses[0])?;
-                let (found, sol) = local_point_solve::<O>(
+                let (found, sol) = local_point_solve::<NoObj>(
                     k,
                     bss,
                     uv_domain,

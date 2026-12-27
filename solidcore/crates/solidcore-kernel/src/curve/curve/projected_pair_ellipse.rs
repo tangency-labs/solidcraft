@@ -20,6 +20,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "curve::curve::projected_pair_ellipse";
 const MAX_CELLS: usize = 4096;
@@ -211,7 +212,7 @@ fn edge_value_over(
         square(projected_delta.y),
         square(projected_delta.z),
     ];
-    components.sort_by(|a, b| a.mag().total_cmp(&b.mag()));
+    components.sort_by_erased(|a, b| a.mag().total_cmp(&b.mag()));
     let [small, middle, large] = components;
     let grouped = (((small + linear) + quadratic) + middle) + large;
     let squared = Ivl::new(original.lo.max(grouped.lo), original.hi.min(grouped.hi));

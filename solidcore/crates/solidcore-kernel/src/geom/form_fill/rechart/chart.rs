@@ -7,6 +7,7 @@ use crate::eval::pcurve;
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::{Result, SolidError, Vec3};
+use cad_geom::sort::SliceSort as _;
 use solidcore_nurbs::plan::uv::{Domain, Starts};
 use solidcore_nurbs::plan::{uv, EvalSurface};
 
@@ -443,7 +444,7 @@ impl Source {
                     axis.push(middle);
                 }
             }
-            axis.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut *axis);
             axis.dedup();
             if axis.len() > MAX_CHECK_STATIONS {
                 return Err(error(NurbsFailure::Storage));
@@ -521,7 +522,7 @@ impl Source {
                 }
             }
         }
-        misses.sort_by(|a, b| b.0.total_cmp(&a.0));
+        misses.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
         Ok((worst, misses))
     }
 }

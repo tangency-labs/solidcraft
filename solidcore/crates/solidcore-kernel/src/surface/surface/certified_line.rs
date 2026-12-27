@@ -532,6 +532,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
 use crate::math::det;
+use cad_geom::sort::SliceSort as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1316,7 +1317,7 @@ impl SideIndex {
                 (line(b), b0, b1, i)
             })
             .collect();
-        keys.sort_by(|a, b| {
+        keys.sort_by_erased(|a, b| {
             a.0.total_cmp(&b.0)
                 .then(a.1.total_cmp(&b.1))
                 .then(a.3.cmp(&b.3))
@@ -1412,7 +1413,7 @@ pub(crate) fn leaf_sides(domains: &[Extent2d], solve: &Extent2d, seams: Seams) -
                         slot.push((j, [b0, b1]));
                     }
                 }
-                slot.sort_by(|(i, [a, _]), (j, [b, _])| a.total_cmp(b).then(i.cmp(j)));
+                slot.sort_by_erased(|(i, [a, _]), (j, [b, _])| a.total_cmp(b).then(i.cmp(j)));
             }
             let seam = glued.map(|g| g.is_some());
             let [g0, g1, g2, g3] = seam;
@@ -1971,8 +1972,8 @@ fn isolate_within(
     // exclusion phase reads the records in this order within its budget, and of two boxes
     // holding one root the first reports it); no decided box's place is the start of
     // another's (a decided box is not cut), so the places are apart
-    decided.sort_by(|a, b| a.0.cmp(&b.0));
-    certified.sort_by(|a, b| a.0.cmp(&b.0));
+    decided.sort_by_erased(|a, b| a.0.cmp(&b.0));
+    certified.sort_by_erased(|a, b| a.0.cmp(&b.0));
     out.floor = decided.into_iter().map(|(_, f)| f).collect();
     // the boxes left to visit, each with its line parameters, so that a ray can tell whether
     // it lies before a hit (the whole line where they cannot be enclosed)
@@ -2334,7 +2335,7 @@ const MAX_MEETING_TESTS: usize = 1 << 23;
 fn meeting_pairs(rects: &[[Ivl; 2]], mut found: impl FnMut(usize, usize)) -> bool {
     let lo_u = |i: usize| rects.get(i).map_or(f64::NAN, |[u, _]| u.lo);
     let mut order: Vec<usize> = (0..rects.len()).collect();
-    order.sort_by(|&a, &b| lo_u(a).total_cmp(&lo_u(b)).then(a.cmp(&b)));
+    order.sort_by_erased(|&a, &b| lo_u(a).total_cmp(&lo_u(b)).then(a.cmp(&b)));
     let mut active: Vec<usize> = Vec::new();
     let mut tests = 0_usize;
     for &i in &order {
@@ -2969,7 +2970,7 @@ pub(crate) fn components(
             return Components::over_budget();
         }
     }
-    out.boxes.sort_by(|a, b| {
+    out.boxes.sort_by_erased(|a, b| {
         a.u.lo
             .total_cmp(&b.u.lo)
             .then(a.v.lo.total_cmp(&b.v.lo))
@@ -3148,7 +3149,7 @@ pub(crate) fn components(
                 .iter()
                 .filter_map(|&i| out.boxes.get(i).map(|b| along(b, d)))
                 .collect();
-            runs.sort_by(|a, b| a.lo.total_cmp(&b.lo).then(a.hi.total_cmp(&b.hi)));
+            runs.sort_by_erased(|a, b| a.lo.total_cmp(&b.lo).then(a.hi.total_cmp(&b.hi)));
             let mut merged: Vec<Ivl> = Vec::new();
             for r in runs {
                 match merged.last_mut() {
@@ -4334,7 +4335,7 @@ fn overlapped(hulls: &[Ivl]) -> Vec<bool> {
     }
     let mut order: Vec<usize> = (0..hulls.len()).collect();
     let lo = |i: usize| hulls.get(i).map_or(f64::NAN, |h| h.lo);
-    order.sort_by(|&a, &b| lo(a).total_cmp(&lo(b)).then(a.cmp(&b)));
+    order.sort_by_erased(|&a, &b| lo(a).total_cmp(&lo(b)).then(a.cmp(&b)));
     let mut out = vec![false; hulls.len()];
     let mut reach = f64::NEG_INFINITY;
     for (k, &i) in order.iter().enumerate() {
@@ -5900,7 +5901,7 @@ fn covered_by_leaves(u: Ivl, v: Ivl, leaves: &[SearchedLeaf]) -> bool {
     let grid = |pick: fn(&[[f64; 2]; 2]) -> [f64; 2], lo: f64, hi: f64| {
         let mut xs: Vec<f64> = vec![lo, hi];
         xs.extend(rects.iter().flat_map(pick));
-        xs.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut xs);
         xs.dedup();
         xs
     };

@@ -31,6 +31,7 @@ use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The sharp curve starts at the same end of the strip section as the first rail.
@@ -93,12 +94,12 @@ fn retained_sides(
         .iter()
         .map(|s| s.face)
         .chain(corners.iter().copied())
-        .collect();
+        .collect_btree_set();
     let strip: BTreeSet<_> = sections
         .iter()
         .flat_map(|s| s.rails)
         .chain(junctions.iter().map(|j| j.cross_edge))
-        .collect();
+        .collect_btree_set();
     let mut joins = Vec::new();
     let mut sides = SideTargets::new();
     for j in junctions {

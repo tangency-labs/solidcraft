@@ -54,6 +54,7 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::create_uv_trim_curves;
 use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
+use solidcore_kernel::sort::SliceSort as _;
 use solidcore_kernel::{count_apart, Beside};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -293,7 +294,7 @@ impl FaceSet {
             .collect();
         // (many boxes can hold `p`, all at box distance 0: the face the step left from is the
         // likeliest under `h`, and nearest-box order could solve every other one first)
-        near.sort_by(|a, b| {
+        near.sort_by_erased(|a, b| {
             (a.1 != first)
                 .cmp(&(b.1 != first))
                 .then(a.0.total_cmp(&b.0))

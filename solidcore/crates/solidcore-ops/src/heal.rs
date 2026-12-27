@@ -21,6 +21,7 @@
 //! old tolerances covered), and its degenerate-edge step finds short edges against the
 //! context's tolerance, not the edge's own.
 
+use solidcore::sort::CollectBTree as _;
 use std::collections::BTreeMap;
 
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
@@ -739,7 +740,7 @@ pub fn repair_bad_gaps(
     }
     {
         let g = body.lock();
-        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect_btree_set();
         if unique.len() != order.faces.len()
             || order.faces.len() != g.face_list().len()
             || order.faces.iter().any(|&f| g.face(f).is_err())
@@ -977,7 +978,7 @@ pub fn heal_curve_cusps_beside(
     };
     {
         let g = body.lock();
-        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect_btree_set();
         if unique.len() != order.faces.len()
             || order.faces.len() != g.face_list().len()
             || order.faces.iter().any(|&f| g.face(f).is_err())
@@ -1290,7 +1291,7 @@ pub fn heal_periodic_seams(
     };
     {
         let g = body.lock();
-        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect_btree_set();
         if unique.len() != order.faces.len()
             || order.faces.len() != g.face_list().len()
             || order.faces.iter().any(|&f| g.face(f).is_err())
@@ -1410,7 +1411,7 @@ pub fn heal_periodic_seams(
         ));
         return Ok((None, report));
     }
-    let parent_of: BTreeMap<_, _> = healed.created_faces.iter().copied().collect();
+    let parent_of: BTreeMap<_, _> = healed.created_faces.iter().copied().collect_btree_map();
     let source_index = |mut f| -> Option<usize> {
         let mut hops = 0usize;
         while let Some(&parent) = parent_of.get(&f) {

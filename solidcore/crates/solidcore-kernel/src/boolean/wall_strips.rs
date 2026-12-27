@@ -169,6 +169,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::face_side_regions;
 use crate::topology::face::{self, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, VertexId};
+use cad_geom::sort::SliceSort as _;
 
 const OP_CROSSED_CYLINDER: &str = "boolean::wall_strips::crossed_cylinder_lens_witness";
 
@@ -1274,7 +1275,7 @@ fn rings(k: &Kernel, b: &Brep, f: FaceId, centre: Point3, axis: Vec3) -> Result<
             )),
         }
     }
-    found.sort_by(|a, b| a.0.height.total_cmp(&b.0.height));
+    found.sort_by_erased(|a, b| a.0.height.total_cmp(&b.0.height));
     let [(low, low_ends), (high, high_ends)] = found.as_slice() else {
         return Ok(None);
     };

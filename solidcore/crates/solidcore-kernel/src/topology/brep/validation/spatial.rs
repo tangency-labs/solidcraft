@@ -2,6 +2,7 @@
 //! no recursion. Native predicates still decide acceptance, in original order.
 use crate::geom::extent3d::Extent3d;
 use crate::math::Point3;
+use cad_geom::sort::SliceSort as _;
 
 #[derive(Clone)]
 struct Entry {
@@ -66,7 +67,7 @@ impl SpatialIndex {
                 continue;
             }
             if let Some(slice) = out.entries.get_mut(begin..end) {
-                slice.sort_by(|a, b| {
+                slice.sort_by_erased(|a, b| {
                     a.bbox
                         .min_at(axis)
                         .total_cmp(&b.bbox.min_at(axis))
@@ -128,7 +129,7 @@ impl SpatialIndex {
                 }
             }
         }
-        result.sort_unstable();
+        cad_geom::sort::usize_ord(&mut result);
         result
     }
     pub(crate) fn boxes_in_box(&self, bbox: &Extent3d, tol: f64) -> Vec<usize> {

@@ -101,6 +101,7 @@ use crate::topology::{
     edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, RegionId, VertexId,
 };
 use crate::{EntityRef, Result, SolidError};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "mass::integrator::properties";
 
@@ -2036,7 +2037,7 @@ fn sum_pieces(
             ends.push((ub, 1));
             ends.push((ua, -1));
         }
-        ends.sort_by(|p, q| p.0.total_cmp(&q.0));
+        ends.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
         // (where the count changes, and its value from there: an interval is split only
         // where its weight changes, not at every piece end inside it)
         steps.clear();
@@ -2940,7 +2941,7 @@ fn gap_closure(
                 .filter(|&t| t > c0 && t < c1)
                 .collect();
             breaks.extend(table.iter().map(|&(tau, _)| tau));
-            breaks.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut breaks);
             breaks.dedup();
             let mut strip = [0.0; 13];
             // each piece with the grid segment holding it: its start, the edge's parameter

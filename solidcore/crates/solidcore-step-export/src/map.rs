@@ -17,6 +17,7 @@
 //! Every reference is checked to exist, reference chains are bounded by
 //! [`Limits::max_ref_depth`], and no allocation is sized from a value in the file.
 
+use solidcore::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -1873,7 +1874,7 @@ pub fn map_file(file: &StepFile, limits: &Limits) -> Model {
         }
     }
     map_loose_faces(&m, &contexts, fallback, &mut model);
-    model.bodies.sort_by_key(|body| body.step_id);
+    model.bodies.sort_by_key_erased(|body| body.step_id);
     map_pcurves(&m, &contexts, fallback, &mut model);
     if model.assembly_instances > 0 {
         model.diagnostics.push(Diagnostic {

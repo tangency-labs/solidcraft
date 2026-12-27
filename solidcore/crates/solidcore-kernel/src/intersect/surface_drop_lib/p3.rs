@@ -1541,8 +1541,8 @@ fn meeting_end_entered(
     Ok(None)
 }
 
-/// The locals the `SM_SET*_DROP_CURVE_FAIL` macros record.
-struct FailState<'a, O> {
+/// The locals the `SM_SET*_DROP_CURVE_FAIL` macros record (type-erased over `O`).
+struct FailState<'a> {
     uv_domain: Extent2d,
     interval: Extent1d,
     approx_tol_3d: f64,
@@ -1558,34 +1558,155 @@ struct FailState<'a, O> {
     pole_normals: Option<&'a [Vec3]>,
     singularities: u64,
     approx_singularities: u64,
-    surface: Option<O>,
-    curve: Option<O>,
 }
 
-/// The output values the macros record at the time of the call.
-struct FailOut<'a, O> {
+/// The output values the macros record at the time of the call (type-erased over `O`).
+struct FailOut<'a> {
     rd_max_drop: f64,
     rd_max_dev: f64,
     max_drop: f64,
-    solutions: Option<&'a SolutionArray<O>>,
+    include_solutions: bool,
     ctrl_poly: Option<&'a [Point3]>,
     knots: Option<&'a [f64]>,
     uv_curves: Option<&'a [BSplineCurve]>,
 }
 
-impl<O: SolutionObject> FailState<'_, O> {
-    /// `SM_SET<level>_DROP_CURVE_FAIL(status, path)`: level 1 records the inputs and the
-    /// degeneracy checks, level 2 adds the surface closure and poles, levels 3 and 4 add
-    /// the solutions and UV curves (level 3 also the growing polygon and knots).
-    fn set(
-        &self,
-        record: &mut Option<DropFailRecord<'_, O>>,
+/// Type-erased operations over `SolutionArray<O>` and `DropFailRecord<'_, O>` so
+/// `Surface::drop_curve_base_core` compiles once instead of per `SolutionObject` handle type.
+trait DropOps {
+    fn solve_start(
+        &mut self,
+        k: &Kernel,
+        this: &Surface,
+        uv_domain: &Extent2d,
+        pt: Point3,
+        tol: f64,
+    ) -> Result<()>;
+    fn len(&self) -> usize;
+    fn start_uv(&self, i: usize) -> Result<Point2>;
+    fn set_start_param(&mut self, i: usize, axis: usize, val: f64) -> Result<()>;
+    fn add_copy(&mut self, i: usize) -> Result<usize>;
+    fn remove_duplicates(&mut self, uv_tol_x: f64, uv_tol_y: f64);
+    fn path(&self) -> CreateUvTrimCurvePathType;
+    fn default_path(&mut self, path: CreateUvTrimCurvePathType);
+    fn record_fail(
+        &mut self,
+        fs: &FailState<'_>,
         level: u8,
         outcome: DropOutcome,
         path: CreateUvTrimCurvePathType,
-        out: &FailOut<'_, O>,
+        out: &FailOut<'_>,
+    );
+}
+
+struct DropOpsImpl<'a, 'b, 'c, O: SolutionObject> {
+    record: Option<DropFailRecord<'b, O>>,
+    face_test: Option<FaceTest<'a>>,
+    context: Option<DropSolveContext<'c, O>>,
+    surface: Option<O>,
+    curve: Option<O>,
+    solutions: SolutionArray<O>,
+}
+
+impl<O: SolutionObject> DropOps for DropOpsImpl<'_, '_, '_, O> {
+    fn solve_start(
+        &mut self,
+        k: &Kernel,
+        this: &Surface,
+        uv_domain: &Extent2d,
+        pt: Point3,
+        tol: f64,
+    ) -> Result<()> {
+        self.solutions = if let Some(ctx) = self.context.take() {
+            let mut solutions = SolutionArray::new();
+            this.global_point_solve_into_with_context_point_test_off(
+                k,
+                ctx.handle,
+                None,
+                ctx.solver,
+                uv_domain,
+                SolverOperation::Minimize,
+                pt,
+                tol,
+                None,
+                SolutionRequested::All,
+                &mut solutions,
+            )?;
+            solutions
+        } else if let Some(classify) = self.face_test.take() {
+            this.global_point_solve_face_tested(
+                k,
+                self.surface,
+                uv_domain,
+                SolverOperation::Minimize,
+                pt,
+                tol,
+                None,
+                SolutionRequested::All,
+                classify,
+            )?
+        } else {
+            // the cache's point testing is off for the whole call (`sChange1`,
+            // SmSurfaceDropLib.cpp:4315): GlobalPointSolve keeps every solution
+            this.global_point_solve_point_test_off(
+                k,
+                self.surface, // `this`'s handle when the caller gave a record (minimize ignores it)
+                uv_domain,
+                SolverOperation::Minimize,
+                pt,
+                tol,
+                None,
+                SolutionRequested::All,
+            )?
+        };
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.solutions.len()
+    }
+
+    fn start_uv(&self, i: usize) -> Result<Point2> {
+        start_uv(&self.solutions, i)
+    }
+
+    fn set_start_param(&mut self, i: usize, axis: usize, val: f64) -> Result<()> {
+        set_start_param(&mut self.solutions, i, axis, val)
+    }
+
+    fn add_copy(&mut self, i: usize) -> Result<usize> {
+        add_copy(&mut self.solutions, i)
+    }
+
+    fn remove_duplicates(&mut self, uv_tol_x: f64, uv_tol_y: f64) {
+        remove_duplicate_drop_point_solutions(&mut self.solutions, uv_tol_x, uv_tol_y);
+    }
+
+    fn path(&self) -> CreateUvTrimCurvePathType {
+        self.record
+            .as_ref()
+            .map_or(CreateUvTrimCurvePathType::Unknown, |r| {
+                r.fail.create_path_type
+            })
+    }
+
+    fn default_path(&mut self, path: CreateUvTrimCurvePathType) {
+        if let Some(r) = self.record.as_mut() {
+            if r.fail.create_path_type == CreateUvTrimCurvePathType::Unknown {
+                r.fail.create_path_type = path;
+            }
+        }
+    }
+
+    fn record_fail(
+        &mut self,
+        fs: &FailState<'_>,
+        level: u8,
+        outcome: DropOutcome,
+        path: CreateUvTrimCurvePathType,
+        out: &FailOut<'_>,
     ) {
-        let Some(r) = record.as_mut() else {
+        let Some(r) = self.record.as_mut() else {
             return;
         };
         let mut args = DropCurveFailArgs {
@@ -1593,33 +1714,33 @@ impl<O: SolutionObject> FailState<'_, O> {
             from_call: 1,
             create_path_type: path,
             has_context: true,
-            uv_domain: self.uv_domain,
+            uv_domain: fs.uv_domain,
             surface: self.surface,
             curve: self.curve,
-            interval: self.interval,
-            approx_tol_3d: self.approx_tol_3d,
+            interval: fs.interval,
+            approx_tol_3d: fs.approx_tol_3d,
             max_drop_to_surf_arg: out.rd_max_drop,
             max_approx_dev: out.rd_max_dev,
             uv_curves_arg: None,
-            keep_all_drop_curves: self.keep_all,
-            degen_curve: self.degen_curve,
-            degen_surf_u: self.degen_surf_u,
-            degen_surf_v: self.degen_surf_v,
-            drop_domain_is_contained: self.contained,
+            keep_all_drop_curves: fs.keep_all,
+            degen_curve: fs.degen_curve,
+            degen_surf_u: fs.degen_surf_u,
+            degen_surf_v: fs.degen_surf_v,
+            drop_domain_is_contained: fs.contained,
             max_drop_to_surf: out.max_drop,
             ..DropCurveFailArgs::default()
         };
         if level >= 2 {
-            args.closed_u = self.closed_u;
-            args.closed_v = self.closed_v;
-            args.srf_closure = self.closure;
-            args.srf_pole_points = self.pole_points;
-            args.srf_pole_normals = self.pole_normals;
-            args.singularities = self.singularities;
-            args.approx_singularities = self.approx_singularities;
+            args.closed_u = fs.closed_u;
+            args.closed_v = fs.closed_v;
+            args.srf_closure = fs.closure;
+            args.srf_pole_points = fs.pole_points;
+            args.srf_pole_normals = fs.pole_normals;
+            args.singularities = fs.singularities;
+            args.approx_singularities = fs.approx_singularities;
         }
         if level >= 3 {
-            args.solutions = out.solutions;
+            args.solutions = out.include_solutions.then_some(&self.solutions);
             args.uv_curves = out.uv_curves;
         }
         if level == 3 {
@@ -1627,22 +1748,6 @@ impl<O: SolutionObject> FailState<'_, O> {
             args.knots = out.knots;
         }
         r.fail.set(&args);
-    }
-}
-
-/// The current path type of the record (`pDropCurveFail->m_eCreatePathType`).
-fn path_of<O>(record: Option<&DropFailRecord<'_, O>>) -> CreateUvTrimCurvePathType {
-    record.map_or(CreateUvTrimCurvePathType::Unknown, |r| {
-        r.fail.create_path_type
-    })
-}
-
-/// Sets the record's path type when it is still unknown.
-fn default_path<O>(record: &mut Option<DropFailRecord<'_, O>>, path: CreateUvTrimCurvePathType) {
-    if let Some(r) = record.as_mut() {
-        if r.fail.create_path_type == CreateUvTrimCurvePathType::Unknown {
-            r.fail.create_path_type = path;
-        }
     }
 }
 
@@ -2245,6 +2350,45 @@ impl Surface {
         split_at_seams: bool,
         reading: PoleReading,
     ) -> Result<(DropCurveOut, bool)> {
+        if let Some(r) = record.as_mut() {
+            r.fail.un_init();
+        }
+        let surface = record.as_ref().and_then(|r| r.surface);
+        let curve_obj = record.as_ref().and_then(|r| r.curve);
+        let mut ops = DropOpsImpl {
+            record,
+            face_test,
+            context,
+            surface,
+            curve: curve_obj,
+            solutions: SolutionArray::new(),
+        };
+        self.drop_curve_base_core(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            split_at_seams,
+            reading,
+            &mut ops,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn drop_curve_base_core(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        split_at_seams: bool,
+        reading: PoleReading,
+        ops: &mut dyn DropOps,
+    ) -> Result<(DropCurveOut, bool)> {
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
         let approx_tol_3d = approx_tol3d(k, approx_tol_3d);
@@ -2255,9 +2399,6 @@ impl Surface {
             max_approx_dev: 0.0,
             uv_curves: Vec::new(),
         };
-        if let Some(r) = record.as_mut() {
-            r.fail.un_init();
-        }
 
         // locals
         let s_interval = *interval;
@@ -2280,7 +2421,7 @@ impl Surface {
         let contained =
             s_uv_domain.is_contained_by(&self.natural_uv_domain_with_nurb(k)?, EFF_ZERO);
 
-        let mut fs: FailState<'_, O> = FailState {
+        let mut fs: FailState<'_> = FailState {
             uv_domain: *uv_domain,
             interval: *interval,
             approx_tol_3d,
@@ -2296,14 +2437,12 @@ impl Surface {
             pole_normals: None,
             singularities: 0,
             approx_singularities: 0,
-            surface: record.as_ref().and_then(|r| r.surface),
-            curve: record.as_ref().and_then(|r| r.curve),
         };
         let early = FailOut {
             rd_max_drop: 0.0,
             rd_max_dev: 0.0,
             max_drop: 0.0,
-            solutions: None,
+            include_solutions: false,
             ctrl_poly: None,
             knots: None,
             uv_curves: None,
@@ -2311,8 +2450,8 @@ impl Surface {
 
         // no work - degen surf domain
         if degen_surf_u || degen_surf_v {
-            fs.set(
-                &mut record,
+            ops.record_fail(
+                &fs,
                 1,
                 DropOutcome::Stopped(DropStop::DegenerateSurface),
                 CreateUvTrimCurvePathType::DegenSurfaceFail,
@@ -2326,8 +2465,8 @@ impl Surface {
 
         // check state - given UVDomain must fit within the Surface's Natural UVDomain
         if !contained {
-            fs.set(
-                &mut record,
+            ops.record_fail(
+                &fs,
                 1,
                 DropOutcome::Stopped(DropStop::OutsideDomain),
                 CreateUvTrimCurvePathType::DropDomainUncontainedFail,
@@ -2428,9 +2567,9 @@ impl Surface {
             out.max_drop_to_surf = drop_to_surf;
             out.max_approx_dev = approx_dev;
             out.uv_curves.push(uv_curve);
-            let path = path_of(record.as_ref());
-            fs.set(
-                &mut record,
+            let path = ops.path();
+            ops.record_fail(
+                &fs,
                 4,
                 DropOutcome::Dropped,
                 path,
@@ -2438,13 +2577,13 @@ impl Surface {
                     rd_max_drop: out.max_drop_to_surf,
                     rd_max_dev: out.max_approx_dev,
                     max_drop: out.max_drop_to_surf,
-                    solutions: None,
+                    include_solutions: false,
                     ctrl_poly: None,
                     knots: None,
                     uv_curves: Some(&out.uv_curves),
                 },
             );
-            default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
+            ops.default_path(CreateUvTrimCurvePathType::DropCurveOkay);
             return Ok((out, offset.passed_beside_pole()));
         }
 
@@ -2457,56 +2596,21 @@ impl Surface {
         // Drop curve StartPoint to surface (SM_SO_MINIMIZE, all solutions; the cache's
         // point testing is off for the whole call, `sChange1`, SmSurfaceDropLib.cpp:4315:
         // the face's cache comes from the context, its trims are not tested)
-        let mut solutions: SolutionArray<O> = if let Some(ctx) = context {
-            let mut solutions = SolutionArray::new();
-            this.global_point_solve_into_with_context_point_test_off(
-                k,
-                ctx.handle,
-                None,
-                ctx.solver,
-                &s_uv_domain,
-                SolverOperation::Minimize,
-                start.crv_pd[0],
-                max2(approx_tol_3d / 100.0, EFF_ZERO),
-                None,
-                SolutionRequested::All,
-                &mut solutions,
-            )?;
-            solutions
-        } else if let Some(classify) = face_test {
-            this.global_point_solve_face_tested(
-                k,
-                fs.surface,
-                &s_uv_domain,
-                SolverOperation::Minimize,
-                start.crv_pd[0],
-                max2(approx_tol_3d / 100.0, EFF_ZERO),
-                None,
-                SolutionRequested::All,
-                classify,
-            )?
-        } else {
-            // the cache's point testing is off for the whole call (`sChange1`,
-            // SmSurfaceDropLib.cpp:4315): GlobalPointSolve keeps every solution
-            this.global_point_solve_point_test_off(
-                k,
-                fs.surface, // `this`'s handle when the caller gave a record (minimize ignores it)
-                &s_uv_domain,
-                SolverOperation::Minimize,
-                start.crv_pd[0],
-                max2(approx_tol_3d / 100.0, EFF_ZERO),
-                None,
-                SolutionRequested::All,
-            )?
-        };
+        ops.solve_start(
+            k,
+            this,
+            &s_uv_domain,
+            start.crv_pd[0],
+            max2(approx_tol_3d / 100.0, EFF_ZERO),
+        )?;
 
         // there should always be at least one solution (none found: rule 7)
-        if solutions.is_empty() {
+        if ops.len() == 0 {
             return Err(SolidError::intersect(OP, IntersectFailure::NoFoot));
         }
 
         // Classify the 1st start DropSolution point (status ignored upstream)
-        start.uv_pd[0] = start_uv(&solutions, 0)?;
+        start.uv_pd[0] = ops.start_uv(0)?;
         ignore_status(start.set_properties(
             k,
             this,
@@ -2519,8 +2623,8 @@ impl Surface {
 
         // the first drop point is not over the surface
         if start.good_drop == Some(false) {
-            fs.set(
-                &mut record,
+            ops.record_fail(
+                &fs,
                 2,
                 DropOutcome::Stopped(DropStop::OutsideDomain),
                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
@@ -2530,10 +2634,10 @@ impl Surface {
         }
 
         // remove duplicate solutions
-        remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
+        ops.remove_duplicates(uv_tol_x, uv_tol_y);
 
         // load 1st solution into sStart
-        start.uv_pd[0] = start_uv(&solutions, 0)?;
+        start.uv_pd[0] = ops.start_uv(0)?;
 
         // Characterize DropPoint loc: bOnPole (not upstream, #32208: only a start within
         // the larger of the drop's and the zone tolerance of a pole, `start_at_a_pole`; a
@@ -2606,8 +2710,8 @@ impl Surface {
             }
 
             // Drop NonDegen Curve to Pole
-            for ii in 0..solutions.len() {
-                start.uv_pd[0] = start_uv(&solutions, ii)?;
+            for ii in 0..ops.len() {
+                start.uv_pd[0] = ops.start_uv(ii)?;
 
                 // find degenParam value at a singularity that matches the dropCurve UV
                 // direction
@@ -2629,19 +2733,19 @@ impl Surface {
 
                 if found {
                     if singular_direction == SurfParamType::U {
-                        set_start_param(&mut solutions, ii, 0, start.uv_pd[0].x)?;
+                        ops.set_start_param(ii, 0, start.uv_pd[0].x)?;
                     }
                     if singular_direction == SurfParamType::V {
-                        set_start_param(&mut solutions, ii, 1, start.uv_pd[0].y)?;
+                        ops.set_start_param(ii, 1, start.uv_pd[0].y)?;
                     }
                 } else {
-                    fs.set(
-                        &mut record,
+                    ops.record_fail(
+                        &fs,
                         4,
                         DropOutcome::Stopped(DropStop::NoDegenerateParameter),
                         CreateUvTrimCurvePathType::BadFindDegenParamWarning,
                         &FailOut {
-                            solutions: Some(&solutions),
+                            include_solutions: true,
                             uv_curves: Some(&out.uv_curves),
                             ..early
                         },
@@ -2650,10 +2754,10 @@ impl Surface {
             }
 
             // remove duplicate solutions
-            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
+            ops.remove_duplicates(uv_tol_x, uv_tol_y);
 
             // load 1st solution into sStart
-            start.uv_pd[0] = start_uv(&solutions, 0)?;
+            start.uv_pd[0] = ops.start_uv(0)?;
         }
 
         // Characterize DropPoint loc: eOnSeam
@@ -2673,9 +2777,9 @@ impl Surface {
         // For DropToSeamPts, copy the solution across the seam when the curve runs
         // along it
         if on_seam != SurfParamType::Neither {
-            let n_orig_sols = solutions.len();
+            let n_orig_sols = ops.len();
             for ii in 0..n_orig_sols {
-                start.uv_pd[0] = start_uv(&solutions, ii)?;
+                start.uv_pd[0] = ops.start_uv(ii)?;
                 (u_type, v_type) =
                     s_uv_domain.classify_point(start.uv_pd[0], uv_tol_x, Some(uv_tol_y));
                 let mut poc_u = if on_seam == SurfParamType::U || on_seam == SurfParamType::Both {
@@ -2712,7 +2816,7 @@ impl Surface {
                     } else {
                         srf_nat_domain.min().x
                     };
-                    set_start_param(&mut solutions, ii, 0, u)?;
+                    ops.set_start_param(ii, 0, u)?;
                 }
                 if poc_v == PointContainment::Outside {
                     let v = if v_type == ExtentPointType::Start {
@@ -2720,7 +2824,7 @@ impl Surface {
                     } else {
                         srf_nat_domain.min().y
                     };
-                    set_start_param(&mut solutions, ii, 1, v)?;
+                    ops.set_start_param(ii, 1, v)?;
                 }
 
                 // unclassified: treat as moving along the seam
@@ -2737,20 +2841,20 @@ impl Surface {
 
                 // moving along the seam: one start on each side
                 if poc_u == PointContainment::OnBoundary {
-                    let jj = add_copy(&mut solutions, ii)?;
-                    set_start_param(&mut solutions, ii, 0, srf_nat_domain.min().x)?;
-                    set_start_param(&mut solutions, jj, 0, srf_nat_domain.max().x)?;
+                    let jj = ops.add_copy(ii)?;
+                    ops.set_start_param(ii, 0, srf_nat_domain.min().x)?;
+                    ops.set_start_param(jj, 0, srf_nat_domain.max().x)?;
                 }
                 if poc_v == PointContainment::OnBoundary {
-                    let jj = add_copy(&mut solutions, ii)?;
-                    set_start_param(&mut solutions, ii, 1, srf_nat_domain.min().y)?;
-                    set_start_param(&mut solutions, jj, 1, srf_nat_domain.max().y)?;
+                    let jj = ops.add_copy(ii)?;
+                    ops.set_start_param(ii, 1, srf_nat_domain.min().y)?;
+                    ops.set_start_param(jj, 1, srf_nat_domain.max().y)?;
                 }
             }
 
             // remove duplicate solutions
-            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
-            start.uv_pd[0] = start_uv(&solutions, 0)?;
+            ops.remove_duplicates(uv_tol_x, uv_tol_y);
+            start.uv_pd[0] = ops.start_uv(0)?;
         }
 
         // Not upstream (#26782): a start on an end of a direction the surface is not closed
@@ -2763,8 +2867,8 @@ impl Surface {
         // fix-up refuses, and the drop at a larger tolerance kept a trim that jumps across
         // the domain.
         if on_seam == SurfParamType::Neither {
-            for ii in 0..solutions.len() {
-                start.uv_pd[0] = start_uv(&solutions, ii)?;
+            for ii in 0..ops.len() {
+                start.uv_pd[0] = ops.start_uv(ii)?;
                 if let Some((axis, other)) = meeting_end_entered(
                     k,
                     this,
@@ -2775,17 +2879,17 @@ impl Surface {
                     (uv_tol_x, uv_tol_y),
                     max2(approx_tol_3d / 100.0, EFF_ZERO),
                 )? {
-                    set_start_param(&mut solutions, ii, axis, other)?;
+                    ops.set_start_param(ii, axis, other)?;
                 }
             }
             // a start moved onto another start (both ends of a surface closed over part of
             // the drop domain were solutions) would trace the same UV curve twice
-            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
-            start.uv_pd[0] = start_uv(&solutions, 0)?;
+            ops.remove_duplicates(uv_tol_x, uv_tol_y);
+            start.uv_pd[0] = ops.start_uv(0)?;
         }
 
         // Trace a UVTrimCurve for every start drop point
-        let num_drop_points = solutions.len();
+        let num_drop_points = ops.len();
         let mut curve_cache = None;
         for ii in 0..num_drop_points {
             // a trace from this start point that is abandoned must not leave its drop
@@ -2796,7 +2900,7 @@ impl Surface {
 
             // set Start
             start.t = s_interval.min();
-            start.uv_pd[0] = start_uv(&solutions, ii)?;
+            start.uv_pd[0] = ops.start_uv(ii)?;
 
             // skip start points outside the drop domain
             let uv_tol = EFF_ZERO_PARAM
@@ -3270,8 +3374,8 @@ impl Surface {
 
                         // a drop point not quite on the surface normal line
                         if ret_status.is_approximate() {
-                            fs.set(
-                                &mut record,
+                            ops.record_fail(
+                                &fs,
                                 3,
                                 DropOutcome::Stopped(DropStop::NotWithinTolerance),
                                 CreateUvTrimCurvePathType::KeptBeyondTolDrop,
@@ -3279,7 +3383,7 @@ impl Surface {
                                     rd_max_drop: out.max_drop_to_surf,
                                     rd_max_dev: out.max_approx_dev,
                                     max_drop: max_drop_to_surf,
-                                    solutions: Some(&solutions),
+                                    include_solutions: true,
                                     ctrl_poly: Some(&ctrl_poly),
                                     knots: Some(&knots),
                                     uv_curves: Some(&out.uv_curves),
@@ -3289,9 +3393,9 @@ impl Surface {
 
                         // still failing: give up on this start point
                         if ret_status != PointOutcome::Success {
-                            let path = path_of(record.as_ref());
-                            fs.set(
-                                &mut record,
+                            let path = ops.path();
+                            ops.record_fail(
+                                &fs,
                                 3,
                                 DropOutcome::from_status(ret_status.status()),
                                 path,
@@ -3299,16 +3403,13 @@ impl Surface {
                                     rd_max_drop: out.max_drop_to_surf,
                                     rd_max_dev: out.max_approx_dev,
                                     max_drop: max_drop_to_surf,
-                                    solutions: Some(&solutions),
+                                    include_solutions: true,
                                     ctrl_poly: Some(&ctrl_poly),
                                     knots: Some(&knots),
                                     uv_curves: Some(&out.uv_curves),
                                 },
                             );
-                            default_path(
-                                &mut record,
-                                CreateUvTrimCurvePathType::DropStartPointFail,
-                            );
+                            ops.default_path(CreateUvTrimCurvePathType::DropStartPointFail);
                             ctrl_poly.clear();
                             knots.clear();
                             lead = None;
@@ -4124,8 +4225,8 @@ impl Surface {
                                 lead_policy,
                             ))?;
                         }
-                        fs.set(
-                            &mut record,
+                        ops.record_fail(
+                            &fs,
                             3,
                             DropOutcome::from_status(ret_status.status()),
                             span_failure_path,
@@ -4133,7 +4234,7 @@ impl Surface {
                                 rd_max_drop: out.max_drop_to_surf,
                                 rd_max_dev: out.max_approx_dev,
                                 max_drop: max_drop_to_surf,
-                                solutions: Some(&solutions),
+                                include_solutions: true,
                                 ctrl_poly: Some(&ctrl_poly),
                                 knots: Some(&knots),
                                 uv_curves: Some(&out.uv_curves),
@@ -4263,9 +4364,9 @@ impl Surface {
         }
 
         // capture the output for debug and heal purposes
-        let path = path_of(record.as_ref());
-        fs.set(
-            &mut record,
+        let path = ops.path();
+        ops.record_fail(
+            &fs,
             4,
             DropOutcome::Dropped,
             path,
@@ -4273,13 +4374,13 @@ impl Surface {
                 rd_max_drop: out.max_drop_to_surf,
                 rd_max_dev: out.max_approx_dev,
                 max_drop: max_drop_to_surf,
-                solutions: Some(&solutions),
+                include_solutions: true,
                 ctrl_poly: None,
                 knots: None,
                 uv_curves: Some(&out.uv_curves),
             },
         );
-        default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
+        ops.default_path(CreateUvTrimCurvePathType::DropCurveOkay);
         Ok((out, offset.passed_beside_pole()))
     }
 }

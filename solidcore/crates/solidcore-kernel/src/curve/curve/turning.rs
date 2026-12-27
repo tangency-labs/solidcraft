@@ -954,7 +954,7 @@ impl crate::eval::Curve2 {
             }
             breaks.extend(ranges.into_iter().flat_map(|(a, b)| [a, b]));
         }
-        breaks.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut breaks);
         breaks.dedup();
         Ok(breaks)
     }

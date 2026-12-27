@@ -46,7 +46,6 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::TsectPnt;
@@ -111,18 +110,7 @@ pub trait SmoothingSolver: IntersectorOps<FilletGeom = FilletGeomId> {
 
 /// The handle of a curve in this handler's global solves (upstream `this` and the
 /// other curve): a curve with its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SolveCurve(Extent1d);
-
-impl SolutionObject for SolveCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type SolveCurve = crate::geom::solution_array::OperandObject;
 
 /// Upstream dereferences `NULL` here (see the module deviations).
 fn undefined(reason: &'static str) -> SolidError {

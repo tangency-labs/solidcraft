@@ -1,5 +1,6 @@
 //! B-rep recognition for the interval certificate of a finite screw thread.
 
+use solidcore_kernel::sort::SliceSort as _;
 mod cell;
 mod family;
 mod radial_end;
@@ -300,7 +301,7 @@ struct LandGroup {
 /// hull. Overlap does not identify their surfaces: the boundary must still
 /// have the four topological chains and the two radial bands must stay disjoint.
 fn group_lands(mut lands: Vec<Land>) -> (Vec<LandGroup>, BTreeMap<FaceId, usize>) {
-    lands.sort_by(|a, b| a.radius.origin.lo.total_cmp(&b.radius.origin.lo));
+    lands.sort_by_erased(|a, b| a.radius.origin.lo.total_cmp(&b.radius.origin.lo));
     let mut groups: Vec<LandGroup> = Vec::new();
     let mut labels = BTreeMap::new();
     for land in lands {

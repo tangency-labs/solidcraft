@@ -1796,7 +1796,7 @@ fn offset_knots(
         interior.push((x, DEGREE - cont.min(DEGREE - 1)));
     }
     interior.extend(extra.iter().map(|&x| (x, 1)));
-    interior.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cad_geom::sort::by(&mut interior, |a, b| a.0.total_cmp(&b.0));
     let mut k = vec![lo; DEGREE + 1];
     for (x, m) in interior {
         k.extend(core::iter::repeat_n(x, m));
@@ -4292,7 +4292,7 @@ fn offset_net(
             }));
         }
         for (extra, mut add) in [(&mut extra_u, split_u), (&mut extra_v, split_v)] {
-            add.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut add);
             add.dedup();
             extra.extend(add);
             if extra.len() > MAX_SPANS {
@@ -5944,7 +5944,7 @@ fn certify_regular_giving_up(
             }
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
-        quarters.sort_by(|a, b| b.0.total_cmp(&a.0));
+        cad_geom::sort::by(&mut quarters, |a, b| b.0.total_cmp(&a.0));
         stack.extend(quarters.into_iter().map(|q| (q, None)));
     }
     let Some(fold) = fold else {

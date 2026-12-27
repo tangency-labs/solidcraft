@@ -4143,7 +4143,7 @@ impl<'a> Work<'a> {
         let mut lines_v: Vec<f64> = cn.v.clone();
         if cuts_v {
             lines_v.extend(&cuts);
-            lines_v.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut lines_v);
         }
         for &x in &lines_v {
             if x > vlo && x < vhi && levels.last().is_some_and(|&l| x > l) {
@@ -4153,7 +4153,7 @@ impl<'a> Work<'a> {
         let mut lines_u = sorted_unique_knots(&cn.u);
         if !cuts_v && !cuts.is_empty() {
             lines_u.extend(&cuts);
-            lines_u.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut lines_u);
             lines_u.dedup();
         }
         self.faces.push(FaceGeo {
@@ -4389,7 +4389,7 @@ impl<'a> Work<'a> {
                 )?;
             }
             if cuts.len() > 2 {
-                cuts.sort_by(f64::total_cmp);
+                cad_geom::sort::f64_total(&mut cuts);
                 cuts.dedup();
             }
             let piece = self.pieces.len();
@@ -4620,7 +4620,7 @@ impl<'a> Work<'a> {
                     }
                 }
             }
-            cuts.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut cuts);
             cuts.dedup();
             let mut extra = Vec::new();
             for pair in cuts.windows(2) {
@@ -4637,7 +4637,7 @@ impl<'a> Work<'a> {
             }
             if !extra.is_empty() {
                 cuts.extend(extra);
-                cuts.sort_by(f64::total_cmp);
+                cad_geom::sort::f64_total(&mut cuts);
                 cuts.dedup();
             }
         }

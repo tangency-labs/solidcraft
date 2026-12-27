@@ -4,6 +4,7 @@
 //! Deviations: no upstream counterpart. No recursion.
 
 use solidcore_kernel::math::det;
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, VecDeque};
 
 use solidcore_kernel::kernel::Kernel;
@@ -521,7 +522,7 @@ fn remove_fins(kept: &mut Vec<[u32; 3]>) {
     let mut ways = BTreeMap::<[u32; 3], (Vec<usize>, Vec<usize>)>::new();
     for (i, &[a, b, c]) in kept.iter().enumerate() {
         let mut corners = [a, b, c];
-        corners.sort_unstable();
+        corners.sort_erased();
         // The corners run in ascending cyclic order exactly when two of the three steps rise.
         let rising = usize::from(a < b) + usize::from(b < c) + usize::from(c < a);
         let entry = ways.entry(corners).or_default();
@@ -754,7 +755,7 @@ fn restore_closing_needles(
             needle.rotate_left(first);
         }
     }
-    needles.sort_unstable();
+    needles.sort_erased();
     needles.dedup();
     remove_fins(&mut needles);
     let mut on_side = BTreeMap::<(u32, u32), Vec<usize>>::new();
@@ -969,7 +970,7 @@ fn prism(
             adjacency.entry(b).or_default().push(a);
         }
         for neighbours in adjacency.values_mut() {
-            neighbours.sort_unstable();
+            neighbours.sort_erased();
         }
         Some(adjacency)
     };
@@ -1009,7 +1010,7 @@ fn prism(
                 let adjacent = graph.get_mut(&from)?;
                 let slot = adjacent.iter_mut().find(|v| **v == key)?;
                 *slot = to;
-                adjacent.sort_unstable();
+                adjacent.sort_erased();
                 pending.push_back(from);
             }
         }

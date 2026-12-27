@@ -93,9 +93,7 @@ use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
 use crate::geom::global_solver::{
     GlobalSolve, GlobalSolver, OperationCategory, SolutionRequested, SolverOperation,
 };
-use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
-};
+use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, SolutionType, SortKey};
 use crate::geom::tol::{are_same, contact_tol_3d, is_degenerate_curve};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -180,18 +178,7 @@ impl Revolved for SurfOfRevolution {
 /// A curve named by the solutions of the generator solves: which generator (`0`, `1`;
 /// `2`, `3` for the analytic replacements their caches make) and its natural
 /// interval (the solvers' duplicate tests read it).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct GenHandle(u8, Extent1d);
-
-impl SolutionObject for GenHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
-}
+type GenHandle = crate::geom::solution_array::OperandObject;
 
 /// `SmSurface::LocalPointSolve(domain, operation, point, guess, ..)`: whether an answer
 /// was found and the solution.
@@ -769,12 +756,13 @@ impl SurfOfRevolution {
         };
 
         // drop the rotated point to the generator curve
-        let gen_handle = GenHandle(0, gen.natural_interval());
+        let gen_ivl = gen.natural_interval();
+        let gen_handle = GenHandle::Curve(0, gen_ivl);
         let opts = GlobalPointSolveOptions {
             target_distance,
             opt_vectors: None,
             handle: Some(gen_handle),
-            analytic_handle: Some(GenHandle(2, gen_handle.1)),
+            analytic_handle: Some(GenHandle::Curve(2, gen_ivl)),
             zone_tol_3d: None,
         };
         let gen_solutions = gen.global_point_solve(
@@ -1686,8 +1674,14 @@ pub(crate) fn intersect_revolved_into<T: Revolved + ?Sized, R: Revolved + ?Sized
     let other_ivl = other_gen.natural_interval();
     let opts = CurveIntersectOptions {
         skip_global_coincidence_check: false,
-        handles: [Some(GenHandle(0, this_ivl)), Some(GenHandle(1, other_ivl))],
-        analytic_handles: [Some(GenHandle(2, this_ivl)), Some(GenHandle(3, other_ivl))],
+        handles: [
+            Some(GenHandle::Curve(0, this_ivl)),
+            Some(GenHandle::Curve(1, other_ivl)),
+        ],
+        analytic_handles: [
+            Some(GenHandle::Curve(2, this_ivl)),
+            Some(GenHandle::Curve(3, other_ivl)),
+        ],
     };
     let solutions = this_gen.global_curve_intersect_in_contact(
         k,
@@ -1849,6 +1843,7 @@ mod tests {
     use super::*;
     use crate::curve::curve::CurveKind;
     use crate::curve::line::Line;
+    use crate::geom::solution_array::ObjectKind;
 
     fn k() -> Kernel {
         Kernel::default()

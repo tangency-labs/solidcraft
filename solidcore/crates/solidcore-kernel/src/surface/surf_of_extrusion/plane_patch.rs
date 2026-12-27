@@ -111,6 +111,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::math::gamma;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::TsectCurveType;
+use cad_geom::sort::SliceSort as _;
 
 use super::p1::gen_base;
 
@@ -1660,7 +1661,7 @@ fn monotone_region(
         }
     }
     breaks.retain(|b| s0 <= b.0 && b.0 <= s1);
-    breaks.sort_by(|p, q| p.0.total_cmp(&q.0));
+    breaks.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
     // (one break per parameter, keeping a corner's exact mu)
     let mut merged: Vec<(f64, Option<(f64, f64)>)> = Vec::new();
     for (s, mu) in breaks {
@@ -2117,7 +2118,7 @@ fn extended_ranges(
         }
         spans.push((lo, hi));
     }
-    spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+    spans.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
     let mut merged: Vec<(f64, f64)> = Vec::new();
     for (lo, hi) in spans {
         match merged.last_mut() {
@@ -2197,7 +2198,7 @@ pub(super) fn coincident_patch(
             Measured::Piece(p) => pieces.push(p),
         }
     }
-    pieces.sort_by(|p, q| p.alpha.total_cmp(&q.alpha));
+    pieces.sort_by_erased(|p, q| p.alpha.total_cmp(&q.alpha));
 
     // the groups of overlapping mu ranges (ranges merely touching decline: their
     // regions would share a directrix)

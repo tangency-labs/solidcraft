@@ -92,6 +92,7 @@
 //!   (`SM_NO_COPY`), as upstream's live on the objects.
 //! - No recursion.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use crate::boolean::merge::p3::BooleanDriver;
@@ -2089,14 +2090,14 @@ pub fn remove_patch_rims(
             }
         }
     }
-    rims.sort_unstable();
+    rims.sort_erased();
     rims.dedup();
     let mut vertices = Vec::new();
     for &e in &rims {
         let (a, z) = edge_vertices(base, e)?;
         vertices.extend([a, z]);
     }
-    vertices.sort_unstable();
+    vertices.sort_erased();
     vertices.dedup();
     crate::topology::brep::p5::remove_topological_joins(k, base, &rims, &vertices)?;
     base.refresh_cached_topology();

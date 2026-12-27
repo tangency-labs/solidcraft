@@ -123,6 +123,7 @@
 //! family's [`pipe::Taper`] instead.
 
 use core::fmt;
+use solidcore_kernel::sort::SliceSort as _;
 
 use crate::error::threads::ThreadFailure;
 use crate::math::det;
@@ -678,7 +679,7 @@ impl Item {
                 (t, key)
             })
             .collect();
-        out.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0).then(b.1 .1.total_cmp(&a.1 .1)));
+        out.sort_by_erased(|a, b| a.1 .0.total_cmp(&b.1 .0).then(b.1 .1.total_cmp(&a.1 .1)));
         out.into_iter().map(|(t, _)| t).collect()
     }
 
@@ -791,7 +792,7 @@ impl SeriesFamily {
             })
             .collect();
         // By major diameter and then from the coarsest pitch; the sort keeps the catalogue's order on a tie.
-        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        found.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
         let mut out: Vec<Thread> = Vec::new();
         let mut last: Option<f64> = None;
         for (major, _, t) in found {

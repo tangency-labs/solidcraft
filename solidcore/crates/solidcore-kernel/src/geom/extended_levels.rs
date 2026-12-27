@@ -99,7 +99,7 @@ fn real_roots(c: &[f64]) -> Vec<f64> {
             } else {
                 vec![q / c2, c0 / q]
             };
-            out.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut out);
             out.dedup_by(|p, q| (*p - *q).abs() <= 1e-12 * (1.0 + p.abs()));
             return out;
         }
@@ -145,7 +145,7 @@ fn real_roots(c: &[f64]) -> Vec<f64> {
         }
         out.push(0.5 * (lo + hi));
     }
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out.dedup_by(|p, q| (*p - *q).abs() <= 1e-9 * (1.0 + p.abs()));
     out
 }

@@ -5,6 +5,7 @@
 //! whether the space after a wall is a tube's enclosed hollow. Along scan lines the places where
 //! the answer changes are found by bisection to [`LINE_TOLERANCE`].
 
+use solidcore::sort::SliceSort as _;
 use std::collections::HashMap;
 
 use crate::affine::{direction_cosine, parallelogram_point, span_along};
@@ -437,7 +438,7 @@ fn crossings(p: &mut Probe<'_>, f: &mut Frame, from: [f64; 3]) -> Option<Vec<Cro
     let dir = f.z;
     let mut hits = p.ray_hits(from, dir)?;
     hits.retain(|h| h.distance >= 0.0 && h.distance <= f.far);
-    hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    hits.sort_by_erased(|a, b| a.distance.total_cmp(&b.distance));
     let mut out: Vec<Crossing> = Vec::new();
     for h in hits.iter().take(MAX_HITS) {
         let Some(face) = h.face else {

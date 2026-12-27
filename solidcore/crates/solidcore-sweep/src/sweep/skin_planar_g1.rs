@@ -31,6 +31,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::sweep::loft_sections::{centroid, match_loft_sections, signed_area, LoftSection};
 use crate::topology::brep::{p3::new_brep, p4::stitch_faces, sheet::face_on};
 use crate::{Brep, FaceId, Kernel};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "sweep::skin_planar_g1";
 const RUN: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
@@ -407,7 +408,7 @@ pub fn skin_planar_g1(
             .copied()
             .chain(right.iter().map(|&j| first.segs.len() + j))
             .collect();
-        from.sort_unstable();
+        from.sort_erased();
         from.dedup();
         sources.push((f, from));
     }

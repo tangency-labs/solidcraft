@@ -43,6 +43,7 @@ use crate::kernel::Kernel;
 use crate::offset::offset_executive::consumed;
 use crate::surface::surface::Surface;
 use crate::topology::{vertex, Brep, FaceId};
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The accuracy of the volumes that check the cut ([`brep_volume_default`]).
 ///
@@ -201,7 +202,7 @@ pub(super) fn pocket_from(
             .unwrap_or(usize::MAX);
         ordered.push((at, w));
     }
-    ordered.sort_by_key(|&(at, _)| at);
+    ordered.sort_by_key_erased(|&(at, _)| at);
     let mut faces: Vec<FaceId> = ordered.into_iter().map(|(_, w)| w).collect();
     faces.push(floor);
     Ok(Some(Pocket {

@@ -35,6 +35,7 @@ use crate::topology::brep::{p2, p3, p4, p5};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::face::{p1 as face1, p3 as face3, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "topology::brep::seam_turn::turn_seam";
 const OP_JOIN: &str = "topology::brep::seam_turn::join_across_seam";
@@ -182,8 +183,8 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
             continue;
         }
         let (mut fa, mut fz) = (edge::faces(b, *a, None)?, edge::faces(b, *z, None)?);
-        fa.sort();
-        fz.sort();
+        fa.sort_erased();
+        fz.sort_erased();
         if fa != fz {
             continue;
         }
@@ -1005,7 +1006,7 @@ pub fn angle_about(position: &Axis2Placement, p: Point3) -> Option<f64> {
 /// The shortest arc holding every angle of `angles` (sorted in place), as its start and
 /// width; `None` for no angles.
 pub fn covering_arc(angles: &mut [f64]) -> Option<(f64, f64)> {
-    angles.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(angles);
     let (first, last) = (*angles.first()?, *angles.last()?);
     // the widest gap between neighbours, the one round past the last angle included
     let (mut gap, mut after) = (first + TURN - last, last);
@@ -1025,7 +1026,7 @@ pub fn covering_arc(angles: &mut [f64]) -> Option<(f64, f64)> {
 /// The widest gap the arcs `windows` (start, width) leave round the turn, as its start and
 /// width; `None` where they cover the turn or there are none.
 pub fn widest_gap(windows: &mut [(f64, f64)]) -> Option<(f64, f64)> {
-    windows.sort_by(|a, z| a.0.total_cmp(&z.0));
+    windows.sort_by_erased(|a, z| a.0.total_cmp(&z.0));
     let first = windows.first()?.0;
     // walk the arcs from the first start, a turn round: each gap is from the farthest
     // end reached so far to the next start, an arc that runs on past the turn reaching

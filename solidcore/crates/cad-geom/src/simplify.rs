@@ -15,6 +15,7 @@
 //! triangles lie from the original surface, and how far the original's lie from it, at most. The
 //! second way counts what a level leaves out, as where a thin plate keeps part of a face (#32627).
 
+use crate::sort::SliceSort as _;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -675,7 +676,7 @@ impl Collapser {
                 .flat_map(|t| t.iter().copied())
                 .filter(|i| *i != v),
         );
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
     }
 

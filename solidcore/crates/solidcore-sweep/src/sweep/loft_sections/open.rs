@@ -36,6 +36,7 @@ use super::{
 use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::Vec3;
 use crate::prism::profile::Seg2;
+use solidcore_kernel::sort::SliceSort as _;
 
 mod space;
 pub use space::{
@@ -260,7 +261,7 @@ fn cut_at<C: OpenSection>(
         starts.push(pieces.len());
         let flag = i > 0 && flags.and_then(|f| f.get(i)).copied().unwrap_or(false);
         let mut cuts = inside.get(i).cloned().unwrap_or_default();
-        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cuts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         // The cuts kept apart, each with the connectors at it.
         let mut ts: Vec<f64> = Vec::new();
         let mut owners: Vec<Vec<usize>> = Vec::new();
@@ -309,7 +310,7 @@ fn connector_order<S>(open: &[Open<S>]) -> Result<Vec<usize>> {
         return Ok(Vec::new());
     };
     let mut order: Vec<usize> = (0..first.at.len()).collect();
-    order.sort_by_key(|c| (first.at.get(*c).copied().unwrap_or(0), *c));
+    order.sort_by_key_erased(|c| (first.at.get(*c).copied().unwrap_or(0), *c));
     for (s, here) in open.iter().enumerate().skip(1) {
         for w in order.windows(2) {
             let &[a, b] = w else { continue };
@@ -738,6 +739,6 @@ fn open_shown<C: OpenSection>(
             points,
         });
     }
-    shown.sort_by_key(|s| s.vertex);
+    shown.sort_by_key_erased(|s| s.vertex);
     shown
 }

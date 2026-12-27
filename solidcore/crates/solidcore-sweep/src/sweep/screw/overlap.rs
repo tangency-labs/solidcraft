@@ -10,7 +10,7 @@ use crate::curve::spline_projection::bezier_spans;
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -100,14 +100,7 @@ impl Frame {
 }
 
 /// The unnamed solution object of the curve solves here.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Unnamed;
-
-impl SolutionObject for Unnamed {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
+type Unnamed = crate::geom::solution_array::OperandObject;
 
 /// A stretch `[lo, hi]` of `curve` lying on copy `n` of `other`; `other_lo` and `other_hi` are
 /// the matching parameters of `other`.
@@ -421,7 +414,7 @@ pub(super) fn arrange(
         let (start, end) = (item(&ivs, i)?.min(), item(&ivs, i)?.max());
         let end_pt = item(&curves, i)?.evaluate_point(k, end)?;
         let mut ts = std::mem::take(slot(&mut params, i)?);
-        ts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut ts);
         let mut cuts = vec![start];
         let mut last = (start, item(&curves, i)?.evaluate_point(k, start)?);
         for t in ts {

@@ -173,6 +173,7 @@ use crate::topology::edgeuse::p1::{self as eu1, primary_edgeuse};
 use crate::topology::{
     edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, Vertex, VertexId, Vertexuse, VertexuseId,
 };
+use solidcore_kernel::sort::SliceSort as _;
 
 use super::p1::{
     clean_up_noise, BoundaryTrimmingType, CornerLookup, CurveObjectHandle, EndRibKnee, FilStatus,
@@ -678,8 +679,8 @@ const OP_SPLIT: &str = "blend::fillet_geom::p5::FilletBrep::update_geom_split_fa
 fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveObjectHandle> {
     let ivl = curve.natural_interval();
     GlobalPointSolveOptions {
-        handle: Some(CurveObjectHandle { id: 0, ivl }),
-        analytic_handle: Some(CurveObjectHandle { id: 1, ivl }),
+        handle: Some(CurveObjectHandle::Curve(0, ivl)),
+        analytic_handle: Some(CurveObjectHandle::Curve(1, ivl)),
         ..GlobalPointSolveOptions::default()
     }
 }
@@ -1722,13 +1723,14 @@ impl FilletBrep {
     }
 
     #[allow(clippy::too_many_lines)] // one upstream routine
+    #[inline(never)]
     fn calc_cross_section_in<'solver>(
         &mut self,
         k: &Kernel,
         e: EdgeId,
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
-        resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
+        resolve: &dyn Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
         mut target: CrossSectionTarget<'_>,
     ) -> Result<()> {
         // the original face whose surface the cross section lies on (`None` on a
@@ -2086,6 +2088,7 @@ impl FilletBrep {
     /// with iso lines of its own domain instead of using the shared edge, and that cap
     /// can run along the domain boundary away from the section (#20757). The section is
     /// dropped onto the rolled piece's surface as the step above drops it onto `g2`'s.
+    #[inline(never)]
     fn rolled_piece_side_curve<'solver>(
         &mut self,
         k: &Kernel,
@@ -2093,7 +2096,7 @@ impl FilletBrep {
         g1: Option<FilletGeomId>,
         start_fv: VertexId,
         end_fv: VertexId,
-        resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
+        resolve: &dyn Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
     ) -> Result<()> {
         let rolled = self.geoms().iter().enumerate().find_map(|(i, g)| {
             (g.fillet_geom_type() == FilletGeomType::TangentRollover && g.side_eus.contains(&mate))
@@ -4660,7 +4663,7 @@ fn snap_rail_end_to_knot(
             }
         })
         .collect();
-    inward.sort_by(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
+    inward.sort_by_erased(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
     inward.dedup();
     if inward.is_empty() {
         return Ok(param);

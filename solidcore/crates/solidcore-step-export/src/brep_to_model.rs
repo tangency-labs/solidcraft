@@ -12,6 +12,7 @@
 //! used twice carries the two pcurves the writer joins into one `SEAM_CURVE`; a closed
 //! edge used once (a cap circle) is no seam.
 
+use solidcore::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::BTreeMap;
 
 use solidcore::curve::curve::p1::ApproximateCurveOptions;
@@ -295,7 +296,7 @@ pub fn brep_to_model(brep: &Brep) -> Result<Model, ExportModelError> {
         .iter()
         .enumerate()
         .map(|(i, v)| (*v, i))
-        .collect();
+        .collect_btree_map();
     let vertices = vertex_ids
         .iter()
         .map(|id| {
@@ -591,7 +592,7 @@ pub fn brep_to_model(brep: &Brep) -> Result<Model, ExportModelError> {
                 continue;
             }
             let mut canonical = faces_of.clone();
-            canonical.sort_unstable();
+            canonical.sort_erased();
             if seen_shell_faces.contains(&canonical) {
                 continue;
             }

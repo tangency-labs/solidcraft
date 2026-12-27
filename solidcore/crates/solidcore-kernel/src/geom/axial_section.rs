@@ -561,7 +561,7 @@ pub fn spread_about_axis(
             angles.push(det::atan2(w.dot(e2), w.dot(e1)).rem_euclid(2.0 * PI));
         }
     }
-    angles.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut angles);
     let gap = match (angles.first(), angles.last()) {
         (Some(&a), Some(&b)) => angles
             .iter()
@@ -789,7 +789,7 @@ pub fn axial_section<E>(
         {
             ts.push(0.0);
         }
-        ts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut *ts);
         // Cuts within the tolerance of each other along the meridian are one (an edge's end
         // and its neighbour's start, a vertex).
         ts.dedup_by(|b, a| m.length(*a, *b) <= tol);

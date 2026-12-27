@@ -507,7 +507,7 @@ impl FilletSession<'_> {
     ) -> Result<()> {
         // The first surface query of m_pOther has no effect (it is overwritten).
         self.with_insertion_geometry(k, |k, ti, geometry| {
-            ti.intersect_insert_relate(k, geometry, FilletObject::Intersector)
+            ti.intersect_insert_relate(k, geometry, super::insertion::handle::pack_intersector())
                 .map(|_| ())
         })?;
         let tolerance = self.executive.intersector.this_approx_tol_3d();

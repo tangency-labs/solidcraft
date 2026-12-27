@@ -7,6 +7,7 @@
 //! neck), and stop where the face's triangles do. Display points, not geometry: drawn, never
 //! measured or modelled with.
 
+use cad_geom::sort::SliceSort as _;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 
@@ -239,7 +240,7 @@ impl Triangles<'_> {
                 }
             }
         }
-        pieces.sort_by(|a, b| a.x[0].total_cmp(&b.x[0]));
+        pieces.sort_by_erased(|a, b| a.x[0].total_cmp(&b.x[0]));
         // each piece by where it starts; a piece no other ends where it starts heads a polyline
         let mut starting: std::collections::HashMap<Crossing, Vec<usize>> =
             std::collections::HashMap::new();

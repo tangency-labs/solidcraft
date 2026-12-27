@@ -59,6 +59,7 @@ use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
 use crate::topology::{Brep, BrepId, EdgeId, VertexId};
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::BTreeSet;
 
 /// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
@@ -164,12 +165,10 @@ fn target_edge(object: FilletObject) -> Result<EdgeId> {
 }
 
 /// The topology entity of an intersector mate (an intermediate or target object).
-const fn mate_entity(object: FilletObject) -> Option<EntityRef> {
-    match object {
-        FilletObject::Topology(_, entity) | FilletObject::IntermediateTopology(entity) => {
-            Some(entity)
-        }
-        _ => None,
+const fn mate_entity(object: crate::geom::solution_array::OperandObject) -> Option<EntityRef> {
+    match super::insertion::handle::unpack_topology(object) {
+        Some((_, entity)) => Some(entity),
+        None => None,
     }
 }
 
@@ -357,7 +356,7 @@ impl OpenInput {
     pub(crate) fn capture(target: &Brep) -> Result<Self> {
         let (pieces, _) = boundary_of(target)?;
         let mut faces = p1::faces(target, None)?;
-        faces.sort_unstable();
+        faces.sort_erased();
         let mut edges = pieces
             .iter()
             .enumerate()
@@ -368,7 +367,7 @@ impl OpenInput {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        edges.sort_unstable_by_key(|(edge, _)| *edge);
+        edges.sort_by_key_erased(|(edge, _)| *edge);
         Ok(Self {
             boundary: pieces.into_iter().map(|(_, piece)| piece).collect(),
             edges,
@@ -735,7 +734,10 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         // vertex filters and `GetCommonVertices`): only whether a mate exists is read, so
         // each mate is recorded under its own operand-local id.
         for edge in p1::edges(self.0.target, None)? {
-            let key = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge));
+            let key = super::insertion::handle::pack_topology(
+                super::insertion::geometry::InsertionBody::Target,
+                EntityRef::Edge(edge),
+            );
             if let Some(EntityRef::Edge(other)) = executive
                 .intersector
                 .other_mate(Some(key))
@@ -745,7 +747,10 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             }
         }
         for vertex in p1::vertices(self.0.target, None)? {
-            let key = FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex));
+            let key = super::insertion::handle::pack_topology(
+                super::insertion::geometry::InsertionBody::Target,
+                EntityRef::Vertex(vertex),
+            );
             if let Some(EntityRef::Vertex(other)) = executive
                 .intersector
                 .other_mate(Some(key))
@@ -759,7 +764,9 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             // the ends it had. A split one is not: which of its pieces keeps the id follows
             // the edge's direction, so a part and its mirror image would keep different
             // pieces (#15768). Its pieces stay where they lie between two input faces.
-            let live: BTreeSet<EdgeId> = p1::edges(self.0.target, None)?.into_iter().collect();
+            let live: BTreeSet<EdgeId> = p1::edges(self.0.target, None)?
+                .into_iter()
+                .collect_btree_set();
             for (&edge, ends) in edges {
                 if live.contains(&edge)
                     && crate::topology::edge::vertices(self.0.target, edge, None)? == *ends
@@ -1572,10 +1579,14 @@ impl FilletSession<'_> {
         crate::profile::profile_scope!(k, "blend::session::merge");
         self.executive
             .intersector
-            .set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
+            .set_primary_brep(Some(super::insertion::handle::pack_body(
+                super::insertion::geometry::InsertionBody::Target,
+            )));
         self.executive
             .intersector
-            .set_other_brep(Some(FilletObject::IntermediateBrep));
+            .set_other_brep(Some(super::insertion::handle::pack_body(
+                super::insertion::geometry::InsertionBody::Intermediate,
+            )));
         if self.executive.options.piecewise_merge {
             // DoPiecewiseMerge deletes m_pFilletBrep inside its mark scope
             return self.do_piecewise_merge(k);
@@ -1616,8 +1627,12 @@ impl FilletSession<'_> {
             );
             self.executive.intersector.set_this_approx_tol_3d(tolerance);
             self.with_insertion_geometry(k, |k, ti, geometry| {
-                ti.intersect_insert_relate(k, geometry, FilletObject::Intersector)
-                    .map(|_| ())
+                ti.intersect_insert_relate(
+                    k,
+                    geometry,
+                    super::insertion::handle::pack_intersector(),
+                )
+                .map(|_| ())
             })?;
         }
         if self.executive.options.trimming {

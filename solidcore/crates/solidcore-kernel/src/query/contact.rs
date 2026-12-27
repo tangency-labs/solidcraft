@@ -38,6 +38,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::math::det;
 use cad_geom::affine::{recenter_pair, translated_point, Matrix};
 use cad_geom::interval::{round_down, round_up, Interval};
+use cad_geom::sort::SliceSort as _;
 use cad_geom::Aabb3;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -1100,7 +1101,7 @@ fn bracket(
     // pairs tie closely where two bodies lie along each other; each is visited once here)
     let first_lower = heap.peek().map_or(0.0, |p| p.lower);
     let mut first: Vec<&Pair> = heap.iter().filter(|p| p.lower <= seed).collect();
-    first.sort_by(|x, y| x.lower.total_cmp(&y.lower));
+    first.sort_by_erased(|x, y| x.lower.total_cmp(&y.lower));
     for pair in first {
         k.check_cancelled(OP)?;
         let (Some(fa), Some(fb)) = (pa.faces.get(pair.a.0), pb.faces.get(pair.b.0)) else {

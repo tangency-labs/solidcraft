@@ -47,6 +47,7 @@ use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::surface::side::BoxSide;
 use crate::SolidError;
+use cad_geom::sort::SliceSort as _;
 use std::collections::HashMap;
 
 /// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
@@ -297,7 +298,7 @@ pub fn radial_order(
             }
         }
     }
-    angles.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
+    angles.sort_by_erased(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
     for pair in angles.windows(2) {
         if matches!(pair, [a, b] if a.1 == b.1 && same_bend(a.2, b.2)) {
             return Err(tangent_faces());

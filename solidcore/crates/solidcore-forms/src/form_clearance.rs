@@ -39,12 +39,13 @@
 //! looks, each at one cell or one point of the surface; the answers about one edit share
 //! [`MAX_LOOKS`] of them. It polls the kernel's cancel token. No recursion.
 
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 pub mod raise;
 mod round;
 mod separate;
 mod target;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::form_limit::{largest, Cell, ControlCage, Cut, Links, Place, Weights};
 use solidcore_kernel::eval::vec::VecExt;
@@ -243,7 +244,7 @@ fn keep_low(lowest: &mut Vec<Low>, value: f64, low: impl FnOnce() -> Low) {
         return;
     }
     lowest.push(low());
-    lowest.sort_by(|a, b| a.value.total_cmp(&b.value));
+    lowest.sort_by_erased(|a, b| a.value.total_cmp(&b.value));
     lowest.truncate(MEASURED);
 }
 
@@ -678,7 +679,7 @@ pub fn clearance(
     let faces: Vec<usize> = faces
         .iter()
         .copied()
-        .collect::<BTreeSet<_>>()
+        .collect_btree_set()
         .into_iter()
         .collect();
     let surface = about(cage, origin);

@@ -227,7 +227,7 @@ fn side_meets(
     let ivl = curve.natural_interval();
     at.push(ivl.min());
     at.push(ivl.max());
-    at.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut at);
     at.dedup();
     let zone = brep_zone_tol_3d(k, target.brep, SmallTopoType::NormalSize);
     let points = at

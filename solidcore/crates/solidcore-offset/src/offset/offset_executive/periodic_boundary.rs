@@ -10,6 +10,7 @@
 //! Other seam incidence graphs are refused; they are never joined by projection.
 //! No recursion; walks are bounded by the source and result topology sizes.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::OffsetExecutive;
@@ -234,7 +235,7 @@ fn rim_chain_cut(
     };
     let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
         let mut faces = edge::faces(original, e, None)?;
-        faces.sort_unstable();
+        faces.sort_erased();
         faces.dedup();
         Ok(faces)
     };
@@ -269,10 +270,10 @@ fn rim_chain_cut(
             None => {}
             Some(&(_, _, following)) => {
                 let mut at = vertex::edges(original, next, None)?;
-                at.sort_unstable();
+                at.sort_erased();
                 at.dedup();
                 let mut pair = vec![e, following];
-                pair.sort_unstable();
+                pair.sort_erased();
                 if next == foot || at != pair {
                     return Ok(None);
                 }
@@ -685,7 +686,7 @@ impl OffsetExecutive {
         // ends.
         let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
             let mut faces = edge::faces(original, e, None)?;
-            faces.sort_unstable();
+            faces.sort_erased();
             faces.dedup();
             Ok(faces)
         };
@@ -695,7 +696,7 @@ impl OffsetExecutive {
             let faces = faces_of(e)?;
             for &v in &original.edge(e)?.vertices {
                 let mut at = vertex::edges(original, v, None)?;
-                at.sort_unstable();
+                at.sort_erased();
                 at.dedup();
                 let [x, y] = at[..] else {
                     continue;
@@ -1210,7 +1211,7 @@ impl OffsetExecutive {
                 "separated rim cycles have no unique outer cycle",
             ));
         }
-        classified.sort_by_key(|(outer, _, _)| !*outer);
+        classified.sort_by_key_erased(|(outer, _, _)| !*outer);
         let mut input = FaceCurvesInput::default();
         let mut sources = Vec::new();
         let mut curves = Vec::new();

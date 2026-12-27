@@ -27,6 +27,7 @@
 //! ([`Body::copy`]).
 
 use solidcore::query::api_queries as q;
+use solidcore::sort::CollectBTree as _;
 use std::collections::BTreeMap;
 
 use solidcore::error::EntityRef;
@@ -279,7 +280,7 @@ impl Body {
             .iter()
             .enumerate()
             .map(|(i, &f)| (f, i))
-            .collect();
+            .collect_btree_map();
         let grown = read_body("faces_on_one_surface", self, |_, b| {
             let mut out: Vec<FaceId> = Vec::new();
             for f in seeds {
@@ -436,11 +437,13 @@ fn same_place_slack(body: &Body, record_tolerance: f64) -> Result<f64> {
 
 /// The faces an edge of the record lies between.
 fn faces_of(record: &Record, edge: usize) -> std::collections::BTreeSet<usize> {
-    record
-        .edges
-        .get(edge)
-        .map(|e| e.uses.iter().map(|u| u.face as usize).collect())
-        .unwrap_or_default()
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(e) = record.edges.get(edge) {
+        for u in &e.uses {
+            out.insert(u.face as usize);
+        }
+    }
+    out
 }
 
 /// A periodic face's own seam: an edge all of whose two or more uses are on one face.
@@ -550,8 +553,10 @@ pub fn edge_end(
         .into_iter()
         .filter(|&e| faces_of(record, e).is_subset(&ends))
         .collect();
-    let joined: std::collections::BTreeSet<usize> =
-        between.iter().flat_map(|&e| faces_of(record, e)).collect();
+    let joined: std::collections::BTreeSet<usize> = between
+        .iter()
+        .flat_map(|&e| faces_of(record, e))
+        .collect_btree_set();
     let smooth = joined == ends
         && crate::tangent::edges_smooth_ordered(
             &body,

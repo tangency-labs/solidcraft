@@ -2,6 +2,7 @@
 //! record): evaluation, derivatives, lengths, areas, containment, polylines and triangles.
 //! Sketches produce profiles; the kernel turns them into faces.
 
+use crate::sort::SliceSort as _;
 use std::cell::OnceCell;
 use std::f64::consts::TAU;
 #[cfg(test)]
@@ -323,7 +324,7 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
         });
     }
     let mut order: Vec<usize> = (0..outlines.len()).collect();
-    order.sort_by(|&i, &j| {
+    order.sort_by_erased(|&i, &j| {
         let x = |k: usize| outlines.get(k).map_or(0.0, |o| o.bounds.min.x);
         x(i).total_cmp(&x(j))
     });
@@ -494,7 +495,7 @@ pub trait Seg2Geom {
                 (a.min(b), a.max(b))
             })
             .collect();
-        covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        covered.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         // The end of the segment closes the last gap.
         covered.push((1.0, 1.0));
         let mut pieces = Vec::new();
@@ -1247,7 +1248,7 @@ impl Region2Geom for Region2 {
                     }
                 }
             }
-            xs.sort_by(f64::total_cmp);
+            crate::sort::f64_total(&mut xs);
             for w in xs.chunks(2) {
                 if let [a, b] = w {
                     let p = Vec2::new((a + b) * 0.5, y);
@@ -1290,14 +1291,14 @@ impl Region2Geom for Region2 {
             return Vec::new();
         }
         let mut ys: Vec<f64> = edges.iter().flat_map(|(a, b)| [a.y, b.y]).collect();
-        ys.sort_by(f64::total_cmp);
+        crate::sort::f64_total(&mut ys);
         ys.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
         let x_at =
             |e: &(Vec2, Vec2), y: f64| e.0.x + (y - e.0.y) / (e.1.y - e.0.y) * (e.1.x - e.0.x);
         // Sweep upward: an edge joins the slabs once its lower end is passed and leaves after
         // its upper end, so each slab sorts only the edges crossing it (a finely sampled ring
         // has hundreds of slabs and edges, but four edges in each slab).
-        edges.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        edges.sort_by_erased(|a, b| a.0.y.total_cmp(&b.0.y));
         let mut next = 0;
         let mut span: Vec<&(Vec2, Vec2)> = Vec::new();
         let mut out = Vec::new();
@@ -1310,7 +1311,7 @@ impl Region2Geom for Region2 {
                 next += 1;
             }
             span.retain(|e| e.1.y >= ym);
-            span.sort_by(|a, b| x_at(a, ym).total_cmp(&x_at(b, ym)));
+            span.sort_by_erased(|a, b| x_at(a, ym).total_cmp(&x_at(b, ym)));
             for pair in span.chunks(2) {
                 let [l, r] = pair else { continue };
                 let (a, b) = (Vec2::new(x_at(l, y0), y0), Vec2::new(x_at(r, y0), y0));

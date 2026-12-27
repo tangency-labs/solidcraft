@@ -4,6 +4,7 @@
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
 
 use solidcore_kernel::math::det;
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -467,8 +468,8 @@ impl ShellBox {
                 }
             }
         }
-        forward.sort_unstable();
-        backward.sort_unstable();
+        forward.sort_erased();
+        backward.sort_erased();
         if forward.is_empty() || forward != backward {
             return None;
         }
@@ -508,7 +509,7 @@ fn assign_cavities(
     let mut cavities = vec![Vec::new(); volumes.len()];
     let size = |o: usize| volumes.get(o).copied().unwrap_or(f64::INFINITY);
     let mut order = outer.to_vec();
-    order.sort_by(|&a, &b| size(a).total_cmp(&size(b)).then(a.cmp(&b)));
+    order.sort_by_erased(|&a, &b| size(a).total_cmp(&size(b)).then(a.cmp(&b)));
     // A lone outer shell takes every cavity without any winding, so it needs no box.
     let boxes: Vec<Option<ShellBox>> = order
         .iter()
@@ -639,7 +640,7 @@ fn face_loops(
     owner: &Owners,
     normal: Vec3,
 ) -> Result<Vec<Vec<Vec3>>> {
-    let boundary: BTreeSet<_> = sides.iter().copied().collect();
+    let boundary: BTreeSet<_> = sides.iter().copied().collect_btree_set();
     let mut used = BTreeSet::new();
     let mut loops = Vec::new();
     for &(start, into) in sides {
@@ -856,7 +857,7 @@ fn interior_adjacency(mesh: &TriMesh, tris: &[usize]) -> Result<BTreeMap<usize, 
 
 /// Split `subset` into edge-connected components using `adj`.
 fn connected_subgroups(subset: &[usize], adj: &BTreeMap<usize, Vec<usize>>) -> Vec<Vec<usize>> {
-    let members: BTreeSet<usize> = subset.iter().copied().collect();
+    let members: BTreeSet<usize> = subset.iter().copied().collect_btree_set();
     let mut seen = BTreeSet::new();
     let mut components = Vec::new();
     for &seed in subset {

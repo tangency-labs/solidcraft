@@ -59,6 +59,7 @@ use crate::topology::brep::{p1 as bp, p7 as bp7};
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::topology_traverser::{collect_faces, Marks};
 use crate::topology::{Brep, FaceId};
+use cad_geom::sort::CollectBTree as _;
 
 const OP: &str = "boolean::merge::p3";
 
@@ -1174,7 +1175,7 @@ pub fn copy_component(
     let faces: std::collections::BTreeMap<u64, FaceId> = bp::faces(component, None)?
         .into_iter()
         .map(|f| (face_ref(f).key.0, f))
-        .collect();
+        .collect_btree_map();
     crate::topology::brep::p2::restore_decoded_attributes(
         component,
         core::mem::take(&mut state.attributes),

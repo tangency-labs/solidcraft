@@ -284,6 +284,15 @@ impl SolutionObject for Handle {
         ObjectKind::Other
     }
 }
+impl solidcore::blend::fillet_executive::p3::IntersectorObject for Handle {
+    type Handle = Self;
+    fn into_intersector(self) -> Option<Self> {
+        Some(self)
+    }
+    fn from_intersector(handle: Self) -> Option<Self> {
+        Some(handle)
+    }
+}
 
 enum SolverEntry {
     ConstantRadius(ConstantRadiusAssistedFs),

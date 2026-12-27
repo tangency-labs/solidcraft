@@ -91,23 +91,14 @@ use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::{Brep, FaceId, FaceuseId, RegionId};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SweepCurve(u8, crate::geom::extent1d::Extent1d);
-impl crate::geom::solution_array::SolutionObject for SweepCurve {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<crate::geom::extent1d::Extent1d> {
-        Some(self.1)
-    }
-}
+type SweepCurve = crate::geom::solution_array::OperandObject;
 fn intersection_options(
     a: crate::geom::extent1d::Extent1d,
     b: crate::geom::extent1d::Extent1d,
 ) -> crate::curve::curve::p8::CurveIntersectOptions<SweepCurve> {
     crate::curve::curve::p8::CurveIntersectOptions {
-        handles: [Some(SweepCurve(0, a)), Some(SweepCurve(1, b))],
-        analytic_handles: [Some(SweepCurve(2, a)), Some(SweepCurve(3, b))],
+        handles: [Some(SweepCurve::Curve(0, a)), Some(SweepCurve::Curve(1, b))],
+        analytic_handles: [Some(SweepCurve::Curve(2, a)), Some(SweepCurve::Curve(3, b))],
         ..Default::default()
     }
 }

@@ -184,6 +184,38 @@ pub trait EvalNFunctions {
         -> Result<bool>;
 }
 
+struct RefEvalN<'a, E: ?Sized>(&'a mut E);
+
+impl<E: EvalNFunctions + ?Sized> EvalNFunctions for RefEvalN<'_, E> {
+    fn solution_size(&self) -> f64 {
+        self.0.solution_size()
+    }
+    fn scaled_zero(&self) -> f64 {
+        self.0.scaled_zero()
+    }
+    fn is_converged(&self) -> bool {
+        self.0.is_converged()
+    }
+    fn has_intervals(&self) -> bool {
+        self.0.has_intervals()
+    }
+    fn set_intervals(
+        &mut self,
+        intervals: Option<&ExtentNd>,
+        periodicities: Option<&[bool]>,
+    ) -> Result<()> {
+        self.0.set_intervals(intervals, periodicities)
+    }
+    fn evaluate(
+        &mut self,
+        x: &[f64],
+        f: &mut [f64],
+        jacobian: Option<&mut Matrix>,
+    ) -> Result<bool> {
+        self.0.evaluate(x, f, jacobian)
+    }
+}
+
 /// Finite-difference Jacobian of `eval` at `x` with current values `f`, by central
 /// differences of step `SM_EFF_ZERO_SQRT * (1 + |x_j|)`, clamped to the optional
 /// per-parameter `intervals` (`SmEvalNFunctionsObject::ComputeJacobian`).
@@ -198,6 +230,17 @@ pub trait EvalNFunctions {
 /// `intervals` or `jacobian` is smaller than `f`.
 pub fn compute_jacobian<E: EvalNFunctions + ?Sized>(
     eval: &mut E,
+    x: &mut [f64],
+    f: &[f64],
+    jacobian: &mut Matrix,
+    intervals: Option<&[Extent1d]>,
+) -> Result<()> {
+    compute_jacobian_dyn(&mut RefEvalN(eval), x, f, jacobian, intervals)
+}
+
+#[inline(never)]
+fn compute_jacobian_dyn(
+    eval: &mut dyn EvalNFunctions,
     x: &mut [f64],
     f: &[f64],
     jacobian: &mut Matrix,
@@ -429,6 +472,33 @@ impl<'a, E: EvalNFunctions + ?Sized> LocalSolveNd<'a, E> {
     /// storage exceeds [`crate::limits::MAX_ALLOC_BYTES`], or the elements cannot
     /// be allocated (see [`Matrix::try_new`]).
     pub fn solve_it(&mut self, guess: &[f64], acceptable_accuracy: f64) -> Result<NdSolution> {
+        let mut eval_ref = RefEvalN(&mut *self.evaluator);
+        let mut erased = LocalSolveNd::<dyn EvalNFunctions + '_> {
+            evaluator: &mut eval_ref,
+            desired_accuracy: self.desired_accuracy,
+            acceptable_accuracy: self.acceptable_accuracy,
+            maximum_iterations: self.maximum_iterations,
+            intervals: self.intervals,
+            periodicities: self.periodicities,
+            boundary_handler: self.boundary_handler,
+            max_boundary_hits: self.max_boundary_hits,
+            step_cutting_enabled: self.step_cutting_enabled,
+            guess_unevaluated: self.guess_unevaluated,
+            current_iteration: self.current_iteration,
+            termination_reason: self.termination_reason,
+        };
+        let res = erased.solve_it_dyn(guess, acceptable_accuracy);
+        self.acceptable_accuracy = erased.acceptable_accuracy;
+        self.guess_unevaluated = erased.guess_unevaluated;
+        self.current_iteration = erased.current_iteration;
+        self.termination_reason = erased.termination_reason;
+        res
+    }
+}
+
+impl LocalSolveNd<'_, dyn EvalNFunctions + '_> {
+    #[inline(never)]
+    fn solve_it_dyn(&mut self, guess: &[f64], acceptable_accuracy: f64) -> Result<NdSolution> {
         const OP: &str = "geom::local_solve_nd::LocalSolveNd::solve_it";
         let invalid = |reason| SolidError::InvalidInput {
             operation: OP,

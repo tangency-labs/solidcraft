@@ -9,6 +9,7 @@
 //! a bend would bend edgewise there). Between holds the roll changes evenly with length, the
 //! shorter way round; before the first hold and after the last it is held.
 
+use crate::sort::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::Vec3;
@@ -258,7 +259,7 @@ pub fn lay(path: &[PathSpan], holds: &[Hold]) -> Result<Lay, RibbonRefused> {
             }
         }
     }
-    pins.sort_by(|a, b| a.start().total_cmp(&b.start()));
+    pins.sort_by_erased(|a, b| a.start().total_cmp(&b.start()));
     // Resolve the flat arcs' signs: nearer the roll before, else the first explicit one after.
     let mut resolved: Vec<(f64, f64, usize)> = Vec::with_capacity(pins.len() + holds.len());
     for (k, pin) in pins.iter().enumerate() {

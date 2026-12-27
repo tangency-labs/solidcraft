@@ -74,10 +74,19 @@ impl OriginalSurfaceDeletionAccess<FilletObject> for DeleteAccess<'_, '_> {
         &mut self,
         k: &mut Kernel,
         intersector: &mut crate::boolean::topology_intersector::p1::TopologyIntersector<
-            FilletObject,
+            crate::geom::solution_array::OperandObject,
         >,
         faces: &[FilletObject],
     ) -> Result<()> {
+        use crate::blend::fillet_executive::p3::IntersectorObject;
+        let handles = faces
+            .iter()
+            .copied()
+            .map(|f| {
+                f.into_intersector()
+                    .ok_or_else(|| invalid("deleted face is not an actual topology handle"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         crate::geom::context::Context::with_notification_context(k, |k, context| {
             let intermediate = self
                 .0
@@ -97,7 +106,7 @@ impl OriginalSurfaceDeletionAccess<FilletObject> for DeleteAccess<'_, '_> {
                     context,
                 },
             )?;
-            intersector.delete_faces(k, &mut geometry, faces, None)
+            intersector.delete_faces(k, &mut geometry, &handles, None)
         })?
     }
 }
@@ -195,17 +204,19 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             .intermediate
             .as_mut()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
-        let mate =
-            |edge| match executive
-                .intersector
-                .brep_mate(Some(FilletObject::IntermediateTopology(EntityRef::Edge(
-                    edge,
-                )))) {
-                Some(FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge))) => {
-                    Some(edge)
-                }
-                _ => None,
-            };
+        let mate = |edge| match executive
+            .intersector
+            .brep_mate(Some(super::insertion::handle::pack_topology(
+                super::insertion::geometry::InsertionBody::Intermediate,
+                EntityRef::Edge(edge),
+            )))
+            .and_then(super::insertion::handle::unpack_topology)
+        {
+            Some((super::insertion::geometry::InsertionBody::Target, EntityRef::Edge(edge))) => {
+                Some(edge)
+            }
+            _ => None,
+        };
         let key = |edge| topology_ref(self.fillet_serial, EntityRef::Edge(edge));
         let env = TrimOriginalSurfacesEnv {
             brep_mate: &mate,
@@ -1122,15 +1133,17 @@ impl FilletSession<'_> {
             target_serial: self.objects.target_serial,
         };
         for vertex in p1::vertices(self.objects.target, None)? {
-            if let Some(mate) = self
-                .executive
-                .intersector
-                .other_mate(Some(FilletObject::Topology(
-                    FilletBody::Target,
+            if let Some(mate) = self.executive.intersector.other_mate(Some(
+                super::insertion::handle::pack_topology(
+                    super::insertion::geometry::InsertionBody::Target,
                     EntityRef::Vertex(vertex),
-                )))
-            {
-                let FilletObject::IntermediateTopology(EntityRef::Vertex(other)) = mate else {
+                ),
+            )) {
+                let Some((
+                    super::insertion::geometry::InsertionBody::Intermediate,
+                    EntityRef::Vertex(other),
+                )) = super::insertion::handle::unpack_topology(mate)
+                else {
                     return Err(invalid(
                         "common vertex mate is not actual intermediate topology",
                     ));
@@ -1141,15 +1154,17 @@ impl FilletSession<'_> {
             }
         }
         for edge in p1::edges(self.objects.target, None)? {
-            if let Some(mate) = self
-                .executive
-                .intersector
-                .other_mate(Some(FilletObject::Topology(
-                    FilletBody::Target,
+            if let Some(mate) = self.executive.intersector.other_mate(Some(
+                super::insertion::handle::pack_topology(
+                    super::insertion::geometry::InsertionBody::Target,
                     EntityRef::Edge(edge),
-                )))
-            {
-                let FilletObject::IntermediateTopology(EntityRef::Edge(other)) = mate else {
+                ),
+            )) {
+                let Some((
+                    super::insertion::geometry::InsertionBody::Intermediate,
+                    EntityRef::Edge(other),
+                )) = super::insertion::handle::unpack_topology(mate)
+                else {
                     return Err(invalid(
                         "common edge mate is not actual intermediate topology",
                     ));
@@ -1502,7 +1517,9 @@ mod tests {
             fn original_delete_faces(
                 &mut self,
                 k: &mut Kernel,
-                _: &mut crate::boolean::topology_intersector::p1::TopologyIntersector<FilletObject>,
+                _: &mut crate::boolean::topology_intersector::p1::TopologyIntersector<
+                    crate::geom::solution_array::OperandObject,
+                >,
                 _: &[FilletObject],
             ) -> Result<()> {
                 assert!(k.context.is_mark_locked(self.mark));

@@ -89,6 +89,7 @@
 //! (`SharedRuns::join`), and the ends of the two holes inside one another go. Holes that run
 //! along one another in opposite directions, or along the outer loop, are still refused.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use super::p1::{OffsetExecutive, OffsetOperation};
@@ -2458,7 +2459,7 @@ impl OffsetExecutive {
             let same = eu::orientation(b, edgeuse)? == OrientType::Same;
             let ivl = b.edge(e)?.interval;
             let edge_cuts = at_mut(&mut cuts, gg)?;
-            edge_cuts.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            edge_cuts.sort_by_erased(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             if !same {
                 edge_cuts.reverse();
             }

@@ -11,6 +11,7 @@
 //!
 //! Nothing here proves anything: the caller makes the raises and asks [`super::clearance`].
 
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::form_limit::{ControlCage, Weights};
@@ -312,12 +313,15 @@ fn take(
     mut low: Vec<Find>,
     mut made: impl FnMut(Find) -> Result<Condition>,
 ) -> Result<bool> {
-    low.sort_by(|a, b| {
+    low.sort_by_erased(|a, b| {
         a.value
             .total_cmp(&b.value)
             .then_with(|| a.place.cmp(&b.place))
     });
-    let known: BTreeSet<_> = conditions.iter().map(|c| c.find.place.clone()).collect();
+    let known: BTreeSet<_> = conditions
+        .iter()
+        .map(|c| c.find.place.clone())
+        .collect_btree_set();
     let before = conditions.len();
     let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
     for find in low {

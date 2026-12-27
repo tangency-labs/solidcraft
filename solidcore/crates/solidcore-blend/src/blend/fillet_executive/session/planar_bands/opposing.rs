@@ -568,7 +568,7 @@ fn first_on_face_parameter(
                 }
             }
         }
-        cuts.sort_by(f64::total_cmp);
+        solidcore_kernel::sort::f64_total(&mut cuts);
         cuts.push(iv.hi);
         let mut sub_lo = iv.lo;
         let mut sub_lo_is_iv_lo = true;

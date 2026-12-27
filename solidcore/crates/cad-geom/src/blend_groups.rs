@@ -2,6 +2,7 @@
 //! body before and after them (#6478): a pattern's copies of a round, blended together, give the
 //! body one blend of each copy after the other gives only where no two copies' blends meet.
 
+use crate::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Aabb3;
@@ -35,7 +36,7 @@ pub fn blends_kept_apart(old: &[Aabb3], new: &[Aabb3], copies: &[Vec<Vec3>], tol
             .enumerate()
             .filter(|(_, picks)| picks.iter().any(|p| b.distance_to(*p) <= tol))
             .map(|(c, _)| c)
-            .collect();
+            .collect_btree_set();
         let slot = owner.entry(*group).or_insert(None);
         for c in near {
             match *slot {
@@ -52,7 +53,7 @@ pub fn blends_kept_apart(old: &[Aabb3], new: &[Aabb3], copies: &[Vec<Vec3>], tol
 /// `old` matches one box of `new` at most.
 fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<Aabb3> {
     let mut old: Vec<Aabb3> = old.to_vec();
-    old.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    old.sort_by_erased(|a, b| a.min.x.total_cmp(&b.min.x));
     let mut used = vec![false; old.len()];
     let same = |a: &Aabb3, b: &Aabb3| {
         let (ga, gb) = (a.inflated(tol), b.inflated(tol));
@@ -84,7 +85,7 @@ fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<Aabb3> {
 /// boxes' places.
 fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_by_erased(|&a, &b| {
         let x = |i: usize| boxes.get(i).map_or(f64::INFINITY, |b| b.min.x);
         x(a).total_cmp(&x(b))
     });

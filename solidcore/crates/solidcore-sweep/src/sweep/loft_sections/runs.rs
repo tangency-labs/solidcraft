@@ -58,6 +58,7 @@ use crate::error::{Result, SolidError};
 use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
+use solidcore_kernel::sort::SliceSort as _;
 
 use super::{GAUSS_8, ONE_DERIVATIVE};
 
@@ -870,7 +871,7 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
                     .unwrap_or(true)
             })
             .collect();
-        all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        all.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut changed = false;
         let mut k = 0;
         while k < all.len() {
@@ -924,7 +925,7 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
             }
         }
     }
-    union.sort_by(|a, b| a.0.total_cmp(&b.0));
+    union.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     for c in &mut curves {
         let have = interior(p, &c.knots);
         let (mut knots, mut points) = (c.knots.clone(), c.points.clone());

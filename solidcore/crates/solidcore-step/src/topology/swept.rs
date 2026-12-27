@@ -16,6 +16,7 @@
 //! parameter); pcurves and domains come from the records, never from STEP's parameters.
 
 use crate::vec::Vec3Geom as _;
+use solidcore::sort::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_record::Vec3;
@@ -161,7 +162,7 @@ fn widest_gap(arcs: &[(f64, f64)]) -> Option<(f64, f64)> {
         .filter(|(lo, hi)| lo.is_finite() && hi.is_finite())
         .map(|(lo, hi)| (lo.rem_euclid(TAU), lo.rem_euclid(TAU) + (hi - lo)))
         .collect();
-    a.sort_by(|x, y| x.0.total_cmp(&y.0));
+    a.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let first = a.first()?.0;
     // Swept from the first arc's start: the farthest any arc so far reaches, and the widest gap
     // after it, the last one closing round to the first arc a turn on. An arc reaching past a

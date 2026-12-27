@@ -30,6 +30,7 @@ use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use solidcore::sort::SliceSort as _;
 use solidcore::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use solidcore::surface::surface::Surface;
 
@@ -343,7 +344,7 @@ impl Domains {
                 }
             }
         }
-        hits.sort_by(|p, q| p.0.total_cmp(&q.0));
+        hits.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
         hits
     }
 

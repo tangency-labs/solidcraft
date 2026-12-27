@@ -9,6 +9,7 @@
 //! solid's material regions by their exact oriented winding number `W(R) > 0` from the
 //! infinite region (`W = 0`).
 
+use solidcore_kernel::sort::{btree_map_from, CollectBTree as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::offset::OffsetFailure;
@@ -620,7 +621,7 @@ pub(super) fn mark_void_side_orientations(
         return Ok(());
     };
     clear_void_side_orientations(offset, notifications)?;
-    let live: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
+    let live: BTreeSet<FaceId> = offset.face_list().iter().copied().collect_btree_set();
     let mut marked: BTreeSet<FaceId> = BTreeSet::new();
     for orig_fu in exec.faceuse_to_faces.all_firsts() {
         let orient = eu::faceuse_orientation(original, orig_fu)?;
@@ -1540,7 +1541,7 @@ fn region_windings(
         edges.entry(r_mat).or_default().push((r_void, -1, f));
     }
 
-    let mut winding: BTreeMap<RegionId, i32> = BTreeMap::from([(infinite, 0)]);
+    let mut winding: BTreeMap<RegionId, i32> = btree_map_from([(infinite, 0)]);
     let mut stack = vec![infinite];
     while let Some(r) = stack.pop() {
         let Some(&w) = winding.get(&r) else { continue };

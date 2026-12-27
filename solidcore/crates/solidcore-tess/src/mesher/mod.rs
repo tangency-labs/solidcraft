@@ -42,6 +42,8 @@
     clippy::cast_lossless,
     clippy::map_unwrap_or
 )]
+use cad_geom::sort::CollectBTree as _;
+use cad_geom::sort::SliceSort as _;
 use solidcore::math::det;
 
 mod ball_seeds;
@@ -1825,7 +1827,7 @@ fn omit_exterior_retraces(
     let Some(exterior) = cdt::exterior_chords(&kept, &ranges, &chords) else {
         return;
     };
-    let mut omitted: std::collections::BTreeSet<u32> = edges.iter().copied().collect();
+    let mut omitted: std::collections::BTreeSet<u32> = edges.iter().copied().collect_btree_set();
     for (edge, outer) in edges.into_iter().zip(exterior) {
         if !outer {
             omitted.remove(&edge);
@@ -2252,7 +2254,7 @@ fn touching_nodes(
             }
         }
     }
-    let from: std::collections::BTreeSet<(u32, usize)> = moves.iter().map(|m| m.0).collect();
+    let from: std::collections::BTreeSet<(u32, usize)> = moves.iter().map(|m| m.0).collect_btree_set();
     let mut out = std::collections::BTreeMap::new();
     for (node, to, point) in moves {
         if !from.contains(&to) {
@@ -2518,7 +2520,7 @@ fn interior_point(poly: &[[f64; 2]]) -> Option<[f64; 2]> {
         .windows(2)
         .filter_map(|w| if let &[a, b] = w { Some((a, b)) } else { None })
         .collect();
-    gaps.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+    gaps.sort_by_erased(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
     for (y_lo, y_hi) in gaps {
         let y = 0.5 * (y_lo + y_hi);
         if !(y_lo < y && y < y_hi && y.is_finite()) {
@@ -2545,7 +2547,7 @@ fn interior_point(poly: &[[f64; 2]]) -> Option<[f64; 2]> {
                 _ => None,
             })
             .collect();
-        spans.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+        spans.sort_by_erased(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
         for (x0, x1) in spans {
             let x = 0.5 * (x0 + x1);
             if x.is_finite() && winding_number(poly, [x, y]) != 0 {
@@ -4898,7 +4900,7 @@ fn plan_face_split(
         let pole_ids: std::collections::BTreeSet<u32> = caps
             .iter()
             .flat_map(|c| c.copies.iter().filter_map(|&k| u32::try_from(k).ok()))
-            .collect();
+            .collect_btree_set();
         // Each loop as the rest of the face runs it: its nodes, a cap's copies of its pole
         // replaced by the cap's ring.
         let mut runs: Vec<Vec<usize>> = ranges.iter().map(|r| r.clone().collect()).collect();
@@ -5467,7 +5469,7 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
             .filter_map(|w| Some((w.get(1)? - w.first()?) * speed))
             .filter(|g| *g > 0.0)
             .collect();
-        gaps.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut gaps);
         gaps.get(gaps.len() / 2).copied().unwrap_or(f64::INFINITY)
     };
     let seed = median_gap(f.division.lines(0), f.speed[0])

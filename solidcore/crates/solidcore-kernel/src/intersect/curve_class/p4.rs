@@ -101,7 +101,7 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::periodic_extent1d::PeriodicExtent1d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+use crate::geom::solution_array::OperandObject;
 use crate::geom::tol::{
     are_same, eff_zero, is_degenerate_vec3, scaled_zero2, scaled_zero_of_curve,
     xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ANG_TOL_DEG,
@@ -257,14 +257,7 @@ struct UvSectorIo<O> {
 }
 
 /// The handle of the face surface inside this unit's point drops.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SurfHandle;
-
-impl SolutionObject for SurfHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-}
+type SurfHandle = OperandObject;
 
 // ---- part 2 callees -------------------------------------------------------------------
 
@@ -292,9 +285,9 @@ fn reset<O: ClassObject>(
 
 /// `SmCurveInterval::GetMinUV` (`do_min`) or `GetMaxUV` of interval `index`, starting
 /// from an undefined point.
-fn interval_end_uv<O: ClassObject, G: ClassGeometry<O>>(
+fn interval_end_uv<O: ClassObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     index: usize,
     do_min: bool,
@@ -309,8 +302,8 @@ fn interval_end_uv<O: ClassObject, G: ClassGeometry<O>>(
 // ---- topology members, through the handle hooks ------------------------------------------
 
 /// The B-rep entity behind topology handle `o` ([`ClassGeometry::topology_entity`]).
-fn entity_of<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+fn entity_of<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     o: O,
     op: &'static str,
 ) -> Result<(&'g Brep, EntityRef)> {
@@ -320,8 +313,8 @@ fn entity_of<'g, O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// The handle of entity `e` of B-rep `b` ([`ClassGeometry::topology_handle_in`]).
-fn handle_of<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn handle_of<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     b: &Brep,
     e: EntityRef,
     op: &'static str,
@@ -337,8 +330,8 @@ const fn wrong_kind(op: &'static str, reason: &'static str) -> SolidError {
 }
 
 /// The face of face handle `face`.
-fn face_id<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+fn face_id<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     face: O,
     op: &'static str,
 ) -> Result<(&'g Brep, FaceId)> {
@@ -349,8 +342,8 @@ fn face_id<'g, O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// The edge of edge handle `edge`.
-fn edge_id<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+fn edge_id<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     edge: O,
     op: &'static str,
 ) -> Result<(&'g Brep, EdgeId)> {
@@ -361,8 +354,8 @@ fn edge_id<'g, O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// The edge use of edge use handle `edgeuse`.
-fn edgeuse_id<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+fn edgeuse_id<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     edgeuse: O,
     op: &'static str,
 ) -> Result<(&'g Brep, EdgeuseId)> {
@@ -373,8 +366,8 @@ fn edgeuse_id<'g, O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// The vertex use of vertex use handle `vertexuse`.
-fn vertexuse_id<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+fn vertexuse_id<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     vertexuse: O,
     op: &'static str,
 ) -> Result<(&'g Brep, VertexuseId)> {
@@ -387,9 +380,9 @@ fn vertexuse_id<'g, O: ClassObject, G: ClassGeometry<O>>(
 /// `SmFaceProps::SetProps_Stage2(face, faceIndex, SM_HO_ALL)` (unit `heal.face_props`) on
 /// the face of `face`, its status ignored as upstream; a `NULL` face (dereferenced upstream,
 /// UB-131) and a face handle `geometry` does not resolve are errors.
-fn set_props_stage_2<O: LoopObject, G: ClassGeometry<O>>(
+fn set_props_stage_2<O: LoopObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     props: &mut FaceProps<O>,
     face: Option<O>,
     face_index: u64,
@@ -407,9 +400,9 @@ fn set_props_stage_2<O: LoopObject, G: ClassGeometry<O>>(
 
 /// [`set_props_stage_2`] on the face's B-rep in place
 /// ([`FaceProps::set_props_stage2_mut`]).
-fn set_props_stage_2_mut<O: LoopObject, G: ClassGeometryMut<O>>(
+fn set_props_stage_2_mut<O: LoopObject>(
     k: &Kernel,
-    geometry: &mut G,
+    geometry: &mut dyn ClassGeometryMut<O>,
     props: &mut FaceProps<O>,
     face: Option<O>,
     face_index: u64,
@@ -429,7 +422,7 @@ fn set_props_stage_2_mut<O: LoopObject, G: ClassGeometryMut<O>>(
 }
 
 /// `SmLoop::GetFace` (unit `topology.loopuse`).
-fn loop_face<O: ClassObject, G: ClassGeometry<O>>(geometry: &G, lp: O) -> Result<Option<O>> {
+fn loop_face<O: ClassObject>(geometry: &dyn ClassGeometry<O>, lp: O) -> Result<Option<O>> {
     let (b, EntityRef::Loop(l)) = entity_of(geometry, lp, OP_CROSS)? else {
         return Err(wrong_kind(OP_CROSS, "handle is not a loop"));
     };
@@ -439,8 +432,8 @@ fn loop_face<O: ClassObject, G: ClassGeometry<O>>(geometry: &G, lp: O) -> Result
 }
 
 /// `SmFace::GetUpwardFaceuse` (unit `topology.face_p2`).
-fn face_upward_faceuse<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn face_upward_faceuse<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     face: O,
     op: &'static str,
 ) -> Result<Option<O>> {
@@ -451,8 +444,8 @@ fn face_upward_faceuse<O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// `SmFace::GetSurface` (unit `topology.face_p2`).
-fn face_surface<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+fn face_surface<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     face: O,
     op: &'static str,
 ) -> Result<Option<&'g Surface>> {
@@ -461,8 +454,8 @@ fn face_surface<'g, O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// The B-rep entity of an optional connected-to handle (`NULL` stays `None`).
-fn connected_entity<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn connected_entity<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     o: Option<O>,
     op: &'static str,
 ) -> Result<Option<EntityRef>> {
@@ -471,8 +464,8 @@ fn connected_entity<O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// `SmEdge::GetEdgeuses(edgeuses, NULL, faceuse)` (unit `topology.edge`).
-fn edge_edgeuses<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn edge_edgeuses<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
     faceuse: Option<O>,
     op: &'static str,
@@ -486,27 +479,27 @@ fn edge_edgeuses<O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// `SmEdge::GetCurve` (unit `topology.edge`), dereferenced upstream.
-fn edge_curve<O: ClassObject, G: ClassGeometry<O>>(geometry: &G, edge: O) -> Result<&Curve> {
+fn edge_curve<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> Result<&Curve> {
     let (b, e) = edge_id(geometry, edge, OP_CROSS)?;
     topo_edge::curve(b, e)?.ok_or_else(|| no_curve(OP_CROSS))
 }
 
 /// `SmEdge::GetInterval` (unit `topology.edge`).
-fn edge_interval<O: ClassObject, G: ClassGeometry<O>>(geometry: &G, edge: O) -> Result<Extent1d> {
+fn edge_interval<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> Result<Extent1d> {
     let (b, e) = edge_id(geometry, edge, OP_CROSS)?;
     topo_edge::interval(b, e)
 }
 
 /// `SmEdgeuse::GetEdge` (unit `topology.edgeuse_p1`), dereferenced upstream.
-fn edgeuse_edge<O: ClassObject, G: ClassGeometry<O>>(geometry: &G, edgeuse: O) -> Result<O> {
+fn edgeuse_edge<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edgeuse: O) -> Result<O> {
     let (b, eu) = edgeuse_id(geometry, edgeuse, OP_CROSS)?;
     let e = eu1::edge(b, eu)?.ok_or_else(|| missing_defect(OP_CROSS, EU_NO_EDGE))?;
     handle_of(geometry, b, EntityRef::Edge(e), OP_CROSS)
 }
 
 /// `SmEdgeuse::GetOrientation` (unit `topology.edgeuse_p1`).
-fn edgeuse_orientation<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn edgeuse_orientation<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     edgeuse: O,
     op: &'static str,
 ) -> Result<OrientType> {
@@ -530,9 +523,9 @@ fn edgeuse_orientation<O: ClassObject, G: ClassGeometry<O>>(
 ///
 /// With `bUse3DOnly` true no UV trim curve is created, so the port runs it on a copy of
 /// the B-rep (it takes `&mut Brep`).
-fn edgeuse_evaluate_binormal<O: ClassObject, G: ClassGeometry<O>>(
+fn edgeuse_evaluate_binormal<O: ClassObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     edgeuse: O,
     param: f64,
     point: &mut Vec3,
@@ -571,8 +564,8 @@ fn edgeuse_evaluate_binormal<O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// `SmVertex::GetVertexusesOfFace(face, vertexuses, faceuse)` (unit `topology.vertex`).
-fn vertex_vertexuses_of_face<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn vertex_vertexuses_of_face<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     vertex: O,
     face: Option<O>,
     faceuse: Option<O>,
@@ -591,8 +584,8 @@ fn vertex_vertexuses_of_face<O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// `SmVertexuse::GetVertexuseType() == SmLoopuse_TYPE` (unit `topology.vertexuse`).
-fn vertexuse_is_loop_vertexuse<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn vertexuse_is_loop_vertexuse<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     vertexuse: O,
 ) -> Result<bool> {
     let (b, vu) = vertexuse_id(geometry, vertexuse, OP_CROSS)?;
@@ -606,9 +599,9 @@ fn vertexuse_is_loop_vertexuse<O: ClassObject, G: ClassGeometry<O>>(
 /// does the port run it on a copy of the B-rep (it takes `&mut Brep` there), so the
 /// B-rep is never changed. Copying the whole B-rep for each sector made the seam checks
 /// of a large body slow.
-fn vertexuse_compute_uv_sector<O: ClassObject, G: ClassGeometry<O>>(
+fn vertexuse_compute_uv_sector<O: ClassObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     vertexuse: O,
 ) -> Result<UvSectorIo<O>> {
     let (b, vu) = vertexuse_id(geometry, vertexuse, OP_CROSS)?;
@@ -648,9 +641,9 @@ const CUSP_ANG_RAD: f64 = 1e-3;
 /// `false` (the caller keeps the turn the directions give) for a sector that is no cusp, for
 /// one edge used both ways, and where the edges do not part within the part looked at, or not
 /// with the face between them.
-fn cusp_is_sliver<O: ClassObject, G: ClassGeometry<O>>(
+fn cusp_is_sliver<O: ClassObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     sector: &UvSectorIo<O>,
 ) -> Result<bool> {
     let (Some(beg), Some(end)) = (sector.beg_edgeuse, sector.end_edgeuse) else {
@@ -1142,6 +1135,16 @@ impl<O: ClassObject> CurveClassification<O> {
         index: usize,
         do_min: bool,
     ) -> Result<Option<O>> {
+        self.ivl_bound_edgeuse_obj_dyn(k, geometry, index, do_min)
+    }
+
+    fn ivl_bound_edgeuse_obj_dyn(
+        &self,
+        k: &Kernel,
+        geometry: &dyn ClassGeometry<O>,
+        index: usize,
+        do_min: bool,
+    ) -> Result<Option<O>> {
         // locals
         let ivl = self.at(index)?;
         let tgt_pt_classify = if do_min { &ivl.start } else { &ivl.end };
@@ -1306,10 +1309,10 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// `GetLoopTouches` on the caller's face props.
-    fn loop_touches_with_props<G: ClassGeometry<O>>(
+    fn loop_touches_with_props(
         &self,
         k: &Kernel,
-        geometry: &G,
+        geometry: &dyn ClassGeometry<O>,
         loops: &[O],
         props: &mut FaceProps<O>,
     ) -> Result<(Vec<TouchData<O>>, Option<SolidError>)>
@@ -1335,10 +1338,10 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// [`Self::loop_touches_with_props`] with `SetProps_Stage2` editing the B-rep in place.
-    fn loop_touches_with_props_mut<G: ClassGeometryMut<O>>(
+    fn loop_touches_with_props_mut(
         &self,
         k: &Kernel,
-        geometry: &mut G,
+        geometry: &mut dyn ClassGeometryMut<O>,
         loops: &[O],
         props: &mut FaceProps<O>,
     ) -> Result<(Vec<TouchData<O>>, Option<SolidError>)>
@@ -1352,7 +1355,7 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // must have Face SM_PROPSTAGE_2 Props - when pOptFaceProps is not given
         if props.prop_stage < PropStage::Stage2A {
-            let face = loop_face(&*geometry, loop0)?;
+            let face = loop_face(&geometry, loop0)?;
             let face_index = if props.face_index == UNDEF_ULONG {
                 0
             } else {
@@ -1360,7 +1363,7 @@ impl<O: ClassObject> CurveClassification<O> {
             };
             set_props_stage_2_mut(k, geometry, props, face, face_index)?;
         }
-        self.loop_touches_at_stage_2(k, &*geometry, loops, props, loop0)
+        self.loop_touches_at_stage_2(k, &geometry, loops, props, loop0)
     }
 
     /// The number of times the classification curve crosses each of `loops` in UV space
@@ -1426,15 +1429,15 @@ impl<O: ClassObject> CurveClassification<O> {
             None => &mut local_props,
         };
         let (raw, status) = self.loop_touches_with_props_mut(k, geometry, loops, props)?;
-        self.crossings_from_touches(k, &*geometry, loops, props, raw, status)
+        self.crossings_from_touches(k, geometry, loops, props, raw, status)
     }
 
     /// The crossing part of `GetLoopCrossings` on the encounters `raw` of
     /// `GetLoopTouches` (and the failing status it returned with them).
-    fn crossings_from_touches<G: ClassGeometry<O>>(
+    fn crossings_from_touches(
         &self,
         k: &Kernel,
-        geometry: &G,
+        geometry: &dyn ClassGeometry<O>,
         loops: &[O],
         props: &FaceProps<O>,
         raw: Vec<TouchData<O>>,
@@ -1516,10 +1519,10 @@ impl<O: ClassObject> CurveClassification<O> {
 
     /// The rest of `GetLoopTouches` once the face props are at stage 2.
     #[allow(clippy::too_many_lines)] // one upstream routine
-    fn loop_touches_at_stage_2<G: ClassGeometry<O>>(
+    fn loop_touches_at_stage_2(
         &self,
         k: &Kernel,
-        geometry: &G,
+        geometry: &dyn ClassGeometry<O>,
         loops: &[O],
         props: &mut FaceProps<O>,
         loop0: O,
@@ -1882,10 +1885,10 @@ impl<O: ClassObject> CurveClassification<O> {
     /// The face is that of `props` (`m_pFace`), resolved in the B-rep of
     /// `first_loop_face`.
     #[allow(clippy::too_many_lines)] // one upstream routine
-    fn classify_seam_edgeuse<G: ClassGeometry<O>>(
+    fn classify_seam_edgeuse(
         &self,
         k: &Kernel,
-        geometry: &G,
+        geometry: &dyn ClassGeometry<O>,
         touch: &mut TouchData<O>,
         first: bool,
         first_loop_face: Option<O>,
@@ -2089,10 +2092,10 @@ impl<O: ClassObject> CurveClassification<O> {
     /// The arrive and depart directions of one raw touch pair (the body of
     /// `GetLoopCrossings`' touch loop; a `continue` returns the directions so far).
     #[allow(clippy::too_many_lines)] // one upstream loop body
-    fn classify_touch<G: ClassGeometry<O>>(
+    fn classify_touch(
         &self,
         k: &Kernel,
-        c: &TouchContext<'_, O, G>,
+        c: &TouchContext<'_, O>,
         arrive_touch: &TouchData<O>,
         mut arrive_type: CrvDirOnFaceType,
         mut depart_type: CrvDirOnFaceType,
@@ -2548,9 +2551,9 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// `pSurface->EvaluateDirectionalDerivs(uv, dir, 1, pn)` with the status ignored.
-    fn directional_pn<G: ClassGeometry<O>>(
+    fn directional_pn(
         k: &Kernel,
-        c: &TouchContext<'_, O, G>,
+        c: &TouchContext<'_, O>,
         uv: Point2,
         dir: Vec2,
     ) -> Result<[Vec3; 2]> {
@@ -2568,11 +2571,11 @@ impl<O: ClassObject> CurveClassification<O> {
 }
 
 /// The face and curve state `GetLoopCrossings` shares with its touch loop body.
-struct TouchContext<'a, O, G> {
+struct TouchContext<'a, O> {
     /// The kernel.
     k: &'a Kernel,
     /// The geometry behind the handles.
-    geometry: &'a G,
+    geometry: &'a dyn ClassGeometry<O>,
     /// `pSurface`: the face's surface.
     surface: &'a Surface,
     /// `pFace`.

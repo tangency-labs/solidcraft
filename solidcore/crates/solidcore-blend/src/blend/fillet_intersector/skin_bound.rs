@@ -96,6 +96,7 @@ use crate::offset::construction::bernstein::{Bernstein2, Binomials};
 use crate::query::distance_bound::{pieces_about, BezierPatches, Piece};
 use crate::surface::surface::Surface;
 use crate::{Result, SolidError};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "blend::fillet_intersector::skin_bound::span_bound";
 
@@ -465,7 +466,7 @@ pub(crate) fn round_within_radius(
         None,
         origin,
     )?;
-    spine.sort_by(|a, b| a.uv[1].total_cmp(&b.uv[1]));
+    spine.sort_by_erased(|a, b| a.uv[1].total_cmp(&b.uv[1]));
     let lower = next_up(radius - tolerance);
     let upper = next_down(radius + tolerance);
     let limit_lo = next_up(lower * lower);

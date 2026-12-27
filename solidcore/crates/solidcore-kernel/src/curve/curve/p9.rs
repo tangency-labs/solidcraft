@@ -142,7 +142,7 @@ use crate::geom::global_solver::{
 };
 use crate::geom::pseudo_box::{Projection, PseudoBox};
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType, SortKey,
+    Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType, SortKey,
 };
 use crate::geom::tol::are_same;
 use crate::geom::tree::{NodeData, Tree};
@@ -163,17 +163,10 @@ const NUM_PARAM_GUESS: usize = 40;
 
 /// The handle of a curve inside this unit's own solves (upstream `this`): a curve with
 /// its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
+type CurveHandle = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
+const fn curve_handle(ivl: Extent1d) -> CurveHandle {
+    crate::geom::solution_array::OperandObject::Curve(0, ivl)
 }
 
 /// The ordinal of a continuity (`SmContinuityType` compares as an integer).
@@ -1342,7 +1335,6 @@ impl Curve {
         opts: &CurveSolveOptions<'_, O>,
         requested: SolutionRequested,
     ) -> Result<SolutionArray<O>> {
-        type Op = SolverOperation;
         // no handles: upstream's solutions still name this curve and the other one
         // (whose natural intervals IdenticalSolutions reads)
         if opts.handles == [None, None] {
@@ -1353,7 +1345,7 @@ impl Curve {
                 handles: [Some(own[0]), Some(own[1])],
             };
             return Ok(self
-                .global_curve_solve(
+                .global_curve_solve_erased(
                     k,
                     interval,
                     other,
@@ -1365,6 +1357,41 @@ impl Curve {
                 )?
                 .without_objects());
         }
+        let orig = opts.handles;
+        let erased = crate::geom::solution_array::OperandObject::erase_handles(orig);
+        let inner = CurveSolveOptions {
+            target_distance: opts.target_distance,
+            opt_vectors: opts.opt_vectors,
+            handles: erased,
+        };
+        Ok(self
+            .global_curve_solve_erased(
+                k,
+                interval,
+                other,
+                other_interval,
+                op,
+                dist_tol,
+                &inner,
+                requested,
+            )?
+            .map_objects(|e| e.restore(&orig)))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn global_curve_solve_erased(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        other: &Self,
+        other_interval: &Extent1d,
+        op: SolverOperation,
+        dist_tol: f64,
+        opts: &CurveSolveOptions<'_, crate::geom::solution_array::OperandObject>,
+        requested: SolutionRequested,
+    ) -> Result<SolutionArray<crate::geom::solution_array::OperandObject>> {
+        type Op = SolverOperation;
+        type O = crate::geom::solution_array::OperandObject;
         let [h_this, h_other] = opts.handles;
         let same_curve = core::ptr::eq(self, other);
         let opt = |i: usize| -> Result<Vec3> {
@@ -1756,7 +1783,7 @@ impl Curve {
             property_value: None,
             opt_vectors: &dirs,
             want_comb: false,
-            handle: Some(CurveHandle(self.natural_interval())),
+            handle: Some(curve_handle(self.natural_interval())),
         };
         let sols = self
             .global_property_analysis(
@@ -2010,7 +2037,7 @@ impl Curve {
                 property_value: Some(d),
                 opt_vectors: &normals,
                 want_comb: false,
-                handle: Some(CurveHandle(ivl)),
+                handle: Some(curve_handle(ivl)),
             };
             // (status ignored upstream; as the fork a curve that cannot be classified is
             // not shown on the positive side, tangency-labs/smlib 8311f8e)
@@ -2170,8 +2197,8 @@ mod tests {
 
     fn handles(c1: &Curve, c2: &Curve) -> [Option<CurveHandle>; 2] {
         [
-            Some(CurveHandle(c1.natural_interval())),
-            Some(CurveHandle(c2.natural_interval())),
+            Some(curve_handle(c1.natural_interval())),
+            Some(curve_handle(c2.natural_interval())),
         ]
     }
 

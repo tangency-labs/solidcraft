@@ -2,6 +2,7 @@
 //! moves them so that the cage is mirrored about a plane or repeats around an axis. Plain maths on
 //! the controls and their faces (moved from solidcore-forms' `form_symmetry`, which re-exports it),
 //! so an application takes it here with no kernel.
+use crate::sort::{CollectBTree as _, btree_set_from};
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
@@ -234,8 +235,8 @@ fn sector(
     let mut kept: Vec<bool> = partners.map(|(v, &partner)| v == partner).collect();
     let mut taken = kept.clone();
     let mark = |flags: &mut Vec<bool>, v: usize| flags.get_mut(v).map(|flag| *flag = true);
-    let mut open = BTreeSet::from([(0, control)]);
-    let mut all: BTreeSet<_> = (0..kept.len()).filter_map(ranked).collect();
+    let mut open = btree_set_from([(0, control)]);
+    let mut all: BTreeSet<_> = (0..kept.len()).filter_map(ranked).collect_btree_set();
     while let Some((_, nearest)) = open.pop_first().or_else(|| all.pop_first()) {
         if taken.get(nearest) != Some(&false) {
             continue;
@@ -260,7 +261,7 @@ fn surrounded(cage: Cage<'_>, axis: CircularAxis) -> bool {
         .filter(|&&p| map.distance(p) > ON_FIXED)
         .map(|&p| axis.angle(p))
         .collect();
-    angles.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut angles);
     let Some(&first) = angles.first() else {
         return false;
     };

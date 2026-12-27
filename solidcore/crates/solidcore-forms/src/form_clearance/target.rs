@@ -35,6 +35,7 @@
 //! length. A piece to which 1 does not apply (a corner of the trim, a classification not decided)
 //! keeps its whole surface: never less than the face.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -476,7 +477,7 @@ impl Target {
                 }
             };
             let mut sorted = set;
-            sorted.sort_by(|&i, &j| along(middle(i)).total_cmp(&along(middle(j))));
+            sorted.sort_by_erased(|&i, &j| along(middle(i)).total_cmp(&along(middle(j))));
             let upper: Vec<usize> = sorted.iter().copied().skip(sorted.len() / 2).collect();
             sorted.truncate(sorted.len() / 2);
             shape.push((0, Some([sets.len(), sets.len() + 1])));
@@ -747,7 +748,7 @@ impl Target {
         if !above(0.25, margin) || hull.iter().flatten().any(|x| !x.is_finite()) {
             return Ok(());
         }
-        chords.sort_by(|a, b| b.0.total_cmp(&a.0));
+        chords.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
         // each way across the longest parts: how much of the rectangle it would cut away
         let mut ways: Vec<(f64, f64, [f64; 2])> = Vec::new();
         for &(_, [x, y]) in chords.iter().take(4) {
@@ -763,7 +764,7 @@ impl Target {
                 }
             }
         }
-        ways.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ways.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
         for (gain, h, n) in ways.into_iter().take(3) {
             // a point of the part beyond `h`: from its farthest corner half way back to `h`
             let corner = [f64::from(n[0] > 0.0), f64::from(n[1] > 0.0)];

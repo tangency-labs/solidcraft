@@ -98,7 +98,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::point_set::PointContainment;
-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
+use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::geom::tol::{are_same, are_same_to_tol};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
@@ -1237,14 +1237,7 @@ pub struct DropAndTrim {
 
 /// The object handle of the surface cache `DoTrace` runs on (its solves keep no
 /// objects).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TraceCacheObj;
-
-impl SolutionObject for TraceCacheObj {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-}
+type TraceCacheObj = crate::geom::solution_array::OperandObject;
 
 /// The outputs of `SmSurfaceDropCurve::DoTrace` used by `DropAndTrimCurve`.
 struct Trace {

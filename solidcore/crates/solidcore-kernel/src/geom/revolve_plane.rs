@@ -564,7 +564,7 @@ fn critical_times(seg: &ProfileSeg, aff: Aff) -> Vec<f64> {
         }
     }
     ts.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));
-    ts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut ts);
     ts.dedup();
     if ts.is_empty() {
         ts.extend([0.0, 1.0]);
@@ -738,7 +738,7 @@ pub fn bernstein_roots(b: &[f64]) -> Vec<f64> {
         todo.push((right, mid, hi, depth + 1));
         todo.push((left, lo, mid, depth + 1));
     }
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out.dedup();
     out
 }

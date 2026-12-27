@@ -413,7 +413,7 @@ pub fn split_curves_on_axis(
                 at.push(param);
             }
         }
-        at.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut at);
         let Some((&first, rest)) = at.split_first() else {
             out.push(Some(curve));
             continue;
@@ -512,7 +512,7 @@ fn axis_joints(
             (distance <= zero && parameter.is_finite()).then_some(parameter)
         }));
     }
-    joints.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut joints);
     Ok(joints)
 }
 

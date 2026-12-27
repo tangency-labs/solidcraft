@@ -94,7 +94,7 @@ use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{ran_past_branch_limit, SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
+use crate::geom::solution_array::{SolutionArray, SolutionType};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
@@ -293,17 +293,10 @@ impl OffsetMapAttribute {
 /// The handle of a curve named by the offsetters' solutions: its index among the
 /// curves of the call, whether it is the cache's analytic replacement, and its
 /// natural interval at the time of the call.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PieceHandle(usize, bool, Extent1d);
+type PieceHandle = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for PieceHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.2)
-    }
+const fn piece_handle(index: usize, analytic: bool, ivl: Extent1d) -> PieceHandle {
+    PieceHandle::CurveTag((index as u64) * 2 + analytic as u64, ivl)
 }
 
 /// The cache of offset `index` from `caches` when it was built for `handle` (a
@@ -313,20 +306,26 @@ fn take_cache(
     index: usize,
     handle: Option<PieceHandle>,
 ) -> Option<CurveCache<PieceHandle>> {
-    let slot = 2 * index + handle.map_or(0, |h| usize::from(h.1));
+    let slot = handle.map_or(2 * index, |h| h.tag() as usize);
     let (built_for, cache) = caches.get_mut(slot)?.take()?;
-    (Some(built_for) == handle).then_some(cache)
+    let matches = match (built_for, handle) {
+        (PieceHandle::CurveTag(t1, i1), Some(PieceHandle::CurveTag(t2, i2))) => {
+            t1 == t2 && i1 == i2
+        }
+        _ => Some(built_for) == handle,
+    };
+    matches.then_some(cache)
 }
 
 /// Puts the cache of offset `index`, built for `handle`, back into `caches`.
 fn put_cache(
     caches: &mut [Option<(PieceHandle, CurveCache<PieceHandle>)>],
-    index: usize,
+    _index: usize,
     handle: Option<PieceHandle>,
     cache: Option<CurveCache<PieceHandle>>,
 ) {
     if let (Some(h), Some(c)) = (handle, cache) {
-        let slot = 2 * index + usize::from(h.1);
+        let slot = h.tag() as usize;
         if let Some(s) = caches.get_mut(slot) {
             *s = Some((h, c));
         }
@@ -346,8 +345,8 @@ fn closest_distance(
 ) -> Result<Option<f64>> {
     let oi = orig.natural_interval();
     let opts = GlobalPointSolveOptions {
-        handle: Some(PieceHandle(index, false, oi)),
-        analytic_handle: Some(PieceHandle(index, true, oi)),
+        handle: Some(piece_handle(index, false, oi)),
+        analytic_handle: Some(piece_handle(index, true, oi)),
         ..GlobalPointSolveOptions::default()
     };
     let sols = orig.global_point_solve(
@@ -478,7 +477,7 @@ pub fn fix_bow_tie(
             property_value: Some(offset_distance),
             opt_vectors: &vectors,
             want_comb: false,
-            handle: Some(PieceHandle(0, false, ivl)),
+            handle: Some(piece_handle(0, false, ivl)),
         };
         let sols = ignored(offset_curve.global_property_analysis(
             k,
@@ -1352,12 +1351,12 @@ impl CompositeCurve {
                 let other_ivl = other.curve.natural_interval();
                 let opts = CurveIntersectOptions {
                     handles: [
-                        Some(PieceHandle(ii, false, curr_ivl)),
-                        Some(PieceHandle(jj, false, other_ivl)),
+                        Some(piece_handle(ii, false, curr_ivl)),
+                        Some(piece_handle(jj, false, other_ivl)),
                     ],
                     analytic_handles: [
-                        Some(PieceHandle(ii, true, curr_ivl)),
-                        Some(PieceHandle(jj, true, other_ivl)),
+                        Some(piece_handle(ii, true, curr_ivl)),
+                        Some(piece_handle(jj, true, other_ivl)),
                     ],
                     ..CurveIntersectOptions::default()
                 };
@@ -1438,9 +1437,11 @@ impl CompositeCurve {
                             }
                             // may snap the interval by tol to existing knots (status ignored)
                             if let Some(c) = offsets.get_mut(ii) {
-                                // the curve changes: its cache is rebuilt
-                                if let Some(slot) = caches.get_mut(ii) {
-                                    *slot = None;
+                                // the curve changes: invalidate both raw and analytic cache slots
+                                for slot in [2 * ii, 2 * ii + 1] {
+                                    if let Some(entry) = caches.get_mut(slot) {
+                                        *entry = None;
+                                    }
                                 }
                                 let _ = ignored(c.curve.trim(k, &mut trim_ivl, TrimMode::Notify))?;
                             }

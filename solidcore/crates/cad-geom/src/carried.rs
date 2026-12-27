@@ -406,7 +406,7 @@ fn sampled(legs: &[Leg], ends: [PathEnd; 2]) -> Option<(Vec<Station>, bool)> {
         places.extend(first.places());
         places.extend(last.places().map(|d| length - d));
     }
-    places.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut places);
     places.dedup_by(|b, a| *b - *a <= SAME);
     let mut out: Vec<Station> = Vec::with_capacity(places.len());
     let mut i = 0;

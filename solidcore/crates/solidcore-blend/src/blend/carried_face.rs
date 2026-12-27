@@ -39,6 +39,7 @@ use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -1717,7 +1718,7 @@ pub fn carried_loop(
         ));
     }
     let mut edges = edges.to_vec();
-    edges.sort_unstable();
+    edges.sort_erased();
     edges.dedup();
     if edges.len() < 2 {
         return Ok(None);
@@ -1806,7 +1807,7 @@ pub fn carried_loop(
     if faces.is_empty() {
         return Ok(None);
     }
-    faces.sort_unstable();
+    faces.sort_erased();
     let pick = if normal.x.abs() < 0.9 {
         Vec3::new(1.0, 0.0, 0.0)
     } else {

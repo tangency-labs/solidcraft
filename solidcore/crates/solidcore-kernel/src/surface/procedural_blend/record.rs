@@ -1388,7 +1388,7 @@ impl CornerRecord {
                         }
                     }
                 }
-                breaks.sort_by(f64::total_cmp);
+                cad_geom::sort::f64_total(&mut breaks);
                 if mixed_breaks_split(&breaks) {
                     return Err(refuse(
                         "sides",

@@ -4,6 +4,7 @@
 //! and floor, a boss's sides and top) with its rim reaching into the band, the strip of the
 //! face between the edge and the round's rail ([`islands_in_band`]).
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use crate::blend::chamfer_side::wedge_at_middle;
@@ -65,7 +66,7 @@ pub fn islands_in_band(
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
-        .collect();
+        .collect_btree_set();
     let mut found: Vec<BandIsland> = Vec::new();
     for &(e, r) in picked {
         let wedge = wedge_at_middle(k, b, e)?;

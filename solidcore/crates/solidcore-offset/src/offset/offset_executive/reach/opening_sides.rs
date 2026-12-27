@@ -44,6 +44,7 @@
 //!
 //! Bounds: no recursion; at most [`MAX_LINKS`] pieces and [`MAX_LOOKS`] intervals a side.
 
+use solidcore_kernel::sort::btree_set_from;
 use std::collections::{BTreeSet, VecDeque};
 
 use super::opening::Section;
@@ -208,7 +209,7 @@ fn rim(
         return Ok(None);
     };
     let mut pieces = VecDeque::from([(first.open_use, true)]);
-    let mut taken = BTreeSet::from([first.edge]);
+    let mut taken = btree_set_from([first.edge]);
     let mut ends = first.ends;
     let mut beyond = [None; 2];
     for (upper, (end, beyond)) in ends.iter_mut().zip(&mut beyond).enumerate() {

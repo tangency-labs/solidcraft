@@ -67,6 +67,7 @@
 //!   the meet can sit `2 tol / sin(theta)` past the classified end. The end moves onto
 //!   the crossing the edge's curve makes with the face.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
@@ -1374,7 +1375,7 @@ fn prune_detached_extension_pieces(
         return Ok(());
     }
     // Retain any piece still edge-connected in `sheet` to a piece covering the blended edge.
-    let candidates: BTreeSet<FaceId> = kept_of_s.iter().map(|&(p, _)| p).collect();
+    let candidates: BTreeSet<FaceId> = kept_of_s.iter().map(|&(p, _)| p).collect_btree_set();
     let mut front: Vec<FaceId> = keep.iter().copied().collect();
     while let Some(f) = front.pop() {
         for e in face::p4::edges(sheet, f, None, false, None)? {
@@ -3943,8 +3944,10 @@ impl FilletSession<'_> {
                     // rolls on) at a sharp edge. One that runs on from it tangentially (a
                     // round already on the face) is no cliff: the rail would roll over
                     // onto it, and the ball does not fit between.
-                    let rolled_supports: BTreeSet<FaceId> =
-                        supports.intersection(&rolled_on).copied().collect();
+                    let rolled_supports: BTreeSet<FaceId> = supports
+                        .intersection(&rolled_on)
+                        .copied()
+                        .collect_btree_set();
                     if let Some((g, r)) = crease_across_tangent_edge(
                         k,
                         self.objects.target,
@@ -4799,7 +4802,7 @@ impl FilletSession<'_> {
         let roll_over_pass = self.executive.roll_over_pass;
         self.with_target_env(k, |k, b, env, identity| {
             let before: BTreeSet<FaceId> =
-                crate::topology::brep::p1::faces(b, None)?.into_iter().collect();
+                crate::topology::brep::p1::faces(b, None)?.into_iter().collect_btree_set();
             let source_key = |e: EntityRef| notify_key(&sheet, e);
             p3::merge_brep(k, env, b, &sheet, &source_key, None, None, false)?;
             let mut copies: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)?

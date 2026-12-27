@@ -49,6 +49,7 @@
 //! stores are empty. `take_fillet_brep` gives the fillet B-rep its objects' attributes
 //! less `m_pAttributeE`.
 
+use solidcore_kernel::sort::CollectBTree as _;
 pub mod insertion;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -533,8 +534,11 @@ impl SolverObject {
 struct SecondBase<'target> {
     body: &'target mut Brep,
     serial: u64,
-    intersector:
-        Option<crate::boolean::topology_intersector::p1::TopologyIntersector<FilletObject>>,
+    intersector: Option<
+        crate::boolean::topology_intersector::p1::TopologyIntersector<
+            crate::geom::solution_array::OperandObject,
+        >,
+    >,
 }
 
 /// WR-459: the target's edges before filleting, each with its end vertices
@@ -10953,7 +10957,7 @@ pub fn runs_on_across_seams(
 ) -> Result<Vec<RunOn<EdgeId>>> {
     use crate::blend::blend_corner::end::{side_edgeuse_across_seam_vertex, SIDE_EDGE_CHAIN_STEPS};
     use crate::topology::edgeuse::p1 as eu1;
-    let mut taken: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let mut taken: BTreeSet<EdgeId> = edges.iter().copied().collect_btree_set();
     let mut run_ons = Vec::new();
     for (source, &id) in edges.iter().enumerate() {
         // any of its edge uses walks the curve (the blend edge use, which evaluates the

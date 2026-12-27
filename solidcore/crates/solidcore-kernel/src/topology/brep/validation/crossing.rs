@@ -198,7 +198,7 @@ pub fn first_crossing(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
         k.check_cancelled(OP)?;
         let bbox = face_box(k, b, f)?;
         let mut own = face_edges(b, f)?;
-        own.sort_unstable();
+        cad_geom::sort::SliceSort::sort_erased(own.as_mut_slice());
         own.dedup();
         edges.extend(own.iter().copied());
         facts.push(FaceFacts {
@@ -210,7 +210,7 @@ pub fn first_crossing(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
             proved: Cell::new(None),
         });
     }
-    edges.sort_unstable();
+    cad_geom::sort::SliceSort::sort_erased(edges.as_mut_slice());
     edges.dedup();
     let index = SpatialIndex::new(facts.iter().map(|x| x.bbox));
     let mut copy: Option<Brep> = None;

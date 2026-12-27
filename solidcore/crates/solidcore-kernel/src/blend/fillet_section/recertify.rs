@@ -946,7 +946,7 @@ fn recertify_in_frame(
     let proved_before = from.map_or(0, |from| from.spans);
     let spans: Vec<usize> = {
         let mut s = span_of.clone();
-        s.sort_unstable();
+        cad_geom::sort::usize_ord(&mut s);
         s.dedup();
         s
     };

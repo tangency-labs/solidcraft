@@ -657,7 +657,7 @@ fn issue_1113_open_chain_revolves_into_a_joined_sheet() {
         .abs();
         areas.push(a);
     }
-    areas.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut areas);
     for (got, want) in areas.iter().zip([14.0 * pi, 16.0 * pi]) {
         assert!(
             (got - want).abs() <= 1e-8 * want,
@@ -735,7 +735,7 @@ fn issue_1463_drilled_hole_profile_revolves_part_way_into_a_joined_sheet() {
             .abs();
             areas.push(a);
         }
-        areas.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut areas);
         for (got, want) in areas.iter().zip(want) {
             assert!(
                 (got - want).abs() <= 1e-8 * want,

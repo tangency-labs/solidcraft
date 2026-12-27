@@ -348,7 +348,7 @@ impl C3 {
             }
             C3::Line { .. } => {}
         }
-        out.sort_by(f64::total_cmp);
+        solidcore_kernel::sort::f64_total(&mut out);
         // Only equal knots merge: a span narrower than rounding can still carry a whole arc.
         out.dedup();
         out

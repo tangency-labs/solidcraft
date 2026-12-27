@@ -18,6 +18,7 @@
 //!
 //! Deviations: none.
 
+use solidcore::sort::{btree_set_from, SliceSort as _};
 use std::collections::BTreeSet;
 
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -336,7 +337,7 @@ pub fn faces_met_first(
             met.push(MetFirst { face, points });
         }
     }
-    met.sort_by_key(|m| m.face);
+    met.sort_by_key_erased(|m| m.face);
     Ok(met)
 }
 
@@ -523,7 +524,7 @@ fn tag(cur: &Body, mapped: &Order, far: &[EdgeId]) -> Result<()> {
     let mut b = cur.lock();
     for (i, &f) in mapped.faces.iter().enumerate() {
         let piece = Piece {
-            faces: BTreeSet::from([i]),
+            faces: btree_set_from([i]),
             ..Piece::default()
         };
         provenance::attach(&mut b, EntityRef::Face(f), piece)?;
@@ -1019,7 +1020,7 @@ pub fn extrude_to_next(
         tags.push((
             Carrier::Face(i),
             Origin {
-                prism: BTreeSet::from([i]),
+                prism: btree_set_from([i]),
                 start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
                 far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
                 ..Origin::default()
@@ -1033,7 +1034,7 @@ pub fn extrude_to_next(
         let tags = (0..tmapped.faces.len())
             .map(|fi| {
                 let origin = Origin {
-                    body: BTreeSet::from([(j, fi)]),
+                    body: btree_set_from([(j, fi)]),
                     ..Origin::default()
                 };
                 (Carrier::Face(fi), origin)

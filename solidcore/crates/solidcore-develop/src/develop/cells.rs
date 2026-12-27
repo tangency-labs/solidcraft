@@ -355,7 +355,7 @@ fn coordinate_parts(
             continue;
         }
         let up = x1.lo > 0.0;
-        cands.sort_by(f64::total_cmp);
+        solidcore_kernel::sort::f64_total(&mut cands);
         if !up {
             cands.reverse();
         }
@@ -422,7 +422,7 @@ fn merge(pu: &[Piece], pv: &[Piece], t0: f64, t1: f64) -> Result<Vec<Part>> {
         .collect();
     breaks.push(t0);
     breaks.push(t1);
-    breaks.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut breaks);
     breaks.dedup();
 
     let span_at = |pieces: &[Piece], m: f64| -> Option<(Option<usize>, [usize; 2])> {

@@ -122,7 +122,7 @@
 use std::collections::BTreeMap;
 
 use crate::blend::fillet_executive::p3::{
-    ErrorInfo, ExecutionOptions, ExecutiveAccess, FilletExecutive,
+    ErrorInfo, ExecutionOptions, ExecutiveAccess, FilletExecutive, IntersectorObject,
 };
 pub use crate::blend::fillet_executive::supported::is_radius_supported;
 pub(crate) use crate::blend::fillet_executive::supported::SUPPORTED_TOLERANCES;
@@ -139,8 +139,6 @@ use crate::error::blend::BlendFailure;
 use crate::error::EntityRef;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::SolutionObject;
-use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
 use crate::math::{Point3, EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -391,7 +389,7 @@ impl<O: Copy + PartialEq> ErrorInfo<O> {
 ///
 /// A production session can load its concrete solvers without implementing unrelated
 /// executive operations. Full adapters retain their behavior through delegation.
-pub trait SolverLoadingAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait SolverLoadingAccess<O: IntersectorObject> {
     /// The retained concrete solver's mutable base.
     ///
     /// # Errors
@@ -429,7 +427,7 @@ pub trait SolverLoadingAccess<O: ClassObject + SolutionObject + Ord> {
 
 impl<O, A> SolverLoadingAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn load_solver_base_mut(
@@ -468,7 +466,7 @@ pub struct ExecutiveObjects<O> {
     pub edge_attribute: O,
 }
 
-impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// `SmFilletExecutive(crContext, pTargetBrep)`: no fillet B-rep, empty lists and
     /// maps, the upstream switch defaults, the `SmMerge(crContext)` intersector
     /// (`SM_EFF_ZERO_SQ`, 30 degrees) ignoring tangency, and the error info pointing
@@ -951,7 +949,7 @@ pub enum CornerCreation<O> {
     },
 }
 
-impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// `SmFilletExecutive::CreateFilletCorners`: create corners in the native
     /// filleted-vertex order using the owner's actual corner factory and store.
     ///
@@ -1316,7 +1314,7 @@ fn curve_as_bspline(
 
 /// Live adapter operations used by `CollectTangentEdgeSequence` and
 /// `CreateSmoothEdgeSequence`.
-pub trait SmoothSequenceAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait SmoothSequenceAccess<O: IntersectorObject> {
     /// `pEdge->GetEdgeuses(sEdgeuses)` (used by `GetFilletSolverOfEdge`).
     ///
     /// # Errors
@@ -1847,14 +1845,23 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct H(u32);
-    impl ClassObject for H {
+    impl crate::intersect::point_class::ClassObject for H {
         fn class_kind(&self) -> crate::intersect::point_class::ClassObjectKind {
             crate::intersect::point_class::ClassObjectKind::Other
         }
     }
-    impl SolutionObject for H {
+    impl crate::geom::solution_array::SolutionObject for H {
         fn kind(&self) -> crate::geom::solution_array::ObjectKind {
             crate::geom::solution_array::ObjectKind::Other
+        }
+    }
+    impl IntersectorObject for H {
+        type Handle = Self;
+        fn into_intersector(self) -> Option<Self> {
+            Some(self)
+        }
+        fn from_intersector(handle: Self) -> Option<Self> {
+            Some(handle)
         }
     }
 

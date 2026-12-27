@@ -4,6 +4,7 @@
 //! view's plane through the axis cuts the ring there, and each cut is a circle of the tube's
 //! radius lying flat on the view. Any other view shows the tube as no circle.
 
+use crate::sort::SliceSort as _;
 use cad_values::Vec3;
 
 use crate::vec_geom::Vec3Geom;
@@ -76,7 +77,7 @@ pub fn tangents_along(
         minor - major,
         -(major + minor),
     ];
-    reach.sort_by(|a, b| b.total_cmp(a));
+    reach.sort_by_erased(|a, b| b.total_cmp(a));
     Ok(reach.map(|r| (r, center + way * r)))
 }
 

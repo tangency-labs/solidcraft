@@ -423,7 +423,7 @@ pub fn open_stretches(
             cuts.push(t);
         }
     }
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     let zone = brep_zone_tol_3d(k, body, SmallTopoType::NormalSize);
     let mut classifier = BrepClassifier::of_brep(body);
@@ -513,7 +513,7 @@ fn runs_on_face(
             }
         }
     }
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     let mut runs: Vec<[f64; 2]> = Vec::new();
     for w in cuts.windows(2) {
         let &[t0, t1] = w else {

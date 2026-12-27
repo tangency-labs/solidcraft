@@ -18,6 +18,7 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
+use cad_geom::sort::SliceSort as _;
 pub mod line_family;
 
 use crate::math::det;
@@ -1383,7 +1384,7 @@ fn segment_within(s: Point2, e: Point2, chords: &[(Point2, Point2)], r: f64) -> 
         .filter_map(|&(p, q)| capsule_params(s, e, p, q, r))
         .filter(|&(lo, hi)| hi >= 0.0 && lo <= 1.0)
         .collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    spans.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let mut reach = 0.0;
     for (lo, hi) in spans {
         if lo > reach {

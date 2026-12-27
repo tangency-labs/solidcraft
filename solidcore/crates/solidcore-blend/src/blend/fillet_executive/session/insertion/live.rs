@@ -6,6 +6,7 @@ use super::super::{
     SessionObjects, SolidError, SolverObject,
 };
 use super::geometry::{InsertionBody, InsertionGeometry, InsertionNotifications, SurfaceBinding};
+use super::handle;
 use super::{
     begin_face_marker, edge_attribute_users, end_face_marker, has_edge_attribute, FaceMarker,
     TargetTopologyChanges,
@@ -17,6 +18,7 @@ use crate::blend::fillet_geom::p4::{IntersectionFaceRole, IntersectionTopologyCo
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_solver::p2::SolverErrorObject;
 use crate::boolean::topology_intersector::{p1::TopologyIntersector, p3::CurveOnSurfaces};
+use crate::geom::solution_array::OperandObject;
 use crate::geom::{context::Context, object::ObjectRef};
 use crate::topology::{brep::p3::topology_ref, edgeuse, BrepId};
 
@@ -48,14 +50,14 @@ impl InsertionSurface {
 /// A replacement or relocation is an explicit capability boundary.
 #[derive(Debug)]
 pub(super) struct LiveCurveBinding {
-    object: FilletObject,
+    object: OperandObject,
     identity: ObjectRef,
 }
 
 pub(super) struct LiveGeometryInsertion<'a> {
     pub(super) k: &'a mut Kernel,
     pub(super) context: &'a mut Context,
-    pub(super) ti: &'a mut TopologyIntersector<FilletObject>,
+    pub(super) ti: &'a mut TopologyIntersector<OperandObject>,
     pub(super) intermediate: &'a mut Brep,
     pub(super) curves: &'a mut super::curves::InsertionCurves,
     pub(super) attributes: &'a mut AttributeStore,
@@ -69,7 +71,11 @@ pub(super) struct LiveGeometryInsertion<'a> {
     pub(super) target_serial: u64,
     /// A surface/surface fillet's second base B-rep, its identity and its own
     /// intersector (lent to the second rails' merges by `with_rail_base`).
-    pub(super) second_base: Option<(&'a mut Brep, u64, &'a mut TopologyIntersector<FilletObject>)>,
+    pub(super) second_base: Option<(
+        &'a mut Brep,
+        u64,
+        &'a mut TopologyIntersector<OperandObject>,
+    )>,
     /// The body the current merge's base face is recorded as in error notes.
     pub(super) base_label: FilletBody,
 }
@@ -101,7 +107,7 @@ impl LiveGeometryInsertion<'_> {
             key: self.context.geometry_key(curve.notify_identity_slot())?,
         };
         Ok(Some(LiveCurveBinding {
-            object: FilletObject::IntermediateCurve(edge),
+            object: handle::pack_curve(InsertionBody::Intermediate, edge),
             identity,
         }))
     }
@@ -118,7 +124,7 @@ impl LiveGeometryInsertion<'_> {
             key: self.context.geometry_key(curve.notify_identity_slot())?,
         };
         Ok(Some(LiveCurveBinding {
-            object: FilletObject::Curve(FilletBody::Pseudo, edge),
+            object: handle::pack_curve(InsertionBody::Pseudo, edge),
             identity,
         }))
     }
@@ -128,7 +134,7 @@ impl LiveGeometryInsertion<'_> {
         target: &mut Brep,
         call: impl FnOnce(
             &mut Kernel,
-            &mut TopologyIntersector<FilletObject>,
+            &mut TopologyIntersector<OperandObject>,
             &mut InsertionGeometry<'_>,
         ) -> Result<T>,
     ) -> Result<T> {
@@ -207,7 +213,7 @@ impl LiveGeometryInsertion<'_> {
         &mut self,
         target: &mut Brep,
         face: FaceId,
-        other: Option<FilletObject>,
+        other: Option<OperandObject>,
     ) -> Result<()> {
         let actual = if target.face(face)?.surface.is_some() {
             Some(
@@ -230,16 +236,16 @@ impl LiveGeometryInsertion<'_> {
         target: &mut Brep,
         face: FaceId,
         tolerance: f64,
-        curve: FilletObject,
-        uv: Option<FilletObject>,
+        curve: OperandObject,
+        uv: Option<OperandObject>,
         managed: EdgeId,
         deleted: &mut Vec<EdgeId>,
     ) -> Result<()> {
         self.with_geometry(pseudo, target, |k, ti, geometry| {
             let input = CurveOnSurfaces {
                 surface: geometry
-                    .face_surface(FilletObject::Topology(
-                        FilletBody::Target,
+                    .face_surface(handle::pack_topology(
+                        InsertionBody::Target,
                         EntityRef::Face(face),
                     ))
                     .ok_or_else(|| invalid("original target Face missing"))?,
@@ -249,8 +255,11 @@ impl LiveGeometryInsertion<'_> {
                 uv_curve1: uv,
                 uv_curve2: None,
                 brep_edge: None,
-                other_edge: Some(FilletObject::IntermediateTopology(EntityRef::Edge(managed))),
-                ti: Some(FilletObject::Intersector),
+                other_edge: Some(handle::pack_topology(
+                    InsertionBody::Intermediate,
+                    EntityRef::Edge(managed),
+                )),
+                ti: Some(handle::pack_intersector()),
                 classifications: None,
             };
             let attempt = ti.merge_curve_on_surfaces_linked_attempt(k, geometry, &input);
@@ -261,11 +270,11 @@ impl LiveGeometryInsertion<'_> {
             }
             if let Some(edges) = attempt.output.deleted_edges {
                 for edge in edges {
-                    match edge {
-                        FilletObject::IntermediateTopology(EntityRef::Edge(edge)) => {
+                    match handle::unpack_topology(edge) {
+                        Some((InsertionBody::Intermediate, EntityRef::Edge(edge))) => {
                             deleted.push(edge);
                         }
-                        FilletObject::Topology(FilletBody::Target, EntityRef::Edge(_)) => {}
+                        Some((InsertionBody::Target, EntityRef::Edge(_))) => {}
                         _ => return Err(invalid("deleted edge outside actual merge operands")),
                     }
                 }
@@ -287,9 +296,9 @@ impl LiveGeometryInsertion<'_> {
                 "the managed edge and the rail a corner merges are edges of the bodies the fillet built, each with its curve",
             )
         })?;
-        let actual = match binding.object {
-            FilletObject::IntermediateCurve(e) => self.intermediate.edge(e)?.curve.as_ref(),
-            FilletObject::Curve(FilletBody::Pseudo, e) => pseudo.brep().edge(e)?.curve.as_ref(),
+        let actual = match handle::unpack_curve(binding.object) {
+            Some((InsertionBody::Intermediate, e)) => self.intermediate.edge(e)?.curve.as_ref(),
+            Some((InsertionBody::Pseudo, e)) => pseudo.brep().edge(e)?.curve.as_ref(),
             _ => return Err(invalid("corner curve not in actual retained bodies")),
         }
         .ok_or_else(|| invalid("captured corner Curve removed"))?;
@@ -440,7 +449,7 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         // own, as it does for a corner's curve.
         let uv = match pseudo.original_uv_curve(edge)? {
             Some(uv_curve) if uv_on_face(self.k, pseudo, edge, uv_curve, target, face, tol)? => {
-                Some(FilletObject::UvCurve(FilletBody::Pseudo, mate))
+                Some(handle::pack_uv_curve(InsertionBody::Pseudo, mate))
             }
             _ => None,
         };
@@ -467,7 +476,7 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
             target,
             face,
             tol,
-            FilletObject::Curve(FilletBody::Pseudo, edge),
+            handle::pack_curve(InsertionBody::Pseudo, edge),
             uv,
             managed,
             deleted,
@@ -497,9 +506,11 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
             }
             // `RegisterExistingSSI(pBaseFace->GetSurface(), pFilletSurface, ..)` with a
             // surface no face owns: stored, never matched by a face loop's query.
-            Some(owned @ InsertionSurface::Owned(_)) => {
-                self.register_bound_handle(target, face, Some(owned.handle()))
-            }
+            Some(InsertionSurface::Owned(g)) => self.register_bound_handle(
+                target,
+                face,
+                Some(handle::pack_owned_fillet_surface(*g)),
+            ),
             None => self.register_bound_intersection(target, face, None),
         }
     }
@@ -694,10 +705,10 @@ impl FilletSession<'_> {
         let result = (|| {
             self.executive
                 .intersector
-                .set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
+                .set_primary_brep(Some(handle::pack_body(InsertionBody::Target)));
             self.executive
                 .intersector
-                .set_other_brep(Some(FilletObject::IntermediateBrep));
+                .set_other_brep(Some(handle::pack_body(InsertionBody::Intermediate)));
             self.set_fillet_brep_edge_map(k)?;
             Context::with_notification_context(k, |k, context| {
                 self.executive.insert_intersection_topology(
@@ -1004,7 +1015,7 @@ mod tests {
             Ok(g)
         });
         let g = result.unwrap();
-        let owned = FilletObject::SolverError(SolverErrorObject::FilletSurface(g));
+        let owned = handle::pack_owned_fillet_surface(g);
         let table = session.executive.intersector.intersection_table().unwrap();
         assert!(table.other_surfaces.contains(&Some(owned)));
     }

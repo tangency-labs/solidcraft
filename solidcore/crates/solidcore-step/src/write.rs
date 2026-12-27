@@ -3,6 +3,7 @@
 //! as the reader shares them; topological ones are distinct ([`Writer::add_distinct`]).
 //! [`topology`] writes a schema 4 record's solids.
 
+use solidcore::sort::SliceSort as _;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
@@ -348,7 +349,7 @@ impl Writer {
     /// A complex entity instance; its records are written in alphabetical order, as Part 21 asks.
     pub fn add_complex(&mut self, records: &[(&str, Vec<Param>)]) -> u64 {
         let mut sorted: Vec<&(&str, Vec<Param>)> = records.iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        sorted.sort_by_erased(|a, b| a.0.cmp(b.0));
         let start = self.begin();
         self.text.push('(');
         for (name, p) in sorted {

@@ -202,7 +202,7 @@ pub(super) enum Coincident {
 /// `SmEdge::GetVertex` and `SmEdge::GetOtherVertex(GetVertex())`: the edge's two vertices
 /// (a `NULL` vertex is dereferenced by the caller).
 pub(super) fn edge_vertices<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
 ) -> Result<(O, O)> {
     let (b, e) = edge_of(geometry, edge, "SmEdge::GetVertex")?;
@@ -219,7 +219,7 @@ pub(super) fn edge_vertices<O: ClassObject>(
 
 /// `SmEdge::GetInterval`.
 pub(super) fn edge_interval<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
 ) -> Result<Extent1d> {
     let (b, e) = edge_of(geometry, edge, "SmEdge::GetInterval")?;
@@ -227,8 +227,8 @@ pub(super) fn edge_interval<O: ClassObject>(
 }
 
 /// `SmEdge::GetCurve`.
-pub(super) fn edge_curve<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+pub(super) fn edge_curve<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
 ) -> Result<Option<&Curve>> {
     let (b, e) = edge_of(geometry, edge, "SmEdge::GetCurve")?;
@@ -237,7 +237,7 @@ pub(super) fn edge_curve<O: ClassObject, G: ClassGeometry<O>>(
 
 /// `SmVertex::GetPoint`.
 pub(super) fn vertex_point<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     vertex: O,
 ) -> Result<Point3> {
     let (b, v) = vertex_of(geometry, vertex, "SmVertex::GetPoint")?;
@@ -265,7 +265,7 @@ pub(super) fn point_class_loc_by_index<O: ClassObject>(
 /// neighbouring interval's classification of the same boundary, if any.
 fn point_class_mate_loc_by_index<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     index: usize,
 ) -> Result<Option<PointClassLoc>> {
@@ -280,7 +280,7 @@ fn point_class_mate_loc_by_index<O: ClassObject>(
 /// `SmCurveClassification::GetClassifyCrvLoc(ULONG)`: the location of boundary `index`.
 pub(super) fn classify_crv_loc_by_index<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     index: usize,
 ) -> Result<Point3> {
@@ -292,7 +292,7 @@ pub(super) fn classify_crv_loc_by_index<O: ClassObject>(
 /// geometry (`proofs`, not upstream, #27212: [`super::p7::SeamProofs`]).
 pub(super) fn are_coincident_maybe<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     other: &CurveClassification<O>,
     index: usize,
@@ -360,7 +360,7 @@ fn slot_mut<O: ClassObject>(
 /// `SmCurveClassification::EditIntervalMin(index, param, collapseDegenerateIntervals)`.
 fn edit_interval_min<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &mut CurveClassification<O>,
     index: usize,
     param: f64,
@@ -372,7 +372,7 @@ fn edit_interval_min<O: ClassObject>(
 /// `SmCurveClassification::EditIntervalMax(index, param, collapseDegenerateIntervals)`.
 fn edit_interval_max<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &mut CurveClassification<O>,
     index: usize,
     param: f64,
@@ -442,7 +442,7 @@ pub fn curve_is_degenerate(
 /// Those of the objects' zone tolerances and of evaluating `curve`.
 pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     this: &CurveInterval<O>,
     mate: &CurveInterval<O>,
     curve: &Curve,
@@ -474,9 +474,9 @@ fn unresolved(op: &'static str) -> SolidError {
 }
 
 /// The classification curve (`m_cpCurve`), an error for none (upstream dereferences it).
-fn cc_curve<'g, O: ClassObject, G: ClassGeometry<O>>(
+fn cc_curve<'g, O: ClassObject>(
     cc: &CurveClassification<O>,
-    geometry: &'g G,
+    geometry: &'g dyn ClassGeometry<O>,
     op: &'static str,
 ) -> Result<&'g Curve> {
     let c = cc
@@ -488,7 +488,7 @@ fn cc_curve<'g, O: ClassObject, G: ClassGeometry<O>>(
 /// Not upstream (#29150): the handles of the vertices that end `edge`, one of the two
 /// halves of a split edge (`None` for an end the edge or the adapter does not have, which
 /// then matches no classification).
-fn half_ends<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<[Option<O>; 2]> {
+fn half_ends<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> Result<[Option<O>; 2]> {
     let (b, e) = edge_of(geometry, edge, "SmEdge::GetVertex")?;
     let v1 = topo_edge::vertex(b, e)?;
     let v2 = topo_edge::other_vertex(b, e, v1)?;
@@ -534,9 +534,9 @@ fn half_between<O: ClassObject>(
 /// classifies to one of them: the half, or `None` when no tolerance up to 64 times the
 /// intersection tolerance classified it (the interval then keeps the old edge, as
 /// upstream).
-fn half_by_drops<O: ClassObject, G: ClassGeometry<O>>(
+fn half_by_drops<O: ClassObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     mid_pnt: Point3,
     src_zone_tol_3d: f64,
     new_e1: O,
@@ -595,9 +595,9 @@ fn half_by_drops<O: ClassObject, G: ClassGeometry<O>>(
 }
 
 /// `m_cpSurface1` (`None` for none).
-fn cc_surface1<'g, O: ClassObject, G: ClassGeometry<O>>(
+fn cc_surface1<'g, O: ClassObject>(
     cc: &CurveClassification<O>,
-    geometry: &'g G,
+    geometry: &'g dyn ClassGeometry<O>,
     op: &'static str,
 ) -> Result<Option<&'g Surface>> {
     match cc.surface1() {
@@ -609,7 +609,7 @@ fn cc_surface1<'g, O: ClassObject, G: ClassGeometry<O>>(
 /// `sm_GetXSectTol2dOr3d_ForClassifyPair(m_cpCurve, m_cpSurface1, ..)` of a classification.
 fn pair_tol<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     op: &'static str,
     obj1_param: f64,
@@ -762,7 +762,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn find_interval(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         param: f64,
         last_param: f64,
         param_obj_zone_tol_3d: f64,
@@ -788,7 +788,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(super) fn find_interval_inner(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         param: f64,
         last_param: f64,
         param_obj_zone_tol_3d: f64,
@@ -818,7 +818,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 // not interior: use the curve tangent.
                 // GetClassifyCrvLoc(0): SSSPointFlag ? SSSPoint : Curve(Param)
                 let start_pt =
-                    self.classify_crv_loc(k, geometry, &first.start, first.interval.min())?;
+                    self.classify_crv_loc(k, &geometry, &first.start, first.interval.min())?;
 
                 // cp_Curve position, UnintTan for dParameter (SER)
                 let curve = cc_curve(self, geometry, OP_FIND)?;
@@ -868,7 +868,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 )?;
 
                 // GetClassifyCrvLoc(GetSize()): the last boundary
-                let end_pt = self.classify_crv_loc(k, geometry, &last.end, last.interval.max())?;
+                let end_pt = self.classify_crv_loc(k, &geometry, &last.end, last.interval.max())?;
 
                 // cp_Curve position, UnintTan for dParameter (SER)
                 let curve = cc_curve(self, geometry, OP_FIND)?;
@@ -1081,7 +1081,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn distinct_from_end(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         test: &CurveInterval<O>,
         param: f64,
         param_obj_zone_tol_3d: f64,
@@ -1141,7 +1141,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn find_point_class(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         param: f64,
         param_obj_zone_tol_3d: f64,
     ) -> Result<PointClassification<O>> {
@@ -1172,7 +1172,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn is_coincident(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         interval: &Extent1d,
         ivl_obj_zone_tol_3d: f64,
     ) -> Result<bool> {
@@ -1261,14 +1261,14 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn insert_point_class(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         point_class: &PointClassification<O>,
         curve_param: f64,
         last_curve_param: f64,
         force_insertion: bool,
     ) -> Result<bool> {
         self.insert_point_class_in(
-            &mut ReadOnly { k, g: geometry },
+            &mut ReadOnly { k, g: &geometry },
             point_class,
             curve_param,
             last_curve_param,
@@ -1309,7 +1309,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn apply_boundary_split(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         edit: PendingBoundaryEdit<O>,
     ) -> Result<()> {
@@ -1877,13 +1877,13 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_point_class(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         opt_new_edges: Option<&mut Vec<O>>,
         opt_new_vertices: Option<&mut Vec<O>>,
     ) -> Result<()> {
         self.merge_point_class_in(
-            &mut ReadOnly { k, g: geometry },
+            &mut ReadOnly { k, g: &geometry },
             index,
             opt_new_edges,
             opt_new_vertices,
@@ -2072,7 +2072,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn cleanup_and_validate(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &mut Self,
     ) -> Result<()> {
         // Next cleanup process is to look for coincident-maybe cases and remove them.
@@ -2209,7 +2209,7 @@ impl<O: ClassObject> CurveClassification<O> {
 /// `GetPointClassMateByIndex`; [`SolidError::Unported`] for the topology members.
 pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     index: usize,
     cc: &mut CurveClassification<O>,
     classify_point: Point3,
@@ -2256,13 +2256,13 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
         if dist >= summed || cc.face_known_seam_free() {
             return Ok(summed);
         }
-        if !super::p5::pole_of_face(geometry, vertex, cc.face())? {
+        if !super::p5::pole_of_face(&geometry, vertex, cc.face())? {
             return Ok(summed);
         }
         let Some(source) = cc.curve().and_then(|c| geometry.curve(c)) else {
             return Ok(summed);
         };
-        let reach = cc.source_reach_at_point(k, geometry, source, vpt)?;
+        let reach = cc.source_reach_at_point(k, &geometry, source, vpt)?;
         Ok(reach.contact_tolerance(crate::geom::tol::xsect_tol3d(k, src_zone_tol_3d), summed))
     };
     let xsect_tol_3d1 = vertex_tol(edge_vertex1, p1, dist1, summed1)?;
@@ -2428,7 +2428,7 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
 /// objects.
 pub fn fix_problems_by_squeezing<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &mut CurveClassification<O>,
     other: &mut CurveClassification<O>,
 ) -> Result<()> {
@@ -2605,7 +2605,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn classify_edge_interval(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
     ) -> Result<Option<EdgeToleranceRaise<O>>> {
         let ivl = *self.at(index)?;
@@ -2780,7 +2780,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn interval_gap_from_edge(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         edge: O,
         tol: f64,
@@ -2843,7 +2843,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn interval_tangent_to_edge(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         edge: O,
         [s0, s1]: [f64; 2],
@@ -2887,7 +2887,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn set_interval_on_edge(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         edge: O,
         params: [f64; 2],
@@ -2978,7 +2978,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn ends_on_edge(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         (edge, edge_crv): (O, &Curve),
         index: usize,
         ivl: &CurveInterval<O>,
@@ -3086,7 +3086,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn end_exits_face_domain(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         (curve, index, t_uncl, at_max): (&Curve, usize, f64, bool),
         (edge_crv, s_uncl): (&Curve, f64),
     ) -> Result<bool> {
@@ -4508,7 +4508,7 @@ fn segment_distance_bound(q: Point3, a: Point3, b: Point3) -> f64 {
 /// interval and the edge parameter of the closest point; `None` when the drop fails.
 fn drop_onto_edge<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     (edge, edge_crv): (O, &Curve),
     p: Point3,
     tol: f64,
@@ -4590,7 +4590,7 @@ const TOUCH_GAP_RATIO: f64 = 0.125;
 /// evaluations.
 pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     sol: &mut crate::geom::solution_array::Solution<O>,
     edge: O,
@@ -4599,7 +4599,7 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
     let Some(edge_curve) = edge_curve(geometry, edge)? else {
         return Ok(());
     };
-    let source = classification.curve_geometry(geometry)?;
+    let source = classification.curve_geometry(&geometry)?;
     if source.dim() != 3 {
         return Ok(());
     }
@@ -4750,7 +4750,7 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
 /// An unresolved handle; those of the evaluations and of the drops.
 fn curve_piece_runs_along_edge<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     (edge, edge_crv): (O, &Curve),
     curve: &Curve,
     interval: &Extent1d,
@@ -4851,7 +4851,7 @@ fn curve_matches_edge(
 /// # Errors
 ///
 /// An unresolved handle.
-fn closed_edge<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<bool> {
+fn closed_edge<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> Result<bool> {
     let (eb, e) = edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
     let (start_v, end_v) = (
         topo_edge::start_vertex(eb, e)?,
@@ -4881,7 +4881,7 @@ fn closed_edge<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Res
 /// An unresolved handle; those of the evaluations and of the drops.
 fn tail_gap_within_vertex_ball<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     (edge, edge_crv): (O, &Curve),
     curve: &Curve,
     interval: &Extent1d,

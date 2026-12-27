@@ -160,6 +160,7 @@ use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, NOZ};
 use crate::nurbs::nurbs_crv::{crv_accel_bound, crv_point_error, crv_speed_bound};
 use crate::profile::profile_scope;
+use cad_geom::sort::SliceSort as _;
 
 const OP_GCI: &str = "curve::curve::p8::Curve::global_curve_intersect";
 
@@ -471,7 +472,7 @@ fn sorted_without<T: Copy>(all: &[T], gone: &[usize], key: impl Fn(&T) -> f64) -
         .filter(|(i, _)| !gone.contains(i))
         .map(|(_, s)| *s)
         .collect();
-    order.sort_by(|a, b| key(a).total_cmp(&key(b)));
+    order.sort_by_erased(|a, b| key(a).total_cmp(&key(b)));
     order
 }
 
@@ -2975,7 +2976,7 @@ impl Curve {
                     .filter_map(|&m| ranges.get(m).copied()),
             );
         }
-        gone.sort_unstable();
+        cad_geom::sort::usize_ord(&mut gone);
         for &i in gone.iter().rev() {
             sols.remove_at(i, 1);
         }

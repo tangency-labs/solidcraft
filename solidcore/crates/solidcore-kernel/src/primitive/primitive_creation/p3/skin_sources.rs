@@ -228,7 +228,7 @@ pub(crate) fn layer_sources(
             .filter(|&&(a, b, _)| v0.max(a) < v1.min(b))
             .map(|&(_, _, c)| c)
             .collect();
-        curves.sort_unstable();
+        cad_geom::sort::usize_ord(&mut curves);
         curves.dedup();
         out.push((face, curves));
     }

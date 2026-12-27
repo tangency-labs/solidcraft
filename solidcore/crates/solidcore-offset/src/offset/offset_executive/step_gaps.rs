@@ -23,6 +23,7 @@
 //! #2981), run by `close_loop_gaps` before it closes any gap; the splits of
 //! `split_edges_at_step_corners` at the ends of the segments `close_loop_gaps` adds.
 
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
@@ -2639,7 +2640,7 @@ fn corner_split(
     tol: f64,
 ) -> Result<Option<CornerSplit>> {
     let mut edges = crate::topology::vertex::edges(original, v0, None)?;
-    edges.sort_unstable();
+    edges.sort_erased();
     edges.dedup();
     if edges.len() != 4 {
         return Ok(None);
@@ -2852,7 +2853,7 @@ fn cone_mitre(
     let mut faces: BTreeSet<FaceId> = BTreeSet::new();
     for v in [near_a, near_b] {
         let mut at = crate::topology::vertex::edges(original, v, None)?;
-        at.sort_unstable();
+        at.sort_erased();
         at.dedup();
         if at.len() != if arc.is_some() { 3 } else { 4 } {
             return Ok(None);
@@ -2942,7 +2943,7 @@ fn edge_flip(
     // the one more face at an end where exactly three edges meet
     let third = |v: VertexId| -> Result<Option<FaceId>> {
         let mut edges = crate::topology::vertex::edges(original, v, None)?;
-        edges.sort_unstable();
+        edges.sort_erased();
         edges.dedup();
         if edges.len() != 3 {
             return Ok(None);
@@ -4493,7 +4494,7 @@ impl OffsetExecutive {
                     })
                 })
                 .map(|(&e, _)| e)
-                .collect();
+                .collect_btree_set();
             let before = plans.len();
             plans.retain(|_, plan| !plan.ends.iter().any(|(e, ..)| vanishing.contains(e)));
             if plans.len() == before {
@@ -4553,7 +4554,7 @@ impl OffsetExecutive {
         }
         // (#31521) the arcs closed to a point
         arcs.retain(|(_, ends)| ends.iter().all(|v| plans.contains_key(v)));
-        let arcs: BTreeSet<EdgeId> = arcs.into_iter().map(|(arc, _)| arc).collect();
+        let arcs: BTreeSet<EdgeId> = arcs.into_iter().map(|(arc, _)| arc).collect_btree_set();
         if arcs.is_empty() {
             return Ok(());
         }
@@ -4619,7 +4620,7 @@ impl OffsetExecutive {
             return Ok(None);
         }
         let mut edges = crate::topology::vertex::edges(original, v0, None)?;
-        edges.sort_unstable();
+        edges.sort_erased();
         edges.dedup();
         if edges.len() != 4 {
             return Ok(None);
@@ -4850,7 +4851,7 @@ impl OffsetExecutive {
                     }
                 };
                 let mut idxs = [i, j, k_idx];
-                idxs.sort_by_key(|&x| cost(x));
+                idxs.sort_by_key_erased(|&x| cost(x));
                 let [s1, s2, s3] = idxs;
                 let (Some(e1), Some(e2), Some(e3)) = (exts.get(s1), exts.get(s2), exts.get(s3))
                 else {

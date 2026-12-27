@@ -10,6 +10,7 @@ use crate::kernel::Kernel;
 use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
 use crate::sweep::screw::verified_screw_definition;
 use crate::topology::{Brep, FaceId};
+use solidcore_kernel::sort::SliceSort as _;
 
 type Source = ([Vec3; 2], [f64; 2], f64);
 pub(super) type Member<'a> = (FaceId, &'a ProceduralSweep, Source, Source);
@@ -27,7 +28,7 @@ impl<'a> Family<'a> {
     }
 
     fn cover(&mut self) -> Result<()> {
-        self.members.sort_by(|a, b| {
+        self.members.sort_by_erased(|a, b| {
             a.1.stations()
                 .first()
                 .copied()

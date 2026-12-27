@@ -22,6 +22,7 @@ use crate::det;
 use crate::path::{PathSpan, rotate_about};
 use crate::prelude::*;
 use crate::ring::Ring;
+use crate::sort::SliceSort as _;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 mod cap;
@@ -623,7 +624,7 @@ fn meets_itself(source: &[Vec3], normal: Vec3, tolerance: f64) -> Result<bool, R
         .map(|(index, &(a, b))| (index, a, b))
         .collect();
     let reach = JOIN_TOLERANCE + 2.0 * tolerance;
-    sides.sort_by(|(_, a, b), (_, c, d)| a.x.min(b.x).total_cmp(&c.x.min(d.x)));
+    sides.sort_by_erased(|(_, a, b), (_, c, d)| a.x.min(b.x).total_cmp(&c.x.min(d.x)));
     let mut measured = 0usize;
     for (position, &(index, a, b)) in sides.iter().enumerate() {
         let right = a.x.max(b.x) + reach;

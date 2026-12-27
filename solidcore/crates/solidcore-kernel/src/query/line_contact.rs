@@ -245,7 +245,7 @@ fn collect_line_face_breaks(
 /// Sort and merge nearly-identical break parameters so consecutive entries bound non-degenerate
 /// elementary intervals along the generator.
 fn dedup_breaks(breaks: &mut Vec<f64>, span: f64) {
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(breaks);
     let eps = 1e-9 * span.max(1.0);
     let mut unique: Vec<f64> = Vec::new();
     for &t in breaks.iter() {

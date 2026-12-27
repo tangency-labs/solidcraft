@@ -222,6 +222,7 @@
 //!   row; indices are checked. No input-driven recursion.
 
 use crate::math::det;
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use crate::blend::fillet_classification::FilletClassObject;
@@ -2018,13 +2019,14 @@ impl FilletBrep {
         let ivl = curve_3d.natural_interval();
 
         // get FilletSurface/OrigBrepCurve intersection marking this FilletVertex Position3d
+        let uv_domain = fillet_surface.natural_uv_domain_with_nurb(k)?;
         let solutions = fillet_surface.global_curve_intersect(
             k,
             [
-                CliffHandle::Curve(curve_3d),
-                CliffHandle::Surface(fillet_surface),
+                cliff_curve_handle(curve_3d),
+                cliff_surface_handle_with_domain(fillet_surface, uv_domain),
             ],
-            &fillet_surface.natural_uv_domain_with_nurb(k)?,
+            &uv_domain,
             curve_3d,
             &ivl,
             this_approx_tol_3d,
@@ -2730,7 +2732,7 @@ impl FilletBrep {
         if pieces.len() < 2 {
             return Ok(None);
         }
-        pieces.sort_by(|x, y| x.0.total_cmp(&y.0));
+        pieces.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
 
         // end to end: from the curve's start, each piece starting where the one before
         // ends, to its end
@@ -2855,44 +2857,26 @@ impl FilletBrep {
 /// The solution handles of `SmFilletVertex::CalcCliffRailIntEdge`'s intersection:
 /// upstream's solutions point at the target curve and the fillet surface, whose
 /// natural domains the solver reads back (`SmSolution::GetParameterInterval`).
-#[derive(Clone, Copy)]
-pub(crate) enum CliffHandle<'a> {
-    Curve(&'a Curve),
-    Surface(&'a Surface),
+pub(crate) fn cliff_curve_handle(c: &Curve) -> crate::geom::solution_array::OperandObject {
+    crate::geom::solution_array::OperandObject::CurveTag(
+        std::ptr::from_ref(c) as usize as u64,
+        c.natural_interval(),
+    )
 }
 
-impl PartialEq for CliffHandle<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Curve(a), Self::Curve(b)) => std::ptr::eq(*a, *b),
-            (Self::Surface(a), Self::Surface(b)) => std::ptr::eq(*a, *b),
-            _ => false,
-        }
-    }
+pub(crate) fn cliff_surface_handle(s: &Surface) -> crate::geom::solution_array::OperandObject {
+    // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+    cliff_surface_handle_with_domain(s, s.natural_uv_domain_if_built())
 }
 
-impl SolutionObject for CliffHandle<'_> {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(c) => Some(c.natural_interval()),
-            Self::Surface(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(_) => None,
-            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
-            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
-        }
-    }
+pub(crate) fn cliff_surface_handle_with_domain(
+    s: &Surface,
+    domain: Extent2d,
+) -> crate::geom::solution_array::OperandObject {
+    crate::geom::solution_array::OperandObject::SurfaceTag(
+        std::ptr::from_ref(s) as usize as u64,
+        domain,
+    )
 }
 
 /// The surface the point solves of `sm_SurfaceDropPoint` (and so of
@@ -2935,23 +2919,7 @@ impl SolutionObject for SurfaceHandle<'_> {
 /// curve (`ivl` of the handle for it is the curve's own). That holds only if the curve
 /// cache's analytic replacement keeps the B-spline's parameterisation; upstream reads the
 /// replacement's own `GetNaturalInterval()`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CurveObjectHandle {
-    /// Which object of the solve this is.
-    pub id: u8,
-    /// Its natural parameter interval.
-    pub ivl: Extent1d,
-}
-
-impl SolutionObject for CurveObjectHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.ivl)
-    }
-}
+pub type CurveObjectHandle = crate::geom::solution_array::OperandObject;
 
 // ---- static helpers ---------------------------------------------------------------------
 
@@ -3156,7 +3124,7 @@ pub fn two_pnts_intersection(
     let Some(solutions) = surface_drop_point(
         k,
         surf1,
-        Some(SurfaceHandle(surf1)),
+        Some(cliff_surface_handle(surf1)),
         start_pnt,
         dropping_tol,
     )?
@@ -3181,7 +3149,7 @@ pub fn two_pnts_intersection(
     let Some(solutions) = surface_drop_point(
         k,
         surf2,
-        Some(SurfaceHandle(surf2)),
+        Some(cliff_surface_handle(surf2)),
         start_pnt,
         dropping_tol,
     )?
@@ -3208,8 +3176,13 @@ pub fn two_pnts_intersection(
     // when given a stop point - drop it onto the surfaces
     if let Some(end_pnt) = opt_end_pnt {
         // Drop end point onto surf1 - watch for closed surfaces
-        let Some(solutions) =
-            surface_drop_point(k, surf1, Some(SurfaceHandle(surf1)), end_pnt, dropping_tol)?
+        let Some(solutions) = surface_drop_point(
+            k,
+            surf1,
+            Some(cliff_surface_handle(surf1)),
+            end_pnt,
+            dropping_tol,
+        )?
         else {
             return Ok(None);
         };
@@ -3228,8 +3201,13 @@ pub fn two_pnts_intersection(
         let uv12 = solution_uv(&solutions, index12);
 
         // Drop end point onto surf2 - watch for closed surfaces
-        let Some(solutions) =
-            surface_drop_point(k, surf2, Some(SurfaceHandle(surf2)), end_pnt, dropping_tol)?
+        let Some(solutions) = surface_drop_point(
+            k,
+            surf2,
+            Some(cliff_surface_handle(surf2)),
+            end_pnt,
+            dropping_tol,
+        )?
         else {
             return Ok(None);
         };

@@ -5,6 +5,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::surface::procedural_blend::{exact::circle_round_torus, BlendRef};
 use solidcore_kernel::blend::fillet_section::interval::box3::scale;
 use solidcore_kernel::blend::fillet_section::interval::Ivl;
+use solidcore_kernel::sort::btree_set_from;
 
 fn cross(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
     let [x, y, z] = a;
@@ -184,7 +185,7 @@ pub(super) fn terminal_round(
     }
     let side = (stored.origin() - centre).dot(round_axis).signum();
     let mut pending = vec![start];
-    let mut seen = BTreeSet::from([start]);
+    let mut seen = btree_set_from([start]);
     let mut members = Vec::new();
     let mut caps = BTreeSet::new();
     while let Some(face) = pending.pop() {

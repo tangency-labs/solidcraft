@@ -20,6 +20,7 @@
 //! seam checks, vertex-sector checks, edge-face gaps, trim jumps, and loop nesting/disjointness,
 //! and only then committed to the target B-rep.
 
+use cad_geom::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -1653,7 +1654,7 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
     if on.is_empty() {
         return Vec::new();
     }
-    on.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    on.sort_by_erased(|x, y| x[0].total_cmp(&y[0]));
 
     let mut merged: Vec<[f64; 2]> = Vec::new();
     for x in on {
@@ -1693,7 +1694,7 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
             }
         }
     }
-    gaps.sort_by(|x, y| y.0.total_cmp(&x.0));
+    gaps.sort_by_erased(|x, y| y.0.total_cmp(&x.0));
     gaps
 }
 

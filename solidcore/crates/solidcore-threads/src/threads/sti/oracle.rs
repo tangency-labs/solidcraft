@@ -12,6 +12,7 @@ use crate::threads::num::py_round;
 use crate::threads::oracle::{fill_catalogue_row, Cell, Row};
 use crate::threads::types::Limits;
 use crate::threads::unified::{K_MINOR_EXTERNAL, K_MINOR_INTERNAL, K_PITCH};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "threads::sti::oracle";
 
@@ -36,7 +37,7 @@ pub fn limits_file_threads() -> Vec<Thread> {
         .into_iter()
         .filter(|t| t.series.is_inch())
         .collect();
-    out.sort_by_key(|t| t.size);
+    out.sort_by_key_erased(|t| t.size);
     out
 }
 
@@ -226,7 +227,7 @@ pub fn catalogue_rows() -> Result<Vec<Row>> {
                 threads.push((t, catalogue_dimensions(t)?));
             }
         }
-        threads.sort_by(|a, b| {
+        threads.sort_by_erased(|a, b| {
             a.1.major_diameter_mm
                 .total_cmp(&b.1.major_diameter_mm)
                 .then(b.1.pitch_mm.total_cmp(&a.1.pitch_mm))

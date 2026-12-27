@@ -566,7 +566,7 @@ pub fn split_planar_at(
                 })
         })
         .collect();
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     if cuts.is_empty() {
         return Ok(None);

@@ -28,6 +28,7 @@
 //! four). The faces either side of it meet along the edge kept.
 
 use crate::vec::Vec3Geom as _;
+use solidcore::sort::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use crate::kernel::{self, CurveEval};
@@ -429,7 +430,7 @@ impl Assembly<'_> {
             }
             ends.push(([p.min(q), p.max(q)], e));
         }
-        ends.sort_unstable();
+        ends.sort_erased();
         let mut matched: Vec<(u32, u32)> = Vec::new();
         let mut at = 0;
         while at < ends.len() {

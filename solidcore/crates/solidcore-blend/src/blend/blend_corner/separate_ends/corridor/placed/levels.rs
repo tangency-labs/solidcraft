@@ -7,6 +7,7 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::topology::face::p2 as face2;
 use crate::topology::{vertex, Brep, FaceId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "blend::blend_corner::separate_ends::placed_levels";
 
@@ -93,7 +94,7 @@ impl Levels {
                 parent: 0,
             });
         }
-        supports.sort_unstable_by_key(|support| support.face);
+        supports.sort_by_key_erased(|support| support.face);
         for (i, support) in supports.iter_mut().enumerate() {
             support.parent = i;
         }
@@ -182,7 +183,7 @@ impl Levels {
             };
             vertices.push((vertex, [*a, *b, *c]));
         }
-        vertices.sort_unstable_by_key(|(vertex, _)| *vertex);
+        vertices.sort_by_key_erased(|(vertex, _)| *vertex);
 
         Ok(Some(Self {
             vertices,

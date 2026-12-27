@@ -18,7 +18,7 @@ pub fn points_along_segment(a: [f64; 2], b: [f64; 2], points: &[[f64; 2]], tol: 
             }
         }
     }
-    ts.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut ts);
     ts.dedup_by(|x, y| (*x - *y).abs() * len <= tol);
     ts
 }

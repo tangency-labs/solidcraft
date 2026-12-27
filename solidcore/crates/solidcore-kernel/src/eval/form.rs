@@ -38,6 +38,7 @@ use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::det;
 use crate::math::Vec3;
 use cad_geom::forms::{self, arcs, arcs_between, on_quarter_line, params, quarter_of, quarters};
+use cad_geom::sort::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 pub use cad_geom::forms::{angle, param};
@@ -1108,7 +1109,7 @@ fn extent_of(
             })
             .collect();
         let mut order: Vec<usize> = (0..loops.len()).collect();
-        order.sort_by(|a, b| {
+        order.sort_by_erased(|a, b| {
             let (wa, wb) = (
                 widths.get(*a).copied().unwrap_or(0.0),
                 widths.get(*b).copied().unwrap_or(0.0),
@@ -1578,7 +1579,7 @@ fn extent_raw(
                         .filter(|(low, high)| high - low <= rounding)
                         .map(|(low, _)| *low)
                         .collect();
-                    lines.sort_by(f64::total_cmp);
+                    cad_geom::sort::f64_total(&mut lines);
                     start = lines.iter().copied().find(|a| {
                         let next = lines.partition_point(|b| *b < a + per - rounding);
                         lines.get(next).is_some_and(|b| *b <= a + per + rounding)

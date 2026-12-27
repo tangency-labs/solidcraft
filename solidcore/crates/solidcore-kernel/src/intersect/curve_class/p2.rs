@@ -201,7 +201,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn assign_from(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &Self,
     ) -> Result<()> {
         self.native_material_face = None;
@@ -276,7 +276,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn point_obj_zone_tol_3d(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
     ) -> Result<f64> {
         let (point_class, _) = self.point_class_by_index(index)?;
@@ -296,7 +296,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// B-rep (`SmBrep::IsLiveTopologyMember`, unit `topology.brep_p1`).
     pub fn has_dead_topology_point_object(
         &self,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         brep: Option<&Brep>,
     ) -> Result<bool> {
         let Some(brep) = brep else {
@@ -340,14 +340,14 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn classify_crv_loc_by_index(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
     ) -> Result<(Point3, f64)> {
         let (point_class, param) = self.point_class_by_index(index)?;
 
         // all done: return SSS point if possible else m_cpCurve(dCurveParameter)
         Ok((
-            self.classify_crv_loc(k, geometry, point_class, param)?,
+            self.classify_crv_loc(k, &geometry, point_class, param)?,
             param,
         ))
     }
@@ -579,7 +579,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn update_point_class(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         new_values: &PointClassification<O>,
     ) -> Result<()> {
@@ -610,7 +610,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn edit_interval_min(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         new_param: f64,
         collapse_degen_intervals: bool,
@@ -645,7 +645,7 @@ impl<O: ClassObject> CurveClassification<O> {
 
             // if the neighbor interval has shrunk to zero length
             if collapse_degen_intervals {
-                let curve = self.curve_geometry(geometry)?;
+                let curve = self.curve_geometry(&geometry)?;
                 if curve_is_degenerate(k, Some(curve), &self.at(index - 1)?.interval, tol)? {
                     // remove the interval from the SmCurveClassification (status ignored)
                     ignore_status(self.collapse_interval(k, geometry, index - 1))?;
@@ -678,7 +678,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn edit_interval_max(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         new_param: f64,
         collapse_degen_intervals: bool,
@@ -714,7 +714,7 @@ impl<O: ClassObject> CurveClassification<O> {
 
             // if the neighbor interval has shrunk to zero length
             if collapse_degen_intervals {
-                let curve = self.curve_geometry(geometry)?;
+                let curve = self.curve_geometry(&geometry)?;
                 if curve_is_degenerate(k, Some(curve), &self.at(index + 1)?.interval, tol)? {
                     // remove the interval from the SmCurveClassification (status ignored)
                     ignore_status(self.collapse_interval(k, geometry, index + 1))?;
@@ -737,10 +737,10 @@ impl<O: ClassObject> CurveClassification<O> {
     fn neighbour_tol(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         neighbour: usize,
     ) -> Result<f64> {
-        let curve = self.curve_geometry(geometry)?;
+        let curve = self.curve_geometry(&geometry)?;
         if curve.dim() == 3 {
             let ivl = self.at(neighbour)?;
             Ok(xsect_tol_3d_from_zones(
@@ -769,12 +769,12 @@ impl<O: ClassObject> CurveClassification<O> {
     fn collapse_if_degenerate(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         ivl: &CurveInterval<O>,
         collapse: bool,
     ) -> Result<()> {
-        let curve = self.curve_geometry(geometry)?;
+        let curve = self.curve_geometry(&geometry)?;
         let tol = xsect_tol_2d_or_3d_for_classify_pair(
             k,
             curve,
@@ -805,7 +805,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn interval_min_uv(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         uv: Point2,
     ) -> Result<Point2> {
@@ -822,7 +822,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn interval_max_uv(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         uv: Point2,
     ) -> Result<Point2> {
@@ -834,11 +834,11 @@ impl<O: ClassObject> CurveClassification<O> {
     fn interval_uv_at(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         param: f64,
         uv: Point2,
     ) -> Result<Point2> {
-        let curve = self.curve_geometry(geometry)?;
+        let curve = self.curve_geometry(&geometry)?;
 
         // set output - UV point
         if curve.dim() == 2 {
@@ -960,7 +960,7 @@ pub fn refine_cci_to_surfaces<O: ClassObject, S: Copy>(
 /// without one (upstream dereferences them).
 pub fn refine_cci_to_surfaces_in<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     solution: &Solution<S>,
     edge: O,
@@ -1015,9 +1015,29 @@ pub fn refine_cci_to_surfaces_mut<O: ClassObject, G: ClassGeometryMut<O>, S: Cop
     sss_point: Point3,
     recursion_count: u64,
 ) -> Result<RefineCci> {
+    refine_cci_to_surfaces_mut_dyn(
+        k,
+        geometry,
+        classification,
+        solution,
+        edge,
+        sss_point,
+        recursion_count,
+    )
+}
+
+fn refine_cci_to_surfaces_mut_dyn<O: ClassObject, S: Copy>(
+    k: &Kernel,
+    geometry: &mut dyn ClassGeometryMut<O>,
+    classification: &mut CurveClassification<O>,
+    solution: &mut Solution<S>,
+    edge: O,
+    sss_point: Point3,
+    recursion_count: u64,
+) -> Result<RefineCci> {
     let (out, large_gap) = refine_head(
         k,
-        &*geometry,
+        &geometry,
         classification,
         solution,
         edge,
@@ -1061,7 +1081,7 @@ struct LargeGap<O> {
 /// and the large-gap state when the gaps are large.
 fn refine_head<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     solution: &Solution<S>,
     edge: O,
@@ -1090,7 +1110,7 @@ fn refine_head<O: ClassObject, S: Copy>(
     }
 
     // get ClassCurve and EdgeCurve xsect points
-    let src_curve = classification.curve_geometry(geometry)?;
+    let src_curve = classification.curve_geometry(&geometry)?;
     let edge_curve = super::p3::edge_curve(geometry, edge)?
         .ok_or(SolidError::invalid_input(OP_CC, "edge without a curve"))?;
 
@@ -1110,7 +1130,7 @@ fn refine_head<O: ClassObject, S: Copy>(
         ignored(edge_curve.evaluate_point(k, solution.start.param(1)?))?.unwrap_or(Vec3::UNDEF);
 
     // get cci connected geometry and topology (sm_GetCCIGeometry always succeeds)
-    let cci = super::p1::get_cci_geometry_in(geometry, classification, edge)?;
+    let cci = super::p1::get_cci_geometry_in(&geometry, classification, edge)?;
 
     // get CurvePoint/EdgePoint, CurvePoint/Surface, and EdgePoint/Surface gaps
     let gaps = super::p1::get_cci_surface_gaps(
@@ -1251,7 +1271,7 @@ fn refine_on_pair(
 
 /// The B-rep edge behind `edge` (`SmEdge::GetInterval` and the like).
 fn tail_edge_interval<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
 ) -> Result<Extent1d> {
     let (b, e) = super::p7::edge_of(geometry, edge, "SmEdge::GetInterval")?;
@@ -1259,7 +1279,7 @@ fn tail_edge_interval<O: ClassObject>(
 }
 
 /// `pEdge->GetCurve()`, copied.
-fn tail_edge_curve<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<Curve> {
+fn tail_edge_curve<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> Result<Curve> {
     Ok(super::p3::edge_curve(geometry, edge)?
         .ok_or(SolidError::invalid_input(OP_REFINE, "edge without a curve"))?
         .clone())
@@ -1298,9 +1318,9 @@ struct Modified {
 /// [`apply_point_solution_in`](super::p1::apply_point_solution_in). The status is
 /// ignored upstream; a failure leaves the out-params as its entry reset them.
 #[allow(clippy::too_many_arguments)]
-fn tail_apply<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+fn tail_apply<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &mut G,
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &CurveClassification<O>,
     with_curve: bool,
     edge: Option<O>,
@@ -1322,10 +1342,10 @@ fn tail_apply<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
             ));
         }
         // a working copy, written back into the same curve object below
-        src_curve = Some((h, classification.curve_geometry(&*geometry)?.clone()));
+        src_curve = Some((h, classification.curve_geometry(&geometry)?.clone()));
     }
     let mate_edge = match (edge, emate) {
-        (Some(_), Some(m)) => Some(super::p7::edge_of(&*geometry, m, "SmEdge::GetCurve")?.1),
+        (Some(_), Some(m)) => Some(super::p7::edge_of(&geometry, m, "SmEdge::GetCurve")?.1),
         _ => None,
     };
     let [s1, s2, s3, s4] = surfaces;
@@ -1392,15 +1412,15 @@ fn tail_apply<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
 /// read again, the classification curve is marked not current when it changed, and
 /// every edge use's UV trim curve is dropped when an edge curve changed
 /// (`SetUVTrimCurve(NULL, 0.0, TRUE)`; the local list loses every UV curve).
-fn tail_after_apply<O: ClassObject, G: ClassGeometryMut<O>>(
-    geometry: &mut G,
+fn tail_after_apply<O: ClassObject>(
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &mut CurveClassification<O>,
     edge: O,
     modified: Modified,
     st: &mut LargeGap<O>,
 ) -> Result<(Curve, Curve)> {
-    let src_curve = classification.curve_geometry(&*geometry)?.clone();
-    let edge_curve = tail_edge_curve(&*geometry, edge)?;
+    let src_curve = classification.curve_geometry(&geometry)?.clone();
+    let edge_curve = tail_edge_curve(&geometry, edge)?;
     if modified.curve {
         classification.set_is_curve_current(false);
     }
@@ -1431,7 +1451,7 @@ fn tail_after_apply<O: ClassObject, G: ClassGeometryMut<O>>(
 #[allow(clippy::too_many_arguments)]
 fn tail_curve_curve<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     edge: O,
     src_curve: &Curve,
@@ -1504,26 +1524,211 @@ fn mutable_gap(upstream: &'static str) -> SolidError {
     SolidError::unported(upstream, "topology.brep_p1")
 }
 
+/// Concrete geometry inputs for [`refine_large_gap_core`] (type-erased over `O`, `G`, `S`).
+struct LargeGapCore {
+    src_curve_pt: Point3,
+    edge_curve_pt: Point3,
+    xsect_tol_3d: f64,
+    no_work_xsect_tol_3d: f64,
+    curve_edge_gap: f64,
+    curve_surface_gap: f64,
+    edge_surface_gap: f64,
+    uv_points: Vec<Point2>,
+    surfaces: Vec<Surface>,
+    ids: Vec<usize>,
+    edge_surface_count: usize,
+}
+
+/// Type-erased adapter callbacks for [`refine_large_gap_core`] so the 550-line large-gap
+/// refinement compiles once instead of per `(O, G, S)` triple.
+trait RefineLargeGapOps {
+    fn param(&self, index: usize) -> Result<f64>;
+    fn edge_interval(&self) -> Result<Extent1d>;
+    fn is_edge_of_face(&self, surface: &Surface) -> Result<bool>;
+    fn new_gaps(
+        &self,
+        k: &Kernel,
+        class_curve_point: Point3,
+        edge_curve_point: Point3,
+        surfaces: &[Surface],
+    ) -> Result<super::p1::CciSurfaceGaps>;
+    fn apply_and_after(
+        &mut self,
+        k: &Kernel,
+        with_curve: bool,
+        with_edge: bool,
+        surfaces: [(&Surface, Point2); 4],
+        out: &mut RefineCci,
+    ) -> Result<(Curve, Curve)>;
+    fn curve_curve(
+        &mut self,
+        k: &Kernel,
+        src_curve: &Curve,
+        edge_curve: &Curve,
+        xsect_tol_3d: f64,
+        out: &mut RefineCci,
+    ) -> Result<bool>;
+    fn recurse(&mut self, k: &Kernel, out: RefineCci) -> Result<RefineCci>;
+}
+
+struct RefineLargeGapOpsImpl<'a, O: ClassObject, S: Copy> {
+    geometry: &'a mut dyn ClassGeometryMut<O>,
+    classification: &'a mut CurveClassification<O>,
+    solution: &'a mut Solution<S>,
+    edge: O,
+    st: LargeGap<O>,
+}
+
+impl<O: ClassObject, S: Copy> RefineLargeGapOps for RefineLargeGapOpsImpl<'_, O, S> {
+    fn param(&self, index: usize) -> Result<f64> {
+        self.solution.start.param(index)
+    }
+
+    fn edge_interval(&self) -> Result<Extent1d> {
+        tail_edge_interval(&self.geometry, self.edge)
+    }
+
+    fn is_edge_of_face(&self, surface: &Surface) -> Result<bool> {
+        let (eb, e) = super::p7::edge_of(&self.geometry, self.edge, "SmEdge::GetFaces")?;
+        for f in crate::topology::edge::faces(eb, e, None)? {
+            if is_owned_by_face(eb, f, surface) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn new_gaps(
+        &self,
+        k: &Kernel,
+        class_curve_point: Point3,
+        edge_curve_point: Point3,
+        surfaces: &[Surface],
+    ) -> Result<super::p1::CciSurfaceGaps> {
+        new_gaps(
+            k,
+            class_curve_point,
+            edge_curve_point,
+            self.solution,
+            surfaces,
+            &self.st,
+        )
+    }
+
+    fn apply_and_after(
+        &mut self,
+        k: &Kernel,
+        with_curve: bool,
+        with_edge: bool,
+        surfaces: [(&Surface, Point2); 4],
+        out: &mut RefineCci,
+    ) -> Result<(Curve, Curve)> {
+        let modified = tail_apply(
+            k,
+            self.geometry,
+            self.classification,
+            with_curve,
+            with_edge.then_some(self.edge),
+            if with_edge { self.st.emate } else { None },
+            surfaces,
+            self.solution,
+            out,
+        )?;
+        tail_after_apply(
+            self.geometry,
+            self.classification,
+            self.edge,
+            modified,
+            &mut self.st,
+        )
+    }
+
+    fn curve_curve(
+        &mut self,
+        k: &Kernel,
+        src_curve: &Curve,
+        edge_curve: &Curve,
+        xsect_tol_3d: f64,
+        out: &mut RefineCci,
+    ) -> Result<bool> {
+        tail_curve_curve(
+            k,
+            &self.geometry,
+            self.classification,
+            self.edge,
+            src_curve,
+            edge_curve,
+            xsect_tol_3d,
+            self.solution,
+            out,
+        )
+    }
+
+    fn recurse(&mut self, k: &Kernel, out: RefineCci) -> Result<RefineCci> {
+        refine_cci_to_surfaces_mut_dyn(
+            k,
+            self.geometry,
+            self.classification,
+            self.solution,
+            self.edge,
+            out.sss_point,
+            out.recursion_count,
+        )
+    }
+}
+
 /// Part 2 of `sm_RefineCCIToSurfaces` (Fix Large Gaps), over the mutable adapter.
-#[allow(clippy::too_many_lines)]
-fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+fn refine_large_gap<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &mut G,
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &mut CurveClassification<O>,
     solution: &mut Solution<S>,
     edge: O,
-    mut out: RefineCci,
+    out: RefineCci,
     mut st: LargeGap<O>,
 ) -> Result<RefineCci> {
     // a Boolean mate in another B-rep would need both B-reps lent at once
     if let Some(m) = st.emate {
-        let (eb, _) = super::p7::edge_of(&*geometry, edge, "SmEdge::GetCurve")?;
-        let (mb, _) = super::p7::edge_of(&*geometry, m, "SmEdge::GetCurve")?;
+        let (eb, _) = super::p7::edge_of(&geometry, edge, "SmEdge::GetCurve")?;
+        let (mb, _) = super::p7::edge_of(&geometry, m, "SmEdge::GetCurve")?;
         if !core::ptr::eq(eb, mb) {
             return Err(mutable_gap("SmBrep mutable owning context (sm_RefineCCIToSurfaces, Boolean mate in another B-rep)"));
         }
     }
+    let src_curve = classification.curve_geometry(&geometry)?.clone();
+    let edge_curve = tail_edge_curve(&geometry, edge)?;
+    let core = LargeGapCore {
+        src_curve_pt: st.src_curve_pt,
+        edge_curve_pt: st.edge_curve_pt,
+        xsect_tol_3d: st.xsect_tol_3d,
+        no_work_xsect_tol_3d: st.no_work_xsect_tol_3d,
+        curve_edge_gap: st.curve_edge_gap,
+        curve_surface_gap: st.curve_surface_gap,
+        edge_surface_gap: st.edge_surface_gap,
+        uv_points: core::mem::take(&mut st.uv_points),
+        surfaces: core::mem::take(&mut st.surfaces),
+        ids: core::mem::take(&mut st.ids),
+        edge_surface_count: st.edge_surface_count,
+    };
+    let mut ops = RefineLargeGapOpsImpl {
+        geometry,
+        classification,
+        solution,
+        edge,
+        st,
+    };
+    refine_large_gap_core(k, src_curve, edge_curve, out, core, &mut ops)
+}
 
+#[allow(clippy::too_many_lines)]
+fn refine_large_gap_core(
+    k: &Kernel,
+    mut src_curve: Curve,
+    mut edge_curve: Curve,
+    mut out: RefineCci,
+    mut st: LargeGapCore,
+    ops: &mut dyn RefineLargeGapOps,
+) -> Result<RefineCci> {
     // locals (OLDTOL: dThisAngTolRad = 6 * GetAngTolRad(), sScaledZero = GetEffZero())
     let this_ang_tol_rad = 6.0 * ang_tol_rad();
     let scaled_zero = eff_zero();
@@ -1533,8 +1738,6 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
     let edge_curve_pt = st.edge_curve_pt;
     let (curve_edge_gap, curve_surface_gap, edge_surface_gap) =
         (st.curve_edge_gap, st.curve_surface_gap, st.edge_surface_gap);
-    let mut src_curve = classification.curve_geometry(&*geometry)?.clone();
-    let mut edge_curve = tail_edge_curve(&*geometry, edge)?;
     let mut new_class_curve_point = Vec3::UNDEF;
     let mut new_edge_curve_point = Vec3::UNDEF;
 
@@ -1664,23 +1867,18 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
             } else {
                 uv_point2
             };
-            let modified = tail_apply(
+            ops.apply_and_after(
                 k,
-                geometry,
-                classification,
                 true,
-                Some(edge),
-                st.emate,
+                true,
                 [
                     (surface1, uv_point1),
                     (surface2, uv_point2),
                     (surf, uv_point3),
                     (e_surface_shared, uv_point4),
                 ],
-                solution,
                 &mut out,
             )?;
-            tail_after_apply(geometry, classification, edge, modified, &mut st)?;
             return Ok(out);
         }
     }
@@ -1694,7 +1892,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
         let uv_unique = entry(&st.uv_points, e_surface_unique_ix)?;
         let mut found: Option<(f64, Point2)> = None;
         if defined(uv_unique) {
-            let crv_pt_tan = crv_eval_1(k, &src_curve, solution.start.param(0)?, false)?;
+            let crv_pt_tan = crv_eval_1(k, &src_curve, ops.param(0)?, false)?;
             let tan = entry(&crv_pt_tan, 1)?.unitize_or_z();
             let srf_norm = normal_or_undef(k, e_surface_unique, uv_unique)?;
             if !are_perpendicular(tan, srf_norm, Some(this_ang_tol_rad)) {
@@ -1705,7 +1903,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                     &src_curve.natural_interval(),
                     xsect_tol_3d, /* was 1.0, too big [B254] */
                     uv_unique,
-                    solution.start.param(0)?,
+                    ops.param(0)?,
                 ))?
                 .flatten()
                 .map(|ci| (ci.t, ci.uv));
@@ -1741,14 +1939,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
             {
                 return Ok(out);
             }
-            let gaps = new_gaps(
-                k,
-                new_class_curve_point,
-                new_edge_curve_point,
-                solution,
-                &surfaces,
-                &st,
-            )?;
+            let gaps = ops.new_gaps(k, new_class_curve_point, new_edge_curve_point, &surfaces)?;
             st.uv_points = gaps.uv_points;
             if gaps.success
                 && gaps.curve_edge_gap <= curve_edge_gap + scaled_zero
@@ -1758,7 +1949,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                 let mut pt_was_refined = gaps.edge_surface_gap < EFF_ZERO;
                 let mut move_dist = 0.0;
                 if !pt_was_refined && id(e_surface_unique_ix)? != id(e_surface_shared_ix)? {
-                    let pv = crv_eval_1(k, &edge_curve, solution.start.param(1)?, true)?;
+                    let pv = crv_eval_1(k, &edge_curve, ops.param(1)?, true)?;
                     let mut degenerate = false;
                     let crv_tan = entry(&pv, 1)?.unitize_or_z();
                     let uv_shared = entry(&st.uv_points, e_surface_shared_ix)?;
@@ -1796,11 +1987,11 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                     if move_dist > 1.5 * edge_surface_gap {
                         let drop = ignored(edge_curve.local_point_solve::<NoObject>(
                             k,
-                            &tail_edge_interval(&*geometry, edge)?,
+                            &ops.edge_interval()?,
                             SolverOperation::Minimize,
                             new_edge_curve_point,
                             &PointSolveOptions::default(),
-                            solution.start.param(1)?,
+                            ops.param(1)?,
                         ))?;
                         if let Some((true, sol)) = drop {
                             move_dist = sol.start.solution_value;
@@ -1815,30 +2006,8 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                         (e_surface_unique, uvp(e_surface_unique_ix)?),
                         (e_surface_shared, uvp(e_surface_shared_ix)?),
                     ];
-                    let modified = tail_apply(
-                        k,
-                        geometry,
-                        classification,
-                        false,
-                        Some(edge),
-                        st.emate,
-                        args,
-                        solution,
-                        &mut out,
-                    )?;
-                    let (src, edg) =
-                        tail_after_apply(geometry, classification, edge, modified, &mut st)?;
-                    tail_curve_curve(
-                        k,
-                        &*geometry,
-                        classification,
-                        edge,
-                        &src,
-                        &edg,
-                        xsect_tol_3d,
-                        solution,
-                        &mut out,
-                    )?;
+                    let (src, edg) = ops.apply_and_after(k, false, true, args, &mut out)?;
+                    ops.curve_curve(k, &src, &edg, xsect_tol_3d, &mut out)?;
                     return Ok(out);
                 }
             }
@@ -1852,21 +2021,12 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
         let c_surface_shared_ix = 1 - c_surface_unique_ix;
         let c_surface_unique = srf(c_surface_unique_ix)?;
         let c_surface_shared = srf(c_surface_shared_ix)?;
-        let mut is_edge_of_face = false;
-        {
-            let (eb, e) = super::p7::edge_of(&*geometry, edge, "SmEdge::GetFaces")?;
-            for f in crate::topology::edge::faces(eb, e, None)? {
-                if is_owned_by_face(eb, f, c_surface_unique) {
-                    is_edge_of_face = true;
-                    break;
-                }
-            }
-        }
+        let is_edge_of_face = ops.is_edge_of_face(c_surface_unique)?;
         let mut found: Option<(f64, Point2)> = None;
         if !is_edge_of_face {
             let uv_unique = entry(&st.uv_points, c_surface_unique_ix)?;
             if defined(uv_unique) {
-                let crv_pt_tan = crv_eval_1(k, &edge_curve, solution.start.param(1)?, false)?;
+                let crv_pt_tan = crv_eval_1(k, &edge_curve, ops.param(1)?, false)?;
                 let tan = entry(&crv_pt_tan, 1)?.unitize_or_z();
                 let srf_norm = normal_or_undef(k, c_surface_unique, uv_unique)?;
                 if !are_perpendicular(tan, srf_norm, Some(this_ang_tol_rad)) {
@@ -1877,7 +2037,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                         &edge_curve.natural_interval(),
                         xsect_tol_3d, /* was 1.0 , which is too big [B254] */
                         uv_unique,
-                        solution.start.param(1)?,
+                        ops.param(1)?,
                     ))?
                     .flatten()
                     .map(|ci| (ci.t, ci.uv));
@@ -1914,14 +2074,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
             {
                 return Ok(out);
             }
-            let gaps = new_gaps(
-                k,
-                new_class_curve_point,
-                new_edge_curve_point,
-                solution,
-                &surfaces,
-                &st,
-            )?;
+            let gaps = ops.new_gaps(k, new_class_curve_point, new_edge_curve_point, &surfaces)?;
             st.uv_points = gaps.uv_points;
             if gaps.success
                 && gaps.curve_edge_gap <= curve_edge_gap + EFF_ZERO
@@ -1931,7 +2084,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                 let mut pt_was_refined = gaps.curve_surface_gap < EFF_ZERO;
                 if !pt_was_refined {
                     // (upstream evaluates the classification curve at the edge parameter)
-                    let pv3d = crv_eval_1(k, &src_curve, solution.start.param(1)?, true)?;
+                    let pv3d = crv_eval_1(k, &src_curve, ops.param(1)?, true)?;
                     let uvs;
                     (pt_was_refined, uvs) = refine_on_pair(
                         k,
@@ -1952,30 +2105,8 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
                         (e_surface_unique, uvp(e_surface_unique_ix)?),
                         (e_surface_shared, uvp(e_surface_shared_ix)?),
                     ];
-                    let modified = tail_apply(
-                        k,
-                        geometry,
-                        classification,
-                        true,
-                        None,
-                        None,
-                        args,
-                        solution,
-                        &mut out,
-                    )?;
-                    let (src, edg) =
-                        tail_after_apply(geometry, classification, edge, modified, &mut st)?;
-                    tail_curve_curve(
-                        k,
-                        &*geometry,
-                        classification,
-                        edge,
-                        &src,
-                        &edg,
-                        xsect_tol_3d,
-                        solution,
-                        &mut out,
-                    )?;
+                    let (src, edg) = ops.apply_and_after(k, true, false, args, &mut out)?;
+                    ops.curve_curve(k, &src, &edg, xsect_tol_3d, &mut out)?;
                     return Ok(out);
                 }
             }
@@ -1983,8 +2114,8 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
     }
 
     // Part 2d - refine the point on both surface pairs
-    let pv3d_1 = crv_eval_1(k, &src_curve, solution.start.param(0)?, true)?;
-    let pv3d_2 = crv_eval_1(k, &edge_curve, solution.start.param(1)?, true)?;
+    let pv3d_1 = crv_eval_1(k, &src_curve, ops.param(0)?, true)?;
+    let pv3d_2 = crv_eval_1(k, &edge_curve, ops.param(1)?, true)?;
     let mut pt_was_refined1 = false;
     let mut pt_was_refined2 = false;
     let mut uv1s = [Point2::UNDEF; 2];
@@ -2057,42 +2188,27 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
         }
     }
     if pt_was_refined1 || pt_was_refined2 {
-        let modified = tail_apply(
+        let (src, edg) = ops.apply_and_after(
             k,
-            geometry,
-            classification,
             pt_was_refined1,
-            pt_was_refined2.then_some(edge),
-            if pt_was_refined2 { st.emate } else { None },
+            pt_was_refined2,
             [
                 (surface1, uv1s[0]),
                 (surface2, uv1s[1]),
                 (e_surface_unique, uv2s[0]),
                 (e_surface_shared, uv2s[1]),
             ],
-            solution,
             &mut out,
         )?;
-        let (src, edg) = tail_after_apply(geometry, classification, edge, modified, &mut st)?;
         src_curve = src;
         edge_curve = edg;
-        if !tail_curve_curve(
-            k,
-            &*geometry,
-            classification,
-            edge,
-            &src_curve,
-            &edge_curve,
-            xsect_tol_3d,
-            solution,
-            &mut out,
-        )? {
+        if !ops.curve_curve(k, &src_curve, &edge_curve, xsect_tol_3d, &mut out)? {
             return Ok(out);
         }
-        if let Some(p) = ignored(src_curve.evaluate_point(k, solution.start.param(0)?))? {
+        if let Some(p) = ignored(src_curve.evaluate_point(k, ops.param(0)?))? {
             new_class_curve_point = p;
         }
-        if let Some(p) = ignored(edge_curve.evaluate_point(k, solution.start.param(1)?))? {
+        if let Some(p) = ignored(edge_curve.evaluate_point(k, ops.param(1)?))? {
             new_edge_curve_point = p;
         }
         let new_edge_curve_gap = new_edge_curve_point.distance_squared(edge_curve_pt);
@@ -2102,14 +2218,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
         {
             return Ok(out);
         }
-        let gaps = new_gaps(
-            k,
-            new_class_curve_point,
-            new_edge_curve_point,
-            solution,
-            &surfaces,
-            &st,
-        )?;
+        let gaps = ops.new_gaps(k, new_class_curve_point, new_edge_curve_point, &surfaces)?;
         if gaps.success
             && (gaps.curve_edge_gap > no_work
                 || gaps.curve_surface_gap > no_work
@@ -2117,15 +2226,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
         {
             // the recursion resets bSSSPointFlag and dDeviation and shares the counter
             // (input-bounded: at most MAX_REFINE_RECURSION levels)
-            out = refine_cci_to_surfaces_mut(
-                k,
-                geometry,
-                classification,
-                solution,
-                edge,
-                out.sss_point,
-                out.recursion_count,
-            )?;
+            out = ops.recurse(k, out)?;
         }
     }
     Ok(out)

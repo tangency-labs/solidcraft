@@ -4,6 +4,7 @@
 //! ends' vertices are. Read only when the log is on (feature `attempts`); never decides
 //! anything.
 
+use solidcore::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use solidcore::blend::definition_check::surface_kind_name;
@@ -70,7 +71,7 @@ fn read_features(k: &mut Kernel, b: &Brep, picked: &[EdgeId]) -> Vec<(&'static s
                     .map_or("none", surface_kind_name)
             })
             .collect();
-        kinds.sort_unstable();
+        kinds.sort_erased();
         *pairs.entry(kinds.join("+")).or_insert(0) += 1;
         *curves.entry(curve_kind(b, e)).or_insert(0) += 1;
         if edge::is_closed(b, e).unwrap_or(false) {

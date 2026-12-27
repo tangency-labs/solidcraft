@@ -27,6 +27,7 @@
 //! surface model, an open shell, a tube without its ends, faces whose
 //! edges do not meet.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::geometry::Bounds;
@@ -280,7 +281,7 @@ fn flat_faces(
             .push(index);
     }
     let mut faces: Vec<Vec<usize>> = faces.into_values().filter(|face| face.len() > 1).collect();
-    faces.sort_by_key(|face| face.first().copied());
+    faces.sort_by_key_erased(|face| face.first().copied());
     faces
 }
 
@@ -309,11 +310,11 @@ fn settle(
             .filter(|(_, n)| *n == 1)
             .map(|(edge, _)| edge)
             .collect();
-        outline.sort_unstable();
+        outline.sort_erased();
         groups.entry(outline).or_default().push(at);
     }
     let mut groups: Vec<&Vec<usize>> = groups.values().filter(|g| g.len() > 1).collect();
-    groups.sort_by_key(|g| g.first().copied());
+    groups.sort_by_key_erased(|g| g.first().copied());
     let first = |face: &usize| faces.get(*face).and_then(|face| face.first()).copied();
     let normal_of = |face: &usize| {
         first(face)
@@ -430,7 +431,7 @@ fn pairs_about(
         // is exact.
         round.push((angle.round().rem_euclid(TURN) as i64, !*forward, *index));
     }
-    round.sort_unstable();
+    round.sort_erased();
     // A face that runs along the edge low to high has the solid at lesser angles, one that
     // runs the other way at greater ones: round the edge they take turns. Faces at one
     // angle come in the order that keeps the turns, whichever kind went before them.
@@ -510,14 +511,14 @@ fn apart(points: &[V3], triangles: &[[u32; 3]], of: impl Fn(usize) -> u32) -> Me
         }
         at_edge.extend(solids.into_values().map(|faces| (edge, faces)));
     }
-    at_edge.sort_unstable_by_key(|(edge, faces)| (*edge, faces.first().copied()));
+    at_edge.sort_by_key_erased(|(edge, faces)| (*edge, faces.first().copied()));
     let sheet = sheets(triangles, &at_edge);
     let by_sheet = |faces: &[(usize, bool)]| -> Option<Vec<(usize, usize)>> {
         let mut sorted: Vec<(usize, bool, usize)> = faces
             .iter()
             .map(|(index, forward)| (sheet.get(*index).copied().unwrap_or(0), *forward, *index))
             .collect();
-        sorted.sort_unstable();
+        sorted.sort_erased();
         sorted
             .chunks(2)
             .map(|two| match two {
@@ -628,7 +629,7 @@ fn split_at_corners(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec
     if corners.is_empty() {
         return false;
     }
-    corners.sort_unstable();
+    corners.sort_erased();
     corners.dedup();
     // The open corners by the cell of a grid they lie in.
     let (mut low, mut high) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -711,7 +712,7 @@ fn split_at_corners(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec
             if found.is_empty() {
                 continue;
             }
-            found.sort_by(|x, y| x.0.total_cmp(&y.0));
+            found.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
             found.dedup_by_key(|x| x.1);
             let Some(&owner) = part.get(index) else {
                 break;
@@ -759,7 +760,7 @@ fn fill_triangles(triangles: &mut Vec<[u32; 3]>) -> bool {
     }
     let runs = |from: u32, to: u32| onward.get(&from).is_some_and(|ends| ends.contains(&to));
     let mut starts: Vec<u32> = onward.keys().copied().collect();
-    starts.sort_unstable();
+    starts.sort_erased();
     let mut filled = false;
     for u in starts {
         for v in onward
@@ -795,7 +796,7 @@ fn weld_open(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) 
         .filter(|(_, n)| **n == 1)
         .flat_map(|((a, b), _)| [*a, *b])
         .collect();
-    open.sort_unstable();
+    open.sort_erased();
     open.dedup();
     let mut cells: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(open.len());
     let mut one: HashMap<u32, u32> = HashMap::new();
@@ -885,7 +886,7 @@ fn mend(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) {
 }
 
 fn sorted(mut t: [u32; 3]) -> [u32; 3] {
-    t.sort_unstable();
+    t.sort_erased();
     t
 }
 
@@ -1147,7 +1148,7 @@ fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u
             });
         }
         // Those that overlap, found along one axis.
-        flats.sort_by(|a, b| a.low[0].total_cmp(&b.low[0]));
+        flats.sort_by_erased(|a, b| a.low[0].total_cmp(&b.low[0]));
         let mut over: Vec<Vec<usize>> = vec![Vec::new(); flats.len()];
         for (i, first) in flats.iter().enumerate() {
             for (j, second) in flats.iter().enumerate().skip(i + 1) {
@@ -1352,7 +1353,7 @@ fn turn_outward(points: &[V3], triangles: &mut [[u32; 3]]) -> bool {
                 Some((dot(n, n), *index))
             })
             .collect();
-        largest.sort_by(|x, y| y.0.total_cmp(&x.0));
+        largest.sort_by_erased(|x, y| y.0.total_cmp(&x.0));
         let (mut inwards, mut outwards) = (0, 0);
         for (area, index) in largest.into_iter().take(5) {
             let Some([a, b, c]) = triangles.get(index).and_then(corners) else {
@@ -1486,7 +1487,7 @@ pub fn join(parts: &[Mesh]) -> Mesh {
         let again: Vec<bool> = own
             .into_iter()
             .map(|mut own| {
-                own.sort_unstable();
+                own.sort_erased();
                 !known.insert(own)
             })
             .collect();

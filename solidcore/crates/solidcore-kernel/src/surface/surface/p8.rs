@@ -136,7 +136,7 @@ use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::plane::Coincidence;
 use crate::surface::surface::p7::SpGlobalSolver;
 use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
-use crate::surface::surface_cache::BezierPatch;
+use cad_geom::sort::SliceSort as _;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -271,35 +271,216 @@ fn surface_local_point_solve<O: SolutionObject>(
     Ok((r.found, r.solution))
 }
 
-/// `sm_SpLocalSolve(pSurfaceNode, pBezPatch, uvDomain, uConts, vConts, testPnt, tol,
-/// op, bSolveForSurface, bProcessBoundaryCurves, sSolutions)`: the solutions `[u, v]`
-/// of the leaf. `eval_surface` is `sm_GetSurfaceToEvaluate(node, patch surface)`, the
-/// original surface of the node's cache (the patch itself is not read by the port).
-fn sp_local_solve<O: SolutionObject>(
-    k: &Kernel,
-    _patch: &BezierPatch<O>,
-    eval_surface: &Surface,
-    domain: &Extent2d,
+struct SpPreparedBranch {
+    uv_domain: Extent2d,
     u_conts: [ContinuityType; 2],
     v_conts: [ContinuityType; 2],
-    point: Point3,
-    tol_3d: f64,
-    operation: SolverOperation,
     solve_for_surface: bool,
-    process_boundary_curves: bool,
-) -> Result<SolutionArray<O>> {
-    super::p5::sp_local_solve::<O>(
-        k,
-        eval_surface,
-        domain,
+    sliver_skipped: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sp_prepare_branch(
+    mut uv_domain: Extent2d,
+    limit_domain: &Extent2d,
+    mut u_conts: [ContinuityType; 2],
+    mut v_conts: [ContinuityType; 2],
+    pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    test_pnt: Point3,
+    op: SolverOperation,
+    tol: f64,
+    cull_tol: f64,
+    best_answer_so_far_sq: f64,
+    get_polar: &mut dyn FnMut() -> Result<PolarBox>,
+) -> Result<Option<SpPreparedBranch>> {
+    if uv_domain.are_disjoint(limit_domain, 0.0) {
+        return Ok(None);
+    }
+
+    if limit_domain.min().x >= uv_domain.min().x {
+        u_conts[0] = ContinuityType::Discontinuous;
+    }
+    if limit_domain.max().x <= uv_domain.max().x {
+        u_conts[1] = ContinuityType::Discontinuous;
+    }
+    if limit_domain.min().y >= uv_domain.min().y {
+        v_conts[0] = ContinuityType::Discontinuous;
+    }
+    if limit_domain.max().y <= uv_domain.max().y {
+        v_conts[1] = ContinuityType::Discontinuous;
+    }
+
+    if !uv_domain.is_contained_by(limit_domain, EFF_ZERO) {
+        match ignored(uv_domain.intersect(limit_domain))? {
+            Some(d) => uv_domain = d,
+            None => return Ok(None),
+        }
+        if are_same(uv_domain.max().x, uv_domain.min().x)
+            || are_same(uv_domain.max().y, uv_domain.min().y)
+        {
+            return Ok(Some(SpPreparedBranch {
+                uv_domain,
+                u_conts,
+                v_conts,
+                solve_for_surface: false,
+                sliver_skipped: true,
+            }));
+        }
+    }
+
+    if op == SolverOperation::Minimize || op == SolverOperation::Normalize {
+        let mut dist = pseudo_box.distance_to_point(test_pnt) - cull_tol;
+        if dist < 0.0 {
+            dist = 0.0;
+        }
+        if dist * dist > best_answer_so_far_sq {
+            return Ok(None);
+        }
+    }
+
+    if op == SolverOperation::Intersect && !pseudo_box.contains_point(test_pnt, tol) {
+        return Ok(None);
+    }
+
+    let mut solve_for_surface = true;
+    if (op == SolverOperation::Minimize
+        || op == SolverOperation::Maximize
+        || op == SolverOperation::Normalize)
+        && !pseudo_box.contains_point(test_pnt, tol)
+    {
+        let corners = pseudo_box.corners();
+        let mut tmp_polar = PolarBox::default();
+        for corner in corners {
+            if tmp_polar.state() == PolarBoxState::Unbounded {
+                break;
+            }
+            tmp_polar.add_vector(corner - test_pnt, None);
+        }
+
+        if tmp_polar.state() != PolarBoxState::Unbounded && tmp_polar.are_disjoint(&get_polar()?) {
+            solve_for_surface = false;
+        }
+    }
+
+    Ok(Some(SpPreparedBranch {
+        uv_domain,
         u_conts,
         v_conts,
-        point,
-        tol_3d,
-        operation,
         solve_for_surface,
-        process_boundary_curves,
-    )
+        sliver_skipped: false,
+    }))
+}
+
+#[inline(never)]
+fn line_solutions_might_be_coincident(
+    k: &Kernel,
+    surface: &Surface,
+    line_vector: Vec3,
+    tree_box_max_dim: f64,
+    uv_ends: &[(f64, f64)],
+) -> Result<bool> {
+    let mut might_be_coincident = !uv_ends.is_empty();
+    let mut sr_eval = SurfaceEval::with_uv_and_sect_dir(k, Some(surface), 0.0, 0.0, line_vector);
+    for &(u, v) in uv_ends {
+        sr_eval.set_uv_coords(u, v);
+        sr_eval.eval_normal(k)?;
+        let normal = sr_eval.values()[2][2];
+        if line_vector.is_perpendicular_to(normal, EFF_ZERO_RAD) {
+            ignore_status(sr_eval.eval_normal_section(k))?;
+            let curvature = sr_eval.stored_section().1;
+            let surf_size = 2.0 * tree_box_max_dim;
+            if curvature.abs() > (1.0 / surf_size) {
+                might_be_coincident = false;
+            }
+        } else {
+            might_be_coincident = false;
+        }
+    }
+    Ok(might_be_coincident)
+}
+
+#[inline(never)]
+fn line_segment_for_coincidence(
+    line_point: Point3,
+    line_vector: Vec3,
+    line_interval: Option<&Extent1d>,
+) -> Result<Option<(Curve, Extent1d)>> {
+    let mut line_start = line_point;
+    let mut line_end = line_point + line_vector;
+    let mut line_interval_used = Extent1d::from_min_max(0.0, 1.0);
+    if let Some(i) = line_interval {
+        line_start = line_point + i.min() * line_vector;
+        line_end = line_point + i.max() * line_vector;
+        line_interval_used = *i;
+    }
+    let Ok(mut line) = BSplineCurve::create_line_segment(3, line_start, line_end) else {
+        return Ok(None);
+    };
+    line.edit_parameterization(&line_interval_used)?;
+    Ok(Some((Curve::from(line), line_interval_used)))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn line_between_interval_coincident(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    line_point: Point3,
+    line_vector: Vec3,
+    distance_tolerance: f64,
+    last_p0: f64,
+    last_uv: Point2,
+    curr_p0: f64,
+    curr_uv: Point2,
+) -> Result<bool> {
+    let mut between_ivl = Extent1d::from_value(last_p0);
+    between_ivl.add_value(curr_p0);
+    let mut between_uv_domain = Extent2d::new();
+    between_uv_domain.add_point(last_uv);
+    between_uv_domain.add_point(curr_uv);
+
+    if last_p0 > curr_p0 + EFF_ZERO_SQRT {
+        return Ok(false);
+    }
+
+    if between_ivl.length() < EFF_ZERO_SQRT
+        && ((last_uv.x - curr_uv.x).abs() > 0.99 * uv_domain.x_length()
+            || (last_uv.y - curr_uv.y).abs() > 0.99 * uv_domain.y_length())
+    {
+        return Ok(false);
+    }
+
+    match between_uv_domain.intersect(uv_domain) {
+        Ok(d) => between_uv_domain = d,
+        Err(_) => return Ok(false),
+    }
+
+    let expand_dist = 1.1
+        * EFF_ZERO
+        * (1.0
+            + max2(
+                max2(last_uv.x.abs(), curr_uv.x.abs()),
+                max2(last_uv.y.abs(), curr_uv.y.abs()),
+            ));
+    between_uv_domain.expand_absolute(expand_dist);
+
+    match between_uv_domain.intersect(uv_domain) {
+        Ok(d) => between_uv_domain = d,
+        Err(_) => return Ok(false),
+    }
+
+    let curve_ivl_mid_pt = line_point + between_ivl.evaluate(0.5) * line_vector;
+    let uv_guess = between_uv_domain.evaluate(0.5, 0.5);
+    let (success, solution) = surface_local_point_solve::<NoObject>(
+        k,
+        surface,
+        &between_uv_domain,
+        SolverOperation::Minimize,
+        curve_ivl_mid_pt,
+        uv_guess,
+    )?;
+    Ok(success && solution.start.solution_value <= distance_tolerance)
 }
 
 /// `SmSurface::DropCurve(ctx, domain, curve, interval, tol, .., keepAll, NULL, FALSE)`
@@ -1858,6 +2039,25 @@ impl Surface {
         fire_ray: bool,
         distance_tolerance: f64,
     ) -> Result<SolutionArray<O>> {
+        if cache.is_none() {
+            let erased = OperandObject::erase_opt(0, surface);
+            return Ok(self
+                .global_line_intersect_under::<OperandObject>(
+                    k,
+                    erased,
+                    None,
+                    None,
+                    None,
+                    uv_domain,
+                    line_point,
+                    line_vector,
+                    line_interval,
+                    fire_ray,
+                    distance_tolerance,
+                    None,
+                )?
+                .map_objects(|_| surface));
+        }
         self.global_line_intersect_under(
             k,
             surface,
@@ -2506,61 +2706,30 @@ impl Surface {
         //  Points are not coincident when
         //   1. line tangent is not perp to surface normal,
         //   2. Surface's NormalSection curvature in direction of line is far from linear.
-        let num_sols = sols.len();
-        let mut might_be_coincident = num_sols > 0;
-        let mut sr_eval = SurfaceEval::with_uv_and_sect_dir(k, Some(self), 0.0, 0.0, line_vector);
-
-        // for every solution - classify solution points as Coincident/NotCoincident
-        for ii in 0..num_sols {
+        let mut uv_ends = Vec::new();
+        for ii in 0..sols.len() {
             let sol = sols.get_at(ii)?;
-            for (end, check) in [
-                (&sol.start, true),
-                (&sol.end, sol.solution_type == SolutionType::RangeOfValues),
-            ] {
-                if !check {
-                    continue;
-                }
-                sr_eval.set_uv_coords(end.param(1)?, end.param(2)?);
-
-                // When line tangent not perp to surfNormal - can't be coincident (the
-                // fork's `SER(SetUV)` passes the evaluation's status on, WR-663,
-                // tangency-labs/smlib 21dcf69)
-                sr_eval.eval_normal(k)?;
-                let normal = sr_eval.values()[2][2];
-                if line_vector.is_perpendicular_to(normal, EFF_ZERO_RAD) {
-                    // if SurfaceNormalSection curvature is far from linear - can't be
-                    // coincident
-                    ignore_status(sr_eval.eval_normal_section(k))?;
-                    let curvature = sr_eval.stored_section().1;
-                    let surf_size = 2.0 * tree_box.max_dimension();
-                    if curvature.abs() > (1.0 / surf_size) {
-                        might_be_coincident = false;
-                    }
-                } else {
-                    might_be_coincident = false;
-                }
+            uv_ends.push((sol.start.param(1)?, sol.start.param(2)?));
+            if sol.solution_type == SolutionType::RangeOfValues {
+                uv_ends.push((sol.end.param(1)?, sol.end.param(2)?));
             }
         }
+        let might_be_coincident = line_solutions_might_be_coincident(
+            k,
+            self,
+            line_vector,
+            tree_box.max_dimension(),
+            &uv_ends,
+        )?;
 
         // when all solution points might be coincident, check for total coincidence
         if might_be_coincident {
             // Do a really fast although not extremely robust check for coincidence
-
-            // create a SmBSplineLine segment with current line interval parameterization
-            let mut line_start = line_point;
-            let mut line_end = line_point + line_vector;
-            let mut line_interval_used = Extent1d::from_min_max(0.0, 1.0);
-            if let Some(i) = line_interval {
-                line_start = line_point + i.min() * line_vector;
-                line_end = line_point + i.max() * line_vector;
-                line_interval_used = *i;
-            }
-            let Ok(mut line) = BSplineCurve::create_line_segment(3, line_start, line_end) else {
+            let Some((line, line_interval_used)) =
+                line_segment_for_coincidence(line_point, line_vector, line_interval)?
+            else {
                 return Ok(sols);
             };
-            // (status ignored upstream; passed on as the fork does)
-            line.edit_parameterization(&line_interval_used)?;
-            let line = Curve::from(line);
 
             // Check Surface/LineSegment Coincidence (its point solve reaches the
             // surface's face through the caller's context, when there is one, else
@@ -2706,9 +2875,6 @@ impl Surface {
         // coincident line interval
         let mut ii = 1;
         while ii < sols.len() {
-            // part 1. Set bDoCombine for LastSolution to CurrentSolution BetweenIvl
-            let mut do_combine = false;
-
             // LastSol locals
             let last_sol = sols.get_at(processed_end)?;
             let last_is_range = last_sol.solution_type == SolutionType::RangeOfValues;
@@ -2751,81 +2917,18 @@ impl Surface {
             let curr_start = curr_sol.start;
             let curr_uv = Point2::new(curr_start.param(1)?, curr_start.param(2)?);
 
-            // Between Last/Current Solution Locals
-            let mut between_ivl = Extent1d::from_value(last_end.param(0)?);
-            between_ivl.add_value(curr_start.param(0)?);
-            let mut between_uv_domain = Extent2d::new();
-            between_uv_domain.add_point(last_uv);
-            between_uv_domain.add_point(curr_uv);
-
-            'decide: {
-                // NoCoincidentIvlTest: lastEnd LineParamValue > CurrentStart
-                // LineParamValue + tol
-                if last_end.param(0)? > curr_start.param(0)? + EFF_ZERO_SQRT {
-                    // Have a case of range including the next solution (probably a
-                    // point solution). That's ok to have a range with a closest point
-                    // solution so save both. Or have a case of curve falling along seam
-                    // or something nasty like that - don't combine
-                    break 'decide;
-                }
-
-                // NoCoincidentIvlTest: Solutions across seams, same LineParams, very
-                // different SurfParams.
-                if between_ivl.length() < EFF_ZERO_SQRT
-                    && ((last_uv.x - curr_uv.x).abs() > 0.99 * uv_domain.x_length()
-                        || (last_uv.y - curr_uv.y).abs() > 0.99 * uv_domain.y_length())
-                {
-                    break 'decide;
-                }
-
-                // NoCoincidentIvlTest: BetweenUVDomain adjoint to intersection's
-                // surfaceTargetUVDomain (disjoint extents return an error)
-                match between_uv_domain.intersect(uv_domain) {
-                    Ok(d) => between_uv_domain = d,
-                    Err(_) => break 'decide,
-                }
-
-                // NoCoincidentIvlTest: Line's BetweenIvl MidPoint too far from surface
-                {
-                    // expand BetweenUVDomain for upcoming LocalPointSolve call.
-                    let expand_dist = 1.1
-                        * EFF_ZERO
-                        * (1.0
-                            + max2(
-                                max2(last_end.param(1)?.abs(), curr_start.param(1)?.abs()),
-                                max2(last_end.param(2)?.abs(), curr_start.param(2)?.abs()),
-                            ));
-                    between_uv_domain.expand_absolute(expand_dist);
-
-                    // However, the domain must not spill out of the given domain.
-                    match between_uv_domain.intersect(uv_domain) {
-                        Ok(d) => between_uv_domain = d,
-                        Err(_) => break 'decide,
-                    }
-
-                    let curve_ivl_mid_pt = line_point + between_ivl.evaluate(0.5) * line_vector;
-                    let uv_guess = between_uv_domain.evaluate(0.5, 0.5);
-
-                    // when Line's BetweenIvl MidPoint distance to surface is bigger
-                    // than tolerance
-                    let (success, solution) = surface_local_point_solve::<O>(
-                        k,
-                        self,
-                        &between_uv_domain,
-                        SolverOperation::Minimize,
-                        curve_ivl_mid_pt,
-                        uv_guess,
-                    )?;
-                    if !success || solution.start.solution_value > distance_tolerance {
-                        break 'decide;
-                    }
-                }
-
-                // If make it to here we assume the Line's BetweenIvl is coincident to
-                // the surface because the Line's BetweenIvl mid point is within
-                // tolerance of the surface.
-                do_combine = true;
-            }
+            let do_combine = line_between_interval_coincident(
+                k,
+                self,
+                uv_domain,
+                line_point,
+                line_vector,
+                distance_tolerance,
+                last_end.param(0)?,
+                last_uv,
+                curr_start.param(0)?,
+                curr_uv,
+            )?;
 
             // Part 2: Arrive here when Line BetweenIvl is classified as
             // Coincident/NotCoincident
@@ -2907,6 +3010,22 @@ impl Surface {
         interval: &Extent1d,
         distance_tolerance: f64,
     ) -> Result<SolutionArray<O>> {
+        if cache.is_none() {
+            let erased = OperandObject::erase_handles(handles);
+            return Ok(self
+                .global_curve_intersect_from::<OperandObject>(
+                    k,
+                    erased,
+                    None,
+                    None,
+                    None,
+                    uv_domain,
+                    curve,
+                    interval,
+                    distance_tolerance,
+                )?
+                .map_objects(|e| e.restore(&handles)));
+        }
         self.global_curve_intersect_from(
             k,
             handles,
@@ -3337,7 +3456,7 @@ impl Surface {
         // the combining below wants the solutions in curve parameter order (one gap,
         // no range and no crossing added is the solver's own order, kept as it was)
         if gaps.len() != 1 || !sols.is_empty() || added {
-            found.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
+            found.sort_by_erased(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
         }
         sols.reset();
         for sol in &found {
@@ -3848,100 +3967,36 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
                 "surface cache does not own the tree's surface",
             ));
         }
-        let mut uv_domain = patch.aux.uv_domain;
-
-        // skip nodes whose domains are not in the Solver domain limit
-        if uv_domain.are_disjoint(&self.uv_domain, 0.0) {
-            return Ok(false);
-        }
-
-        // copy patch decomposition continuities, set problem boundaries to
-        // DISCONTINUOUS
-        let mut u_conts = patch.u_curve_conts;
-        let mut v_conts = patch.v_curve_conts;
-        if self.uv_domain.min().x >= uv_domain.min().x {
-            u_conts[0] = ContinuityType::Discontinuous;
-        }
-        if self.uv_domain.max().x <= uv_domain.max().x {
-            u_conts[1] = ContinuityType::Discontinuous;
-        }
-        if self.uv_domain.min().y >= uv_domain.min().y {
-            v_conts[0] = ContinuityType::Discontinuous;
-        }
-        if self.uv_domain.max().y <= uv_domain.max().y {
-            v_conts[1] = ContinuityType::Discontinuous;
-        }
-
-        // Do interval tests and reject if disjoint or adjust if sUVDomain is not
-        // completely inside of m_crUVDomain
-        if !uv_domain.is_contained_by(&self.uv_domain, EFF_ZERO) {
-            // Need to adjust continuities (the status is ignored upstream; as the fork, a
-            // branch outside the domain of interest has no answers, WR-663,
-            // tangency-labs/smlib 21dcf69)
-            match ignored(uv_domain.intersect(&self.uv_domain))? {
-                Some(d) => uv_domain = d,
-                None => return Ok(false),
-            }
-            // Check for zero in either domain bound
-            if are_same(uv_domain.max().x, uv_domain.min().x)
-                || are_same(uv_domain.max().y, uv_domain.min().y)
-            {
-                // not upstream (#23057): a sliver of the patch is skipped unsolved,
-                // not excluded by its enclosure
-                self.leaves_solved += 1;
-                return Ok(false);
-            }
-        }
-
         let op = self.base.operation;
         let tol = self.base.tolerance_3d;
-
-        // skip solving for points too far away to generate a solution (not upstream: a single
-        // best minimum culls with at most the margin within which a solution merges into the
-        // best, [`GlobalSolver::cull_tolerance`])
-        if op == SolverOperation::Minimize || op == SolverOperation::Normalize {
-            let mut dist =
-                patch.pseudo_box.distance_to_point(test_pnt) - self.base.cull_tolerance();
-            if dist < 0.0 {
-                dist = 0.0;
-            }
-            if dist * dist > self.base.best_answer_so_far_sq {
-                return Ok(false);
-            }
-        }
-
-        // skip solving for points too far away for an intersection
-        if op == SolverOperation::Intersect && !patch.pseudo_box.contains_point(test_pnt, tol) {
+        let cull_tol = self.base.cull_tolerance();
+        let best_sq = self.base.best_answer_so_far_sq;
+        let mut get_polar = || cache.polar_box_unstored(k, surface_id);
+        let Some(SpPreparedBranch {
+            uv_domain,
+            u_conts,
+            v_conts,
+            solve_for_surface,
+            sliver_skipped,
+        }) = sp_prepare_branch(
+            patch.aux.uv_domain,
+            &self.uv_domain,
+            patch.u_curve_conts,
+            patch.v_curve_conts,
+            &patch.pseudo_box,
+            test_pnt,
+            op,
+            tol,
+            cull_tol,
+            best_sq,
+            &mut get_polar,
+        )?
+        else {
             return Ok(false);
-        }
-
-        // assume that we will be solving for SurfacePoints
-        let mut solve_for_surface = true;
-
-        // skip solving for SurfacePoints that can't project to surface along surface
-        // normals (we can still solve for surfaceBoundary CurvePoints)
-        if (op == SolverOperation::Minimize
-            || op == SolverOperation::Maximize
-            || op == SolverOperation::Normalize)
-            && !patch.pseudo_box.contains_point(test_pnt, tol)
-        {
-            // build a polar box of TestPoint/PseudoBox Vector directions
-            let corners = patch.pseudo_box.corners();
-            let mut tmp_polar = PolarBox::default();
-            for corner in corners {
-                if tmp_polar.state() == PolarBoxState::Unbounded {
-                    break;
-                }
-                tmp_polar.add_vector(corner - test_pnt, None);
-            }
-
-            // when SurfacePatch/Temp PolarBoxes are disjoint
-            if tmp_polar.state() != PolarBoxState::Unbounded
-                && tmp_polar.are_disjoint(&cache.polar_box_unstored(k, surface_id)?)
-            {
-                // no solution possible based on polar box check
-                solve_for_surface = false;
-            }
+        };
+        if sliver_skipped {
+            self.leaves_solved += 1;
+            return Ok(false);
         }
 
         // not upstream (#23057): no enclosure excluded this leaf, and its solve may find
@@ -3949,9 +4004,8 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
         self.leaves_solved += 1;
 
         // solve
-        let solutions = sp_local_solve::<O>(
+        let solutions = super::p5::sp_local_solve_inner(
             k,
-            &patch,
             cache.surface(),
             &uv_domain,
             u_conts,
@@ -3968,7 +4022,7 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
         // (i.e., the surface's Face boundaries), if the surface is trimmed.
         let owner0 = self.base.tree(0)?.owner_object()?;
         for found in solutions.as_slice() {
-            let mut solution = *found;
+            let mut solution: Solution<O> = found.map_objects(|_| None);
             let uv_found = Point2::new(solution.start.param(0)?, solution.start.param(1)?);
 
             // set solution parameters

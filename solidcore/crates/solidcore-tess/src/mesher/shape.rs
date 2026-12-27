@@ -30,6 +30,7 @@
 //! flips per pass ([`FLIPS_PER_TRIANGLE`] per triangle at the start, [`FLIPS_PER_POINT`] after
 //! each point) and the steps of each walk ([`WALK_STEPS`]).
 
+use cad_geom::sort::CollectBTree as _;
 use std::collections::VecDeque;
 
 use crate::hash::BitsMap;
@@ -393,7 +394,7 @@ pub(crate) fn shape(
     let on_surface: Vec<Option<Vec3>> = (0..boundary).map(|i| uv.get(i).and_then(|&q| point(q))).collect();
     let stuck = vec![false; tris.len()];
     let frozen: Vec<bool> = (0..tris.len()).map(|t| fans.contains(&t)).collect();
-    let ring: std::collections::BTreeMap<(u32, u32), u8> = ring_sides.iter().map(|&(a, b)| (key(a, b), 0)).collect();
+    let ring: std::collections::BTreeMap<(u32, u32), u8> = ring_sides.iter().map(|&(a, b)| (key(a, b), 0)).collect_btree_map();
     let mut m = Mesh { uv, pos, tris, sides: BitsMap::default(), fixed, stuck, ring, frozen, poles };
     for ti in 0..m.tris.len() {
         if let Ok(ti) = u32::try_from(ti) {

@@ -22,6 +22,7 @@
 //! ([`temporary_shift_of_box`]) and the complex moves back once, so the merges in between do
 //! not each move the whole accumulated complex to the origin and back.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, VecDeque};
 
 use solidcore_kernel::boolean::api_brep::piecewise_merge;
@@ -873,7 +874,7 @@ pub fn build_arrangement(
         let by_orig_face: BTreeMap<FaceId, (SheetId, bool)> = face_records
             .iter()
             .map(|&(sid, fid, out_rev)| (fid, (sid, out_rev)))
-            .collect();
+            .collect_btree_map();
         let mut metas: Vec<RefFaceMeta> = Vec::new();
         for ref_face in bp1::faces(&ref_brep, None)? {
             k.check_cancelled(OP)?;

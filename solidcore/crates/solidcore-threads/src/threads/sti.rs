@@ -27,6 +27,7 @@
 //! test-only module `oracle`.
 
 use core::fmt;
+use solidcore_kernel::sort::SliceSort as _;
 
 use crate::error::threads::ThreadFailure;
 use crate::error::{Result, SolidError};
@@ -165,7 +166,7 @@ impl Series {
                 .map(|&(d, p)| Thread::metric_unchecked(self, d, p))
                 .collect(),
         };
-        out.sort_by_key(|t| t.size);
+        out.sort_by_key_erased(|t| t.size);
         out
     }
 }

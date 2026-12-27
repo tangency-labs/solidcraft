@@ -22,6 +22,7 @@ use solidcore::blend::weld_bead::{
     built_middle_angle, joint_stretches, joints_found_between, longest_middle,
     span_lengths as span_lengths_on, BeadEnd, BeadJoint, BeadNotice,
 };
+use solidcore::sort::SliceSort as _;
 
 /// An outside corner of two beads as built, read when asked ([`OutsideCorners::read`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -683,7 +684,7 @@ fn overlap(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
             }
         }
     }
-    out.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    out.sort_by_erased(|x, y| x[0].total_cmp(&y[0]));
     out
 }
 

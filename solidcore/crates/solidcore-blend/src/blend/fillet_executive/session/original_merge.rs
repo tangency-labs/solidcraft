@@ -335,11 +335,15 @@ mod tests {
                 );
                 assert_eq!(
                     session.executive.intersector.primary_brep(),
-                    Some(FilletObject::Body(FilletBody::Target))
+                    Some(super::super::insertion::handle::pack_body(
+                        super::super::insertion::geometry::InsertionBody::Target
+                    ))
                 );
                 assert_eq!(
                     session.executive.intersector.other_brep(),
-                    Some(FilletObject::IntermediateBrep)
+                    Some(super::super::insertion::handle::pack_body(
+                        super::super::insertion::geometry::InsertionBody::Intermediate
+                    ))
                 );
                 for mark in [MarkType::Mark, MarkType::Mark2, MarkType::Mark3] {
                     assert!(!k.context.is_mark_locked(mark));

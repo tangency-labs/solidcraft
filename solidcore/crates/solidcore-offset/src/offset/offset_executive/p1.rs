@@ -98,6 +98,7 @@
 //!
 //! Cancellation: `replace_implicit_offsets` polls the kernel's cancel token (#2136, #2372) per face and inside each surface offset.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -1968,7 +1969,7 @@ impl OffsetExecutive {
         };
 
         // The faces about to be removed and their edgeuses, which RemoveFaces deletes
-        let gone_faces: BTreeSet<FaceId> = delete_faces.iter().copied().collect();
+        let gone_faces: BTreeSet<FaceId> = delete_faces.iter().copied().collect_btree_set();
         let gone = removed_faces_edgeuses(result, &delete_faces)?;
 
         // Clean up those faces we have collected.
@@ -3152,7 +3153,7 @@ impl OffsetExecutive {
         };
         clear_offset_roles(offset)?;
         let mut marked: BTreeSet<FaceId> = BTreeSet::new();
-        let faces: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
+        let faces: BTreeSet<FaceId> = offset.face_list().iter().copied().collect_btree_set();
         if let Some(n) = notifications {
             super::attributes::clear_offset_roles_in_store(offset, n.result_key_of, n.attributes)?;
             for (f, role) in roles {

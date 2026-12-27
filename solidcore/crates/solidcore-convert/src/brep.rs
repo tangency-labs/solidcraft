@@ -23,6 +23,7 @@
 #![allow(clippy::field_reassign_with_default)]
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
+use solidcore::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use solidcore::curve::curve::Curve as KernelCurve;
@@ -162,7 +163,7 @@ impl Order {
                 continue;
             }
             let mut faces: Vec<u32> = e.uses.iter().map(|u| u.face).collect();
-            faces.sort_unstable();
+            faces.sort_erased();
             faces.dedup();
             out.push(Piece {
                 kernel,
@@ -403,7 +404,7 @@ pub fn backward_sheet_faces(record: &r::Brep) -> Vec<u32> {
         }
         out.extend(faces.iter().filter(|f| !f.forward).map(|f| f.face));
     }
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     out
 }
@@ -639,7 +640,7 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
             }
         }
     }
-    numbered.sort_unstable_by_key(|(place, _)| *place);
+    numbered.sort_by_key_erased(|(place, _)| *place);
     let number = |u: &r::EdgeUseRef| -> R<u64> {
         let place = (u.face, u.r#loop, u.position);
         let i = numbered

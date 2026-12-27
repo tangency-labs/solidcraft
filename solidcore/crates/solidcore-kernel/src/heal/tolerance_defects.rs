@@ -55,6 +55,7 @@
 //! edge count, each at most [`MAX_EDGES`] edges; cancellation is polled per edge (in the
 //! squeeze's clusters too) and per cut.
 
+use cad_geom::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
@@ -381,8 +382,11 @@ fn root(parent: &mut [usize], i: usize) -> usize {
 /// Those of the topology reads; `Cancelled` when `k`'s token is.
 pub fn squeeze_targets(k: &Kernel, b: &Brep) -> Result<Vec<(VertexId, Point3)>> {
     let vertices = p1::vertices(b, None)?;
-    let positions: BTreeMap<VertexId, usize> =
-        vertices.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let positions: BTreeMap<VertexId, usize> = vertices
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i))
+        .collect_btree_map();
     let index = |v: VertexId| positions.get(&v).copied();
     let mut parent: Vec<usize> = (0..vertices.len()).collect();
     let mut joined = vec![false; vertices.len()];
@@ -1582,7 +1586,7 @@ fn snapshot_tolerances(
     extra_vertices: &[VertexId],
 ) -> Result<ToleranceSnapshot> {
     let mut e_tols = Vec::new();
-    let mut v_ids: BTreeSet<VertexId> = extra_vertices.iter().copied().collect();
+    let mut v_ids: BTreeSet<VertexId> = extra_vertices.iter().copied().collect_btree_set();
     for &e in edges {
         e_tols.push((e, edge::tolerance(b, e)?));
         for v in edge::vertices(b, e, None)?.into_iter().flatten() {
@@ -1653,7 +1657,7 @@ pub(super) fn local_check(
         .iter()
         .copied()
         .filter(|&e| b.edge(e).is_ok())
-        .collect();
+        .collect_btree_set();
     let mut edgeuses = BTreeSet::<EdgeuseId>::new();
     for &f in &live_faces {
         for l in face2::loops(b, f, false, None)? {
@@ -2473,7 +2477,7 @@ pub fn collapse_coincident_two_edge_faces(
             .as_ref()
             .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
         let mut surviving_faces: Vec<FaceId> = gaps.iter().map(|(g, _)| *g).collect();
-        surviving_faces.sort_unstable();
+        cad_geom::sort::SliceSort::sort_erased(surviving_faces.as_mut_slice());
         surviving_faces.dedup();
         match try_certified_edit(
             k,
@@ -2556,7 +2560,7 @@ fn multiplicity(u: &[f64], index: usize) -> (usize, usize) {
 fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
     let mut sorted: Vec<(f64, usize)> = u.iter().copied().zip(0..).collect();
     // `total_cmp` puts the values `==` takes as one next to each other (-0.0 just before 0.0)
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    cad_geom::sort::f64_usize_total(&mut sorted);
     let mut out: Vec<(usize, usize)> = (0..u.len()).map(|i| (0, i)).collect();
     let mut start = 0;
     while let Some(&(v, _)) = sorted.get(start) {
@@ -4184,7 +4188,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                             cuts.push(u);
                                         }
                                     }
-                                    cuts.sort_by(f64::total_cmp);
+                                    cad_geom::sort::f64_total(&mut cuts);
                                     cuts.dedup();
                                     let mut max_diff = 0.0_f64;
                                     for pair in cuts.windows(2) {

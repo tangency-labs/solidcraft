@@ -41,6 +41,7 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
+use solidcore::sort::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
@@ -188,7 +189,7 @@ pub fn roots(ex: &Exchange) -> Vec<u64> {
     for kinds in [&SOLID_ITEMS[..], &SHELL_ITEMS[..], &FACE_ITEMS[..]] {
         let mut ids: Vec<u64> =
             ex.entities.iter().filter(|(id, e)| kinds.contains(&e.name()) && !referenced.contains(id)).map(|(id, _)| *id).collect();
-        ids.sort_unstable();
+        ids.sort_erased();
         out.extend(ids);
     }
     out
@@ -204,7 +205,7 @@ struct Index {
 impl Index {
     fn new(ex: &Exchange) -> Index {
         let mut ids: Vec<u64> = ex.entities.keys().copied().collect();
-        ids.sort_unstable();
+        ids.sort_erased();
         let mut context = HashMap::new();
         let mut rep_of: HashMap<u64, u64> = HashMap::new();
         let mut shape_of: HashMap<u64, u64> = HashMap::new(); // representation → PRODUCT_DEFINITION_SHAPE
@@ -315,7 +316,7 @@ type EdgePartners = OnceLock<HashMap<u64, HashSet<u64>>>;
 fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut budget: usize) -> Solids {
     let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
-    solids.sort_unstable();
+    solids.sort_erased();
     let mut index = Index::new(ex);
     // A surface model's closed shells read on their own sit where the model does.
     let mut items = Vec::with_capacity(solids.len());
@@ -3516,7 +3517,7 @@ fn loop_on_open_curve(eval: &CurveEval, a: f64, b: f64, knots: &[f64], p: P3, to
             break;
         }
         hits.extend(found);
-        hits.sort_by(f64::total_cmp);
+        solidcore::sort::f64_total(&mut hits);
     }
     // Hits with no point away from the vertex between them are one pass.
     let leaves = |x: f64, y: f64| (1..8).any(|k| at(x + (y - x) * k as f64 / 8.0) > 2.0 * near);

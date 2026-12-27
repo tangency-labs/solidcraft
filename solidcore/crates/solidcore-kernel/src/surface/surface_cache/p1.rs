@@ -2135,36 +2135,99 @@ impl PolarMemo {
     }
 }
 
-/// A node's data with its object handles translated by `map`.
-fn map_aux<O: Copy, P>(
-    a: &BezierAux2d<O>,
-    map: &impl Fn(O) -> Result<P>,
-) -> Result<BezierAux2d<P>> {
+/// Finalizes a [`SurfaceCache<P>`] from single-pass mapped components (generic only over `P`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn assemble_mapped_cache<P>(
+    common: CommonCacheClone,
+    scalars: BaseTreeScalars,
+    trimmed_face: Option<P>,
+    trimmed_face_key: Option<object::ObjectRef>,
+    tree: Option<Tree<P>>,
+    surface_handle: Option<P>,
+    patches: Vec<BezierPatch<P>>,
+    auxs: Vec<BezierAux2d<P>>,
+    subdivision_surfaces: Vec<(P, Surface)>,
+) -> SurfaceCache<P> {
+    SurfaceCache {
+        trimmed_dispatch: scalars.trimmed_dispatch,
+        trimmed_face,
+        trimmed_face_key,
+        alt_caches: common.alt_caches,
+        tree,
+        surface: common.surface,
+        surface_handle,
+        uv_domain: scalars.uv_domain,
+        u_continuities: common.u_continuities,
+        v_continuities: common.v_continuities,
+        patches,
+        auxs,
+        opts: scalars.opts,
+        iso_curve_tolerance: scalars.iso_curve_tolerance,
+        tessellation_algorithm: scalars.tessellation_algorithm,
+        start_fast_subdivision_angle_deg: scalars.start_fast_subdivision_angle_deg,
+        switch_to_fast_subdivision: scalars.switch_to_fast_subdivision,
+        trim_subdivision_factor: scalars.trim_subdivision_factor,
+        iso_boundary_curves: common.iso_boundary_curves,
+        subdivision_surfaces,
+        subdivision_handles: None,
+        subdivision_handle_count: scalars.subdivision_handle_count,
+        bounding_planes: common.bounding_planes,
+        have_t_surface_cache: scalars.have_t_surface_cache,
+        face_was_modified: scalars.face_was_modified,
+        process_boundary_curves: scalars.process_boundary_curves,
+        point_test_enabled: scalars.point_test_enabled,
+        face_containment_done: scalars.face_containment_done,
+        pole_memo: None,
+        lazy_polar: LazyPolarBoxes::default(),
+    }
+}
+
+/// Map a slice of object handles with a plain loop (fast-pathing empty slices and avoiding
+/// `Iterator::map` + `GenericShunt` + `SpecFromIterNested` monomorphization per `(O, P)`).
+#[inline(never)]
+fn map_handle_vec<O: Copy, P>(src: &[O], map: &dyn Fn(O) -> Result<P>) -> Result<Vec<P>> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for &o in src {
+        out.push(map(o)?);
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn map_vertex_list<O: Copy, P>(
+    src: &[VertexListItem<O>],
+    map: &dyn Fn(O) -> Result<P>,
+) -> Result<Vec<VertexListItem<P>>> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut vertex_list = Vec::new();
-    for v in &a.vertex_list {
+    for v in src {
         vertex_list.push(VertexListItem {
             vertexuse: v.vertexuse.map(map).transpose()?,
             uv_point: v.uv_point,
             uv_tol: v.uv_tol,
         });
     }
+    Ok(vertex_list)
+}
+
+/// A node's data with its object handles translated by `map`.
+#[inline(never)]
+fn map_aux<O: Copy, P>(a: &BezierAux2d<O>, map: &dyn Fn(O) -> Result<P>) -> Result<BezierAux2d<P>> {
     Ok(BezierAux2d {
         polar_box: a.polar_box,
         is_tess_only: a.is_tess_only,
         uv_domain: a.uv_domain,
         has_inside_part: a.has_inside_part,
         corner_nodes: a.corner_nodes,
-        vertex_list,
-        edgeuse_list: a
-            .edgeuse_list
-            .iter()
-            .map(|&o| map(o))
-            .collect::<Result<_>>()?,
-        poly_edge_list: a
-            .poly_edge_list
-            .iter()
-            .map(|&o| map(o))
-            .collect::<Result<_>>()?,
+        vertex_list: map_vertex_list(&a.vertex_list, map)?,
+        edgeuse_list: map_handle_vec(&a.edgeuse_list, map)?,
+        poly_edge_list: map_handle_vec(&a.poly_edge_list, map)?,
         chord_height_satisfied: a.chord_height_satisfied,
         angle_tol_satisfied: a.angle_tol_satisfied,
         owning_tree_node: a.owning_tree_node,
@@ -2175,7 +2238,7 @@ fn map_aux<O: Copy, P>(
 /// of its tree can read, and those it can write.
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)] // upstream's SmBoolean members
-struct BaseTreeScalars {
+pub(super) struct BaseTreeScalars {
     uv_domain: Extent2d,
     opts: SurfaceCacheOptions,
     iso_curve_tolerance: f64,
@@ -2417,14 +2480,142 @@ fn bound_face<O>(
     }
 }
 
+struct CommonCacheClone {
+    surface: Surface,
+    alt_caches: Vec<AltSrfCache>,
+    u_continuities: Vec<ContinuityType>,
+    v_continuities: Vec<ContinuityType>,
+    iso_boundary_curves: Option<[Curve; 4]>,
+    bounding_planes: PatchBoundaryBoundingPlanes,
+}
+
+#[inline(never)]
+fn clone_common_keeping_owner(
+    surface: &Surface,
+    alt_caches: &[AltSrfCache],
+    u_continuities: &[ContinuityType],
+    v_continuities: &[ContinuityType],
+    iso_boundary_curves: Option<&[Curve; 4]>,
+    bounding_planes: &PatchBoundaryBoundingPlanes,
+) -> CommonCacheClone {
+    CommonCacheClone {
+        surface: surface.clone_keeping_owner(),
+        alt_caches: alt_caches.to_vec(),
+        u_continuities: u_continuities.to_vec(),
+        v_continuities: v_continuities.to_vec(),
+        iso_boundary_curves: iso_boundary_curves.cloned(),
+        bounding_planes: bounding_planes.clone(),
+    }
+}
+
+#[inline(never)]
+fn clone_common_for_map(
+    surface: &Surface,
+    alt_caches: &[AltSrfCache],
+    u_continuities: &[ContinuityType],
+    v_continuities: &[ContinuityType],
+    iso_boundary_curves: Option<&[Curve; 4]>,
+    bounding_planes: &PatchBoundaryBoundingPlanes,
+) -> Result<CommonCacheClone> {
+    Ok(CommonCacheClone {
+        surface: surface.clone_for_evaluation()?,
+        alt_caches: alt_caches.to_vec(),
+        u_continuities: u_continuities.to_vec(),
+        v_continuities: v_continuities.to_vec(),
+        iso_boundary_curves: iso_boundary_curves.cloned(),
+        bounding_planes: bounding_planes.clone(),
+    })
+}
+
+#[inline(never)]
+fn clone_iso_curves_for_eval(curves: Option<&[Curve; 4]>) -> Result<Option<[Curve; 4]>> {
+    match curves {
+        Some([a, b, cc, d]) => Ok(Some([
+            a.clone_for_evaluation()?,
+            b.clone_for_evaluation()?,
+            cc.clone_for_evaluation()?,
+            d.clone_for_evaluation()?,
+        ])),
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
+fn clone_bezier_opt(b: Option<&NurbSurface>) -> Option<NurbSurface> {
+    b.cloned()
+}
+
+pub(super) struct UnitBuildOut {
+    pub(super) tree: Option<Tree<()>>,
+    pub(super) patches: Vec<BezierPatch<()>>,
+    pub(super) auxs: Vec<BezierAux2d<()>>,
+    pub(super) u_continuities: Vec<ContinuityType>,
+    pub(super) v_continuities: Vec<ContinuityType>,
+    pub(super) scalars: BaseTreeScalars,
+}
+
+#[inline(never)]
+pub(super) fn build_tree_on_unit(
+    surface: &mut Surface,
+    scalars: BaseTreeScalars,
+    has_handle: bool,
+    k: &Kernel,
+    for_derived_cache: bool,
+) -> Result<UnitBuildOut> {
+    struct SwapBack<'a> {
+        dst: &'a mut Surface,
+        unit: SurfaceCache<()>,
+    }
+    impl Drop for SwapBack<'_> {
+        fn drop(&mut self) {
+            core::mem::swap(self.dst, &mut self.unit.surface);
+        }
+    }
+    let placeholder = Surface::from(crate::surface::plane::Plane::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+    ));
+    let real_surface = core::mem::replace(surface, placeholder);
+    let mut unit = SurfaceCache::<()>::new(real_surface, scalars.uv_domain, scalars.opts);
+    unit.apply_base_tree_scalars(scalars);
+    unit.set_surface_handle(has_handle.then_some(()));
+    let mut guard = SwapBack { dst: surface, unit };
+    guard
+        .unit
+        .build_tree_with(k, for_derived_cache, &mut |c, k, n| {
+            c.test_against_tolerances(k, n)
+        })?;
+    let out = UnitBuildOut {
+        tree: guard.unit.tree.take(),
+        patches: core::mem::take(&mut guard.unit.patches),
+        auxs: core::mem::take(&mut guard.unit.auxs),
+        u_continuities: core::mem::take(&mut guard.unit.u_continuities),
+        v_continuities: core::mem::take(&mut guard.unit.v_continuities),
+        scalars: guard.unit.base_tree_scalars(),
+    };
+    drop(guard);
+    Ok(out)
+}
+
 impl<O: Clone> Clone for SurfaceCache<O> {
+    #[inline(never)]
     fn clone(&self) -> Self {
         // Keep the prior infallible copy semantics; exact evaluation copies can
         // fail their nesting guard and belong in `map_handles` instead.
-        let surface = self.surface.clone_keeping_owner();
+        let common = clone_common_keeping_owner(
+            &self.surface,
+            &self.alt_caches,
+            &self.u_continuities,
+            &self.v_continuities,
+            self.iso_boundary_curves.as_ref(),
+            &self.bounding_planes,
+        );
         let binding_current = self
             .trimmed_face_key
-            .is_some_and(|key| surface.reached_face() == Some(key));
+            .is_some_and(|key| common.surface.reached_face() == Some(key));
         Self {
             trimmed_dispatch: self.trimmed_dispatch,
             trimmed_face: if binding_current {
@@ -2433,13 +2624,13 @@ impl<O: Clone> Clone for SurfaceCache<O> {
                 None
             },
             trimmed_face_key: self.trimmed_face_key.filter(|_| binding_current),
-            alt_caches: self.alt_caches.clone(),
+            alt_caches: common.alt_caches,
             tree: self.tree.clone(),
-            surface,
+            surface: common.surface,
             surface_handle: self.surface_handle.clone(),
             uv_domain: self.uv_domain,
-            u_continuities: self.u_continuities.clone(),
-            v_continuities: self.v_continuities.clone(),
+            u_continuities: common.u_continuities,
+            v_continuities: common.v_continuities,
             patches: self.patches.clone(),
             auxs: self.auxs.clone(),
             opts: self.opts,
@@ -2448,11 +2639,11 @@ impl<O: Clone> Clone for SurfaceCache<O> {
             start_fast_subdivision_angle_deg: self.start_fast_subdivision_angle_deg,
             switch_to_fast_subdivision: self.switch_to_fast_subdivision,
             trim_subdivision_factor: self.trim_subdivision_factor,
-            iso_boundary_curves: self.iso_boundary_curves.clone(),
+            iso_boundary_curves: common.iso_boundary_curves,
             subdivision_surfaces: self.subdivision_surfaces.clone(),
             subdivision_handles: self.subdivision_handles,
             subdivision_handle_count: self.subdivision_handle_count,
-            bounding_planes: self.bounding_planes.clone(),
+            bounding_planes: common.bounding_planes,
             have_t_surface_cache: self.have_t_surface_cache,
             face_was_modified: self.face_was_modified,
             process_boundary_curves: self.process_boundary_curves,
@@ -2474,6 +2665,7 @@ impl<O: Clone> SurfaceCache<O> {
     /// # Errors
     ///
     /// An owned geometry chain deeper than the evaluation-copy bound.
+    #[inline(never)]
     pub(crate) fn clone_for_evaluation(&self) -> Result<Self> {
         let mut c = self.clone();
         c.surface = self.surface.clone_for_evaluation()?;
@@ -2482,15 +2674,7 @@ impl<O: Clone> SurfaceCache<O> {
             subdivision_surfaces.push((o.clone(), s.clone_for_evaluation()?));
         }
         c.subdivision_surfaces = subdivision_surfaces;
-        c.iso_boundary_curves = match &self.iso_boundary_curves {
-            Some([a, b, cc, d]) => Some([
-                a.clone_for_evaluation()?,
-                b.clone_for_evaluation()?,
-                cc.clone_for_evaluation()?,
-                d.clone_for_evaluation()?,
-            ]),
-            None => None,
-        };
+        c.iso_boundary_curves = clone_iso_curves_for_eval(self.iso_boundary_curves.as_ref())?;
         Ok(c)
     }
 }
@@ -2615,7 +2799,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         &self,
         map: impl Fn(O) -> Result<P>,
     ) -> Result<SurfaceCache<P>> {
-        self.map_handles_with_surface(&map, |surface| map(surface).map(Some))
+        self.map_handles_with_surface_dyn(&map, &|surface| map(surface).map(Some))
     }
 
     pub(crate) fn map_handles_with_surface<P: Copy + PartialEq>(
@@ -2623,12 +2807,20 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         map: impl Fn(O) -> Result<P>,
         map_surface: impl Fn(O) -> Result<Option<P>>,
     ) -> Result<SurfaceCache<P>> {
-        let map_aux = |a: &BezierAux2d<O>| map_aux(a, &map);
+        self.map_handles_with_surface_dyn(&map, &map_surface)
+    }
+
+    #[inline(never)]
+    fn map_handles_with_surface_dyn<P: Copy + PartialEq>(
+        &self,
+        map: &dyn Fn(O) -> Result<P>,
+        map_surface: &dyn Fn(O) -> Result<Option<P>>,
+    ) -> Result<SurfaceCache<P>> {
         let mut patches = Vec::new();
         for p in &self.patches {
             patches.push(BezierPatch {
-                aux: map_aux(&p.aux)?,
-                bezier: p.bezier.clone(),
+                aux: map_aux(&p.aux, map)?,
+                bezier: clone_bezier_opt(p.bezier.as_ref()),
                 u_curve_conts: p.u_curve_conts,
                 v_curve_conts: p.v_curve_conts,
                 pseudo_box: p.pseudo_box,
@@ -2636,7 +2828,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         }
         let mut auxs = Vec::new();
         for a in &self.auxs {
-            auxs.push(map_aux(a)?);
+            auxs.push(map_aux(a, map)?);
         }
         let mut subdivision_surfaces = Vec::new();
         for (o, s) in &self.subdivision_surfaces {
@@ -2644,48 +2836,38 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 subdivision_surfaces.push((handle, s.clone_for_evaluation()?));
             }
         }
-        let surface = self.surface.clone_for_evaluation()?;
-        let binding_current = self.trimmed_face_key == surface.face()?;
-        Ok(SurfaceCache {
-            trimmed_dispatch: self.trimmed_dispatch,
-            trimmed_face: self
-                .trimmed_face
-                .filter(|_| binding_current)
-                .map(&map)
-                .transpose()?,
-            trimmed_face_key: self.trimmed_face_key.filter(|_| binding_current),
-            alt_caches: self.alt_caches.clone(),
-            tree: self
-                .tree
-                .as_ref()
-                .map(|t| t.map_objects_with_surface(&map, &map_surface))
-                .transpose()?,
-            surface,
-            surface_handle: self.surface_handle.map(map_surface).transpose()?.flatten(),
-            uv_domain: self.uv_domain,
-            u_continuities: self.u_continuities.clone(),
-            v_continuities: self.v_continuities.clone(),
+        let common = clone_common_for_map(
+            &self.surface,
+            &self.alt_caches,
+            &self.u_continuities,
+            &self.v_continuities,
+            self.iso_boundary_curves.as_ref(),
+            &self.bounding_planes,
+        )?;
+        let binding_current = self.trimmed_face_key == common.surface.face()?;
+        let trimmed_face = self
+            .trimmed_face
+            .filter(|_| binding_current)
+            .map(map)
+            .transpose()?;
+        let trimmed_face_key = self.trimmed_face_key.filter(|_| binding_current);
+        let tree = self
+            .tree
+            .as_ref()
+            .map(|t| t.map_objects_with_surface(map, map_surface))
+            .transpose()?;
+        let surface_handle = self.surface_handle.map(map_surface).transpose()?.flatten();
+        Ok(assemble_mapped_cache(
+            common,
+            self.base_tree_scalars(),
+            trimmed_face,
+            trimmed_face_key,
+            tree,
+            surface_handle,
             patches,
             auxs,
-            opts: self.opts,
-            iso_curve_tolerance: self.iso_curve_tolerance,
-            tessellation_algorithm: self.tessellation_algorithm,
-            start_fast_subdivision_angle_deg: self.start_fast_subdivision_angle_deg,
-            switch_to_fast_subdivision: self.switch_to_fast_subdivision,
-            trim_subdivision_factor: self.trim_subdivision_factor,
-            iso_boundary_curves: self.iso_boundary_curves.clone(),
             subdivision_surfaces,
-            subdivision_handles: None,
-            subdivision_handle_count: self.subdivision_handle_count,
-            bounding_planes: self.bounding_planes.clone(),
-            have_t_surface_cache: self.have_t_surface_cache,
-            face_was_modified: self.face_was_modified,
-            process_boundary_curves: self.process_boundary_curves,
-            point_test_enabled: self.point_test_enabled,
-            face_containment_done: self.face_containment_done,
-            pole_memo: None,
-            lazy_polar: LazyPolarBoxes::default(),
-        })
+        ))
     }
 
     /// [`SurfaceCache::build_tree`] for a derived cache (`BuildTree(&sBezierBlock)`), the
@@ -2768,7 +2950,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         ))
     }
 
-    fn base_tree_scalars(&self) -> BaseTreeScalars {
+    pub(super) fn base_tree_scalars(&self) -> BaseTreeScalars {
         BaseTreeScalars {
             uv_domain: self.uv_domain,
             opts: self.opts,
@@ -2787,9 +2969,66 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         }
     }
 
+    pub(super) fn apply_base_tree_scalars(&mut self, s: BaseTreeScalars) {
+        self.uv_domain = s.uv_domain;
+        self.opts = s.opts;
+        self.iso_curve_tolerance = s.iso_curve_tolerance;
+        self.tessellation_algorithm = s.tessellation_algorithm;
+        self.start_fast_subdivision_angle_deg = s.start_fast_subdivision_angle_deg;
+        self.switch_to_fast_subdivision = s.switch_to_fast_subdivision;
+        self.trim_subdivision_factor = s.trim_subdivision_factor;
+        self.trimmed_dispatch = s.trimmed_dispatch;
+        self.have_t_surface_cache = s.have_t_surface_cache;
+        self.face_was_modified = s.face_was_modified;
+        self.process_boundary_curves = s.process_boundary_curves;
+        self.point_test_enabled = s.point_test_enabled;
+        self.face_containment_done = s.face_containment_done;
+        self.subdivision_handle_count = s.subdivision_handle_count;
+    }
+
+    pub(super) fn surface_mut_for_unit_build(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    #[inline(never)]
+    pub(super) fn install_unit_build(
+        &mut self,
+        out: UnitBuildOut,
+        clear_subdivisions: bool,
+    ) -> Result<()> {
+        let handle = self.surface_handle;
+        let map = |()| handle.ok_or_else(|| invalid(OP_BASE_TREE, "missing surface handle"));
+        self.lazy_polar.clear();
+        self.tree = out.tree.map(|t| t.map_objects(map)).transpose()?;
+        let mut patches = Vec::new();
+        for p in out.patches {
+            patches.push(BezierPatch {
+                aux: map_aux(&p.aux, &map)?,
+                bezier: p.bezier,
+                u_curve_conts: p.u_curve_conts,
+                v_curve_conts: p.v_curve_conts,
+                pseudo_box: p.pseudo_box,
+            });
+        }
+        self.patches = patches;
+        let mut auxs = Vec::new();
+        for a in out.auxs {
+            auxs.push(map_aux(&a, &map)?);
+        }
+        self.auxs = auxs;
+        self.u_continuities = out.u_continuities;
+        self.v_continuities = out.v_continuities;
+        if clear_subdivisions {
+            self.subdivision_surfaces.clear();
+        }
+        self.apply_base_tree_scalars(out.scalars);
+        Ok(())
+    }
+
     /// What the base tree build just made of this cache, to keep; `None` when it made
     /// something the parts do not hold (a subdivision surface, an alternate cache, an
     /// iso boundary curve) or named an object other than the surface (`handle`).
+    #[inline(never)]
     fn base_tree_parts(&self, handle: O) -> Result<Option<std::sync::Arc<BaseTreeParts>>> {
         let Some(tree) = &self.tree else {
             return Ok(None);
@@ -2840,6 +3079,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
 
     /// Makes this cache what the base tree build that `parts` was taken of would make
     /// it: the cache is as that one was before its build ([`SurfaceCache::base_tree_key`]).
+    #[inline(never)]
     fn restore_base_tree(&mut self, parts: &BaseTreeParts, handle: O) -> Result<()> {
         self.lazy_polar.clear();
         let map = |()| Ok(handle);
@@ -3646,119 +3886,32 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
     /// `InvalidInput` for a node without surface data; [`SolidError::Unported`] from
     /// the build (its other failures leave the stored box, as [`Self::polar_box`]).
     pub fn polar_box_unstored(&self, k: &Kernel, node: NodeId) -> Result<PolarBox> {
-        if self.aux(node)?.polar_box.state() == PolarBoxState::Uninitialized {
-            // (not upstream, T-3586: a box built before for this node under these kernel
-            // inputs, kept until the cache changes, [`LazyPolarBoxes`]; the memo off: built
-            // each time)
-            let inputs = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)
-                .map(|key| (key, k.blend_net_tolerance.get().to_bits(), k.uncertified()));
-            let Some(inputs) = inputs else {
-                match self.build_polar_box_unstored(k, node, None) {
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => {}
-                    Ok(b) => return Ok(b),
-                }
-                return Ok(self.aux(node)?.polar_box);
-            };
-            let mut lazy = self
-                .lazy_polar
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let at = if let Some(at) = lazy.iter().position(|(i, _)| *i == inputs) {
-                at
-            } else {
-                if lazy.len() >= LAZY_POLAR_INPUTS {
-                    // (the oldest inputs' boxes go first; rebuilt from an iterator, which
-                    // cannot panic, where `Vec::remove` can)
-                    *lazy = core::mem::take(&mut *lazy).into_iter().skip(1).collect();
-                }
-                lazy.push((inputs, std::collections::BTreeMap::new()));
-                lazy.len() - 1
-            };
-            let Some((_, kept)) = lazy.get_mut(at) else {
-                return Err(invalid(
-                    OP_POLAR,
-                    "a kept polar box list was just found or added",
-                ));
-            };
-            if let Some(b) = kept.get(&node) {
-                return Ok(*b);
-            }
-            match self.build_polar_box_unstored(k, node, Some(kept)) {
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {}
-                Ok(b) => return Ok(b),
-            }
+        let stored = self.aux(node)?.polar_box;
+        if stored.state() != PolarBoxState::Uninitialized {
+            return Ok(stored);
         }
-        Ok(self.aux(node)?.polar_box)
-    }
-
-    /// The box [`Self::build_polar_box`] would store at `node`. With `kept`, the boxes built
-    /// before under the same kernel inputs ([`LazyPolarBoxes`]): the walk up stops at the
-    /// nearest ancestor it holds, as at one with a stored box (that box is the one built from
-    /// there again), and each box built is kept.
-    fn build_polar_box_unstored(
-        &self,
-        k: &Kernel,
-        node: NodeId,
-        mut kept: Option<&mut std::collections::BTreeMap<NodeId, PolarBox>>,
-    ) -> Result<PolarBox> {
-        // collect chain of nodes up the tree, as build_polar_box
-        let mut chain = vec![node];
-        let mut found_polar: Option<PolarBox> = None;
-        let mut cur = node;
         let limit = self.tree_ref(OP_POLAR)?.nodes().len();
-        loop {
-            if chain.len() > limit + 1 {
-                return Err(invalid(OP_POLAR, "tree node links are cyclic"));
-            }
-            let parent = self.tree_ref(OP_POLAR)?.node(cur)?.parent;
-            let Some(p) = parent else {
-                break; // found the root
-            };
-            chain.push(p);
-            let stored = self.aux(p)?.polar_box;
-            if stored.state() != PolarBoxState::Uninitialized {
-                found_polar = Some(stored);
-                break;
-            }
-            if let Some(b) = kept.as_deref().and_then(|m| m.get(&p)) {
-                found_polar = Some(*b);
-                break;
-            }
-            cur = p;
-        }
-
-        let last = chain
-            .pop()
-            .ok_or_else(|| invalid(OP_POLAR, "empty node chain"))?;
-        let mut last_polar = if let Some(b) = found_polar {
-            b
-        } else {
-            // the root (can't have a box, else we would have stopped when we saw it)
-            let b = match self.compute_polar_box(k, last, None)? {
-                Some(b) => b,
-                None => self.aux(last)?.polar_box,
-            };
-            if let Some(m) = kept.as_deref_mut() {
-                m.insert(last, b);
-            }
-            b
-        };
-
-        // build boxes toward the start of the array (our starting node)
-        while let Some(n) = chain.pop() {
-            let guess = (last_polar.state() != PolarBoxState::Unbounded).then_some(last_polar);
-            last_polar = match self.compute_polar_box(k, n, guess.as_ref())? {
-                Some(b) => b,
-                None => self.aux(n)?.polar_box,
-            };
-            if let Some(m) = kept.as_deref_mut() {
-                m.insert(n, last_polar);
-            }
-        }
-        Ok(last_polar)
+        polar_box_unstored_inner(
+            k,
+            &self.lazy_polar,
+            node,
+            stored,
+            limit,
+            &|cur| {
+                let parent = self.tree_ref(OP_POLAR)?.node(cur)?.parent;
+                let parent_polar = match parent {
+                    Some(p) => Some(self.aux(p)?.polar_box),
+                    None => None,
+                };
+                Ok((parent, parent_polar))
+            },
+            &|n, guess| {
+                Ok(match self.compute_polar_box(k, n, guess)? {
+                    Some(b) => b,
+                    None => self.aux(n)?.polar_box,
+                })
+            },
+        )
     }
 
     /// `mBA_pSurface->CalculateBoundingBox(m_sUVDomain, NULL, NULL, &m_sPolarBox,
@@ -3774,48 +3927,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             .ok_or_else(|| invalid(OP_POLAR, "node has no surface data"))?;
         let surface = self.node_surface(fields.surface)?;
         let domain = self.aux(node)?.uv_domain;
-        let req = BoundingBoxRequest {
-            normal: false,
-            pseudo: false,
-            polar: true,
-            pseudo_guess: None,
-            polar_guess: guess,
-            expand_by_zone_tol: true,
-            expand_tolerance: None,
-        };
-        // (not upstream: the box built before for this surface value, domain and guess,
-        // [`PolarMemo`]; the memo off: built each time)
-        let memo = polar_memo_kind(surface)
-            .then(|| crate::curve::curve::p5::CurveMemoKey::of_kernel(k))
-            .flatten()
-            .map(|key| {
-                let inputs: LazyPolarInputs =
-                    (key, k.blend_net_tolerance.get().to_bits(), k.uncertified());
-                let at: PolarMemoKey = (
-                    [
-                        domain.min().x.to_bits(),
-                        domain.min().y.to_bits(),
-                        domain.max().x.to_bits(),
-                        domain.max().y.to_bits(),
-                    ],
-                    guess.map(PolarBox::bits),
-                );
-                (inputs, at)
-            });
-        if let Some(hit) = memo
-            .as_ref()
-            .and_then(|(inputs, at)| surface.polar_memo().get(inputs, at))
-        {
-            return Ok(Some(hit));
-        }
-        POLAR_BOXES_BUILT.with(|n| n.set(n.get().saturating_add(1)));
-        let boxes = ignored(calculate_bounding_box(k, surface, &domain, &req))?;
-        let polar = boxes.and_then(|b| b.polar);
-        // (a failure, whose status upstream ignores, is built again each time)
-        if let (Some((inputs, at)), Some(b)) = (memo, polar) {
-            surface.polar_memo().put(inputs, at, b);
-        }
-        Ok(polar)
+        compute_polar_box_surface(k, surface, &domain, guess)
     }
 
     // ---- tree queries -------------------------------------------------------------
@@ -4316,20 +4428,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         u1v1: Point3,
         u0v1: Point3,
     ) -> SizeTolerances {
-        let bot_dist = (u0v0 - u1v0).length();
-        let top_dist = (u0v1 - u1v1).length();
-        let left_dist = (u0v0 - u0v1).length();
-        let right_dist = (u1v0 - u1v1).length();
-
-        let max_u = max2(bot_dist, top_dist);
-        let max_v = max2(left_dist, right_dist);
-        let min_u = min2(bot_dist, top_dist);
-        let min_v = min2(left_dist, right_dist);
-
-        // Scaled Zero
-        let scaled_zero = EFF_ZERO * (1.0 + u0v0.max_dimension() + u1v1.max_dimension());
-
-        size_output(max_u, max_v, min_u, min_v, scaled_zero)
+        size_tolerances_from_corners_impl(u0v0, u1v0, u1v1, u0v1)
     }
 
     /// Side lengths and aspect ratios of `surface` over `domain` from the lengths of
@@ -4345,44 +4444,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         surface: &Surface,
         domain: &Extent2d,
     ) -> Result<SizeTolerances> {
-        let u_domain = domain.u_interval();
-        let v_domain = domain.v_interval();
-
-        // UVPoints
-        let uv_bot = domain.evaluate(0.0, 0.0);
-        let uv_mid = domain.evaluate(0.5, 0.5);
-        let uv_top = domain.evaluate(1.0, 1.0);
-
-        // IsoParamCurves
-        let d = Some(*domain);
-        let bot_u = create_iso_parametric_curve(k, surface, SurfParamType::U, uv_bot.x, 0.0, d)?;
-        let bot_v = create_iso_parametric_curve(k, surface, SurfParamType::V, uv_bot.y, 0.0, d)?;
-        let mid_u = create_iso_parametric_curve(k, surface, SurfParamType::U, uv_mid.x, 0.0, d)?;
-        let mid_v = create_iso_parametric_curve(k, surface, SurfParamType::V, uv_mid.y, 0.0, d)?;
-        let top_u = create_iso_parametric_curve(k, surface, SurfParamType::U, uv_top.x, 0.0, d)?;
-        let top_v = create_iso_parametric_curve(k, surface, SurfParamType::V, uv_top.y, 0.0, d)?;
-
-        // 3D Udir and Vdir IsoParamCurve lengths
-        let len = |c: &Curve, ivl: &Extent1d| -> Result<f64> {
-            Ok(c.approximate_length(k, ivl, 8, false)?.0)
-        };
-        let bot_v_size = len(&bot_u, &v_domain)?;
-        let bot_u_size = len(&bot_v, &u_domain)?;
-        let mid_v_size = len(&mid_u, &v_domain)?;
-        let mid_u_size = len(&mid_v, &u_domain)?;
-        let top_v_size = len(&top_u, &v_domain)?;
-        let top_u_size = len(&top_v, &u_domain)?;
-
-        // Max / Min IsoParamCurve lengths
-        let max_u = max3(bot_u_size, mid_u_size, top_u_size);
-        let max_v = max3(bot_v_size, mid_v_size, top_v_size);
-        let min_u = min3(bot_u_size, mid_u_size, top_u_size);
-        let min_v = min3(bot_v_size, mid_v_size, top_v_size);
-
-        // Scaled Zero
-        let scaled_zero = EFF_ZERO * (1.0 + max_u + max_v);
-
-        Ok(size_output(max_u, max_v, min_u, min_v, scaled_zero))
+        size_tolerances_from_surface_impl(k, surface, domain)
     }
 
     /// The corner points of a patch (`GetCorners`): of the Bezier `bezier` when given
@@ -4398,53 +4460,277 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         bezier: Option<&NurbSurface>,
         patch_domain: &Extent2d,
     ) -> Result<Corners> {
-        // the cache is built on blends' nets (the fork's 729f893; `SmBlendNetScope`)
-        let _net = crate::surface::procedural_blend::NetScope::new(k);
-        if let Some(sur) = bezier {
-            let (n, m) = (sur.n(), sur.m());
-            let u = sur.u_knots();
-            let v = sur.v_knots();
-            let mut domain = Extent2d::new();
-            let ok = match (u.first(), v.first(), u.last(), v.last()) {
-                (Some(&u0), Some(&v0), Some(&u1), Some(&v1)) => {
-                    domain.set_min_max_coords(u0, v0, u1, v1).is_ok()
-                }
-                _ => false,
-            };
-            Ok(Corners {
-                u0v0: to_euclid(sur.cpt(0, 0)?),
-                u1v0: to_euclid(sur.cpt(n, 0)?),
-                u1v1: to_euclid(sur.cpt(n, m)?),
-                u0v1: to_euclid(sur.cpt(0, m)?),
-                domain: ok.then_some(domain),
-            })
-        } else {
-            // no gw_SURFACE available
-            let u0v0 = self
-                .surface
-                .evaluate_point(k, patch_domain.evaluate(0.0, 0.0))?;
-            let u1v0 = self
-                .surface
-                .evaluate_point(k, patch_domain.evaluate(1.0, 0.0))?;
-            let u0v1 = self
-                .surface
-                .evaluate_point(k, patch_domain.evaluate(0.0, 1.0))?;
-            let u1v1 = self
-                .surface
-                .evaluate_point(k, patch_domain.evaluate(1.0, 1.0))?;
-            Ok(Corners {
-                u0v0,
-                u1v0,
-                u1v1,
-                u0v1,
-                domain: Some(*patch_domain),
-            })
-        }
+        surface_corners_impl(k, &self.surface, bezier, patch_domain)
     }
 }
 
 /// `SM_PC_FACE` (`SmPointClassificationType`).
 pub const POINT_CLASS_FACE: i32 = 102;
+
+/// Non-generic [`SurfaceCache::polar_box_unstored`] body shared by every `SurfaceCache<O>`.
+#[inline(never)]
+fn polar_box_unstored_inner(
+    k: &Kernel,
+    lazy_polar: &LazyPolarBoxes,
+    node: NodeId,
+    stored: PolarBox,
+    limit: usize,
+    parent_step: &dyn Fn(NodeId) -> Result<(Option<NodeId>, Option<PolarBox>)>,
+    compute_node: &dyn Fn(NodeId, Option<&PolarBox>) -> Result<PolarBox>,
+) -> Result<PolarBox> {
+    let inputs = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)
+        .map(|key| (key, k.blend_net_tolerance.get().to_bits(), k.uncertified()));
+    let Some(inputs) = inputs else {
+        match build_polar_box_unstored_inner(node, limit, None, parent_step, compute_node) {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(stored),
+            Ok(b) => return Ok(b),
+        }
+    };
+    let mut lazy = lazy_polar
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = if let Some(at) = lazy.iter().position(|(i, _)| *i == inputs) {
+        at
+    } else {
+        if lazy.len() >= LAZY_POLAR_INPUTS {
+            *lazy = core::mem::take(&mut *lazy).into_iter().skip(1).collect();
+        }
+        lazy.push((inputs, std::collections::BTreeMap::new()));
+        lazy.len() - 1
+    };
+    let Some((_, kept)) = lazy.get_mut(at) else {
+        return Err(invalid(
+            OP_POLAR,
+            "a kept polar box list was just found or added",
+        ));
+    };
+    if let Some(b) = kept.get(&node) {
+        return Ok(*b);
+    }
+    match build_polar_box_unstored_inner(node, limit, Some(kept), parent_step, compute_node) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(stored),
+        Ok(b) => Ok(b),
+    }
+}
+
+#[inline(never)]
+fn build_polar_box_unstored_inner(
+    node: NodeId,
+    limit: usize,
+    mut kept: Option<&mut std::collections::BTreeMap<NodeId, PolarBox>>,
+    parent_step: &dyn Fn(NodeId) -> Result<(Option<NodeId>, Option<PolarBox>)>,
+    compute_node: &dyn Fn(NodeId, Option<&PolarBox>) -> Result<PolarBox>,
+) -> Result<PolarBox> {
+    let mut chain = vec![node];
+    let mut found_polar: Option<PolarBox> = None;
+    let mut cur = node;
+    loop {
+        if chain.len() > limit + 1 {
+            return Err(invalid(OP_POLAR, "tree node links are cyclic"));
+        }
+        let (parent, parent_stored) = parent_step(cur)?;
+        let Some(p) = parent else {
+            break;
+        };
+        chain.push(p);
+        if let Some(stored) = parent_stored {
+            if stored.state() != PolarBoxState::Uninitialized {
+                found_polar = Some(stored);
+                break;
+            }
+        }
+        if let Some(b) = kept.as_deref().and_then(|m| m.get(&p)) {
+            found_polar = Some(*b);
+            break;
+        }
+        cur = p;
+    }
+
+    let last = chain
+        .pop()
+        .ok_or_else(|| invalid(OP_POLAR, "empty node chain"))?;
+    let mut last_polar = if let Some(b) = found_polar {
+        b
+    } else {
+        let b = compute_node(last, None)?;
+        if let Some(m) = kept.as_deref_mut() {
+            m.insert(last, b);
+        }
+        b
+    };
+
+    while let Some(n) = chain.pop() {
+        let guess = (last_polar.state() != PolarBoxState::Unbounded).then_some(last_polar);
+        last_polar = compute_node(n, guess.as_ref())?;
+        if let Some(m) = kept.as_deref_mut() {
+            m.insert(n, last_polar);
+        }
+    }
+    Ok(last_polar)
+}
+
+/// Non-generic polar-box computation shared by every `SurfaceCache<O>`.
+fn compute_polar_box_surface(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    guess: Option<&PolarBox>,
+) -> Result<Option<PolarBox>> {
+    let req = BoundingBoxRequest {
+        normal: false,
+        pseudo: false,
+        polar: true,
+        pseudo_guess: None,
+        polar_guess: guess,
+        expand_by_zone_tol: true,
+        expand_tolerance: None,
+    };
+    // (not upstream: the box built before for this surface value, domain and guess,
+    // [`PolarMemo`]; the memo off: built each time)
+    let memo = polar_memo_kind(surface)
+        .then(|| crate::curve::curve::p5::CurveMemoKey::of_kernel(k))
+        .flatten()
+        .map(|key| {
+            let inputs: LazyPolarInputs =
+                (key, k.blend_net_tolerance.get().to_bits(), k.uncertified());
+            let at: PolarMemoKey = (
+                [
+                    domain.min().x.to_bits(),
+                    domain.min().y.to_bits(),
+                    domain.max().x.to_bits(),
+                    domain.max().y.to_bits(),
+                ],
+                guess.map(PolarBox::bits),
+            );
+            (inputs, at)
+        });
+    if let Some(hit) = memo
+        .as_ref()
+        .and_then(|(inputs, at)| surface.polar_memo().get(inputs, at))
+    {
+        return Ok(Some(hit));
+    }
+    POLAR_BOXES_BUILT.with(|n| n.set(n.get().saturating_add(1)));
+    let boxes = ignored(calculate_bounding_box(k, surface, domain, &req))?;
+    let polar = boxes.and_then(|b| b.polar);
+    // (a failure, whose status upstream ignores, is built again each time)
+    if let (Some((inputs, at)), Some(b)) = (memo, polar) {
+        surface.polar_memo().put(inputs, at, b);
+    }
+    Ok(polar)
+}
+
+pub(super) fn size_tolerances_from_corners_impl(
+    u0v0: Point3,
+    u1v0: Point3,
+    u1v1: Point3,
+    u0v1: Point3,
+) -> SizeTolerances {
+    let bot_dist = (u0v0 - u1v0).length();
+    let top_dist = (u0v1 - u1v1).length();
+    let left_dist = (u0v0 - u0v1).length();
+    let right_dist = (u1v0 - u1v1).length();
+
+    let max_u = max2(bot_dist, top_dist);
+    let max_v = max2(left_dist, right_dist);
+    let min_u = min2(bot_dist, top_dist);
+    let min_v = min2(left_dist, right_dist);
+
+    // Scaled Zero
+    let scaled_zero = EFF_ZERO * (1.0 + u0v0.max_dimension() + u1v1.max_dimension());
+
+    size_output(max_u, max_v, min_u, min_v, scaled_zero)
+}
+
+pub(super) fn size_tolerances_from_surface_impl(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+) -> Result<SizeTolerances> {
+    let u_domain = domain.u_interval();
+    let v_domain = domain.v_interval();
+
+    // UVPoints
+    let uv_bot = domain.evaluate(0.0, 0.0);
+    let uv_mid = domain.evaluate(0.5, 0.5);
+    let uv_top = domain.evaluate(1.0, 1.0);
+
+    // IsoParamCurves
+    let d = Some(*domain);
+    let bot_u = create_iso_parametric_curve(k, surface, SurfParamType::U, uv_bot.x, 0.0, d)?;
+    let bot_v = create_iso_parametric_curve(k, surface, SurfParamType::V, uv_bot.y, 0.0, d)?;
+    let mid_u = create_iso_parametric_curve(k, surface, SurfParamType::U, uv_mid.x, 0.0, d)?;
+    let mid_v = create_iso_parametric_curve(k, surface, SurfParamType::V, uv_mid.y, 0.0, d)?;
+    let top_u = create_iso_parametric_curve(k, surface, SurfParamType::U, uv_top.x, 0.0, d)?;
+    let top_v = create_iso_parametric_curve(k, surface, SurfParamType::V, uv_top.y, 0.0, d)?;
+
+    // 3D Udir and Vdir IsoParamCurve lengths
+    let len = |c: &Curve, ivl: &Extent1d| -> Result<f64> {
+        Ok(c.approximate_length(k, ivl, 8, false)?.0)
+    };
+    let bot_v_size = len(&bot_u, &v_domain)?;
+    let bot_u_size = len(&bot_v, &u_domain)?;
+    let mid_v_size = len(&mid_u, &v_domain)?;
+    let mid_u_size = len(&mid_v, &u_domain)?;
+    let top_v_size = len(&top_u, &v_domain)?;
+    let top_u_size = len(&top_v, &u_domain)?;
+
+    // Max / Min IsoParamCurve lengths
+    let max_u = max3(bot_u_size, mid_u_size, top_u_size);
+    let max_v = max3(bot_v_size, mid_v_size, top_v_size);
+    let min_u = min3(bot_u_size, mid_u_size, top_u_size);
+    let min_v = min3(bot_v_size, mid_v_size, top_v_size);
+
+    // Scaled Zero
+    let scaled_zero = EFF_ZERO * (1.0 + max_u + max_v);
+
+    Ok(size_output(max_u, max_v, min_u, min_v, scaled_zero))
+}
+
+pub(super) fn surface_corners_impl(
+    k: &Kernel,
+    surface: &Surface,
+    bezier: Option<&NurbSurface>,
+    patch_domain: &Extent2d,
+) -> Result<Corners> {
+    // the cache is built on blends' nets (the fork's 729f893; `SmBlendNetScope`)
+    let _net = crate::surface::procedural_blend::NetScope::new(k);
+    if let Some(sur) = bezier {
+        let (n, m) = (sur.n(), sur.m());
+        let u = sur.u_knots();
+        let v = sur.v_knots();
+        let mut domain = Extent2d::new();
+        let ok = match (u.first(), v.first(), u.last(), v.last()) {
+            (Some(&u0), Some(&v0), Some(&u1), Some(&v1)) => {
+                domain.set_min_max_coords(u0, v0, u1, v1).is_ok()
+            }
+            _ => false,
+        };
+        Ok(Corners {
+            u0v0: to_euclid(sur.cpt(0, 0)?),
+            u1v0: to_euclid(sur.cpt(n, 0)?),
+            u1v1: to_euclid(sur.cpt(n, m)?),
+            u0v1: to_euclid(sur.cpt(0, m)?),
+            domain: ok.then_some(domain),
+        })
+    } else {
+        // no gw_SURFACE available
+        let u0v0 = surface.evaluate_point(k, patch_domain.evaluate(0.0, 0.0))?;
+        let u1v0 = surface.evaluate_point(k, patch_domain.evaluate(1.0, 0.0))?;
+        let u0v1 = surface.evaluate_point(k, patch_domain.evaluate(0.0, 1.0))?;
+        let u1v1 = surface.evaluate_point(k, patch_domain.evaluate(1.0, 1.0))?;
+        Ok(Corners {
+            u0v0,
+            u1v0,
+            u1v1,
+            u0v1,
+            domain: Some(*patch_domain),
+        })
+    }
+}
 
 /// The shared tail of the `ComputeSizeTolerances` versions.
 fn size_output(max_u: f64, max_v: f64, min_u: f64, min_v: f64, scaled_zero: f64) -> SizeTolerances {

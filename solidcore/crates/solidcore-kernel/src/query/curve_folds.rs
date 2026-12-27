@@ -96,7 +96,7 @@ pub fn folds_along(curve: &CurveEval, [a, b]: [f64; 2], direction: Vec3) -> Opti
         .filter(|t| *t > a && *t < b)
         .filter(|t| across(*t).is_some_and(|(side, speed)| side.len() <= FOLD_TOL * speed))
         .collect();
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     // A turn both parts change sign at, or that ends one piece and starts the next, once.
     out.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (b - a));
     Some(out)

@@ -4,6 +4,7 @@
 
 use super::boundary::{coincident_vertices, resolvable_rings};
 use crate::Vec3;
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Oriented polygon over [`Faces::points`].
@@ -240,7 +241,7 @@ pub fn flat_faces(positions: &[[f64; 3]], triangles: &[Tri], precision: f64) -> 
         owners.get(&(b, a)).copied().flatten()
     };
     let mut order: Vec<_> = facets.iter().enumerate().collect();
-    order.sort_by(|(_, a), (_, b)| b.size.total_cmp(&a.size));
+    order.sort_by_erased(|(_, a), (_, b)| b.size.total_cmp(&a.size));
     let mut visited = HashSet::new();
     let mut regions = BTreeMap::new();
     for (seed, f) in order {

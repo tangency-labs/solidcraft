@@ -46,6 +46,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edge;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::{Brep, EdgeId, FaceId};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "offset::offset_executive::open_step";
 
@@ -135,7 +136,7 @@ fn crossings(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Vec<(f64, f64
             out.push((ta, tb));
         }
     }
-    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    out.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     Ok(out)
 }
 

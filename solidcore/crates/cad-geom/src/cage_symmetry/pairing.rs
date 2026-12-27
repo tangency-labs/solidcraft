@@ -6,6 +6,7 @@
 //! halves, the blades around a hub). The positions only choose between the starts the layout
 //! allows. That is why a cage with one side pulled far out, or a plane tilted against the layout,
 //! still pairs every control with its counterpart.
+use crate::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -266,7 +267,7 @@ impl<'a> Search<'a> {
                 .iter()
                 .filter_map(|&v| valence.get(v).copied())
                 .collect();
-            out.sort_unstable();
+            out.sort_erased();
             out
         };
         let centre = |face: &Vec<usize>| mean(face.iter().filter_map(|&v| cage.points.get(v)));
@@ -687,13 +688,13 @@ fn by_distance(
     let mut sorted: Vec<(f64, usize)> = faces
         .filter_map(|face| Some((distance(face)?, face)))
         .collect();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    sorted.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     sorted.into_iter().map(|(_, face)| face).collect()
 }
 
 /// The upper one of two in the middle.
 fn median(mut values: Vec<f64>) -> Option<f64> {
-    values.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut values);
     values.get(values.len() / 2).copied()
 }
 

@@ -28,6 +28,7 @@
 //!
 //! Upstream: none (solidcore-native, tangency-labs/solidcraft#32027).
 
+use solidcore_kernel::sort::btree_set_from;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_kernel::curve::curve::Curve;
@@ -108,12 +109,12 @@ impl CornerSplit {
             vertices: vec![
                 LocalCornerVertex {
                     point: self.far_point,
-                    sheets: BTreeSet::from([self.far]),
+                    sheets: btree_set_from([self.far]),
                     tolerance: self.tolerance,
                 },
                 LocalCornerVertex {
                     point: self.near_point,
-                    sheets: BTreeSet::from([self.near, self.far]),
+                    sheets: btree_set_from([self.near, self.far]),
                     tolerance: self.tolerance,
                 },
             ],
@@ -155,7 +156,7 @@ impl CornerMeet {
             } => VertexSolution {
                 vertices: vec![LocalCornerVertex {
                     point: *point,
-                    sheets: BTreeSet::from([*f, *g]),
+                    sheets: btree_set_from([*f, *g]),
                     tolerance: *tolerance,
                 }],
                 graph_edges: Vec::new(),

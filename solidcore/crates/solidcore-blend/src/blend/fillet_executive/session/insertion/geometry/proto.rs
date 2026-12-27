@@ -1,6 +1,6 @@
 //! The existing proto-topology algorithms over actual insertion bodies.
 
-use super::{ClassGeometry, Curve, EntityRef, FilletObject, InsertionGeometry, Point3, Result};
+use super::{ClassGeometry, Curve, EntityRef, InsertionGeometry, OperandObject, Point3, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::intersect::curve_class::CurveClassification;
@@ -10,68 +10,68 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::topology::proto_topology::p2::ProtoBrep;
 use crate::Kernel;
 
-impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
-    fn edge_interval(&self, edge: FilletObject) -> Option<Extent1d> {
+impl ProtoBrep<OperandObject> for InsertionGeometry<'_> {
+    fn edge_interval(&self, edge: OperandObject) -> Option<Extent1d> {
         InsertionGeometry::edge_interval(self, edge)
     }
-    fn edge_curve(&self, edge: FilletObject) -> Option<Option<FilletObject>> {
+    fn edge_curve(&self, edge: OperandObject) -> Option<Option<OperandObject>> {
         InsertionGeometry::edge_curve(self, edge)
     }
-    fn topology_tolerance(&self, object: FilletObject) -> Option<f64> {
+    fn topology_tolerance(&self, object: OperandObject) -> Option<f64> {
         self.topology_zone_tol_3d(object)
     }
-    fn face_uv_domain(&self, face: FilletObject) -> Option<Extent2d> {
+    fn face_uv_domain(&self, face: OperandObject) -> Option<Extent2d> {
         InsertionGeometry::face_uv_domain(self, face)
     }
-    fn face_trim_uv_domain(&mut self, k: &Kernel, face: FilletObject) -> Result<Extent2d> {
+    fn face_trim_uv_domain(&mut self, k: &Kernel, face: OperandObject) -> Result<Extent2d> {
         InsertionGeometry::face_trim_uv_domain(self, k, face)
     }
     fn face_point_classify_uv(
         &mut self,
         k: &Kernel,
-        face: FilletObject,
+        face: OperandObject,
         uv: Point2,
         tolerance: f64,
     ) -> Result<PointClassType> {
         InsertionGeometry::face_point_classify_uv(self, k, face, uv, tolerance)
     }
-    fn set_face_uv_domain(&mut self, face: FilletObject, domain: Extent2d) -> Option<()> {
+    fn set_face_uv_domain(&mut self, face: OperandObject, domain: Extent2d) -> Option<()> {
         InsertionGeometry::set_face_uv_domain(self, face, domain)
     }
-    fn face_surface(&self, face: FilletObject) -> Option<Option<FilletObject>> {
+    fn face_surface(&self, face: OperandObject) -> Option<Option<OperandObject>> {
         InsertionGeometry::face_surface(self, face)
     }
     fn edge_edgeuse_of_face(
         &self,
-        edge: FilletObject,
-        face: FilletObject,
-    ) -> Result<Option<FilletObject>> {
+        edge: OperandObject,
+        face: OperandObject,
+    ) -> Result<Option<OperandObject>> {
         InsertionGeometry::edge_edgeuse_of_face(self, edge, face)
     }
-    fn edge_is_connected_to_face(&self, edge: FilletObject, face: FilletObject) -> Result<bool> {
+    fn edge_is_connected_to_face(&self, edge: OperandObject, face: OperandObject) -> Result<bool> {
         InsertionGeometry::edge_is_connected_to_face(self, edge, face)
     }
-    fn insert_curve(&mut self, curve: Curve) -> Option<FilletObject> {
+    fn insert_curve(&mut self, curve: Curve) -> Option<OperandObject> {
         self.insert_curve_copy(curve).ok()
     }
     fn vertex_common_edges(
         &self,
-        first: FilletObject,
-        second: FilletObject,
-    ) -> Result<Vec<FilletObject>> {
+        first: OperandObject,
+        second: OperandObject,
+    ) -> Result<Vec<OperandObject>> {
         InsertionGeometry::vertex_common_edges(self, first, second)
     }
     fn face_edge_proved_along(
         &self,
         k: &Kernel,
-        face: FilletObject,
-        start: FilletObject,
-        end: FilletObject,
+        face: OperandObject,
+        start: OperandObject,
+        end: OperandObject,
         curve: &Curve,
         interval: Extent1d,
         tolerance: f64,
-        crossing: Option<FilletObject>,
-    ) -> Result<Option<FilletObject>> {
+        crossing: Option<OperandObject>,
+    ) -> Result<Option<OperandObject>> {
         InsertionGeometry::face_edge_proved_along(
             self, k, face, start, end, curve, interval, tolerance, crossing,
         )
@@ -79,7 +79,7 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
     fn raise_edge_tolerance(
         &mut self,
         k: &Kernel,
-        edge: FilletObject,
+        edge: OperandObject,
         tolerance: f64,
     ) -> Result<()> {
         crate::boolean::topology_intersector::p1::IntersectorBrep::set_topology_tolerance(
@@ -89,13 +89,13 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
     fn face_coincident_edge(
         &self,
         k: &Kernel,
-        face: FilletObject,
-        start: FilletObject,
-        end: FilletObject,
+        face: OperandObject,
+        start: OperandObject,
+        end: OperandObject,
         curve: &Curve,
         interval: Extent1d,
         tolerance: f64,
-    ) -> Result<Option<(FilletObject, f64)>> {
+    ) -> Result<Option<(OperandObject, f64)>> {
         InsertionGeometry::face_coincident_edge(
             self, k, face, start, end, curve, interval, tolerance,
         )
@@ -103,18 +103,18 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
     fn brep_squeeze_edge(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        edge: FilletObject,
-        survivor: FilletObject,
+        body: OperandObject,
+        edge: OperandObject,
+        survivor: OperandObject,
     ) -> Result<()> {
         InsertionGeometry::brep_squeeze_edge(self, k, body, edge, survivor)
     }
     fn face_curve_on_classify(
         &self,
         k: &Kernel,
-        face: FilletObject,
+        face: OperandObject,
         classify: bool,
-        cc: &mut CurveClassification<FilletObject>,
+        cc: &mut CurveClassification<OperandObject>,
     ) -> Result<bool> {
         // Legacy const interface; owning algorithm call sites use the mutable successor.
         super::query::classify_readonly(self, k, face, classify, cc)
@@ -122,38 +122,38 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
     fn face_curve_on_classify_mut(
         &mut self,
         k: &Kernel,
-        face: FilletObject,
+        face: OperandObject,
         classify: bool,
-        cc: &mut CurveClassification<FilletObject>,
+        cc: &mut CurveClassification<OperandObject>,
     ) -> Result<bool> {
         InsertionGeometry::face_curve_on_classify_mut(self, k, face, classify, cc)
     }
     fn brep_point_3d_classify(
         &mut self,
         k: &Kernel,
-        body: FilletObject,
+        body: OperandObject,
         point: Point3,
         tolerance: f64,
         boundary: bool,
-    ) -> Result<PointClassification<FilletObject>> {
+    ) -> Result<PointClassification<OperandObject>> {
         InsertionGeometry::brep_point_3d_classify(self, k, body, point, tolerance, boundary)
     }
     fn brep_make_edge_in_face(
         &mut self,
         k: &Kernel,
-        body: FilletObject,
-        face: FilletObject,
-        first: FilletObject,
-        second: FilletObject,
+        body: OperandObject,
+        face: OperandObject,
+        first: OperandObject,
+        second: OperandObject,
         mut curve: Curve,
         uv_curve: Option<Curve>,
         interval: Extent1d,
         orientation: OrientType,
         tolerance: f64,
     ) -> Result<(
-        Option<FilletObject>,
-        Option<FilletObject>,
-        Option<FilletObject>,
+        Option<OperandObject>,
+        Option<OperandObject>,
+        Option<OperandObject>,
     )> {
         let role = super::edits::body_role(body)?;
         let (actual, EntityRef::Face(face)) =
@@ -208,7 +208,7 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
     fn edgeuse_evaluate_binormal(
         &mut self,
         k: &Kernel,
-        edgeuse: FilletObject,
+        edgeuse: OperandObject,
         parameter: f64,
     ) -> Result<Vec3> {
         InsertionGeometry::edgeuse_evaluate_binormal(self, k, edgeuse, parameter)
@@ -216,9 +216,9 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
     fn merge_point_class_into_brep(
         &mut self,
         k: &mut Kernel,
-        pc: &mut PointClassification<FilletObject>,
+        pc: &mut PointClassification<OperandObject>,
         point: Point3,
-    ) -> Result<MergeOutputs<FilletObject>> {
+    ) -> Result<MergeOutputs<OperandObject>> {
         crate::intersect::curve_class::p6::merge_into_object_mut(k, self, pc, point)
     }
 }

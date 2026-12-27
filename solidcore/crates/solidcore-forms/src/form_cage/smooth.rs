@@ -5,6 +5,7 @@
 
 use super::projection::bounded;
 use super::{bad, unit, MAX_FACES, MAX_POINTS};
+use solidcore_kernel::sort::CollectBTree as _;
 use solidcore_kernel::{Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,7 +137,7 @@ fn sharp_edges(level: &SmoothLevel<'_>, count: usize) -> Result<BTreeMap<[usize;
         .creased_edges
         .iter()
         .map(|&[a, b]| [a.min(b), a.max(b)])
-        .collect();
+        .collect_btree_set();
     Ok(uses
         .into_iter()
         .map(|(edge, faces)| (edge, faces != 2 || creased.contains(&edge)))

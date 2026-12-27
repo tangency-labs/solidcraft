@@ -601,7 +601,7 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
             })
             .collect();
         let mut crossings = section.crossings(&xyw, a, b)?;
-        crossings.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut crossings);
         let mut kept = vec![a];
         for c in crossings {
             if !is_pole(&pw, knots, p, span, *kept.last()?, c)? {

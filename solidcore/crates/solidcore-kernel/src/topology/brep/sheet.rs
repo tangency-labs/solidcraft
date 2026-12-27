@@ -20,6 +20,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::sort::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use crate::curve::curve::CurveKind;
@@ -603,10 +604,10 @@ pub fn merged_faces(k: &mut Kernel, b: &Brep) -> Result<Merged> {
         .iter()
         .enumerate()
         .map(|(i, &(_, cf))| (cf, i))
-        .collect();
+        .collect_btree_map();
     for on in removed {
         let mut groups: Vec<usize> = on.iter().filter_map(|f| label.get(f).copied()).collect();
-        groups.sort_unstable();
+        cad_geom::sort::usize_ord(&mut groups);
         groups.dedup();
         if let Some((&keep, rest)) = groups.split_first() {
             for v in label.values_mut() {
@@ -1143,7 +1144,7 @@ pub fn one_surface(k: &Kernel, b: &Brep) -> Result<Option<Pieces>> {
     // the grid: every face's box one cell of it, each cell one face's
     let breaks = |of: &dyn Fn(&Extent2d) -> [f64; 2]| -> Vec<f64> {
         let mut x: Vec<f64> = cells.iter().flat_map(|(_, bx, _)| of(bx)).collect();
-        x.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut x);
         x.dedup();
         x
     };

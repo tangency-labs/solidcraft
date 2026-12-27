@@ -265,7 +265,7 @@ impl ArcLengthMap {
             .into_iter()
             .chain(breaks.into_iter().filter(|&t| t > a && t < b))
             .collect();
-        cuts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut cuts);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-14 * (1.0 + x.abs() + y.abs()));
         let mut ts = Vec::new();
         for pair in cuts.windows(2) {
@@ -572,7 +572,7 @@ impl FilletLaw {
         };
         cuts.extend([lo, 0.0, 1.0, hi]);
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
-        cuts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut cuts);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right

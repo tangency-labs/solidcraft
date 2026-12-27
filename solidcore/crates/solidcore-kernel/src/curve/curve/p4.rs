@@ -95,7 +95,6 @@ use crate::error::{ignored, Result, SolidError};
 use crate::geom::a_object;
 use crate::geom::assert_array::{labels, AssertArray, AssertReport, ObjectKey, ReportSpec};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
-use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
@@ -104,9 +103,7 @@ use crate::geom::local_solve_nd::EvalNFunctions;
 use crate::geom::matrix::Matrix;
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
-use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
-};
+use crate::geom::solution_array::{Solution, SolutionEnd, SolutionType};
 use crate::geom::tol::{are_same, is_zero, tol3d};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
@@ -717,6 +714,40 @@ pub fn analytic_curve_intersect<O: Copy>(
     this_obj: Option<O>,
     other_obj: Option<O>,
 ) -> Result<AnalyticIntersection<O>> {
+    let r = analytic_curve_intersect_slots(
+        k,
+        this,
+        interval,
+        other,
+        other_interval,
+        tol,
+        contact_tol,
+        this_obj.map(|_| 0u8),
+        other_obj.map(|_| 1u8),
+    )?;
+    let solutions = r
+        .solutions
+        .iter()
+        .map(|s| s.map_objects(|slot| if slot == 0 { this_obj } else { other_obj }))
+        .collect();
+    Ok(AnalyticIntersection {
+        solutions,
+        needs_more_intersections: r.needs_more_intersections,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analytic_curve_intersect_slots(
+    k: &Kernel,
+    this: AnalyticOperand<'_>,
+    interval: &Extent1d,
+    other: AnalyticOperand<'_>,
+    other_interval: &Extent1d,
+    tol: f64,
+    contact_tol: f64,
+    this_obj: Option<u8>,
+    other_obj: Option<u8>,
+) -> Result<AnalyticIntersection<u8>> {
     // init output
     let none = AnalyticIntersection {
         solutions: Vec::new(),
@@ -1027,35 +1058,6 @@ pub fn has_plane_crossings(k: &Kernel, curve: &Curve, planes: &[Plane]) -> Resul
 /// their natural interval and UV domain (upstream's objects are the curve and the
 /// plane, whose parameter intervals `IdenticalSolutions` reads; nothing else reads
 /// them).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum PlaneHandle {
-    Curve(Extent1d),
-    Plane(Extent2d),
-}
-
-impl SolutionObject for PlaneHandle {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Plane(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(ivl) => Some(*ivl),
-            Self::Plane(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(_) => None,
-            Self::Plane(domain) => Some(*domain),
-        }
-    }
-}
-
 /// `pPlane->GlobalCurveIntersect(pPlane->GetNaturalUVDomain(), curve, ivl, tol)`:
 /// the solutions' types, starts and ends.
 pub(crate) fn plane_global_curve_intersect(
@@ -1066,13 +1068,14 @@ pub(crate) fn plane_global_curve_intersect(
     tol: f64,
 ) -> Result<Vec<(SolutionType, SolutionEnd, SolutionEnd)>> {
     let surface = Surface::from(plane.clone());
-    let sols = surface.global_curve_intersect::<PlaneHandle>(
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let sols = surface.global_curve_intersect::<crate::geom::solution_array::OperandObject>(
         k,
         [
-            PlaneHandle::Curve(curve.natural_interval()),
-            PlaneHandle::Plane(surface.natural_uv_domain_with_nurb(k)?),
+            crate::geom::solution_array::OperandObject::Curve(0, curve.natural_interval()),
+            crate::geom::solution_array::OperandObject::Surface(0, domain),
         ],
-        &surface.natural_uv_domain_with_nurb(k)?,
+        &domain,
         curve,
         ivl,
         tol,
@@ -1397,9 +1400,70 @@ impl<'a, C: CurveEvaluate + ?Sized> CurvePropertyEfo<'a, C> {
     }
 }
 
+struct CurveRef<'a, C: ?Sized>(&'a C);
+
+impl<C: CurveEvaluate + ?Sized> CurveEvaluate for CurveRef<'_, C> {
+    fn dim(&self) -> u64 {
+        self.0.dim()
+    }
+    fn natural_interval(&self) -> Extent1d {
+        self.0.natural_interval()
+    }
+    fn evaluate(
+        &self,
+        k: &Kernel,
+        t: f64,
+        num_derivs: usize,
+        from_left: bool,
+        non_zero_tangents: bool,
+    ) -> Result<Vec<Vec3>> {
+        self.0
+            .evaluate(k, t, num_derivs, from_left, non_zero_tangents)
+    }
+    fn evaluate_into(
+        &self,
+        k: &Kernel,
+        t: f64,
+        num_derivs: usize,
+        out: &mut [Vec3],
+    ) -> Result<bool> {
+        self.0.evaluate_into(k, t, num_derivs, out)
+    }
+    fn evaluate_point(&self, k: &Kernel, t: f64) -> Result<Point3> {
+        self.0.evaluate_point(k, t)
+    }
+    fn is_closed_virtual(&self, k: &Kernel, interval: &Extent1d, tol: f64) -> Result<bool> {
+        self.0.is_closed_virtual(k, interval, tol)
+    }
+    fn as_crv_on_surf(&self) -> Option<&crate::curve::crv_on_surf::CrvOnSurf> {
+        self.0.as_crv_on_surf()
+    }
+}
+
 impl<C: CurveEvaluate + ?Sized> EvalFunction for CurvePropertyEfo<'_, C> {
     // `signal_errors` only chooses whether upstream prints the error.
-    fn evaluate(&mut self, t: f64, out: &mut FunctionValue, _signal_errors: bool) -> Result<()> {
+    fn evaluate(&mut self, t: f64, out: &mut FunctionValue, signal_errors: bool) -> Result<()> {
+        let curve = CurveRef(self.curve);
+        let mut erased = CurvePropertyEfo::<dyn CurveEvaluate + '_> {
+            kernel: self.kernel,
+            curve: &curve,
+            property: self.property,
+            property_value: self.property_value,
+            opt_vectors: self.opt_vectors,
+            squared_tolerance: self.squared_tolerance,
+        };
+        erased.evaluate_dyn(t, out, signal_errors)
+    }
+}
+
+impl CurvePropertyEfo<'_, dyn CurveEvaluate + '_> {
+    #[inline(never)]
+    fn evaluate_dyn(
+        &mut self,
+        t: f64,
+        out: &mut FunctionValue,
+        _signal_errors: bool,
+    ) -> Result<()> {
         let undefined = |t: f64, why: FunctionGap| {
             SolidError::curve(OP_EFO, CurveFailure::FunctionUndefined { t, why })
         };
@@ -1992,60 +2056,74 @@ impl<'a, C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> CcTangentIntEnf
         f: &mut [f64],
         jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
-        let (Some(&x0), Some(&x1)) = (x.first(), x.get(1)) else {
-            return Err(SolidError::InvalidInput {
-                operation: OP_TAN,
-                reason: "need two parameters",
-            });
-        };
-        if f.len() < 2 {
-            return Err(SolidError::InvalidInput {
-                operation: OP_TAN,
-                reason: "need two function values",
-            });
-        }
-
-        // init output
-        let found = false;
-
-        // Curve1Point, Curve2Point positions and tangents (nonZeroTangent values)
-        let pvv1: [Vec3; 3] = eval_n(k, curve1, x0, 2, true, true)?;
-        let pvv2: [Vec3; 3] = eval_n(k, curve2, x1, 2, true, true)?;
-        let tan_len_sq1 = pvv1[1].length_squared();
-        let tan_len_sq2 = pvv2[1].length_squared();
-
-        // if we have a zero length tangent then we must fail
-        if tan_len_sq2 < EFF_ZERO || tan_len_sq1 < EFF_ZERO {
-            let t = if tan_len_sq2 < EFF_ZERO { x1 } else { x0 };
-            return Err(SolidError::curve(OP_TAN, CurveFailure::ZeroTangent { t }));
-        }
-
-        // (both squared lengths are at least SM_EFF_ZERO, above the SM_EFF_ZERO_SQ under
-        // which Unitize fails, so the tangents unitize)
-        let ufp = pvv1[1].unitize_or_z();
-        let ugp = pvv2[1].unitize_or_z();
-        let ufpp = pvv1[1].unitized_derivative(pvv1[2]);
-        let ugpp = pvv2[1].unitized_derivative(pvv2[2]);
-        let gap_vec = pvv1[0] - pvv2[0];
-
-        if let Some(j) = jacobian {
-            j.set_at(0, 0, ufpp.dot(ugp))?;
-            j.set_at(0, 1, ufp.dot(ugpp))?;
-            j.set_at(1, 0, 2.0 * pvv1[1].dot(gap_vec))?;
-            j.set_at(1, 1, -2.0 * pvv2[1].dot(gap_vec))?;
-        }
-
-        // Compute function values
-        let sign = if ufp.dot(ugp) > 0.0 { 1.0 } else { -1.0 };
-
-        if let [f0, f1, ..] = f {
-            *f0 = ufp.dot(ugp) - sign;
-            *f1 = gap_vec.dot(gap_vec);
-        }
-
-        // all done
-        Ok(found)
+        let c1 = CurveRef(curve1);
+        let c2 = CurveRef(curve2);
+        static_evaluate_tangent_dyn(k, &c1, &c2, x, f, jacobian)
     }
+}
+
+#[inline(never)]
+fn static_evaluate_tangent_dyn(
+    k: &Kernel,
+    curve1: &dyn CurveEvaluate,
+    curve2: &dyn CurveEvaluate,
+    x: &[f64],
+    f: &mut [f64],
+    jacobian: Option<&mut Matrix>,
+) -> Result<bool> {
+    let (Some(&x0), Some(&x1)) = (x.first(), x.get(1)) else {
+        return Err(SolidError::InvalidInput {
+            operation: OP_TAN,
+            reason: "need two parameters",
+        });
+    };
+    if f.len() < 2 {
+        return Err(SolidError::InvalidInput {
+            operation: OP_TAN,
+            reason: "need two function values",
+        });
+    }
+
+    // init output
+    let found = false;
+
+    // Curve1Point, Curve2Point positions and tangents (nonZeroTangent values)
+    let pvv1: [Vec3; 3] = eval_n(k, curve1, x0, 2, true, true)?;
+    let pvv2: [Vec3; 3] = eval_n(k, curve2, x1, 2, true, true)?;
+    let tan_len_sq1 = pvv1[1].length_squared();
+    let tan_len_sq2 = pvv2[1].length_squared();
+
+    // if we have a zero length tangent then we must fail
+    if tan_len_sq2 < EFF_ZERO || tan_len_sq1 < EFF_ZERO {
+        let t = if tan_len_sq2 < EFF_ZERO { x1 } else { x0 };
+        return Err(SolidError::curve(OP_TAN, CurveFailure::ZeroTangent { t }));
+    }
+
+    // (both squared lengths are at least SM_EFF_ZERO, above the SM_EFF_ZERO_SQ under
+    // which Unitize fails, so the tangents unitize)
+    let ufp = pvv1[1].unitize_or_z();
+    let ugp = pvv2[1].unitize_or_z();
+    let ufpp = pvv1[1].unitized_derivative(pvv1[2]);
+    let ugpp = pvv2[1].unitized_derivative(pvv2[2]);
+    let gap_vec = pvv1[0] - pvv2[0];
+
+    if let Some(j) = jacobian {
+        j.set_at(0, 0, ufpp.dot(ugp))?;
+        j.set_at(0, 1, ufp.dot(ugpp))?;
+        j.set_at(1, 0, 2.0 * pvv1[1].dot(gap_vec))?;
+        j.set_at(1, 1, -2.0 * pvv2[1].dot(gap_vec))?;
+    }
+
+    // Compute function values
+    let sign = if ufp.dot(ugp) > 0.0 { 1.0 } else { -1.0 };
+
+    if let [f0, f1, ..] = f {
+        *f0 = ufp.dot(ugp) - sign;
+        *f1 = gap_vec.dot(gap_vec);
+    }
+
+    // all done
+    Ok(found)
 }
 
 /// The curve/curve intersection equations (`SmCCIntersectENFO`): the gap dotted
@@ -2262,66 +2340,87 @@ impl<C: CurveEvaluate + ?Sized> EvalNFunctions for CpDistAtEnfo<'_, C> {
         f: &mut [f64],
         jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
-        let k = self.kernel;
-        let [x0, x1, x2, x3] = match x {
-            [a, b, c, d, ..] => [*a, *b, *c, *d],
-            _ => {
-                return Err(SolidError::InvalidInput {
-                    operation: OP_DIST_AT,
-                    reason: "need four unknowns",
-                })
-            }
-        };
-        let [f0, f1, f2, f3, ..] = f else {
+        let curve = CurveRef(self.curve);
+        eval_cp_dist_at_dyn(
+            self.kernel,
+            &curve,
+            self.point,
+            self.target_distance_sq,
+            x,
+            f,
+            jacobian,
+        )
+    }
+}
+
+#[inline(never)]
+fn eval_cp_dist_at_dyn(
+    k: &Kernel,
+    curve: &dyn CurveEvaluate,
+    point: Point3,
+    target_distance_sq: f64,
+    x: &[f64],
+    f: &mut [f64],
+    jacobian: Option<&mut Matrix>,
+) -> Result<bool> {
+    let [x0, x1, x2, x3] = match x {
+        [a, b, c, d, ..] => [*a, *b, *c, *d],
+        _ => {
             return Err(SolidError::InvalidInput {
                 operation: OP_DIST_AT,
-                reason: "need four function values",
-            });
-        };
-
-        // init output
-        let found = false;
-
-        // CurvePoint position and tangent (nonZeroTangent values)
-        let pv: [Vec3; 2] = eval_n(k, self.curve, x0, 1, true, true)?;
-        let tan_len_sq1 = pv[1].length_squared();
-
-        // if we have a zero length tangent then we must fail
-        if tan_len_sq1 < EFF_ZERO {
-            return Err(SolidError::curve(
-                OP_DIST_AT,
-                CurveFailure::ZeroTangent { t: x0 },
-            ));
+                reason: "need four unknowns",
+            })
         }
+    };
+    let [f0, f1, f2, f3, ..] = f else {
+        return Err(SolidError::InvalidInput {
+            operation: OP_DIST_AT,
+            reason: "need four function values",
+        });
+    };
 
-        // gap = C(s) - TestPoint
-        let gap = pv[0] - self.point;
+    // init output
+    let found = false;
 
-        if let Some(j) = jacobian {
-            let p = self.point;
-            let rows = [
-                [2.0 * pv[1].x * (pv[0].x - p.x), -1.0, 0.0, 0.0],
-                [2.0 * pv[1].y * (pv[0].y - p.y), 0.0, -1.0, 0.0],
-                [2.0 * pv[1].z * (pv[0].z - p.z), 0.0, 0.0, -1.0],
-                [0.0, 1.0, 1.0, 1.0],
-            ];
-            for (r, row) in rows.iter().enumerate() {
-                for (c, &v) in row.iter().enumerate() {
-                    j.set_at(r, c, v)?;
-                }
+    // CurvePoint position and tangent (nonZeroTangent values)
+    let pv: [Vec3; 2] = eval_n(k, curve, x0, 1, true, true)?;
+    let tan_len_sq1 = pv[1].length_squared();
+
+    // if we have a zero length tangent then we must fail
+    if tan_len_sq1 < EFF_ZERO {
+        return Err(SolidError::curve(
+            OP_DIST_AT,
+            CurveFailure::ZeroTangent { t: x0 },
+        ));
+    }
+
+    // gap = C(s) - TestPoint
+    let gap = pv[0] - point;
+
+    if let Some(j) = jacobian {
+        let p = point;
+        let rows = [
+            [2.0 * pv[1].x * (pv[0].x - p.x), -1.0, 0.0, 0.0],
+            [2.0 * pv[1].y * (pv[0].y - p.y), 0.0, -1.0, 0.0],
+            [2.0 * pv[1].z * (pv[0].z - p.z), 0.0, 0.0, -1.0],
+            [0.0, 1.0, 1.0, 1.0],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, &v) in row.iter().enumerate() {
+                j.set_at(r, c, v)?;
             }
         }
-
-        // Compute function values
-        let fun_vec = gap.multiply(gap);
-        *f0 = fun_vec.x - x1;
-        *f1 = fun_vec.y - x2;
-        *f2 = fun_vec.z - x3;
-        *f3 = x1 + x2 + x3 - self.target_distance_sq;
-
-        // all done
-        Ok(found)
     }
+
+    // Compute function values
+    let fun_vec = gap.multiply(gap);
+    *f0 = fun_vec.x - x1;
+    *f1 = fun_vec.y - x2;
+    *f2 = fun_vec.z - x3;
+    *f3 = x1 + x2 + x3 - target_distance_sq;
+
+    // all done
+    Ok(found)
 }
 
 #[cfg(test)]

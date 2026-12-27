@@ -4,6 +4,7 @@
 mod corner;
 pub mod curves;
 pub mod geometry;
+pub(crate) mod handle;
 mod live;
 
 use super::{
@@ -17,11 +18,12 @@ use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::geom::attribute::ObjectKey;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
+use crate::geom::solution_array::OperandObject;
 
 /// Disjoint borrows of one actual executive and its retained objects.
 pub struct InsertionState<'a> {
     /// Actual inherited intersector.
-    pub intersector: &'a mut TopologyIntersector<FilletObject>,
+    pub intersector: &'a mut TopologyIntersector<OperandObject>,
     /// Actual operation-owned curve copies retained across merge failures.
     pub curves: &'a mut curves::InsertionCurves,
     /// Actual standalone-reference edge attribute.
@@ -60,7 +62,7 @@ impl FilletSession<'_> {
         k: &mut Kernel,
         operation: impl FnOnce(
             &mut Kernel,
-            &mut TopologyIntersector<FilletObject>,
+            &mut TopologyIntersector<OperandObject>,
             &mut geometry::InsertionGeometry<'_>,
         ) -> Result<T>,
     ) -> Result<T> {

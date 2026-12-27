@@ -142,7 +142,6 @@ use crate::query::api_queries::{
     edge_closest_point, face_internal_point, face_parameters_at_point,
 };
 use crate::query::face::p1::point_on_face;
-use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
@@ -153,6 +152,9 @@ use crate::topology::brep::planar_section::face_planar_section_curves;
 use crate::topology::face::p3::{IntersectObject, IntersectObjects};
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{edge, edgeuse::p1 as eu1, face, loopuse, Brep, EdgeId, FaceId};
+use solidcore_kernel::intersect::point_class::{
+    curve_on_classify_cached_intersect, SnapshotClassifyCache as CurveOnClassifyCache,
+};
 
 const OP: &str = "blend::fillet_executive::session::keep_features";
 
@@ -329,7 +331,7 @@ fn pieces_in_face(
             ..ResetOptions::default()
         },
     )?;
-    curve_on_classify_cached(
+    curve_on_classify_cached_intersect(
         k, b, f, &objects, true, &mut class, true, false, true, cache,
     )?;
     let closed = curve.is_closed(k, &natural, tol)?;

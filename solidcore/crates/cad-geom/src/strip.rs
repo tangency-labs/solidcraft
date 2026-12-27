@@ -16,6 +16,7 @@
 //! Presentation only: nothing is decided about a model from it.
 
 use crate::det::DetMath;
+use crate::sort::{CollectBTree as _, SliceSort as _, btree_map_from};
 use crate::vec_geom::Vec3Geom;
 use cad_mesh::Mesh;
 use cad_values::Vec3;
@@ -72,7 +73,7 @@ pub fn strips(mesh: &Mesh) -> Strips {
     let spans = side_by_side(mesh, &found);
     let mut out = Strips {
         corners: Vec::with_capacity(mesh.triangles.len()),
-        widths: spans.iter().map(|(f, s)| (*f, s.width)).collect(),
+        widths: spans.iter().map(|(f, s)| (*f, s.width)).collect_btree_map(),
         length: None,
     };
     let mut least = f64::INFINITY;
@@ -109,7 +110,7 @@ fn ends(mesh: &Mesh, placed: &mut [Option<[[f64; 2]; 3]>], widths: &mut BTreeMap
         .iter()
         .copied()
         .filter(|f| !widths.contains_key(f))
-        .collect();
+        .collect_btree_set();
     let mut more = Vec::new();
     for face in left.into_iter().take(MOST_EDGES) {
         if !normal(mesh, face).is_some_and(|(_, flat)| flat) {
@@ -236,7 +237,11 @@ pub fn along(mesh: &Mesh, course: &Course) -> Strips {
             .iter()
             .map(|t| Some(mesh.tri(t)?.map(place)))
             .collect(),
-        widths: mesh.tri_face.iter().map(|f| (*f, 2.0 * half)).collect(),
+        widths: mesh
+            .tri_face
+            .iter()
+            .map(|f| (*f, 2.0 * half))
+            .collect_btree_map(),
         length: None,
     }
 }
@@ -255,10 +260,10 @@ fn patch(mesh: &Mesh) -> Option<Strips> {
         .tri_face
         .iter()
         .copied()
-        .collect::<BTreeSet<u32>>()
+        .collect_btree_set()
         .into_iter()
         .filter(|f| normal(mesh, *f).is_some_and(|(_, flat)| !flat))
-        .collect();
+        .collect_btree_set();
     let tris: Vec<Option<[Vec3; 3]>> = mesh
         .triangles
         .iter()
@@ -332,7 +337,7 @@ fn patch(mesh: &Mesh) -> Option<Strips> {
     };
     Some(Strips {
         corners: tris.iter().map(|t| t.map(|t| t.map(place))).collect(),
-        widths: curved.iter().map(|f| (*f, 2.0 * half)).collect(),
+        widths: curved.iter().map(|f| (*f, 2.0 * half)).collect_btree_map(),
         length: Some(end - start),
     })
 }
@@ -592,13 +597,13 @@ fn outlines(mesh: &Mesh) -> BTreeMap<u32, Outline> {
     by_face
         .into_iter()
         .filter_map(|(f, edges)| Some((f, outline(mesh, edges)?)))
-        .collect()
+        .collect_btree_map()
 }
 
 fn outline(mesh: &Mesh, edges: Vec<usize>) -> Option<Outline> {
     let mut loops = loops(mesh, edges)?;
     let long = |pieces: &[Side]| pieces.iter().map(Side::length).sum::<f64>();
-    loops.sort_by(|a, b| long(b).total_cmp(&long(a)));
+    loops.sort_by_erased(|a, b| long(b).total_cmp(&long(a)));
     if let [a, b] = loops.as_slice()
         && corners(a) == corners(b)
     {
@@ -1132,7 +1137,7 @@ fn side_by_side(mesh: &Mesh, found: &BTreeMap<u32, (Strip, Cut)>) -> BTreeMap<u3
             continue;
         }
         // the sides' places in millimetres, from the first face on
-        let mut at: BTreeMap<u32, [f64; 2]> = BTreeMap::from([(*first, [0.0, width(*first)])]);
+        let mut at: BTreeMap<u32, [f64; 2]> = btree_map_from([(*first, [0.0, width(*first)])]);
         let mut next = vec![*first];
         let mut round = false;
         while let Some(f) = next.pop() {

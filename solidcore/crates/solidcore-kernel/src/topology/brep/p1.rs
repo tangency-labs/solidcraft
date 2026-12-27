@@ -112,6 +112,7 @@
 //!   `SmShell` objects); `SetRegionIsVoidFlagsForNestedSolids` bounds its shell queue at
 //!   `4 * shells + 16` passes.
 
+use cad_geom::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::curve::crv_on_surf::CrvOnSurf;
@@ -407,7 +408,7 @@ fn check_order<I: crate::topology::ArenaId>(
     order: &[I],
     live: impl Iterator<Item = I>,
 ) -> Result<()> {
-    let mut seen: BTreeMap<u32, bool> = live.map(|id| (id.index(), false)).collect();
+    let mut seen: BTreeMap<u32, bool> = live.map(|id| (id.index(), false)).collect_btree_map();
     for id in order {
         match seen.get_mut(&id.index()) {
             Some(s) if !*s => *s = true,
@@ -2688,7 +2689,7 @@ fn first_nonseparating_seam(
         domain.u_interval()
     };
     let param_tol = (1e-8 * period.length()).abs();
-    intervals.sort_by(|x, y| x.min().total_cmp(&y.min()));
+    intervals.sort_by_erased(|x, y| x.min().total_cmp(&y.min()));
     let mut end = period.min();
     for i in &intervals {
         if (end - i.min()).abs() >= param_tol {
@@ -3913,6 +3914,8 @@ pub enum HealLoopHandle {
     /// A temporary curve ([`ClassObject::temporary`]): the seam curves of
     /// `SmFace::HasSeamProblem`.
     Temp(usize),
+    /// A caller-tagged temporary or free-standing handle of any [`ClassObjectKind`].
+    Tagged(usize, ClassObjectKind),
 }
 
 impl ClassObject for HealLoopHandle {
@@ -3923,11 +3926,16 @@ impl ClassObject for HealLoopHandle {
             Self::Curve(_) | Self::EdgeCurve(_) | Self::Trim(_) | Self::Temp(_) => {
                 ClassObjectKind::Curve
             }
+            Self::Tagged(_, kind) => *kind,
         }
     }
 
     fn temporary(index: usize, kind: ClassObjectKind) -> Option<Self> {
-        (kind == ClassObjectKind::Curve).then_some(Self::Temp(index))
+        if kind == ClassObjectKind::Curve {
+            Some(Self::Temp(index))
+        } else {
+            Some(Self::Tagged(index, kind))
+        }
     }
 }
 

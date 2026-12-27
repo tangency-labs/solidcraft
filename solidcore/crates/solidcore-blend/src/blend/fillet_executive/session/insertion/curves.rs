@@ -1,5 +1,7 @@
 //! Actual operation-owned curve copies. Handles never impersonate topology.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::curve::curve::Curve;
 use crate::geom::attribute::AttributeStore;
 use crate::geom::context::Context;
@@ -15,6 +17,13 @@ pub struct CurveBinding {
     // Last only to keep valid-store ordering determined by slot and issued identity.
     // Equality checks the actual live object; expired-store handles are invalid.
     instance: usize,
+}
+impl CurveBinding {
+    /// Slot index inside the issuing [`InsertionCurves`] store.
+    #[must_use]
+    pub(super) const fn slot(self) -> usize {
+        self.slot
+    }
 }
 
 impl std::fmt::Debug for CurveBinding {
@@ -33,38 +42,92 @@ struct OwnedCurve {
     // Stable instance identity while the operation's storage vector grows; `None`
     // once destroyed (the slot is never reused, so stale bindings stay invalid).
     curve: Option<Box<Curve>>,
+    binding: CurveBinding,
 }
+static NEXT_CURVE_STORE_ID: AtomicU32 = AtomicU32::new(1);
+
 /// Curves retained for the whole insertion operation, including partial failures.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InsertionCurves {
+    store_id: u32,
     curves: Vec<OwnedCurve>,
 }
+impl Default for InsertionCurves {
+    fn default() -> Self {
+        let store_id = NEXT_CURVE_STORE_ID.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
+        Self {
+            store_id: if store_id == 0 { 1 } else { store_id },
+            curves: Vec::new(),
+        }
+    }
+}
 impl InsertionCurves {
+    /// Stable per-store identifier used to prevent cross-store slot aliasing.
+    #[must_use]
+    pub(super) const fn store_id(&self) -> u32 {
+        self.store_id
+    }
+    /// Borrow the live curve for `(store_id, slot)`, rejecting foreign or destroyed slots.
+    #[must_use]
+    pub(super) fn get_slot(&self, store_id: u32, slot: usize) -> Option<&Curve> {
+        if self.store_id != store_id {
+            return None;
+        }
+        self.curves.get(slot)?.curve.as_deref()
+    }
+    /// Mutably borrow the live curve for `(store_id, slot)`, rejecting foreign or destroyed slots.
+    pub(super) fn get_slot_mut(&mut self, store_id: u32, slot: usize) -> Option<&mut Curve> {
+        if self.store_id != store_id {
+            return None;
+        }
+        self.curves.get_mut(slot)?.curve.as_deref_mut()
+    }
+    /// Recover the issued [`CurveBinding`] for `(store_id, slot)`.
+    #[must_use]
+    pub(super) fn binding_at(&self, store_id: u32, slot: usize) -> Option<CurveBinding> {
+        if self.store_id != store_id {
+            return None;
+        }
+        Some(self.curves.get(slot)?.binding)
+    }
     /// Move an actual curve copy into operation ownership and issue its identity.
     /// # Errors
     /// Identity-domain issuance failure; the curve is retained on this failure too.
     pub fn insert(&mut self, context: &mut Context, curve: Curve) -> Result<CurveBinding> {
         let slot = self.curves.len();
+        let placeholder = CurveBinding {
+            slot,
+            identity: ObjectRef {
+                type_code: 0,
+                key: crate::geom::attribute::ObjectKey(0),
+            },
+            instance: 0,
+        };
         self.curves.push(OwnedCurve {
             curve: Some(Box::new(curve)),
+            binding: placeholder,
         });
-        let curve = self
-            .curves
-            .get_mut(slot)
-            .and_then(|owned| owned.curve.as_deref_mut())
-            .ok_or_else(|| {
-                SolidError::invalid_input(
-                    "blend::fillet_executive::InsertionCurves",
-                    "inserted curve slot is absent",
-                )
-            })?;
+        let owned = self.curves.get_mut(slot).ok_or_else(|| {
+            SolidError::invalid_input(
+                "blend::fillet_executive::InsertionCurves",
+                "inserted curve slot is absent",
+            )
+        })?;
+        let curve = owned.curve.as_deref_mut().ok_or_else(|| {
+            SolidError::invalid_input(
+                "blend::fillet_executive::InsertionCurves",
+                "inserted curve slot is absent",
+            )
+        })?;
         let type_code = curve.type_code();
         let key = context.geometry_key(curve.notify_identity_slot())?;
-        Ok(CurveBinding {
+        let binding = CurveBinding {
             slot,
             identity: ObjectRef { type_code, key },
             instance: std::ptr::from_ref(curve).addr(),
-        })
+        };
+        owned.binding = binding;
+        Ok(binding)
     }
     /// Borrow the actual retained object, rejecting a foreign/replaced binding.
     #[must_use]

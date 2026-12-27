@@ -95,6 +95,7 @@ use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "blend::chain_seams";
 
@@ -761,7 +762,7 @@ fn widest_gap_middle(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
 /// other (#35658). Where they reach both ends, only the inside gaps count. `None` where no gap
 /// is left, or the seam stays where it is.
 fn widest_free_span_middle(mut spans: Vec<(f64, f64)>, u0: f64, u1: f64) -> Option<f64> {
-    spans.sort_by(|a, z| a.0.total_cmp(&z.0));
+    spans.sort_by_erased(|a, z| a.0.total_cmp(&z.0));
     let first = spans.first()?.0;
     let mut best: Option<(f64, f64)> = None;
     let mut wider = |a: f64, z: f64| {

@@ -200,6 +200,7 @@ use crate::topology::brep::seam_turn::{
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The most halvings a piece's certified length takes ([`Curve::proved_length_at_most`]).
 ///
@@ -271,7 +272,7 @@ pub fn chain_off_short_seam_pieces(
     let mut marks = Vec::new();
     for &e in edges {
         let mut on = edge::faces(b, e, None)?;
-        on.sort();
+        on.sort_erased();
         let geom = edge::curve(b, e)?.map(|c| (c.clone(), b.edge(e).map(|ed| ed.interval)));
         let curve = match geom {
             Some((c, Ok(ivl))) => Some((c, ivl)),
@@ -482,13 +483,13 @@ fn on_b_now(
             continue;
         };
         let mut on: Vec<FaceId> = on.iter().map(|&f| joined_into(joined, f)).collect();
-        on.sort();
+        on.sort_erased();
         for &x in &now {
             if left.iter().any(|&(_, y)| y == x) {
                 continue;
             }
             let mut faces = edge::faces(b, x, None)?;
-            faces.sort();
+            faces.sort_erased();
             if faces != on {
                 continue;
             }
@@ -508,7 +509,7 @@ fn on_b_now(
     for (i, mark) in marks.iter().enumerate() {
         if let Some((curve, ivl)) = &mark.curve {
             let mut on: Vec<FaceId> = mark.faces.iter().map(|&f| joined_into(joined, f)).collect();
-            on.sort();
+            on.sort_erased();
             curves.push((i, on, curve, ivl));
         }
     }
@@ -517,7 +518,7 @@ fn on_b_now(
             continue;
         }
         let mut faces = edge::faces(b, x, None)?;
-        faces.sort();
+        faces.sort_erased();
         if curves.iter().all(|(_, on, ..)| *on != faces) {
             continue;
         }
@@ -543,7 +544,7 @@ fn on_b_now(
             }
         }
     }
-    left.sort_by_key(|&(i, _)| i);
+    left.sort_by_key_erased(|&(i, _)| i);
     Ok(left)
 }
 
@@ -1236,7 +1237,7 @@ fn across_seams(
         return Ok(None);
     }
     let mut on_e = edge::faces(b, e, None)?;
-    on_e.sort();
+    on_e.sort_erased();
     let [f, g] = *on_e.as_slice() else {
         return Ok(None);
     };
@@ -1270,7 +1271,7 @@ fn across_seams(
         return Ok(None);
     }
     let mut on_n = edge::faces(b, n, None)?;
-    on_n.sort();
+    on_n.sort_erased();
     if on_n != on_e {
         return Ok(None);
     }
@@ -1349,13 +1350,13 @@ fn tip_turns(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Option<Tips>>
         return Ok(None);
     };
     let mut pair = edge::faces(b, first, None)?;
-    pair.sort();
+    pair.sort_erased();
     let [f, g] = *pair.as_slice() else {
         return Ok(None);
     };
     for &e in edges {
         let mut on = edge::faces(b, e, None)?;
-        on.sort();
+        on.sort_erased();
         if on != pair || edge::is_closed(b, e)? {
             return Ok(None);
         }
@@ -1637,8 +1638,8 @@ fn across_split_point(
         return Ok(None);
     }
     let (mut on_e, mut on_n) = (edge::faces(b, e, None)?, edge::faces(b, n, None)?);
-    on_e.sort();
-    on_n.sort();
+    on_e.sort_erased();
+    on_n.sort_erased();
     if on_e.len() != 2 || on_e != on_n {
         return Ok(None);
     }
@@ -2193,8 +2194,8 @@ fn seam_touch(
     }
     let mut on_e = edge::faces(b, e, None)?;
     let mut on_n = edge::faces(b, n, None)?;
-    on_e.sort();
-    on_n.sort();
+    on_e.sort_erased();
+    on_n.sort_erased();
     let two = matches!(on_e.as_slice(), [p, q] if p != q);
     if !two || on_e != on_n || !on_e.contains(&f) {
         return Ok(None);

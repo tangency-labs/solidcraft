@@ -5,6 +5,7 @@
 //! third support, the plane where the three meet, and the corner's vertices close to that
 //! one point.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::chain_edit::{remove_chain, Junction, Section};
@@ -57,7 +58,7 @@ pub fn delete_fillet_faces(
     if !b.editing_enabled() {
         return Err(editing_disabled());
     }
-    let selected: BTreeSet<_> = faces.iter().copied().collect();
+    let selected: BTreeSet<_> = faces.iter().copied().collect_btree_set();
     if selected.len() != faces.len() {
         return Err(null("a fillet face was selected more than once"));
     }
