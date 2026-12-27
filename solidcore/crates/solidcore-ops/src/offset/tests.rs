@@ -24079,6 +24079,62 @@ fn a_pocket_floor_drafted_through_the_underside_opens_a_slot_there() {
     }
 }
 
+/// solidcraft#13701: the block and pocket of
+/// [`a_pocket_floor_drafted_through_the_underside_opens_a_slot_there`] with four ribs, 3 wide and
+/// up to z = 10, standing on the floor across the slot's end. They stand where the line on which the
+/// floor meets the underside was looked at, at 0.17, 0.37, 0.61 and 0.83 of its length, so
+/// between them the floor went through the underside and the underside stayed closed.
+///
+/// The slot ends at `x = e = 77 - 2.5 / t`, and a rib from `x = a` to `x = b` reaches down to the
+/// underside before `e` and to the floor, `(x - e) t` high, past it: it adds
+/// `3 (10 (b - a) - t (b - e)^2 / 2)`. Without the slot the body has 31 faces, 72 edges and 48
+/// vertices. The slot takes the floor's edge at x = 3 and each rib's edge at `x = a`, with their
+/// ten ends, and has 20 edges and corners of its own: its four corners and four at each rib.
+#[test]
+fn a_pocket_floor_drafted_through_the_underside_opens_a_slot_between_ribs() {
+    all_fixes();
+    // 2 and 5 degrees: (radians, the tangent, the ribs' x)
+    let rows: [(f64, f64, [f64; 2]); 2] = [
+        (
+            0.034_906_585_039_886_59,
+            0.034_920_769_491_747_73,
+            [4.5, 6.5],
+        ),
+        (
+            0.087_266_462_599_716_47,
+            0.087_488_663_525_924_01,
+            [46.0, 51.0],
+        ),
+    ];
+    for (angle, t, [a, b]) in rows {
+        let combine = |x: Body, y: Body, op| crate::boolean::boolean(x, y, op).unwrap().unwrap();
+        let body = make_box([0.0; 3], [80.0, 79.0, 32.5]).unwrap();
+        let pocket = make_box([3.0, 3.0, 2.5], [74.0, 73.0, 40.0]).unwrap();
+        let mut body = combine(body, pocket, crate::BooleanOp::Subtract);
+        for at in [0.17, 0.37, 0.61, 0.83] {
+            let rib = make_box([a, 1.5 + 73.0 * at, 2.5], [b - a, 3.0, 7.5]).unwrap();
+            body = combine(body, rib, crate::BooleanOp::Union);
+        }
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            (bx.min().z - 2.5).abs() < 1e-9 && (bx.max().z - 2.5).abs() < 1e-9
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        super::draft(&body, &o, &[floor], [77.0, 0.0, 0.0], pull, pull, angle).unwrap();
+        let end = 77.0 - 2.5 / t;
+        let slot = end - 3.0;
+        let taken = 73.0 * (74.0 * 30.0 + t * (74.0 * 74.0 - slot * slot) / 2.0);
+        let ribs = 4.0 * 3.0 * (10.0 * (b - a) - t * (b - end) * (b - end) / 2.0);
+        let want = 80.0 * 79.0 * 32.5 - taken + ribs;
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-9, "tan {t}: volume {got}, want {want}");
+        assert_eq!(body.counts().unwrap(), [31, 87, 58], "tan {t}");
+        assert!(body.is_manifold_solid().unwrap(), "tan {t}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "tan {t}: {}", report.text);
+    }
+}
+
 /// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
 /// (z = 20) swallows an adjacent 1.5 x 1.5 mm chamfer on the bottom +X edge once the angle
 /// exceeds `atan(1.5 / 20) ≈ 4.289 deg`, leaving a valid 6-face, 12-edge slanted wedge with
