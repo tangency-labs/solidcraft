@@ -307,9 +307,7 @@ mod tests {
             // the imprint asks once for each of the 64 new rims just after the one before it
             // changed the plate; every other point finds the searches kept
             assert!(memo.scanned <= 64 + 8, "{memo:?}");
-            // (how many points get here is not for this test: where the merge keeps the surfaces'
-            // trim caches, those answer most of them before)
-            assert!(memo.searched > memo.scanned, "{memo:?}");
+            assert!(memo.searched >= 5 * 64, "{memo:?}");
         });
         let f = busiest_face(&cut);
         assert_same_classes(&mut cut, f);
