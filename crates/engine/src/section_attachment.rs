@@ -6,6 +6,7 @@ use cad_values::Plane;
 use solidcraft_doc::saved_sections::{SavedSectionPlane, SectionGeometry as Geometry, SectionSupport};
 use solidcraft_doc::{Document, Mat, ModelBody, construct, expr::Kind, joints, map_plane, naming};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::SketchPlane;
 
 fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let first = values.next()?;
@@ -24,8 +25,16 @@ fn topology(body: &ModelBody, geometry: &Geometry) -> Option<Plane> {
             if matches!(geometry, Geometry::Face(_)) {
                 return body.body.face_plane(i);
             }
-            let surface = solidcraft_kernel::face_surface(&body.body, i).filter(|s| !s.is_lemon())?;
-            axis(solidcraft_kernel::datum::surface_axis(surface).ok()?)
+            let surface = solidcraft_kernel::face_surface(&body.body, i).filter(|s| !s.is_lemon());
+            if let Some(line) = surface.and_then(|s| solidcraft_kernel::datum::surface_axis(s).ok()) {
+                return axis(line);
+            }
+            // A flat face with no construction plane, as a shell, lip, rest or snap fit leaves:
+            // its surface as it is now, facing out of the body.
+            match body.body.sketch_plane_of_face(i) {
+                SketchPlane::Flat(plane) => Some(plane),
+                _ => None,
+            }
         }
         Geometry::Edge(name) => {
             let names = naming::edge_names(body);
@@ -74,6 +83,8 @@ impl Session {
                 let b = st.body(&own)?;
                 let geometry = if let SectionReference::Face { face, .. } = pick {
                     let name = naming::face_names(b).get(*face)?.clone();
+                    // The kind is settled by the pick and kept: a construction plane and the
+                    // face's surface can have different axes, or face opposite ways.
                     if b.body.face_plane(*face).is_some() { Geometry::Face(name) } else { Geometry::Bore(name) }
                 } else if let SectionReference::Edge { edge, .. } = pick {
                     Geometry::Edge(naming::edge_names(b).get(*edge)?.clone())
