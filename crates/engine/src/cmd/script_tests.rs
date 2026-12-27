@@ -378,6 +378,22 @@ fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
 }
 
 #[test]
+fn export_reports_kept_measurements_alongside_mass_and_contact_properties() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
+    run(&mut s, "body.mass", json!({"body": "Block", "mass": 0.25}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Block"}]}));
+    let before = s.doc.clone();
+    let export = run(&mut s, "timeline.export_script", json!({}));
+    for what in ["masses given to bodies (body.mass)", "material contact properties (material.contact)", "kept measurements (measurement.add)"] {
+        assert!(export["omitted"].as_array().unwrap().iter().any(|entry| entry == what), "{export}");
+    }
+    assert_eq!(s.doc, before);
+    assert!(replay(&export["script"]).doc.measurements.is_empty());
+}
+
+#[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
@@ -467,6 +483,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
     let mut camera = solidcraft_viewport::Camera::default();
     camera.set_view(solidcraft_viewport::StandardView::Right);
@@ -505,6 +522,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "named selections",
         "spur gear settings (gear.edit)",
         "collision shapes",
+        "material contact properties (material.contact)",
         "edge display of bodies (body.edge_lines, body.triangle_edges)",
         "construction plane sizes",
         "the design's Front and Top",
@@ -537,6 +555,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     for (command, params, what) in [
         ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
+        ("body.mass", json!({"body": "Block", "mass": 0.25}), "masses given to bodies"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
         ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
         ("occurrence.bom_type", json!({"occurrence": "Arm:1", "bom_type": "reference"}), "BOM types of placed parts"),
