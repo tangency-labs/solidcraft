@@ -9445,13 +9445,11 @@ mod tests {
                 let raised = box_solid(Vec3::new(0.0, 0.0, gap), Vec3::new(side, side, side + gap)).unwrap();
                 copy_faces(&raised, &[Vec3::new(0.0, side / 2.0, gap + side / 2.0)]).unwrap()
             };
-            for stays_surface in [false, true] {
-                let sewn = |wall: &Body| {
-                    if stays_surface {
-                        stitch_as_surface(&[&level, wall], 10.0, true, false)
-                    } else {
-                        stitch_at_requested_tolerance(&[&level, wall], 10.0)
-                    }
+            for (stays_surface, one_way) in [(false, false), (false, true), (true, false), (true, true)] {
+                let sewn = |wall: &Body| match (stays_surface, one_way) {
+                    (true, _) => stitch_as_surface(&[&level, wall], 10.0, true, one_way),
+                    (false, true) => stitch_sheets_at_requested_tolerance(&[&level, wall], 10.0),
+                    (false, false) => stitch_at_requested_tolerance(&[&level, wall], 10.0),
                 };
                 for gap in [0.0, 0.1, 0.4, 0.49] {
                     let body = sewn(&upright(gap)).unwrap();
