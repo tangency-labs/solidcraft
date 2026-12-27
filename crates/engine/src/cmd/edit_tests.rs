@@ -2751,11 +2751,13 @@ fn edit_takes_dotted_keys_and_numbers_for_expressions() {
     for (set, says) in [
         (json!({"plane.distance": "1", "plane": {"distance": "2"}}), "given twice"),
         (json!({"plane.wobble": "1"}), "unknown field `plane.wobble`"),
-        (json!({"plane.distance.x": "1"}), "invalid feature"),
-        (json!({"plane.base.name": 5}), "invalid feature"),
+        (json!({"plane.distance.x": "1"}), "set.plane.distance"),
+        (json!({"plane.base.name": 5}), "set.plane.base"),
+        // The number beside it is fine as given.
+        (json!({"plane": {"distance": 7, "base": {"name": 5}}}), "set.plane.base"),
     ] {
         let e = s.execute("timeline.edit", &json!({"feature": "S", "set": set})).unwrap_err().to_string();
-        assert!(e.contains(says), "{set}: {e}");
+        assert!(e.contains(says) && (!says.starts_with("set.") || e.contains("invalid feature")), "{set}: {e}");
     }
     assert_eq!(*s.doc, before);
 }
@@ -8016,4 +8018,53 @@ fn editing_a_chamfers_angle_beside_its_second_distance_is_refused_not_ignored() 
     // And both at once in one edit is refused the same way.
     let error = s.execute("timeline.edit", &json!({"feature": "Ch", "set": {"distance2": "1"}})).unwrap_err().to_string();
     assert!(error.contains("not both"), "{error}");
+}
+
+#[test]
+fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 10], "name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "PLAN_PAROI_INT"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 4, "depth": 10, "name": "TROUS_D4_x6"}));
+    let before = (*s.doc).clone();
+
+    let err = s
+        .execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"to": {"plane": "PLAN_PAROI_INT"}, "depth": null}}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("set.to") && err.contains("timeline.redefine") && err.contains("array of length 3"), "{err}");
+    assert_eq!(*s.doc, before);
+
+    let dotted_err = s.execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"to.plane": "PLAN_PAROI_INT"}})).unwrap_err().to_string();
+    assert!(dotted_err.contains("set.to") && dotted_err.contains("timeline.redefine"), "{dotted_err}");
+    assert_eq!(*s.doc, before);
+
+    // A number for an expression is fine as given: beside the refused field it is not the one named.
+    for set in [
+        json!({"diameter": 5, "to": {"plane": "PLAN_PAROI_INT"}}),
+        json!({"hole": {"type": "counterbore", "cb_diameter": 8, "cb_depth": 4}, "to": 1}),
+    ] {
+        let err = s.execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": set})).unwrap_err().to_string();
+        assert!(err.contains("`set.to`:") && err.contains("timeline.redefine"), "{set}: {err}");
+        assert_eq!(*s.doc, before);
+    }
+
+    // Switching a tagged nested object with a malformed sibling names `set.hole`, not `set.hole.type`.
+    let variant_err = s
+        .execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"hole": {"type": "counterbore", "cb_diameter": {}, "cb_depth": "4"}}}))
+        .unwrap_err()
+        .to_string();
+    assert!(variant_err.contains("`set.hole`:") && variant_err.contains("timeline.redefine"), "{variant_err}");
+    assert_eq!(*s.doc, before);
+
+    // Valid stored-form edits and `timeline.redefine` with `solid.hole`'s `to: {plane}` both succeed.
+    run(&mut s, "timeline.edit", json!({"feature": "TROUS_D4_x6", "set": {"depth": "12"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"]["depth"], json!("12"));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "TROUS_D4_x6", "command": "solid.hole", "params": {"position": [0, 0, 20], "diameter": 4, "to": {"plane": "PLAN_PAROI_INT"}}}),
+    );
+    let def = run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"].clone();
+    assert!(def["to_ref"].is_object(), "{def}");
 }
