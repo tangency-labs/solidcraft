@@ -4324,3 +4324,54 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// #42420: a section 22 high, its top 4 wide, stepped outside, turned 200 degrees and hollowed to a
+/// 1.5 wall. A 4.1 round on the top's inner edge takes the whole top off, and the edge at its end
+/// with it: that edge gets no round, and the fillet says so. It said nothing where an inside
+/// corner is picked too, whose round is built in a turn of its own: the step's, or one of three in
+/// the hollow. The part is the same as without the end edge picked, where nothing is to say.
+///
+/// The same section drawn 14 straight keeps room for the end edge's own round. It is built with an
+/// inside corner picked too, so there is nothing to say, and the part has less than without it.
+#[test]
+fn a_fillet_with_an_inside_corner_names_the_edge_its_larger_round_removes() {
+    let section = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[4, 0], [18, 0], [18, -6], [9, -14], [8, -22], [4, -22]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let round = |s: &mut Session, edges: &[[f64; 3]]| {
+        let out = run(s, "solid.fillet", json!({"edges": edges, "radius": 4.1}));
+        let v = volume(s);
+        run(s, "edit.undo", json!({}));
+        (out["warning"].as_str().unwrap_or_default().to_string(), v)
+    };
+    let end = [6.0, 0.0, 22.0];
+    let gone = "the edge at (6, 0, 22) was removed by the larger round, so it is not rounded";
+
+    let mut s = Session::default();
+    section(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "A", "axis": "Z", "operation": "new", "angle": "200 deg"}));
+    run(&mut s, "solid.shell", json!({"faces": [[3.462, 2.003, 21.632]], "thickness": 1.5}));
+    let top = [-0.695, 3.939, 22.0];
+    assert_eq!(round(&mut s, &[top, end]).0, gone, "no inside corner picked");
+    for inside in [[-1.563, 8.863, 14.0], [-2.865, 16.249, 5.326], [-15.954, -4.21, 3.413], [16.432, 1.5, 3.413]] {
+        let (said, without) = round(&mut s, &[inside, top]);
+        assert_eq!(said, "", "{inside:?}, the end edge not picked");
+        for picks in [[inside, top, end], [end, top, inside]] {
+            let (said, v) = round(&mut s, &picks);
+            assert_eq!(said, gone, "{picks:?}");
+            assert!(rel(v, without) < 1e-9, "{picks:?}: {v}, without the end edge {without}");
+        }
+    }
+
+    let mut s = Session::default();
+    section(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 14}));
+    let (step, top) = ([9.0, 7.0, 14.0], [4.0, 7.0, 22.0]);
+    let (said, without) = round(&mut s, &[step, top]);
+    assert_eq!(said, "");
+    let (said, v) = round(&mut s, &[step, top, end]);
+    assert_eq!(said, "", "the end edge has its round");
+    assert!(v < without - 1.0, "{v}, without the end edge {without}");
+}
