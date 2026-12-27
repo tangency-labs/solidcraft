@@ -897,6 +897,8 @@ impl FilletCorner {
     /// (WR-710), [`SolidError::Unsupported`] with the reason [`MIXED_CORNER_RAILS_CROSS`] for a 3x2
     /// mixed-convexity corner whose two filleted edges leave the vertex along one
     /// tangent, so their rails cross before the corner. [`SolidError::Unsupported`] with
+    /// the reason [`MIXED_CORNER_RAILS_CROSS`] too for a vertex whose every edge is filleted,
+    /// a convex and a concave one leaving it so along one face; with
     /// the reason [`MIXED_CORNER_OF_FOUR_EDGES`] for a convex and a concave blend at a
     /// vertex of four edges that are not the blend corner's Mixed one (#10876). Those of
     /// the Mixed classification ([`crate::blend::blend_corner::mixed::classify_mixed`]),
@@ -1634,6 +1636,26 @@ impl FilletCorner {
                     if !is_chamfer_corner {
                         concave_eus = find_concave_edgeuses(k, b, vertex, &all_eus)?;
                     }
+                    // Not upstream (#39005): as for the 3x2 corner above (#2256), where a convex
+                    // and a concave edge of one face leave the vertex along one tangent, the
+                    // face closes to a point there and the rails cross before the corner. A
+                    // post whose foot touches its bar's rim does so twice over: the rim comes
+                    // in, touches the foot and leaves again. The corner patch over the four
+                    // sections, set back from the vertex, stood out past the bar's side. A
+                    // check that fails says nothing: the corner is classified as without it
+                    let rails_cross = !is_chamfer_corner
+                        && ignored(rails_cross_beside_a_closing_face(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            tan_tol_deg,
+                        ))?
+                        .unwrap_or(false);
+                    let crossing = || SolidError::Unsupported {
+                        operation: OP_CREATE,
+                        reason: MIXED_CORNER_RAILS_CROSS,
+                    };
                     if concave_eus.is_empty() {
                         let mut c = make(FilletCornerKind::ConvexNByN);
                         c.chamfer = is_chamfer_corner; // SetChamfer
@@ -1653,9 +1675,16 @@ impl FilletCorner {
                             pinched =
                                 p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false);
                         }
+                        // each blend shrinking to the vertex, no rail runs on past it
+                        if rails_cross && !pinched {
+                            return Err(crossing());
+                        }
                         c.pinch = pinched;
                         Some(c)
                     } else {
+                        if rails_cross {
+                            return Err(crossing());
+                        }
                         Some(make(FilletCornerKind::ConcaveNByN))
                     }
                 }
@@ -2210,6 +2239,10 @@ impl FilletCorner {
         };
         let mut curve1 = bspline_curve(env.pseudo, fe_on_extended_edge)?;
         let mut curve2 = bspline_curve(env.pseudo, fe_on_edge)?;
+
+        // Not upstream: the patch takes the joined curve's parameter as its own, so the pieces
+        // meet at one speed
+        match_speed_at_join(&curve1, &mut curve2)?;
 
         // join the 2 curves (JoinWith is virtual: SmLine and SmEllipse override it)
         join_with(&*env.k, &mut curve1, true, &mut curve2, false)?;
@@ -2965,6 +2998,43 @@ impl FilletCorner {
     }
 }
 
+/// Not upstream: rescales `next`'s parameter so that it starts at the speed `first` ends at;
+/// neither curve's shape changes. A join shifts the second piece's parameter to follow on the
+/// first's but keeps its scale. The two pieces of a 3x2 mixed corner's side edge come from
+/// different places (the traced intersection of its extended faces, and the body's own edge),
+/// so their speeds can differ twentyfold at the corner's vertex. A patch filled along a side
+/// with such a jump has the faster piece in a sliver of its domain, and its control net folds
+/// back on itself there. Two ellipses are left alone (their own join makes one of them), and
+/// so is a piece without a speed at the join.
+///
+/// # Errors
+/// Those of the evaluations.
+fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
+    let CurveKind::BSpline(first) = first.kind() else {
+        return Ok(());
+    };
+    if let Some(net) = bspline_part(next) {
+        *next = Curve::from(net);
+    }
+    let CurveKind::BSpline(next) = next.kind_mut() else {
+        return Ok(());
+    };
+    let speed = |c: &BSplineCurve, t: f64, from_left: bool| -> Result<f64> {
+        let at = c.evaluate(t, 1, from_left, false)?;
+        Ok(at.get(1).map_or(0.0, |d| d.length()))
+    };
+    let span = next.natural_interval();
+    let ends_at = speed(first, first.natural_interval().max(), true)?;
+    let starts_at = speed(next, span.min(), false)?;
+    let length = span.length() * (starts_at / ends_at);
+    let end = span.min() + length;
+    // Far from zero a short length can round away: `end` is then the start itself.
+    if end.is_finite() && length > crate::math::EFF_ZERO && end > span.min() {
+        next.scale_knot_vector(span.min(), end)?;
+    }
+    Ok(())
+}
+
 /// `SmBSplineCurve::JoinWith` (virtual) on an edge's curve: the `SmLine` and `SmEllipse`
 /// overrides for those kinds, the B-spline join on the `SmBSplineCurve` part otherwise
 /// (shared with unit `blend.fillet_removal`).
@@ -3150,6 +3220,43 @@ fn mixed_corner_rails_cross(
     };
     let ang = ignored(d1.angle_between(d2))?;
     Ok(ang.is_some_and(|a| rad_to_deg(a) < ang_tol_deg))
+}
+
+/// Not upstream: whether two of the filleted edges at `vertex`, one convex and one concave,
+/// bound one face there and leave the vertex along one tangent within `ang_tol_deg` degrees, so
+/// that face closes to a point between two rails that cross (as [`mixed_corner_rails_cross`]
+/// has it for the two edges of a 3x2 corner). An edge closed at the vertex leaves it twice.
+///
+/// # Errors
+///
+/// Those of the convexity tests, the topology reads and the curves' evaluations.
+fn rails_cross_beside_a_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let along = crate::math::det::cos(ang_tol_deg.to_radians());
+    let mut blended = Vec::new();
+    for &eu in solver_eus {
+        let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
+        let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
+        let ends = crate::blend::foot_touching_rim::leaving_ends(k, b, e, vertex)?;
+        blended.push((concave, edge::faces(b, e, None)?, ends));
+    }
+    Ok(blended
+        .iter()
+        .enumerate()
+        .any(|(i, (concave0, faces0, ends0))| {
+            blended.iter().skip(i + 1).any(|(concave1, faces1, ends1)| {
+                concave0 != concave1
+                    && faces0.iter().any(|f| faces1.contains(f))
+                    && ends0
+                        .iter()
+                        .any(|d0| ends1.iter().any(|d1| d0.dot(*d1) > along))
+            })
+        }))
 }
 
 /// An endpoint tangent for the face-closing test: an unevaluable tangent cannot match,
