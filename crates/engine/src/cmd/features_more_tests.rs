@@ -14101,7 +14101,8 @@ fn the_bottom_of_a_loft_with_rounds_to_a_point_moves_in() {
         run(&mut moved, "solid.offset_face", json!({"body": "A", "faces": [[0, 0, 0]], "distance": -by}));
         let mut cut = rounded();
         let wide = 4. * half;
-        let slab = json!({"corner": [-wide / 2., -wide / 2., -1], "length": wide, "width": wide, "height": 1. + by, "operation": "cut", "targets": ["A"]});
+        let slab =
+            json!({"corner": [-wide / 2., -wide / 2., -1], "length": wide, "width": wide, "height": 1. + by, "operation": "cut", "targets": ["A"]});
         run(&mut cut, "solid.box", slab);
         let (moved, cut) = (measured(&mut moved), measured(&mut cut));
         assert!(rel(moved, cut) < 1e-9, "{half}: {moved} {cut}");
