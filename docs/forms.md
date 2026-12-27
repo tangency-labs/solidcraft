@@ -21,7 +21,7 @@ The Edit Form panel opens with the primitive controls expanded. Enable
 **Compact Form editor** in Design preferences to put selection and transforms
 first and focus the panel on the active tool. In that layout, open **Primitive**
 to replace the starting shape, **Primitive dimensions** to set its dimensions
-and segments, or **CAD diagnostics** to run a CAD check.
+and segments, or **CAD diagnostics** to run a CAD check or the cage check.
 
 1. Choose the primitive's dimensions and segment counts before sculpting.
    Primitive settings lock after sculpting; the transform tools remain available.
@@ -62,11 +62,33 @@ and segments, or **CAD diagnostics** to run a CAD check.
    wall, soft selection works while its influence stays clear of the wall's two
    outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
+   **Snap to points** lands a moving point exactly on another point once the
+   pointer brings the two within a few pixels: another point of the Form, a
+   corner, edge middle or centre of a shown body (the points Move and Measure
+   offer), or a point of a shown sketch, on every shown copy of its component
+   and only on curves the view draws (not hidden construction or projected
+   geometry). The point it landed on is marked as a
+   snap point. The point that lands is the one shown on the surface; its cage
+   point moves as far as the surface needs. With **Edit** set to **Cage**, the
+   dragged cage point itself lands, on another cage point or on the bodies and
+   sketches. It applies to drags in the view
+   plane and to the gizmo's centre ball, and a point in reach wins over Snap
+   translations; arrows, plane squares and Shift extrusion keep their step
+   snapping. The moving points are those that take the whole move and land
+   where they are pulled (not frozen points, the fixed rim handles of a Form
+   Surface, points on a mirror plane, or a point moved together with its mirror
+   image) and, unless the gizmo turns about a custom pivot or the Form is
+   symmetric or a frozen point or fixed rim handle is selected, the middle of
+   the selection; every such point is tried, however large the selection.
+   The Form's points the move carries along are no targets: the moved points
+   and, except in Cage, those sharing a face with one (two faces out with a
+   Match, in Cage too), and on a
+   refined Form, whose coarser levels spread a move further, none of its points.
    **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
    along each scaled axis or uniformly with the centre handle; an axis that is not
    scaled stays at 1, and a factor that would step to zero or below takes the
-   smallest positive step. Its increment is frozen until release too. Both are off
-   by default.
+   smallest positive step. Its increment is frozen until release too. All three
+   are off by default.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
    evaluated cap or rim displacement as Shift-drag. Each accepted action creates
@@ -103,7 +125,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    stays through those, lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
-   Insert Point needs symmetry off; on a symmetric Form its card has a button for that.
+   Insert Point needs circular symmetry off; on a circular Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
@@ -145,6 +167,8 @@ and segments, or **CAD diagnostics** to run a CAD check.
    there the click inserts the loop without one, and Undo takes it back.
 5. Choose **Finish Form** to save the editable feature, or **Cancel Form**
    to discard the editing session. Edit the saved timeline feature to reopen it.
+   When the body check refuses the CAD body, the Form is fitted once more at a
+   fifth of the CAD tolerance, and that body is used if it passes.
 
 The topology section includes Fill Hole, Erase and Fill, Bridge, Collapse,
 Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
@@ -254,12 +278,42 @@ retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
-skins at their rims. **Thickness** sets how far each copied control point moves
-along its cage normal. With **Sharp rims** off, existing rim creases keep their
-sharpness on both skins. Subdivision rounds uncreased rim edges, so the
-finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
-give every rim edge full sharpness on both skins. Use **Reverse** to move the
-copy to the other side.
+skins at their rims. **Thickness** is the wall measured on the subdivision
+surface: at every control point off the rims the copy lies that far from the
+sheet, also where it is curved. In between it is within about 1 % on an evenly
+divided cylinder or sphere, and farther off on a coarse cage.
+
+On a fully sharp crease, also where it meets the rim, the copy lies that far
+from both sides, so a flat side stays flat. The wall is not exact:
+
+- where the two sides of a sharp crease fold by more than 120°: the copy's
+  crease stays at twice the thickness, so the wall is thinner there;
+- on the inside of a sharp fold whose faces are narrow: the copy's crease steps
+  at most three quarters of their width along them, but never moves by less
+  than the thickness, so the wall is thinner there. From a thickness of about
+  the width of the faces beside the crease at a fold of 90°, and four fifths of
+  it at 120°, the wall there is farther off the thickness than with each control
+  moved along its cage normal, and a little beyond that the copy folds over
+  itself;
+- where sharp edges part the faces round a point into three or more sides, as
+  at a corner of three: the point moves along the mean normal of its faces;
+- across a tight semi-sharp crease: it is rounded, and the copy follows its
+  normal;
+- where the surface folds beside a point, as beside a rim corner or the end
+  of a sharp crease dragged far in: the point moves as it would on the cage,
+  along the normal of its faces there or, on a sharp crease, along the mitre of
+  the cage's two sides;
+- anywhere in a Form that also holds a closed box of one face a side: no copy of
+  that box holds the thickness at every corner, so Thicken keeps the controls
+  that come closest, and the rest of the Form is close, not exact.
+
+With **Sharp rims** off, existing rim creases keep their sharpness on both
+skins and the wall is thinner at the rim; on, every rim edge is fully sharp on
+both skins and the wall holds there too. Where a crease of the sheet meets a
+rim creased on both sides of it, the wall's edge to the copy is as sharp as
+the softest of the three, and at a sharp rim point as sharp as that point, so
+the wall folds where the sheet does. Use **Reverse** to move the copy to the
+other side.
 
 To offset the fitted CAD surface by a specified distance, finish the open Form
 and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
@@ -515,6 +569,28 @@ When autosave is enabled, recovery can reopen an unfinished Form with its
 accepted edits, staged companion Forms and Finish settings. Apply a tool's
 preview before relying on recovery to retain that change.
 
+**Weld** joins rims of base cages. **Weld by → Openings** joins one opening of
+this Form with an equal opening of another standalone Form. **Weld by →
+Distance** joins every two points on open rims that lie at most the given
+distance apart, at the point midway between them; points that chain through
+such pairs join as one, at their centre. **Weld with** chooses the partners:
+**This Form** welds the Form's own rims to each other, for example two pieces
+that an Unweld kept in one Form or a seam that was pulled shut by hand; another
+Form welds its rim points to this Form's rim points only. Points inside a
+surface never join, and two points of one face never join each other. With
+**This Form**, points selected before Weld opened limit it to those. The panel
+tells how many points the preview welds into how many. Weld refuses, and leaves
+the Form as it was, when no two points are that close, when a chain of close
+points would join two points of one face or put a point where another point of
+one of its faces already lies (set a smaller distance), and when the result
+would not be a valid cage, as when two pieces would touch at a single point or
+their faces run opposite ways round. Keep the distance smaller than the
+spacing of the points along the rims; for a wider gap use Openings or Bridge.
+Apply is one Undo step. For scripts, the
+`within` parameter of `form.prototype.topology` (tool `weld`) and of
+`form.prototype.weld` does the same, and the reply's `weld` gives `points` and
+`into`.
+
 To join two saved refined Forms, choose **Surface → Forms → Weld Refined
 Forms**. Pick both bodies in the active component. Each must have one
 coincident original opening. The preview checks the entire joined rim.
@@ -573,6 +649,65 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
+With symmetry on, the tools that change the layout take the copies of what is
+picked along, in the same Undo step, or say why they cannot:
+
+- **Insert Point**, with mirror symmetry, inserts the mirrored chain too. Where
+  the chain and its mirror image cut the same edge, the point goes midway
+  between the two places, as two moved partners meet midway: on an edge that
+  crosses the mirror plane that is its middle, wherever it was picked. A chain
+  that is its own mirror image, as one along the mirror plane, is inserted once.
+  Circular symmetry refuses Insert Point.
+- **Bridge** between two boundaries on one side of the mirror plane also bridges
+  their mirror images, and between two boundaries of one sector those of every
+  sector. A boundary and its own mirror image are joined across the plane, each
+  point to its partner. Two boundaries on different sides of the plane that are
+  not each other's image are refused: the bridge and its image would cross in
+  the plane. Two boundaries that each are their own copy, as two openings
+  across the mirror plane or around the axis, get the shortest bridge that is
+  its own copy; when no such bridge exists, as between a square and one turned
+  by 45 degrees, Bridge is refused. So is a bridge from a boundary that is its
+  own copy to one that is not. Around an axis the copies of a bridge are not
+  tested against each other: between boundaries far apart around the axis they
+  can cross, so pick two of one sector.
+
+  Segments, Blend, Twist and different point counts work with symmetry on.
+  The picked pair is bridged as it is without symmetry, and every copy gets
+  the copy of that bridge: its rings at the mirrored or turned places, and
+  with a mirror its twist the other way round. So with a twist the side on
+  which the two boundaries are picked matters. A bridge that is its own copy
+  keeps its ring points in pairs of partners; a ring point that is its own
+  partner lies in the mirror plane or on the axis, as the middle ring of a
+  bridge from a boundary to its mirror image does. There a twist turns the
+  shortest bridge that is its own copy, and one that leaves no such bridge
+  is refused with the twists that keep the symmetry: between two openings
+  across the mirror plane that is no twist and, where half a turn is a whole
+  number of points, half a turn; around an axis every twist. Where two such
+  openings differ in point count, both are turned until the faces that take
+  two edges of the larger one lie where their copies lie, and of those
+  bridges the one with the shortest edges between the openings is made. Ring
+  points that would lie in one place, as those of two rows twisted by half a
+  turn that cross in the middle, are refused, since partners are found by
+  position.
+- **Collapse points** on an unrefined Form welds the copies of the selected
+  points too, each group at the mirrored or turned place. Points that meet their
+  own copies (a point and its partner, or a point on the plane or the axis with
+  one beside it) are welded with all those copies into one point on the plane or
+  the axis. Points on both sides of the mirror plane that are not partners are
+  refused, as their weld and its image would cross in the plane; around an axis
+  that is not tested. A weld that would put a point where another point of the
+  Form lies is refused, since partners are found by position; so is, around an
+  axis, one that would leave several welded points in one place on it.
+
+With symmetry on, **Weld** of another Form keeps it when the joined cage still
+has it, as when the other Form continues both sides alike. **Unweld** keeps it
+when the seam leaves two separate Forms that each have it, as a ring around a
+fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
+symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+Form, where the seam points lie in the same places twice. The tool says so
+before and after Apply, the command replies `symmetry_off: true`, and one Undo
+brings the symmetry back.
+
 A saved circular symmetry has to be the cage's own: every point's partner one
 sector further around, with the faces and creases to match. A design in which
 it is not, which no command writes, opens with that Form's symmetry turned off
@@ -612,6 +747,53 @@ around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
+
+### Cage check
+
+Ripples in a smooth Form, which a laminate mold or a glossy print shows, mostly start where its
+cage is irregular. **Check Form Cage** in the **CAD diagnostics** section finds those places
+without changing the Form. It counts four kinds and marks them in the view:
+
+- **Star points**, a point where other than four cage edges meet, or more than three on an open
+  rim (three is regular there, two is a corner). The patches around one cannot meet as smoothly
+  as elsewhere (see the seam kinds below). They are ringed in the warning colour.
+- **Faces with other than four sides**, such as a triangle or a pentagon. Subdivision turns the
+  middle of each into a star point. Their sides are drawn in the warning colour.
+- **T-points**, which only refining makes: a point on the side of a face, where an edge of a
+  finer neighbour ends. The surface stays regular there; the mark shows where the refinement
+  changes depth. They are ringed in the accent colour. The ends of a dissolved edge are not
+  T-points.
+- **Free edges**, the edges of one face only, with the number of open rims they make. They are
+  drawn in the accent colour.
+
+**Select** beside a count selects every element of that kind and switches the selection filter
+to Points, Edges or Faces (with All it stays on All), so the other tools work on them, Smooth
+on the star points for example. Points that cannot be picked, such as the fixed rim of a Form
+Surface, are left out, and are not marked either, so a count can be higher than the marks you
+see. While the check is on and its section open, the counts and marks follow every edit (a drag
+when it ends; while a Shift-drag extrudes, the marks wait for its end, as the new faces change
+what they mark). Folding the section stops the check and takes the marks away until it is opened
+again, so a large cage costs nothing while you do not look; **Hide cage check** turns it off.
+The check adds no Undo step.
+
+The check covers the whole Form: with symmetry on, a star point and its mirror partner count as
+two. A refined Form, and one with a dissolved edge, keep their faces as a hierarchy over a cage
+of four-sided faces: the panel shows the T-point count for them, and for the others the face
+count (always zero on a refined Form). On such a Form the star points are counted in the cage
+the subdivision runs on (the base cage refined, with its extrusions). A star point inside a
+dissolved region is counted, though no face you can select has it, so it is neither marked nor
+selectable. T-points and free edges are those of the faces you select; a quad cap or a
+boundary collapse counts as such faces. Neither the ends of a dissolved edge nor the tip of a
+collapsed side are T-points. A deleted face of a refined Form leaves a rim; its points are not
+T-points, and a point on that rim with four edges is not a star point either, since the deleted
+cells stay in that cage. Creases and sharp points are not taken into account: a star point on a
+crease is still listed. A derived trim wall's faces count toward the free edges and rims; its
+own points are not checked for star points or T-points.
+
+Scripts use `form.prototype.cage_check` (no parameters). The reply lists `star_points` (each
+with its `vertex`, its `valence` and whether it is on a `rim`), `n_gons` (`face` and `sides`),
+`t_points`, `free_edges` (each as its two points, the smaller first) and `open_rims`, with the
+same IDs the selection and the other Form commands take.
 
 ## Geometry and source references
 
@@ -684,6 +866,27 @@ partitioning the result into selectable CAD cells. Form Pipe follows sketch
 curves or CAD edges, with per-chain overrides, closed loops and supported
 junctions. Sculpting a pipe freezes its cage until explicit regeneration
 replaces it.
+
+Form Pipe finishes the free ends of its path, the ends no other segment meets,
+as **Start** and **End** say: Start where a segment's path begins, End where it
+stops. On one curve the start is where the curve begins; the panel marks the
+start of the selected segment with a dot. **Soft**, the default and the only
+end before, closes an end with one grid of quads that the surface rounds off.
+**Flat** puts the same grid behind a sharp rim, so the end is a flat face.
+**Round** bends the grid onto a half sphere of the pipe's diameter, and
+**Point** draws it into a cone one radius long, to a tip that stays sharp for
+three subdivision levels and is then rounded off a little, so Finish can fit it:
+at the default 0.05 mm it did on pipes of 10, 20, 40 and 80 mm diameter, and
+of 160 mm at subdivision level 5, the sizes measured. Each grid is 2 by 2
+quads at one section segment, 4 by 4 at two, and its middle point has four
+edges whatever the number. Round and Point reach one radius beyond the end of
+the path with their controls; Soft and Flat end at it.
+The surface goes less far than the controls: at one section segment a Point
+reaches about 0.85 of a radius and a Round 0.44, more with more section
+segments. **Open** leaves the end open, and the pipe finishes
+to a surface. A closed loop has no ends, and an end at a junction joins the
+other segments there, so neither reads Start or End. The `form.pipe` command
+takes them as `start` and `end`: `soft`, `flat`, `round`, `point` or `open`.
 
 Form Extrude starts a Form from one closed, flat profile of sketch curves or
 CAD edges and moves it along the normal of its plane: a sketch's own normal,
@@ -760,6 +963,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.create` | Start a primitive Form |
 | `form.prototype.inspect` | Inspect the active editor |
 | `form.prototype.validate` | Check the active Form without changing it |
+| `form.prototype.cage_check` | List the star points, faces with other than four sides, T-points and free edges of the active Form's cage |
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
@@ -786,12 +990,14 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
-  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Circular symmetry also refuses Match and refined Insert Loop, and does not
-  keep a mirror inside each sector. With as many sectors as faces around the
-  axis, a side face touches its own copies, so it extrudes along the axis only.
-  Make symmetric and Make circular do not add or remove points.
+- With symmetry on, refined Unweld, the `unweld` tool of
+  `form.prototype.topology` (it detaches faces, for scripts), refined Erase and
+  Fill, refined Collapse, New cap, derived caps, trim walls and Form Surface
+  stay unavailable. Circular symmetry also refuses Match, Insert Point and
+  refined Insert Loop, and does not keep a mirror inside each sector. With as
+  many sectors as faces around the axis, a side face touches its own copies, so
+  it extrudes along the axis only. Make symmetric and Make circular do not add
+  or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
