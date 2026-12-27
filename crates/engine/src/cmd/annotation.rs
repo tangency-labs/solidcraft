@@ -894,6 +894,34 @@ fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_ske
     sketch.links.iter().filter(|l| ids.contains(&l.id.as_str())).collect()
 }
 
+/// The body `link` projects, when it projects model geometry.
+fn link_body(link: &solidcraft_sketch::Link) -> Option<&str> {
+    use solidcraft_sketch::LinkSource;
+    match &link.source {
+        LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Vertex { body, .. } | LinkSource::Body { body } => Some(body),
+        _ => None,
+    }
+}
+
+/// How many datums, frames and dimensions of `annotations` are on one of `bodies` (#39234): each counts
+/// once, a dimension when either of its ends is on one of them.
+pub(super) fn count_on_bodies(annotations: &solidcraft_doc::annotations::Annotations, bodies: &std::collections::HashSet<String>) -> usize {
+    let on_plane = |plane: &AnnotationPlane| -> usize {
+        let measures = |c: &solidcraft_sketch::Constraint| {
+            c.kind.is_dimension() && dimension_links(&plane.sketch, c).into_iter().filter_map(link_body).any(|body| bodies.contains(body))
+        };
+        let is_on = |controls: &ModelControls| match controls {
+            ModelControls::Face { face, .. } => bodies.contains(&face.body),
+            ModelControls::Edge { edge, .. } => bodies.contains(&edge.body),
+            ModelControls::Dimension { constraint } => plane.sketch.constraints.iter().any(|c| c.id == *constraint && measures(c)),
+        };
+        plane.datums.iter().filter(|d| is_on(&d.controls)).count()
+            + plane.frames.iter().filter(|f| is_on(&f.controls)).count()
+            + plane.sketch.constraints.iter().filter(|c| measures(c)).count()
+    };
+    annotations.planes.iter().map(on_plane).sum()
+}
+
 /// The face or edge `link` projects, by persistent name, when it names one.
 fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     use solidcraft_sketch::LinkSource;
