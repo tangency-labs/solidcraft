@@ -409,6 +409,32 @@ pub(crate) fn locate_points_with_tolerances(
         .collect()
 }
 
+/// How many points one classifier of [`locate_points_beside`] takes. Fixed, never made from the
+/// number of threads: a classifier can give its copy of the body UV trim curves for one point and
+/// read them for the next, so which points share one must not depend on the machine.
+const POINTS_BESIDE: usize = 64;
+
+/// [`locate_points_with_tolerances`] for a check of many points: [`POINTS_BESIDE`] at a time,
+/// beside each other ([`crate::session::run_parallel`]), each lot through a classifier of its own.
+///
+/// # Errors
+/// [`solidcore::SolidError::Cancelled`] or `OutOfFuel` where the call was stopped or its work
+/// budget was spent.
+pub(crate) fn locate_points_beside(
+    k: &mut Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> solidcore::Result<Vec<std::result::Result<Located, LocateFailure>>> {
+    if points.len() <= POINTS_BESIDE {
+        return Ok(locate_points_with_tolerances(k, b, points));
+    }
+    let lots = points.chunks(POINTS_BESIDE).collect();
+    let located = crate::session::run_parallel(k, lots, |wk, lot| {
+        Ok(locate_points_with_tolerances(wk, b, lot))
+    })?;
+    Ok(located.into_iter().flatten().collect())
+}
+
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,
@@ -4976,6 +5002,34 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// Many points, located in lots beside each other: each has the answer it has in one pass, in
+    /// the points' order, whether it is inside, outside or on the boundary.
+    #[test]
+    fn points_located_beside_each_other_have_their_answers_in_order() {
+        let block = make_box([0.0; 3], [8.0, 8.0, 8.0]).unwrap();
+        let points: Vec<([f64; 3], f64)> = (0..5 * POINTS_BESIDE)
+            .map(|i| {
+                let at = |n: usize| (i * n % 13) as f64 - 2.0;
+                ([at(1), at(5), at(7)], 0.0)
+            })
+            .collect();
+        let brep = block.lock();
+        let (one_pass, beside) = session::run("test", |k| {
+            let one_pass = locate_points_with_tolerances(k, &brep, &points);
+            Ok(Some((one_pass, locate_points_beside(k, &brep, &points)?)))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(beside, one_pass);
+        let count =
+            |on: &dyn Fn(&Located) -> bool| beside.iter().flatten().filter(|l| on(l)).count();
+        assert!(count(&|l| *l == Located::OnBoundary) > 0);
+        for side in [true, false] {
+            let there = |l: &Located| matches!(l, Located::InRegion { material: Some(m), .. } if *m == side);
+            assert!(count(&there) > 0, "material: {side}");
+        }
+    }
 
     /// A diagonal starts at the top corner. Its perpendicular run goes toward
     /// negative X, where a second plate can support the end of the run.

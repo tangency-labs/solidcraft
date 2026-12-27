@@ -444,37 +444,19 @@ fn fitted_pieces(
     slab: &Body,
     place: Place,
 ) -> Result<Vec<Body>> {
-    // Every region must reach the face: one that misses it would leave its letter out.
+    // Every region must reach the face: one that misses it would leave its letter out. Each is
+    // worked out alone, so they are made beside each other; a text or a pattern has hundreds.
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let made = solidcraft_kernel::map_on_threads(prisms, threads, |prism| {
+        fitted_piece(body, face, at, plane, prism, prism_heights, slab, prisms.len() == 1)
+    });
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
-    for (i, prism) in prisms.iter().enumerate() {
-        let Some(mut piece) = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Intersect)? else {
-            missed.push(i);
-            continue;
-        };
-        if let Some((start, end)) = prism_heights {
-            // A face can cross the prism more than once: both sides of a tube or of a closed
-            // body. Where the crossing nearest the pick alone separates the prism's ends, it is
-            // the one raised; the others are the far side, which the profile only reaches through
-            // the body (#34357). `None` for an intersection in one patch.
-            let picked = match nearest_projected_patch(body, face, at, piece.lumps()?)? {
-                Some(patch) if patch_separates_ends(prism, &patch, plane, start, end)? => Some(patch),
-                _ => None,
-            };
-            if let Some(patch) = picked {
-                piece = patch;
-            } else {
-                // Otherwise keep the whole intersection where cutting the whole slab leaves
-                // exactly two parts, including when it has several patches.
-                let whole_slab_fits = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Cut)
-                    .map(|rest| rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2)))?;
-                if !whole_slab_fits {
-                    missed.push(i);
-                    continue;
-                }
-            }
+    for (i, piece) in made.into_iter().enumerate() {
+        match piece.unwrap_or_else(|| Err(KernelError::Internal("emboss: a profile's piece was not made".into())))? {
+            Some(piece) => pieces.push(piece),
+            None => missed.push(i),
         }
-        pieces.push(piece);
     }
     if !missed.is_empty() {
         return Err(not_fitting(&missed, regions, place));
@@ -483,6 +465,46 @@ fn fitted_pieces(
         return Err(refuse("the profile does not meet the selected face"));
     }
     Ok(pieces)
+}
+
+/// The part of one prism of [`fitted_pieces`] that `slab` keeps; `None` where its profile misses
+/// the face. `alone`: there is no other prism.
+#[allow(clippy::too_many_arguments)]
+fn fitted_piece(
+    body: &Body,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    prism: &Body,
+    prism_heights: Option<(f64, f64)>,
+    slab: &Body,
+    alone: bool,
+) -> Result<Option<Body>> {
+    use solidcraft_kernel::BoolOp::{Cut, Intersect};
+    // What is left of the prism is nearly always asked for too, and takes as long. A lone prism,
+    // a web round hundreds of holes, has it made beside the piece.
+    let ops: &[solidcraft_kernel::BoolOp] = if alone && prism_heights.is_some() { &[Intersect, Cut] } else { &[Intersect] };
+    let mut made = solidcraft_kernel::map_on_threads(ops, ops.len(), |op| solidcraft_kernel::boolean(prism, slab, *op)).into_iter();
+    let lost = || Err(KernelError::Internal("emboss: a profile's piece was not made".into()));
+    let Some(piece) = made.next().flatten().unwrap_or_else(lost)? else { return Ok(None) };
+    let Some((start, end)) = prism_heights else { return Ok(Some(piece)) };
+    // A face can cross the prism more than once: both sides of a tube or of a closed body. Where
+    // the crossing nearest the pick alone separates the prism's ends, it is the one raised; the
+    // others are the far side, which the profile only reaches through the body (#34357). `None`
+    // for an intersection in one patch.
+    if let Some(patch) = nearest_projected_patch(body, face, at, piece.lumps()?)?
+        && patch_separates_ends(prism, &patch, plane, start, end)?
+    {
+        return Ok(Some(patch));
+    }
+    // Otherwise keep the whole intersection where cutting the whole slab leaves exactly two parts,
+    // including when it has several patches.
+    let rest = match made.next() {
+        Some(rest) => rest.unwrap_or_else(lost)?,
+        None => solidcraft_kernel::boolean(prism, slab, Cut)?,
+    };
+    let whole_slab_fits = rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2));
+    Ok(whole_slab_fits.then_some(piece))
 }
 
 /// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
