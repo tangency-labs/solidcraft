@@ -27389,6 +27389,56 @@ fn a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along() {
     }
 }
 
+/// solidcraft#41765: the fillet at a boss's foot comes along whole where a slot from its side cuts
+/// it, whatever the slot's width. The boss's seam parts the fillet, and at a half width from 2.3 to
+/// 2.9 the slot cut one of the two pieces off the boss: a scrap beside the flat, which was read as
+/// no fillet, and the whole fillet stayed behind in a pit. A slot that starts just inside the boss
+/// (x = 3.9) leaves the other kind of scrap, beside the boss and off the flat.
+///
+/// The part of [`a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along`] with the slot
+/// over x from `near` to `near + 4` and |y| < `half`, 1 deep. Its flat moved up by 2 is the block
+/// built 2 higher: 2 more over the flat, `1200 - 16 pi` less the slot's area outside the boss,
+/// which takes `sqrt(16 - y^2) - near` of the slot at each y where that is above 0.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form, not ops geometry
+fn a_flat_face_moved_out_takes_a_fillet_along_that_a_seam_and_a_slot_part() {
+    all_fixes();
+    for (near, width) in [
+        (3.0, 4.0),
+        (3.0, 4.4),
+        (3.0, 4.8),
+        (3.0, 5.0),
+        (3.0, 5.2),
+        (3.0, 5.6),
+        (3.0, 6.0),
+        (3.9, 8.0),
+    ] {
+        let what = format!("{width} wide from {near}");
+        let half = 0.5 * width;
+        let block = make_box([-20.0, -15.0, -20.0], [40.0, 30.0, 20.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, -3.0], 4.0, 11.0).unwrap();
+        let whole = crate::boolean::boolean(block, boss, crate::BooleanOp::Union);
+        let whole = whole.unwrap().unwrap();
+        let foot = edge_at(&whole, [0.0, 4.0, 0.0]);
+        blend(&whole, Blend::Round, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+        let slot = make_box([near, -half, -1.0], [4.0, width, 40.0]).unwrap();
+        let part = crate::boolean::boolean(whole, slot, crate::BooleanOp::Subtract);
+        let part = part.unwrap().unwrap();
+        let t = half.min((16.0 - near * near).sqrt());
+        let inside = t * (16.0 - t * t).sqrt() + 16.0 * det::asin(t / 4.0) - 2.0 * near * t;
+        let flat = 1_200.0 - 16.0 * PI - (4.0 * width - inside);
+        let (before, faces) = (volume(&part), part.counts().unwrap()[0]);
+        let o = order(&part);
+        let f = through(&part, &o, [-17.0, -11.0, 0.0]);
+        let up = [0.0, 0.0, 1.0];
+        assert!(transform_face(&part, &o, f, [0.0, 0.0, 2.0], [0.0; 3], up, 0.0).unwrap());
+        part.check_solid().unwrap();
+        let (got, want) = (volume(&part), before + 2.0 * flat);
+        assert!(rel(got, want) < 1e-9, "{what}: {got} not {want}");
+        assert_eq!(part.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
 /// solidcraft#38382: the flat and its cut fillet move as one only where nothing is in the way. A
 /// pad 1 high on the flat of the notched part of
 /// [`a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along`] lets it by 0.5, all but the
