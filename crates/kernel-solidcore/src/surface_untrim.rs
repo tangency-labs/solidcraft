@@ -124,9 +124,10 @@ fn smlib_face(order: Option<&Order>, face: usize) -> usize {
 /// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
 pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
     let (sb, ob) = smlib_body_ordered(body)?;
-    let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
-    let p =
-        pts.get(smlib_face(ob.as_ref(), face)).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
+    let p = sb
+        .face_point(smlib_face(ob.as_ref(), face))
+        .map_err(|e| failed("face_point", e))?
+        .ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 

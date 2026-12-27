@@ -214,7 +214,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         crate::viewport::select(app, Some(g.sel.clone()), false, false);
         app.start("solid.press_pull");
-        if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Extrude { .. })) {
+        if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Extrude { .. } | Kind::OffsetFaces { .. })) {
             app.viewport.drag_extrude.gesture = None;
             return;
         }
@@ -237,9 +237,14 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     app.viewport.drag_extrude.last_step = Some(g.step);
     let step = g.step;
     app.viewport.drag_extrude.gesture = Some(g);
-    let Some(Kind::Extrude { distance, direction, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
-    // A reversed extrude measures its distance against the normal.
-    let sign = if matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED) { -1.0 } else { 1.0 };
+    let (distance, sign) = match app.dialog.as_mut().map(|d| &mut d.kind) {
+        // A reversed extrude measures its distance against the normal.
+        Some(Kind::Extrude { distance, direction, .. }) => {
+            (distance, if matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED) { -1.0 } else { 1.0 })
+        }
+        Some(Kind::OffsetFaces { distance }) => (distance, 1.0),
+        _ => return,
+    };
     let mm = travelled * sign;
     *distance = if free {
         crate::canvas::format_len(&app.session.doc, mm)
