@@ -629,41 +629,62 @@ pub(super) fn part_names(section: &Body) -> PartNames {
     };
     // The cut body's edges as points, read only if the cut crosses a wall side on.
     let mut points: Option<Vec<Vec<Vec3>>> = None;
-    // The line where the cut face `cap` meets `wall`, a face of the part, seen side on: a curved
-    // wall's outline, or a flat wall's own edge that runs furthest along it (all its edges lie on it).
-    let mut cut_line = |edge: usize, wall: usize, cap: usize| -> Option<PartLine> {
-        let across = section.planar_face(cap)?.normal();
+    // Cache each face's plane so a cut cap meeting many walls does not re-scan the shell per edge.
+    let mut face_planes: BTreeMap<usize, Option<Plane>> = BTreeMap::new();
+    let mut curved: Vec<(usize, usize, usize, Vec3, Vec3)> = Vec::new();
+    let mut edges: Vec<Option<PartLine>> = vec![None; history.edges.len()];
+    for (edge, prov) in history.edges.iter().enumerate() {
+        if let Some(part) = piece(prov) {
+            if let Some(slot) = edges.get_mut(edge) {
+                *slot = Some(PartLine::Edge(part));
+            }
+            continue;
+        }
+        let &[a, b] = prov.faces.as_slice() else { continue };
+        let (wall, cap) = match (made_by_cut(history, a), made_by_cut(history, b)) {
+            (false, true) => (a, b),
+            (true, false) => (b, a),
+            _ => continue,
+        };
+        let Some(across) = (*face_planes.entry(cap).or_insert_with(|| section.planar_face(cap))).map(|p| p.normal()) else {
+            continue;
+        };
         let points = points.get_or_insert_with(|| section.edge_polylines(OUTLINE_MM).unwrap_or_default());
-        let line = points.get(edge)?;
-        let Some(flat) = section.planar_face(wall) else {
-            let normal = section.face_normal_at(wall, *line.get(line.len() / 2)?).ok()??;
-            return if side_on(normal, across, SIDE_ON) { part_face(wall).map(PartLine::Outline) } else { None };
+        let Some(line) = points.get(edge) else { continue };
+        let flat = *face_planes.entry(wall).or_insert_with(|| section.planar_face(wall));
+        let Some(flat) = flat else {
+            // Defer curved-wall normals so all curved cut edges share one kernel batch/snapshot.
+            if let (Some(&mid), Some(part)) = (line.get(line.len() / 2), part_face(wall)) {
+                curved.push((edge, wall, part, mid, across));
+            }
+            continue;
         };
         if !side_on(flat.normal(), across, SIDE_ON) {
-            return None;
+            continue;
         }
-        let (start, end) = (*line.first()?, *line.last()?);
+        let (Some(&start), Some(&end)) = (line.first(), line.last()) else { continue };
         let walls = history.edges.iter().enumerate().filter(|(other, prov)| *other != edge && prov.faces.contains(&wall));
         // How far each edge of the wall runs along the cut line.
         let runs = walls.filter_map(|(other, prov)| Some((run_along(start, end, points.get(other)?)?, piece(prov)?)));
-        runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| PartLine::Edge(part))
-    };
-    let edges = history
-        .edges
-        .iter()
-        .enumerate()
-        .map(|(edge, prov)| {
-            if let Some(part) = piece(prov) {
-                return Some(PartLine::Edge(part));
+        if let Some((_, part)) = runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0))
+            && let Some(slot) = edges.get_mut(edge)
+        {
+            *slot = Some(PartLine::Edge(part));
+        }
+    }
+    if !curved.is_empty() {
+        let queries: Vec<(usize, Vec3)> = curved.iter().map(|&(_, wall, _, mid, _)| (wall, mid)).collect();
+        if let Ok(normals) = section.face_normals_at(&queries) {
+            for (&(edge, _, part, _, across), normal) in curved.iter().zip(normals) {
+                if let Some(normal) = normal
+                    && side_on(normal, across, SIDE_ON)
+                    && let Some(slot) = edges.get_mut(edge)
+                {
+                    *slot = Some(PartLine::Outline(part));
+                }
             }
-            let &[a, b] = prov.faces.as_slice() else { return None };
-            match (made_by_cut(history, a), made_by_cut(history, b)) {
-                (false, true) => cut_line(edge, a, b),
-                (true, false) => cut_line(edge, b, a),
-                _ => None,
-            }
-        })
-        .collect();
+        }
+    }
     let faces = (0..history.faces.len()).map(part_face).collect();
     PartNames { edges, faces }
 }
@@ -1144,5 +1165,44 @@ mod tests {
         let opted_in = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
         assert_eq!(opted_in, serial);
         assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
+    }
+
+    /// Batched curved-wall normal lookups and cached cap planes in `part_names` map every
+    /// through-hole cut edge on a multi-hole plate to its cylindrical wall's silhouette and
+    /// every outer side-wall cut edge to the part's edge.
+    #[test]
+    fn part_names_maps_curved_and_flat_cut_walls_on_a_multi_hole_plate() {
+        let mut plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let mut tools = Vec::new();
+        for ix in 0..4 {
+            for iy in 0..3 {
+                let cx = 10.0 + ix as f64 * 12.0;
+                let cy = 8.0 + iy as f64 * 12.0;
+                tools.push(solidcraft_kernel::cylinder(Vec3::new(cx, cy, -2.0), Vec3::Z, 2.0, 14.0).unwrap());
+            }
+        }
+        let tool_refs: Vec<&Body> = tools.iter().collect();
+        let holes = solidcraft_kernel::union_all(&tool_refs).unwrap();
+        plate = boolean(&plate, &holes, BoolOp::Cut).unwrap().unwrap();
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).unwrap();
+        let (kept, _) = half_space(&plate, &plane, true).unwrap();
+        let section = kept.unwrap();
+
+        let names = part_names(&section);
+        let history = traced(&section).unwrap();
+        let mut silhouettes = 0usize;
+        let mut flat_cut_edges = 0usize;
+        for (edge, prov) in history.edges.iter().enumerate() {
+            if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { operand: 0, .. })) {
+                continue;
+            }
+            match names.of(Source::Edge { edge, tangent: false }) {
+                Some(Source::Silhouette { .. }) => silhouettes += 1,
+                Some(Source::Edge { .. }) => flat_cut_edges += 1,
+                None => {}
+            }
+        }
+        assert!(silhouettes >= 12, "expected at least 12 cylindrical hole cut outlines, got {silhouettes}");
+        assert_eq!(flat_cut_edges, 4, "expected 4 outer side-wall cut edges, got {flat_cut_edges}");
     }
 }

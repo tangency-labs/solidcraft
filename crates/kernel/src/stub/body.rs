@@ -966,6 +966,14 @@ impl Body {
         refused("face normal")
     }
 
+    /// Outward normals of faces at points, in `queries`'s order.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normals_at(&self, _queries: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+        refused("face normals")
+    }
+
     /// The angles face `face_index`'s normals make with `direction`.
     ///
     /// # Errors
