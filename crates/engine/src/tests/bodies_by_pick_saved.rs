@@ -273,10 +273,17 @@ fn a_new_name_in_the_edit_window_leaves_the_lost_name_out() {
         json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
     );
     run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
-    let params = json!({
-        "sketch": "Layout", "profiles": [{"point": [0, 0]}, {"point": [40, 0]}], "distance": 10, "operation": "new",
-        "body_name": "First", "body_names": ["Pin (2)", "Pin (3)"],
-    });
-    run(&mut s, "timeline.redefine", json!({"feature": "Pins", "command": "solid.extrude", "params": params}));
-    assert_eq!(at(&mut s), are(&[("First", -5.0), ("Pin (3)", 35.0)]));
+    // With a fourth pin picked in the same edit too.
+    run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 5, "id": "d", "sketch": "Layout"}));
+    let places = [0, 40, 60];
+    for (count, want) in [(2, vec![("First", -5.0), ("Pin (3)", 35.0)]), (3, vec![("First", -5.0), ("Pin (3)", 35.0), ("First (3)", 55.0)])] {
+        let picks: Vec<Value> = places[..count].iter().map(|x| json!({"point": [x, 0]})).collect();
+        let params = json!({
+            "sketch": "Layout", "profiles": picks, "distance": 10, "operation": "new",
+            "body_name": "First", "body_names": ["Pin (2)", "Pin (3)"],
+        });
+        run(&mut s, "timeline.redefine", json!({"feature": "Pins", "command": "solid.extrude", "params": params}));
+        assert_eq!(at(&mut s), are(&want), "{count}");
+        run(&mut s, "edit.undo", json!({}));
+    }
 }

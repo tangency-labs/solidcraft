@@ -147,8 +147,9 @@ impl Feature {
     /// are stored one after another, with what was asked for them, so a body whose place in the list
     /// moves keeps its name. Picks only added at the end move none.
     ///
-    /// Names `given` with the edit are those of its picks, unless they are more than the picks: the
-    /// edit window sends the stored names of the old picks along, and those of the empty slots go.
+    /// Names `given` with the edit are those of its picks, unless all after the first are still the old
+    /// ones, an empty slot's among them: the edit window sends the names of the old picks along with a
+    /// changed first one, and those of the empty slots go.
     pub fn close_empty_pick_slots(&mut self, old: &Feature, made: &[String], left_out: &[usize], given: bool) {
         if !self.names_by_pick || left_out.is_empty() || made.is_empty() {
             return;
@@ -163,7 +164,11 @@ impl Feature {
             return;
         }
         if given {
-            if picks(self).is_some_and(|picks| self.body_names.len() > picks) {
+            let was = |(slot, name): (usize, &String)| {
+                name.is_empty() || [&old.body_names, &old.requested_body_names].iter().any(|names| names.get(slot) == Some(name))
+            };
+            let lost = left_out.iter().any(|slot| self.body_names.get(*slot).is_some_and(|name| !name.is_empty()));
+            if lost && self.body_names.iter().enumerate().skip(1).all(was) {
                 for names in [&mut self.body_names, &mut self.requested_body_names] {
                     let filled = std::mem::take(names).into_iter().enumerate().filter(|(slot, _)| !left_out.contains(slot));
                     *names = filled.map(|(_, name)| name).collect();
