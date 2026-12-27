@@ -228,6 +228,10 @@ fn overran(e: GeodesicError) -> SolidError {
 /// - those of the extension ([`Surface::extended_sides`], refused past a pole, an apex or a
 ///   full turn, or a weight that vanishes), of the lifts, the intersections and the face
 ///   constructor.
+///
+/// What 0.75.0 built is built the same: first as it did, only where both neighbours, carried on, meet
+/// the moved edge, and only where that is refused by each corner, whose refusal is then the answer. A
+/// stop, or a defect of the port, is passed on from either ([`native_failure`]).
 pub fn extend_trim_on_surface(
     k: &mut Kernel,
     b: &Brep,
@@ -236,7 +240,11 @@ pub fn extend_trim_on_surface(
     distance: f64,
     how: Continuity,
 ) -> Result<TrimExtension> {
-    extended(k, b, f, e, distance, how, false)
+    let carried = extended(k, b, f, e, distance, how, Ends::Carried);
+    match native_failure(carried)? {
+        Some(made) => Ok(made),
+        None => extended(k, b, f, e, distance, how, Ends::Any),
+    }
 }
 
 /// [`extend_trim_on_surface`] for a caller that has another extension for a face this one does not
@@ -258,10 +266,24 @@ pub fn extend_trim_carried_on_surface(
     distance: f64,
     how: Continuity,
 ) -> Result<TrimExtension> {
-    extended(k, b, f, e, distance, how, true)
+    extended(k, b, f, e, distance, how, Ends::CarriedWithinTold)
 }
 
-/// [`extend_trim_on_surface`], or with `carried_only` [`extend_trim_carried_on_surface`].
+/// Where a grown trim's moved edge may end, and how far the trim may reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    /// By each corner ([`settled`]), a start a rounding off a knot line taken as on it
+    /// ([`KnotLines::Met`]).
+    Any,
+    /// Only where both neighbours, carried on, meet the moved edge in the loop's order, the knot
+    /// lines beside a start passed by ([`KnotLines::PassedBy`]).
+    Carried,
+    /// As `Carried`, past no side of the surface but those the first look told.
+    CarriedWithinTold,
+}
+
+/// [`extend_trim_on_surface`] in one of its two tries, or [`extend_trim_carried_on_surface`], as
+/// `by` says.
 fn extended(
     k: &mut Kernel,
     b: &Brep,
@@ -269,7 +291,7 @@ fn extended(
     e: EdgeId,
     distance: f64,
     how: Continuity,
-    carried_only: bool,
+    by: Ends,
 ) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
@@ -335,7 +357,7 @@ fn extended(
             at,
             distance,
             left,
-            carried_only,
+            by != Ends::Any,
             tol,
         )
     };
@@ -372,7 +394,7 @@ fn extended(
             }
             // past a side already continued: the continuation is too short. Another side is
             // one the first look could not tell ([`sides_crossed`]), continued too
-            if carried_only || past.iter().any(|side| sides.contains(side)) {
+            if by == Ends::CarriedWithinTold || past.iter().any(|side| sides.contains(side)) {
                 return Err(too_long(ExtendRefusal::PastContinuation));
             }
             sides.extend(past);
@@ -1225,9 +1247,10 @@ fn trimmed(
     } else {
         Side::Right
     };
-    // A trim that does not settle is refused, so its geodesics take a start a rounding off a knot
-    // line as on it. A caller with another extension to fall back on keeps the reading it had:
-    // which of a sheet's sides it grows by the trim decides which can be extended after them.
+    // With nothing more to try, a trim that does not settle is refused, so its geodesics take a
+    // start a rounding off a knot line as on it. The try before it keeps the reading it had, so that
+    // what it built stays the same; so does a caller with another extension to fall back on: which
+    // of a sheet's sides it grows by the trim decides which can be extended after them.
     let lines = if carried_only {
         KnotLines::PassedBy
     } else {
