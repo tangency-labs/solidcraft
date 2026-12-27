@@ -12575,6 +12575,92 @@ mod tests {
         assert!(error.contains("one entry per surface") || error.contains("each surface"), "{error}");
     }
 
+    /// An upright sheet 10 high over the line from `a` to `b`.
+    fn fence(s: &mut Session, name: &str, a: [f64; 2], b: [f64; 2]) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": format!("S{name}")}));
+        run(s, "sketch.line", json!({"points": [a, b]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["l1"], "distance": 10, "body_name": name}));
+    }
+
+    /// #41914: three upright sheets 10 high that cross in pairs, over y = 0 (x = -10…50, crossed at
+    /// 0 and 40), x = 0 (y = -10…50, the same) and the slant from (-8, 48) to (48, -8) (crossed at
+    /// (0, 40) and (40, 0), its three parts 8√2, 40√2 and 8√2 long). Each keeps what its points
+    /// say, whichever part that is and whichever sheet cuts first: an outer part left by one cut was
+    /// refused as not reaching the next sheet. The middle parts alone built before.
+    #[test]
+    fn mutual_trim_of_three_crossing_sheets_keeps_outer_parts() {
+        let root = 2.0_f64.sqrt();
+        let (a, b, c) = ([[-5, 0, 4], [20, 0, 4], [45, 0, 4]], [[0, -5, 4], [0, 20, 4], [0, 45, 4]], [[-4, 44, 4], [20, 20, 4], [44, -4, 4]]);
+        let (straight, slant) = ([100.0, 400.0, 100.0], [80.0 * root, 400.0 * root, 80.0 * root]);
+        let every: &[usize] = &[0, 1, 2];
+        for (on_a, on_b, on_c) in [
+            (&[1][..], &[1][..], &[1][..]),
+            (every, every, every),
+            (every, &[1], &[1]),
+            (&[0, 1], &[1], &[1]),
+            (&[0], &[0], &[0]),
+            (&[2], &[2], &[2]),
+            (&[0, 2], &[1, 2], &[0]),
+        ] {
+            let points = |of: &[[i32; 3]; 3], on: &[usize]| on.iter().map(|k| of[*k]).collect::<Vec<_>>();
+            let sheets = [("A", points(&a, on_a)), ("B", points(&b, on_b)), ("C", points(&c, on_c))];
+            let sum = |of: &[f64; 3], on: &[usize]| on.iter().map(|k| of[*k]).sum::<f64>();
+            let want = [sum(&straight, on_a), sum(&straight, on_b), sum(&slant, on_c)];
+            for order in [[0, 1, 2], [0, 2, 1], [2, 1, 0]] {
+                let mut s = Session::default();
+                fence(&mut s, "A", [-10.0, 0.0], [50.0, 0.0]);
+                fence(&mut s, "B", [0.0, -10.0], [0.0, 50.0]);
+                fence(&mut s, "C", [-8.0, 48.0], [48.0, -8.0]);
+                let [first, with @ ..] = order.map(|k| &sheets[k]);
+                let names: Vec<_> = with.iter().map(|sheet| sheet.0).collect();
+                let keeps: Vec<_> = with.iter().map(|sheet| &sheet.1).collect();
+                run(&mut s, "surface.trim", json!({"body": first.0, "keep": first.1, "with": names, "keep_with": keeps}));
+                for ((name, _), want) in sheets.iter().zip(want) {
+                    assert!(
+                        (area(&s, name) - want).abs() < 1e-9 * want,
+                        "{order:?} {on_a:?} {on_b:?} {on_c:?}: {name} {}, not {want}",
+                        area(&s, name)
+                    );
+                }
+            }
+        }
+        // The middle parts and an outer one of A, sewn: 100 more than the closed triangle.
+        let mut s = Session::default();
+        fence(&mut s, "A", [-10.0, 0.0], [50.0, 0.0]);
+        fence(&mut s, "B", [0.0, -10.0], [0.0, 50.0]);
+        fence(&mut s, "C", [-8.0, 48.0], [48.0, -8.0]);
+        let sewn = json!({"body": "A", "keep": [45, 0, 4], "with": ["B", "C"], "keep_with": [b[1], c[1]], "stitch": true});
+        run(&mut s, "surface.trim", sewn);
+        assert!((area(&s, "A") - (500.0 + 400.0 * root)).abs() < 1e-9 * 1100.0, "{}", area(&s, "A"));
+    }
+
+    /// #41914: where one of the three sheets does stop short of another, the trim is refused, and
+    /// with `extend` it runs on to meet it, once, before it is cut. A over y = 0 from x = -10 to
+    /// 30 stops 10 short of the slant: its outer part at x < 0 stays 100 (it ran on through the
+    /// sheet that had just cut it, to 500), its middle part is 400.
+    #[test]
+    fn mutual_trim_of_three_extends_a_short_sheet_before_it_is_cut() {
+        let root = 2.0_f64.sqrt();
+        for (keep, want) in [(json!([-5, 0, 4]), 100.0), (json!([20, 0, 4]), 400.0), (json!([[-5, 0, 4], [20, 0, 4]]), 500.0)] {
+            for with in [["B", "C"], ["C", "B"]] {
+                let mut s = Session::default();
+                fence(&mut s, "A", [-10.0, 0.0], [30.0, 0.0]);
+                fence(&mut s, "B", [0.0, -10.0], [0.0, 50.0]);
+                fence(&mut s, "C", [-8.0, 48.0], [48.0, -8.0]);
+                let points = with.map(|name| if name == "B" { [0, 20, 4] } else { [20, 20, 4] });
+                let mut trim = json!({"body": "A", "keep": keep, "with": with, "keep_with": points});
+                let e = s.execute("surface.trim", &trim).unwrap_err().to_string();
+                assert!(e.contains("does not reach the other one: extend it to meet"), "{e}");
+                trim["extend"] = json!(true);
+                run(&mut s, "surface.trim", trim);
+                for (name, want) in [("A", want), ("B", 400.0), ("C", 400.0 * root)] {
+                    assert!((area(&s, name) - want).abs() < 1e-9 * want, "{with:?} {keep}: {name} {}, not {want}", area(&s, name));
+                }
+            }
+        }
+    }
+
     /// #32972: a wall narrower than the floor it cuts (y = 2…8 against 0…10) is sewn to it: the
     /// floor's cut runs its whole width, the wall's kept piece covers the middle 6 of it, and the
     /// stitch splits the floor's cut edge where the wall ends (4 + 2 edges on the floor, 4 on the
