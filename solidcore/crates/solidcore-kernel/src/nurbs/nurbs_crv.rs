@@ -2508,6 +2508,19 @@ impl<'c> CrvPieces<'c> {
         })
     }
 
+    /// The knot strictly inside `ivl` nearest to `at`, `None` where there is none.
+    pub(crate) fn knot_in(&self, ivl: &Extent1d, at: f64) -> Option<f64> {
+        let knots = self.cur.knots();
+        let from = knots.partition_point(|&u| u <= ivl.min());
+        let inside = knots.get(from..knots.partition_point(|&u| u < ivl.max()))?;
+        let next = inside.partition_point(|&u| u < at);
+        let below = next.checked_sub(1).and_then(|i| inside.get(i)).copied();
+        match (below, inside.get(next).copied()) {
+            (Some(a), Some(b)) => Some(if at - a <= b - at { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// The curve split at `ivl`'s ends ([`Self::hull_points`]), clamped at both.
     fn piece(&self, ivl: &Extent1d) -> Option<Curve> {
         let (lo, hi) = (ivl.min(), ivl.max());
@@ -2613,9 +2626,8 @@ fn piece_slacks(cpts: impl IntoIterator<Item = CPoint>, levels: usize) -> Option
 }
 
 /// The Euclidean point of a control point for the evaluation bounds below and for
-/// [`CrvPieces::arc`] (a missing `z`
-/// is `0`, as [`crv_eval`] maps it) and its weight (`1` when non-rational); `None` for a
-/// coordinate not finite or a weight not finite and positive.
+/// [`CrvPieces::arc`] (a missing `z` is `0`, as [`crv_eval`] maps it) and its weight (`1` when
+/// non-rational); `None` for a coordinate not finite or a weight not finite and positive.
 fn speed_point(cw: CPoint) -> Option<(Vec3, f64)> {
     let z = if cw.z == NOZ { 0.0 } else { cw.z };
     let (p, w) = if cw.w == NOW {

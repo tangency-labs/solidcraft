@@ -5026,33 +5026,47 @@ mod tests {
     /// mm². A cylinder cut so is as high as its cut reaches, 0…15 and −9…0. Both back on their
     /// bounds: 2 π 10 · 24 mm², one shell, and two seams, two free rims and the shared one, 5
     /// edges. Each is drawn on the plane seen from above, from below (its circle runs the other
-    /// way round), or turned a quarter (its circle starts elsewhere, so the shared rim is two
-    /// edges, 6 in all). One of them alone: 2 π 10 · 21 mm², sewn as well.
+    /// way round), or turned a quarter, 30° or 45° (where the two circles start at different
+    /// places, the shared rim is two edges, 6 in all). One of them alone: 2 π 10 · 21 mm², sewn as
+    /// well. The whole sheet turned and moved away, the same.
     #[test]
     fn closed_walls_go_back_sewn_round_their_rim_whichever_way_each_is_drawn() {
+        const STARTS: [f64; 5] = [0.0, 0.0, 90.0, 30.0, 45.0];
         let circle = || vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
         let tube = |from: f64, to: f64, drawn: usize| {
-            let (x, y) = [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Y * -1.0), (Vec3::Y, Vec3::X * -1.0)][drawn];
+            let start = STARTS[drawn].to_radians();
+            let (c, s) = (start.det_cos(), start.det_sin());
+            let (x, y) = (Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0) * if drawn == 1 { -1.0 } else { 1.0 });
             let (from, to) = if drawn == 1 { (-to, -from) } else { (from, to) };
             crate::extrude_sheet(&Plane { origin: Vec3::ZERO, x, y }, &[circle()], from, to).unwrap()
         };
         let slanted = |z: f64| SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, z), Vec3::new(0.3, 0.0, 1.0)).unwrap());
-        let (high, low) = (Vec3::new(0.0, -10.0, 12.0), Vec3::new(0.0, -10.0, -6.0));
-        for (over, under) in (0..3).flat_map(|a| (0..3).map(move |b| (a, b))) {
+        let (axis, angle, away) = (Vec3::new(1.0, 2.0, 3.0), 0.7, Vec3::new(30.0, -50.0, 70.0));
+        let unit = axis.normalized().unwrap();
+        // Rodrigues' turn of a point about the axis through the origin, then the move.
+        let there = |p: Vec3| p * angle.det_cos() + unit.cross(p) * angle.det_sin() + unit * (unit.dot(p) * (1.0 - angle.det_cos())) + away;
+        let ends = [Vec3::new(0.0, -10.0, 12.0), Vec3::new(0.0, -10.0, -6.0)];
+        let check = |sewn: &Body, [high, low]: [Vec3; 2], same_start: bool, drawn: &str| {
+            assert!(rel(area(sewn), 360.0 * PI) < 1e-7, "{drawn}: {}", area(sewn));
+            assert_eq!(sewn.shell_count(), 1, "{drawn}");
+            let (out, said) = back(sewn, &[high, low]);
+            assert!(rel(area(&out), 480.0 * PI) < 1e-7, "{drawn}: {}", area(&out));
+            assert_eq!((counts(&out), said), ((2, 1, if same_start { 5 } else { 6 }), vec![]), "{drawn}");
+            for one in [high, low] {
+                let (out, said) = back(sewn, &[one]);
+                assert!(rel(area(&out), 420.0 * PI) < 1e-7, "{drawn}, {one:?}: {}", area(&out));
+                assert_eq!((out.face_count(), out.shell_count(), said), (2, 1, vec![]), "{drawn}, {one:?}");
+            }
+        };
+        let others = [(0, 3), (3, 0), (1, 3), (0, 4), (4, 1), (3, 4)];
+        for (over, under) in (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).chain(others) {
             let a = crate::trim(&tube(0.0, 20.0, over), &slanted(12.0), Vec3::new(-10.0, 0.0, 2.0)).unwrap();
             let b = crate::trim(&tube(-10.0, 0.0, under), &slanted(-6.0), Vec3::new(10.0, 0.0, -1.0)).unwrap();
             let sewn = sewn_up(&a, &b);
-            assert!(rel(area(&sewn), 360.0 * PI) < 1e-7, "{over} {under}: {}", area(&sewn));
-            assert_eq!(sewn.shell_count(), 1, "{over} {under}");
-            let (out, said) = back(&sewn, &[high, low]);
-            assert!(rel(area(&out), 480.0 * PI) < 1e-7, "{over} {under}: {}", area(&out));
-            let edges = if (over == 2) == (under == 2) { 5 } else { 6 };
-            assert_eq!((counts(&out), said), ((2, 1, edges), vec![]), "{over} {under}");
-            for one in [high, low] {
-                let (out, said) = back(&sewn, &[one]);
-                assert!(rel(area(&out), 420.0 * PI) < 1e-7, "{over} {under}, {one:?}: {}", area(&out));
-                assert_eq!((out.face_count(), out.shell_count(), said), (2, 1, vec![]), "{over} {under}, {one:?}");
-            }
+            let same_start = STARTS[over].to_bits() == STARTS[under].to_bits();
+            check(&sewn, ends, same_start, &format!("{over} {under}"));
+            let turned = crate::transform(&sewn, away, Vec3::ZERO, axis, angle).unwrap();
+            check(&turned, ends.map(there), same_start, &format!("{over} {under}, turned"));
         }
     }
 

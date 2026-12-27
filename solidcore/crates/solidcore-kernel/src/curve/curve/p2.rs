@@ -690,6 +690,15 @@ impl CurvePieces<'_> {
             Self::Spline(s) => s.arc(interval),
         }
     }
+
+    /// The knot strictly inside `interval` nearest to `at`, `None` where there is none, as on a
+    /// line.
+    pub(crate) fn knot_in(&self, interval: &Extent1d, at: f64) -> Option<f64> {
+        match self {
+            Self::Line(_) => None,
+            Self::Spline(s) => s.knot_in(interval, at),
+        }
+    }
 }
 
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
