@@ -197,7 +197,7 @@ job (§5.1).
 | `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin | the original planar face | after the manifold check refuses the result | `offset_executive/p2.rs`, `separated_mitre_face` |
 | `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face (or a planar cap of an edge at the vertex) holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::Unsound` (`FaceWithoutArea`, `EdgeWithoutInterval`) | a shell's result, after its difference and the edge clean-up, has a face whose parameter domain has no area (a point, or no width in u or v) or an edge whose parameter interval is empty: closed and manifold, yet no record of it validates (solidcraft#35746: a quarter ring rounded r 3 on its open end, wall 0.5, whose difference leaves a point face on the outer round) | the face's surface kind; nothing for an edge | at the shell's final gate, one pass over the faces' domains and the edges' intervals, no geometry evaluated | `offset_executive/p2.rs`; `topology/brep/validation/soundness.rs`, `empty_parameters` |
+| `OffsetFailure::Unsound` (`FaceWithoutArea`, `EdgeWithoutInterval`) | a shell's result, after its difference and the edge clean-up, has a face whose parameter domain has no area (a point, or no width in u or v) or an edge whose parameter interval is empty: closed and manifold, yet no record of it validates (solidcraft#35746: a quarter ring rounded r 3 on its open end, wall 0.5, whose difference left the outer round a domain of a point until the cavity's merge splits were joined away, #35926) | the face's surface kind; nothing for an edge | at the shell's final gate, one pass over the faces' domains and the edges' intervals, no geometry evaluated | `offset_executive/p2.rs`; `topology/brep/validation/soundness.rs`, `empty_parameters` |
 
 The loop-gap search's own failures are defects, not refusals (class `stage_failed`, status `SM_ERR`): the gaps are in the offset loops the kernel built, so the input is not what fails (#21059).
 
@@ -607,6 +607,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+  Where the curve stays within the tolerance of a neighbour's offset over a stretch, comes up to
+  it and turns back (`touch_between`), and the edge's two faces carry the old vertex to that
+  touch (`carried_onto`), the curve ends there. The two places where such a dip crosses the
+  offset are no corner, nor is the place where the extension of another neighbour stops, one on
+  the plane of one of the edge's faces (`a_post_barely_proud_of_a_blocks_side_shells`,
+  `solidcore-ops/src/offset/tests.rs`). Under a sloping top the faces carry the vertex past the
+  touch, by the distance times the sine of the slope, and the end is found as anywhere else.
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
   Both faces then take the one curve lifted on the first face's offset: a face keeps its own
@@ -890,6 +897,37 @@ and a kept plane misses a kept cone or cylinder that crossed the old plane there
 proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
 `corner_passes_wall`). Building these bodies is open.
 
+**A chamfer the drafted wall passes** (solidcraft#40939). A hole r 5 with a chamfer of 2 at its
+mouth, its wall drafted to a radius over 7 there, leaves nothing of the chamfer. `passed_features`
+takes such a face off first and drafts the wall after, but only where the face is proved wholly
+past the new wall. `reach::beyond_surface` reads the face's box, whose corners lie outside a round
+face (at 9.9 from the axis for a rim of radius 7), so it took a chamfer only once the hole was
+wider than that box. `reach::coaxial_face_beyond` compares the two radii instead: on a common axis
+both are linear along it, so the face is past the wall when it is at both ends of its height. Axes
+that differ add their distance over the face to the margin. Taking the face off runs the wall's
+surface on well past the wall, and a peg drafted narrower would close to a point out there; the
+surface is then cut back to the face before the draft.
+
+**A recess the moved face leaves behind** (`a_cones_top_rises_past_its_rim_notch` in
+`solidcore-ops`' `offset/tests.rs`). A round notch down through the rim
+between a cone's end and its side, the end raised: the side draws in, and past the height where
+the end's circle and the notch's part, the end is a whole disc again and the notch a hole in the side
+with one closed edge. The corners of the end, the side and the notch's wall have no image there.
+`offset_executive/left_recess.rs` decides this before any reach is taken, from the exact circles in
+the old plane and the new one (they cross in the first and lie apart in the second by more than the
+tolerance), then rebuilds the side, the end and the notch's wall round the closed curve in which the
+side and the wall meet. It is the mirror of a recess the move covers
+(`offset_executive/covered_recess.rs`). Anything else at such a corner keeps
+the refusal that names how far the face can go (`OffsetRefusal::PastSide`): circles that touch, a
+notch whose floor the side cuts through, a side or a wall on another surface, and another face that
+ends the rim (a flat down the side) unless it is proved clear of the hole and the raised rim still
+reaches it (`a_notched_cones_top_beside_a_flat_rises_or_names_the_room`), or a corner of the end
+between a flat and a notch it cuts into that the side cuts off on the way. Two faces the cone's
+seam splits its side into count as one side; where the split runs through the notch they are joined
+first, on the cone turned clear of both (`join_recessed_sides` in `topology/brep/local_operation.rs`).
+A move that takes this path and does not come out sound is made again without it, so the refusal is
+the same one.
+
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
 domain; for a full cylinder given to a round that point is across the axis, where the normal
@@ -958,6 +996,13 @@ corner and that of a concave one (`ρ = r + d`) away from it: out of the materia
 the direction of the move, as the offset surface would move it, by `(√2 − 1) d` where the offset
 surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
 moves `(1 / sin(α/2) − 1) d`.
+
+A flat face moved straight out with a slot or a notch through the fillet in its inside corner
+(solidcraft#38382) moves as one with the pieces of fillet beside it (`offset_faces/slide.rs`): the
+removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The
+topology stays, the edges and vertices of those faces move with them, and the walls between them and
+the rest are continued or trimmed. Only planes and cylinders parallel to the move may stand near the
+space swept; anything else there leaves the move to the local operation, as before.
 
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
