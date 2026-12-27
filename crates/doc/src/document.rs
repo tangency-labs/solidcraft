@@ -4744,6 +4744,13 @@ pub enum FeatureKind {
         edges: Vec<Position>,
         #[serde(default = "match_order")]
         order: Continuity,
+        /// The body's other faces stay, joined to the rebuilt one, and of several faces on one
+        /// surface the picked one is rebuilt (#36287), as in every match made or redefined since.
+        /// Off in a match saved before: the body is left with the rebuilt face alone, as it was
+        /// then, so what was made on it later still fits
+        /// (`format/pending/match-keeps-other-faces.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_other_faces: bool,
     },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,

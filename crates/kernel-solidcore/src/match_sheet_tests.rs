@@ -70,7 +70,7 @@ fn matched(sheet: &Body, pick: Vec3, target: &Body, edge: Vec3) -> (Body, f64, O
 /// it may take the rebuilt side's curve for its own, within the sewing distance.
 fn matched_within(sheet: &Body, pick: Vec3, target: &Body, edge: Vec3, slack: f64) -> (Body, f64, Option<String>) {
     let picked = sheet.face_at(pick, 1e-6).expect("the pick is on a face");
-    let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1).unwrap();
+    let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1, true).unwrap();
     println!("{} faces, {} edges, {} shared, {} mm², warning {warning:?}", out.face_count(), out.edge_count(), shared_count(&out), area(&out));
     let of = origins(&out).unwrap();
     let mut sorted = of.clone();
@@ -319,11 +319,12 @@ fn picks_across_coplanar_faces_still_build() {
     let first = sheet.face_at(v(5.0, 5.0, 0.0), 1e-6).unwrap();
     assert_eq!(first, 0, "the floor is the first face");
     let picks = [v(5.0, 5.0, 0.0), v(-5.0, 5.0, 0.0)];
-    let (out, _) = match_surface_with_warning(&sheet, &picks, &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1).unwrap();
+    let (out, _) = match_surface_with_warning(&sheet, &picks, &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1, true).unwrap();
     assert!((area(&out) - 250.0).abs() < 1e-6, "{}", area(&out));
     // but on faces of two surfaces they name two faces
     let bent = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
-    let refused = match_surface_with_warning(&bent, &[v(5.0, 5.0, 0.0), v(0.0, 5.0, 5.0)], &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1);
+    let refused =
+        match_surface_with_warning(&bent, &[v(5.0, 5.0, 0.0), v(0.0, 5.0, 5.0)], &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1, true);
     assert!(refused.unwrap_err().to_string().contains("different faces"));
 }
 
@@ -449,7 +450,7 @@ fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
                 for bodies in [[floor, upright], [upright, floor]] {
                     let sheet = sewn_up(&bodies, 1);
                     let f = sheet.face_at(pick, 1e-6).unwrap();
-                    let (single, warning) = match_surface_with_warning(&alone(&sheet, f), &[pick], target, &[edge], Continuity::G1).unwrap();
+                    let (single, warning) = match_surface_with_warning(&alone(&sheet, f), &[pick], target, &[edge], Continuity::G1, true).unwrap();
                     assert_eq!(warning, None);
                     let (out, rebuilt, warning) = matched(&sheet, pick, target, edge);
                     let case = format!("floor up {floor_up}, target up {target_up}, upright on the {at} side");
@@ -467,6 +468,53 @@ fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
         }
     }
     assert!((1..16).contains(&against), "both kinds are among them: {against} of 16 used against their surface");
+}
+
+/// A match saved before the other faces were kept (`keep_others` off) gives what releases up to 0.74.0
+/// gave: the rebuilt face alone, no word of the others, on the very surface the match of that face
+/// alone makes.
+/// - #36287's sheet: 150 mm².
+/// - The full round wall of [`a_full_round_kept_side_stays_joined`]: its kept side has the 33 stations
+///   it had, though the disc shares it, where a match that keeps the disc builds it through more. An
+///   Edit Face saved on it names control points of that net.
+/// - Two coplanar faces, over x ∈ [0, 10], where the pick is, and [−10, 0], numbered first: the first
+///   is rebuilt, to x = 15 from −10, 250 mm², not the picked one, 150.
+#[test]
+fn a_match_saved_before_gives_the_rebuilt_face_alone() {
+    let before = |sheet: &Body, pick: Vec3, target: &Body, edge: Vec3| {
+        let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1, false).unwrap();
+        assert_eq!((out.face_count(), warning), (1, None));
+        assert_eq!(out.history().unwrap().faces[0].change, Change::Modified);
+        out
+    };
+    let as_alone = |sheet: &Body, pick: Vec3, target: &Body, edge: Vec3| {
+        let out = before(sheet, pick, target, edge);
+        let f = sheet.face_at(pick, 1e-6).unwrap();
+        let (single, _) = match_surface_with_warning(&alone(sheet, f), &[pick], target, &[edge], Continuity::G1, true).unwrap();
+        assert_eq!(out.record().faces[0].parameters(), single.record().faces[0].parameters(), "the surface");
+        assert_eq!(face_sides(out.record()), face_sides(single.record()), "the side");
+        out
+    };
+    let (pick, edge) = (v(5.0, 5.0, 0.0), v(15.0, 5.0, 0.0));
+    let sheet = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
+    let out = as_alone(&sheet, pick, &target_from(15.0), edge);
+    assert!((area(&out) - 150.0).abs() < 1e-6, "{}", area(&out));
+
+    let circle = Loop2::circle(Vec2::new(0.0, 0.0), 10.0);
+    let wall = |z0: f64, z1: f64| crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&circle.segs), z0, z1).unwrap();
+    let disc = crate::patch_region(&Plane::XY, &Region2 { outer: circle.clone(), holes: vec![] }).unwrap();
+    let sheet = crate::stitch(&[&disc, &wall(0.0, 10.0)], 1e-6).unwrap();
+    let (on, top) = (v(-10.0, 0.0, 5.0), v(-10.0, 0.0, 15.0));
+    let out = as_alone(&sheet, on, &wall(15.0, 25.0), top);
+    let (kept, _, _) = matched_within(&sheet, on, &wall(15.0, 25.0), top, f64::INFINITY);
+    let now = origins(&kept).unwrap().iter().position(|f| *f == sheet.face_at(on, 1e-6).unwrap()).unwrap();
+    assert_ne!(out.record().faces[0].parameters(), kept.record().faces[now].parameters(), "built closer where the disc is kept");
+
+    let other = face(v(-10.0, 0.0, 0.0), X, Y, 10.0, 10.0);
+    let sheet = sewn_up(&[&floor(), &other], 1);
+    assert_eq!(sheet.face_at(pick, 1e-6).unwrap(), 1, "the picked face is the second");
+    let out = before(&sheet, pick, &target_from(15.0), edge);
+    assert!((area(&out) - 250.0).abs() < 1e-6, "{}", area(&out));
 }
 
 /// The quarter (100, 0) to (0, 60) of an ellipse about the origin: a conic with its apex at (100, 60)
@@ -562,7 +610,7 @@ fn matches_in_a_row_do_not_widen_the_kept_edge() {
     let d = 10.0 * sheet.tolerance();
     for top in [15.0, 20.0, 25.0] {
         let (out, warning) =
-            match_surface_with_warning(&sheet, &[v(-10.0, 0.0, 5.0)], &wall(top, top + 10.0), &[v(-10.0, 0.0, top)], Continuity::G1).unwrap();
+            match_surface_with_warning(&sheet, &[v(-10.0, 0.0, 5.0)], &wall(top, top + 10.0), &[v(-10.0, 0.0, top)], Continuity::G1, true).unwrap();
         let widest = out.record().edges.iter().filter(|e| e.uses.len() == 2 && e.uses[0].face != e.uses[1].face).map(|e| e.tolerance);
         let widest = widest.fold(0.0, f64::max);
         println!("top {top}: the shared edge is held within {widest:e}, the sheet within {:e}", out.tolerance());
@@ -634,8 +682,9 @@ fn a_cancelled_match_is_an_error_not_a_warning() {
     let target = target_from(15.0);
     // Whether the `limit`-th check stopped the match, its answer looked at.
     let stopped = |limit: u64| {
-        let (answer, stopped) =
-            crate::within_polls(limit, || match_surface_with_warning(&sheet, &[v(5.0, 5.0, 0.0)], &target, &[v(15.0, 5.0, 0.0)], Continuity::G1));
+        let (answer, stopped) = crate::within_polls(limit, || {
+            match_surface_with_warning(&sheet, &[v(5.0, 5.0, 0.0)], &target, &[v(15.0, 5.0, 0.0)], Continuity::G1, true)
+        });
         match answer {
             Err(e) => assert!(stopped && !matches!(e, KernelError::Invalid(_)), "check {limit}: {e}"),
             Ok((out, warning)) => assert_eq!((out.face_count(), warning), (2, None), "check {limit}"),

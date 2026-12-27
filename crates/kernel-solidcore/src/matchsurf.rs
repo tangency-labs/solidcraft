@@ -29,7 +29,8 @@
 //! without a word (#34302).
 //!
 //! The sheet's other faces are kept too, joined to the rebuilt one where its boundary still meets
-//! them ([`crate::match_sheet`], #36287).
+//! them ([`crate::match_sheet`], #36287). A match saved before that asks for the rebuilt face alone,
+//! as it was made (`keep_others` of [`match_surface_with_warning`]).
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -94,12 +95,17 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// warning where a trim at the kept side could not be kept and the face was rebuilt without it
 /// ([`lost`]), naming it and why, where a face next to the rebuilt one is no longer joined to it
 /// all along their edge, and where the rebuilt face crosses another.
+///
+/// Without `keep_others` the result is the one 0.74.0 gave, for the matches saved by it and before:
+/// the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
+/// several faces on one surface the first, not the picked one.
 pub fn match_surface_with_warning(
     body: &Body,
     faces: &[Vec3],
     target: &Body,
     target_pick: &[Vec3],
     order: Continuity,
+    keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
@@ -107,7 +113,7 @@ pub fn match_surface_with_warning(
         return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
     }
     let (record, target_record) = (body.record(), target.record());
-    let face = face_near(body, faces, body.size() * 0.05 + 1e-6)?;
+    let face = face_near(body, faces, body.size() * 0.05 + 1e-6, keep_others)?;
     let original = Patch::of(record, face)?;
     let chain = bridge::chain(target, target_pick)?;
     let line = chain_polyline(target_record, &chain)?;
@@ -157,7 +163,7 @@ pub fn match_surface_with_warning(
     let seam = Seam {
         near_frames: bridge::frames(target, target_face, &chain, leave, STATIONS)?,
         near_at: &|stations| bridge::frames(target, target_face, &chain, leave, stations),
-        hold: crate::match_sheet::kept_side_shared(record, face, &far_pool),
+        hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &far_pool) } else { None },
         leave,
         order,
         original: &original,
@@ -179,7 +185,7 @@ pub fn match_surface_with_warning(
             }
         }
     };
-    if record.faces.len() > 1 {
+    if keep_others && record.faces.len() > 1 {
         // Whether the rebuilt face, which has the target's sense, faces against the one it takes
         // the place of among the sheet's other faces, which are then turned to it: read at the
         // middle of the kept side, where the two share their tangent plane.
@@ -984,8 +990,9 @@ impl Patch {
 /// of its surface (a pick is a point the caller clicked). A pick takes the face whose surface is
 /// nearest it, or, of a sheet's several faces, one that as trimmed is nearer it than that face is:
 /// surfaces alone can't tell two faces on one plane or one cylinder apart. Picks that then lie on
-/// different faces, but have one nearest surface, take that surface's face.
-fn face_near(body: &Body, picks: &[Vec3], reach: f64) -> Result<usize> {
+/// different faces, but have one nearest surface, take that surface's face. Without `trimmed` the
+/// surfaces alone say it, the first face of those that tie, as up to 0.74.0.
+fn face_near(body: &Body, picks: &[Vec3], reach: f64, trimmed: bool) -> Result<usize> {
     let r = body.record();
     if picks.is_empty() || picks.len() > MAX_PICKS || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("pick 1 to {MAX_PICKS} points on the face to match")));
@@ -1000,7 +1007,7 @@ fn face_near(body: &Body, picks: &[Vec3], reach: f64) -> Result<usize> {
             .map(|(_, f)| f)
             .ok_or_else(|| KernelError::Invalid(format!("no face of the body passes through {p}")))?;
         surfaces.push(hit);
-        faces.push(if r.faces.len() == 1 { hit } else { trimmed_nearer(body, *p, hit, reach)? });
+        faces.push(if !trimmed || r.faces.len() == 1 { hit } else { trimmed_nearer(body, *p, hit, reach)? });
     }
     one(&faces).or_else(|| one(&surfaces)).ok_or_else(|| KernelError::Invalid("the picks are on different faces: match one face".into()))
 }

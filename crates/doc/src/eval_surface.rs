@@ -928,7 +928,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             st.bodies.push(ModelBody::new(name, made, f.id));
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -940,8 +940,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
                 let first = faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid;
                 // Among several faces a point inside the first: its centroid may lie in a hole
-                // that another face fills.
-                let inside = if faces.len() > 1 { mb.body.point_inside_face(0) } else { Ok(first) };
+                // that another face fills. A match saved before goes by the centroid, as it did.
+                let inside = if *keep_other_faces && faces.len() > 1 { mb.body.point_inside_face(0) } else { Ok(first) };
                 vec![match inside {
                     Ok(p) => p,
                     Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
@@ -953,9 +953,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *keep_other_faces)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
+            }
+            // A match saved before the other faces were kept still gives the rebuilt face alone.
+            let gone = mb.body.face_count().saturating_sub(made.face_count());
+            if !*keep_other_faces && gone > 0 {
+                append_warning(
+                    warning,
+                    format!(
+                        "Match keeps only the face it rebuilds, as when this design was saved: `{body}` loses its other faces ({gone}). To keep them, edit the match and press OK."
+                    ),
+                );
             }
             // A match rebuilds the face in place: the body keeps its name, and whatever meets it
             // downstream still finds it. Sewn to the sheet's other faces it may close them (matched
