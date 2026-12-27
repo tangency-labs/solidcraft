@@ -25,10 +25,8 @@
 //! The families: [`measure`] (mass properties, area, box, point class, gap samples, the picks'
 //! distances and normals), [`contact`] (whether bodies meet, their boundary distance),
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
-//! region booleans and extrusion, prism sections),
-//! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
-//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region booleans and extrusion, prism sections), [`profile`] (line families clipped to a
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -237,6 +235,7 @@ pub use blend::run_on_turns_ordered;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
+pub use blend::then_at_end_rims;
 pub use blend::with_bores_unread;
 pub use blend::with_estimated_sizes;
 pub use blend::with_searched_sizes;

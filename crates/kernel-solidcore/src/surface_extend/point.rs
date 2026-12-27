@@ -61,8 +61,8 @@ struct Nearest {
 /// # Errors
 /// [`KernelError::Invalid`] for a point not finite or out of range, a point behind the edge or on
 /// it (not past it by more than the body's tolerance in that direction: a plane there would trim
-/// the face back, and a point target only ever extends), a plane that also crosses the surface where
-/// the extension can't end at it without cutting that, a point on the surface that a natural
+/// the face back, and a point target only ever extends), a plane that crosses a picked edge itself, or the
+/// surface where the extension can't end at it without cutting that, a point on the surface that a natural
 /// extension meets the plane before reaching, and an edge with no direction or a face with no
 /// normal at that point; [`KernelError::Failed`] where the point's distance from a curved
 /// extension could not be measured; and [`super::extend_surface`]'s, up to that plane.
@@ -181,6 +181,7 @@ fn up_to_point_plane(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMode, an
     }
     let plane = Plane::from_normal(point, leaving.direction)
         .ok_or_else(|| KernelError::Invalid("the extension has no direction at the picked edge".into()))?;
+    not_across(&r, &picked, &plane, leaving.direction, body.tolerance())?;
     // Those picked and, but for an Angle strip, the ones that grow with them. Where those can't,
     // the extension is a strip as well, or was refused.
     let mut faces: BTreeSet<usize> = picked.iter().map(|(_, f)| *f).collect();
@@ -192,6 +193,36 @@ fn up_to_point_plane(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMode, an
         }
     }
     Ok((plane, Nearest { leaving, distance, faces }))
+}
+
+/// Refuses `plane`, square to `direction`, where it crosses one of the edges `picked` itself: the
+/// edge has points farther than `tol` on both its sides. Near the crossing the sheet lies along the
+/// edge on both sides of the plane, so no extension of it ends there. An edge is read by its two
+/// ends and where it turns back along `direction`, among which its least and greatest reach that way
+/// are ([`ExactCurve::turns_along`]); one whose turns are not known is left to the extension.
+///
+/// # Errors
+/// [`KernelError::Invalid`] where it crosses one, and [`KernelError::Failed`] for an edge that can't be read.
+fn not_across(r: &brep::Brep, picked: &[(usize, usize)], plane: &Plane, direction: Vec3, tol: f64) -> Result<()> {
+    for &(e, _) in picked {
+        let edge = record_edge(r, e)?;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {e}'s curve: {err}")))?;
+        let [a, b] = edge.interval;
+        let Some(turns) = curve.turns_along([a.min(b), a.max(b)], direction) else { continue };
+        let (mut before, mut past) = (false, false);
+        for p in [a, b].into_iter().chain(turns).filter_map(|t| curve.point(t)) {
+            let height = solidcore_ops::cylinder_wall::height_along(xyz(p), xyz(plane.origin), xyz(direction));
+            before |= height < -tol;
+            past |= height > tol;
+        }
+        if before && past {
+            return Err(KernelError::Invalid(
+                "the plane through the point crosses the picked edge itself: part of that edge already lies past it, so the extension can't end there. Pick a point past the whole edge, or give a distance"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn xyz(p: Vec3) -> [f64; 3] {
@@ -470,7 +501,9 @@ mod tests {
     /// back, 270° + 85° to where it nearly closes. Tangent runs `10 sin d` flat instead.
     #[test]
     fn an_arc_the_plane_crosses_again_keeps_its_start() {
-        for (sweep, d) in [(90.0, 80.0), (170.0, 10.0), (200.0, 10.0), (200.0, 30.0), (270.0, 10.0), (270.0, 85.0), (350.0, 5.0)] {
+        for (sweep, d) in
+            [(90.0, 80.0), (170.0, 10.0), (200.0, 10.0), (200.0, 30.0), (270.0, 10.0), (270.0, 85.0), (350.0, 5.0), (350.0, 9.0), (355.0, 3.0)]
+        {
             let s = round(sweep);
             let (at, p) = ([on_round(sweep, 5.0)], on_round(sweep + d, 5.0));
             let drawn = 100.0 * f64::to_radians(sweep);
@@ -679,7 +712,7 @@ mod tests {
     /// The square with a notch, a half disc of radius 5 about (20, 10), cut out of its edge x = 20. From the
     /// notch's bottom, (15, 10), the extension leaves along +x, and the plane x = 17 through the point
     /// crosses the notch's own edge: past it lies the square itself. Ending there would cut the
-    /// square, so it is refused.
+    /// square, so it is refused, before anything is grown.
     #[test]
     fn a_plane_across_the_picked_edge_is_refused() {
         let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
@@ -695,7 +728,56 @@ mod tests {
         let s = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
         assert!(rel(area(&s), 400.0 - 12.5 * PI) < 1e-9, "{}", area(&s));
         let e = up_to(&s, &[Vec3::new(15.0, 10.0, 0.0)], Vec3::new(17.0, 10.0, 0.0), ExtendMode::Natural, 0.0);
-        refused(e, "the target crosses the surface itself", "the notch");
+        refused(e, "crosses the picked edge itself", "the notch");
+    }
+
+    /// The same notch, up to x = 20, level with its two ends: they lie on the plane and none of the edge past
+    /// it. That is not a crossing, and (15, 10) as the nearest point still leaves along +x.
+    #[test]
+    fn an_edge_that_only_touches_the_plane_is_not_across_it() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let notch = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 5.0, start: -FRAC_PI_2, sweep: -PI };
+        let segs = vec![
+            line((0.0, 0.0), (20.0, 0.0)),
+            line((20.0, 0.0), (20.0, 5.0)),
+            notch,
+            line((20.0, 15.0), (20.0, 20.0)),
+            line((20.0, 20.0), (0.0, 20.0)),
+            line((0.0, 20.0), (0.0, 0.0)),
+        ];
+        let s = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        let r = crate::native::brep_record(&s).unwrap();
+        let picked = picked_edges(&r, s.size(), &[Vec3::new(15.0, 10.0, 0.0)]).unwrap();
+        for (x, across) in [(14.0, false), (15.0, false), (15.1, true), (17.0, true), (19.9, true), (20.0, false), (22.0, false)] {
+            let plane = Plane::from_normal(Vec3::new(x, 10.0, 0.0), Vec3::X).unwrap();
+            assert_eq!(not_across(&r, &picked, &plane, Vec3::X, s.tolerance()).is_err(), across, "x = {x}");
+        }
+    }
+
+    /// A curvature extension of a cylinder is the cylinder, and the kernel lets it run on past the
+    /// sheet's own start. The first length tried is a tenth of the sheet's size, 60° of a radius of 10 on a
+    /// sheet 100 high: too long wherever the gap is less, and a shorter one is found. The area is
+    /// radius x height x angle at any size, from either end; past a full turn there is none to find.
+    #[test]
+    fn a_curvature_extension_stops_short_of_the_sheets_own_start() {
+        for (radius, height) in [(10.0, 10.0), (0.1, 0.1), (1000.0, 1000.0), (10.0, 100.0)] {
+            for (sweep, d) in [(330.0, 25.0), (340.0, 15.0), (350.0, 2.0), (350.0, 5.0), (350.0, 8.0), (355.0, 3.0)] {
+                let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: f64::to_radians(sweep) };
+                let s = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, height).unwrap();
+                let on = |deg: f64| Vec3::new(radius * deg.to_radians().det_cos(), radius * deg.to_radians().det_sin(), 0.5 * height);
+                let want = radius * height * f64::to_radians(sweep + d);
+                for (at, to) in [(sweep, sweep + d), (0.0, -d)] {
+                    let what = format!("radius {radius}, height {height}, {sweep}: {at} to {to}");
+                    let out = up_to(&s, &[on(at)], on(to), ExtendMode::Curvature, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(rel(area(&out), want) < 1e-6, "{what}: {} vs {want}", area(&out));
+                    assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
+                }
+            }
+        }
+        for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+            let out = up_to(&round(350.0), &[on_round(350.0, 5.0)], on_round(365.0, 5.0), mode, 0.0);
+            refused(out, "a full turn", &format!("350 + 15, {mode:?}"));
+        }
     }
 
     /// A quarter of a cone about z, radius 20 at the foot and 8 at the top, 20 along its side (12 in,
@@ -750,6 +832,32 @@ mod tests {
         assert!(rel(area(&out), want) < 1e-5, "{} vs {want}", area(&out));
         assert_eq!((out.face_count(), out.edge_count()), (1, 4));
         assert!(holds(&out, on(0.0)));
+    }
+
+    /// The cone again, nearly closed, where the new edge runs aslant: its narrow end goes farther round
+    /// than the wide one, asin(c / 8) to asin(c / 20). From 345° up to 350° it ends at 357.1° and 349.8°,
+    /// from 350° up to 353° at 357.2° and 352.9°: short of a full turn, so they are built, a
+    /// curvature extension as a natural one. 280 x 2π x sweep / 360 is the cone as drawn.
+    #[test]
+    fn a_nearly_closed_cone_ends_aslant_short_of_its_start() {
+        for (sweep, d) in [(345.0, 5.0), (350.0, 3.0)] {
+            let line = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(8.0, 16.0) }];
+            let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            let cone = crate::revolve_sheet(&xz, &[line], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, f64::to_radians(sweep)).unwrap();
+            // Which way round it was turned: the middle of the gap it leaves open is off it.
+            let gap = 0.5 * (sweep + 360.0);
+            let at = |side: f64, deg: f64| Vec3::new(19.25 * deg.to_radians().det_cos(), side * 19.25 * deg.to_radians().det_sin(), 1.0);
+            let side = if holds(&cone, at(1.0, gap)) { -1.0 } else { 1.0 };
+            let c = 19.25 * f64::to_radians(d).det_sin();
+            let part = |r: f64| 0.5 * r * r * (c / r).det_asin() + 0.5 * c * (r * r - c * c).sqrt();
+            let want = 280.0 * f64::to_radians(sweep) + (part(20.0) - part(8.0)) * 20.0 / 12.0;
+            for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+                let what = format!("{sweep} + {d}, {mode:?}");
+                let out = up_to(&cone, &[at(side, sweep)], at(side, sweep + d), mode, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(rel(area(&out), want) < 1e-5, "{what}: {} vs {want}", area(&out));
+                assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
+            }
+        }
     }
 
     /// A Tangent strip never turns back, however near the edge the plane lies. The edge at 90° up to
