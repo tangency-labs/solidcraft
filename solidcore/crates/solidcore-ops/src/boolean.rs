@@ -32,6 +32,7 @@ use solidcore::geom::tol::{
 };
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
@@ -1311,13 +1312,16 @@ impl Witnesses {
     /// intersection of the operands was missed, and every face of one was taken for inside
     /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with at
     /// least as many faces, edges and vertices as the operand (more where a wall came back
-    /// split), and as many shells, can be it whole, so others cost nothing.
+    /// split), and as many shells, can be it whole, so others cost nothing. Nor is a result
+    /// with another volume than the operand's it whole ([`same_volume`]): the kernel can read a
+    /// point behind a wall of a very small body as outside it, and a right answer there keeps
+    /// that point (a cube held against a tiny tube's chamfer).
     fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
         let Done::Body(result, outward) = done else {
             return done;
         };
         let of_result = counts(&result);
-        for check in self.0.iter().filter(|c| {
+        for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
             c.material
                 && c.shells == result.shells().ids().count()
                 && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
@@ -1348,6 +1352,11 @@ impl Witnesses {
             // edges and vertices as the operand (a ring round a chamfered end), and none of the
             // operand's points outside the other. A read that fails is no evidence.
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
+                // (the operand itself is what the other check is held against)
+                let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
+                if operand.is_some_and(|(_, c)| !same_volume(k, &result, &c.against)) {
+                    continue;
+                }
                 if let Some((at, _)) = outside.get(i) {
                     return Done::Refused(Error::IntersectionKeptOutside {
                         at: [at.x, at.y, at.z],
@@ -1868,6 +1877,19 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
         }
     })?;
     result(d, Ok(None))
+}
+
+/// Not upstream (#37969): whether `a` and `b` hold the same volume, to 1e-5 of it. `true` where
+/// that cannot be told.
+fn same_volume(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+    let of = |b: &Brep| {
+        let mut b = b.clone_for_trial_keeping_definitions()?;
+        brep_volume_default(k, &mut b, 1e-6)
+    };
+    match (of(a), of(b)) {
+        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()),
+        _ => true,
+    }
 }
 
 /// The topology counts an imprint can change: faces, edges, vertices.
