@@ -523,6 +523,32 @@ fn extrude_cut_turns_into_the_body_from_either_side() {
     }
 }
 
+/// The same with Preferences starting an Extrude at 0 mm, a distance that reaches neither side of
+/// the sketch: Extrude Cut has its own, and Extrude keeps the 0.
+#[test]
+fn extrude_cut_turns_into_the_body_with_extrude_starting_at_nought() {
+    let mut h = Harness::new();
+    h.app.preferences.extrude_start = crate::prefs::ExtrudeStart::Custom;
+    h.app.preferences.extrude_custom_distance = "0 mm".into();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[15,15]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    h.settle();
+    assert_eq!(crate::dialogs::extrude_start_distance(&h.app), "0 mm", "Extrude starts at nought");
+    h.step(&json!({"start":"solid.extrude_cut"})).unwrap();
+    h.frames(3);
+    if h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty() {
+        h.step(&json!({"click":{"world":[10,10,10]}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(state(&h), (1, CUT, false), "into the box");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!((volume(&h) - 3000.0).abs() < 1e-6, "{}", volume(&h));
+}
+
 /// "Start in New Body" is about features whose operation nobody chose: Extrude Cut's is chosen.
 #[test]
 fn extrude_cut_stays_a_cut_with_start_in_new_body() {

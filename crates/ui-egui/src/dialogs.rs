@@ -2191,7 +2191,7 @@ impl Dialog {
             }
         };
         if extrude_cut {
-            start_extrude_cut(&mut d);
+            start_extrude_cut(&mut d, &app.session.doc);
         } else {
             recall(app, &mut d);
             if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
@@ -9753,9 +9753,11 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
 
 /// Extrude Cut (#9507, #10714): a new Extrude window set to Cut, through all, as if both were picked
 /// by hand. [`auto_operation`] turns it into the body once a profile is picked. It starts the same way
-/// every time, whatever was extruded before (see [`remember`]).
-fn start_extrude_cut(d: &mut Dialog) {
-    let Kind::Extrude { operation, auto_op, all, smart, .. } = &mut d.kind else { return };
+/// every time, whatever was extruded before (see [`remember`]) and whatever distance Preferences start
+/// an Extrude with: at 0 the side the body lies on could not be told ([`point_cut_into_body`]).
+fn start_extrude_cut(d: &mut Dialog, doc: &solidcraft_engine::doc::Document) {
+    let Kind::Extrude { distance, operation, auto_op, all, smart, .. } = &mut d.kind else { return };
+    *distance = crate::length_input::default(doc, "10");
     *operation = crate::op_auto::CUT;
     *auto_op = false;
     *all = true;
