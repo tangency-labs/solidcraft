@@ -1083,7 +1083,9 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, mut further:
                 refused.get_or_insert(e);
             }
         }
-        if !every {
+        // Nor are the others tried once the nearest is refused: each would be lengthened as far
+        // as it builds before it too is refused, about a minute of it (#42489).
+        if !every || (k == 0 && out.is_none()) {
             break;
         }
     }
