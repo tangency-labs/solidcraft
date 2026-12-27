@@ -287,7 +287,8 @@ pub fn untrim(
 /// ([`solidcraft_kernel_solidcore::untrim_noted`]: in place, a face sewn into a hole taken away
 /// that is not on the face's surface, or along a boundary rebuilt). `merge_sewn`: a face sewn
 /// into such a hole on the face's surface is merged into it, else left free too. A held kernel is
-/// not asked for either, and its untrim names no face.
+/// not told which, so an untrim in place that is not to merge is solidcore's; its untrim names no
+/// face.
 #[allow(clippy::too_many_arguments)]
 pub fn untrim_noted(
     body: &Body,
@@ -303,7 +304,8 @@ pub fn untrim_noted(
         UntrimOuter::Kept => Some(false),
         UntrimOuter::Span => Some(true),
         UntrimOuter::Full => None,
-    };
+    }
+    .filter(|_| merge_sewn || !in_place);
     if let Some(held_outer) = held_outer {
         let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
             let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
