@@ -15,6 +15,7 @@
 //! | [`BSplineCurve::join_with`]                       | `JoinWith`                             |
 //! | [`BSplineCurve::subdivide_at_discontinuity`]      | `SubdivideAtDiscontinuity`             |
 //! | [`BSplineCurve::split_sharp_ends`] (not upstream, #22184) | none                     |
+//! | [`BSplineCurve::split_sharp_turns`], [`BSplineCurve::unfolded`] (not upstream, #42492) | none |
 //! | [`BSplineCurve::trim_gap`], [`GapFix`]            | `TrimGap`                              |
 //! | [`BSplineCurve::trim_gap_intersection`], [`GapIntersection`], [`GapCurves`] | the first half of `TrimGap` |
 //! | [`BSplineCurve::assert_valid`]                    | `AssertValid`                          |
@@ -162,6 +163,9 @@ use crate::nurbs::b_spline_curve::trim_image::{
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::geom::dist_cpt_cpt;
 use crate::nurbs::nurbs_crv::to_euclid;
+use crate::surface::surface::assert_valid::{
+    grid_has_non_monotonic_points_to_rounding, step_within_rounding,
+};
 use crate::surface::surface::Surface;
 
 /// `SmLine_TYPE` (`CURV_BASE_TYPE + 10`).
@@ -344,14 +348,34 @@ enum SmallRadius {
     Nowhere,
     /// At the start (`0`) or the end (`1`) of the natural interval.
     End(usize),
-    /// Inside the curve, or the curve cannot be sized or searched.
-    Elsewhere,
+    /// Inside the curve, at this parameter.
+    Inside(f64),
+    /// The curve cannot be sized or searched.
+    Unread,
 }
+
+/// What [`BSplineCurve::split_sharp`] cuts, and the threshold it reads the radius against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SharpCuts {
+    /// Turns at the ends, against [`bounded_scale`].
+    Ends,
+    /// Turns at the ends and inside, against the check's own threshold ([`bounded_radius_tol`]).
+    /// It is the looser one on an interval shorter than a parameter unit.
+    Turns,
+}
+
+/// The most turns [`BSplineCurve::split_sharp_turns`] cuts out from inside one curve: a bound
+/// on its work, past which the curve is used as given.
+const SHARP_TURN_CUTS: usize = 64;
 
 /// The most cuts [`BSplineCurve::split_sharp_ends`] makes at the ends of one curve: a bound
 /// on its work (as many as a double's interval halves towards its end), past which the
 /// curve is used as given.
 const SHARP_END_CUTS: usize = 53;
+
+/// The most rounds of knots [`BSplineCurve::unfolded`] inserts: as many as a double's interval
+/// halves to a span of a thousand-millionth of it.
+const UNFOLD_ROUNDS: usize = 30;
 
 /// The analysed curve in the solutions of [`global_property_analysis`] (unread).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2151,41 +2175,70 @@ impl BSplineCurve {
     /// [`SolidError::Unported`] and [`SolidError::Cancelled`] of the analyses and trims
     /// (any other failure of them leaves the curve as given).
     pub fn split_sharp_ends(&self, k: &Kernel) -> Result<Option<Vec<Self>>> {
+        self.split_sharp(k, SharpCuts::Ends)
+    }
+
+    /// Not upstream (#42492): [`BSplineCurve::split_sharp_ends`], and where that makes no cuts
+    /// the same with a turn too sharp inside the curve cut out as well: the longest piece with
+    /// the turn in its middle that clears its own threshold ([`BSplineCurve::cut_sharp_turn`]),
+    /// at most [`SHARP_TURN_CUTS`] of them. The second reading takes the radius as test 14 of
+    /// the check does ([`bounded_radius_tol`]), so a turn is cut out wherever the check accepts
+    /// the piece.
+    ///
+    /// # Errors
+    ///
+    /// As [`BSplineCurve::split_sharp_ends`].
+    pub fn split_sharp_turns(&self, k: &Kernel) -> Result<Option<Vec<Self>>> {
+        // (a curve that clears the first threshold clears the second, never the larger one)
+        if self.dim() != 3 || self.small_radius(k, SharpCuts::Ends)? == SmallRadius::Nowhere {
+            return Ok(None);
+        }
+        match self.split_sharp(k, SharpCuts::Ends)? {
+            Some(pieces) => Ok(Some(pieces)),
+            None => self.split_sharp(k, SharpCuts::Turns),
+        }
+    }
+
+    /// The cuts of [`BSplineCurve::split_sharp_ends`] or [`BSplineCurve::split_sharp_turns`].
+    fn split_sharp(&self, k: &Kernel, cuts: SharpCuts) -> Result<Option<Vec<Self>>> {
         if self.dim() != 3 {
             return Ok(None);
         }
-        let mut rest = self.clone();
-        // the pieces cut off the start, and off the end (the last cut the innermost)
-        let (mut head, mut tail): (Vec<Self>, Vec<Self>) = (Vec::new(), Vec::new());
-        for _ in 0..=SHARP_END_CUTS {
-            match rest.small_radius(k)? {
-                SmallRadius::Nowhere if head.is_empty() && tail.is_empty() => return Ok(None),
-                SmallRadius::Nowhere => {
-                    tail.reverse();
-                    return Ok(Some(head.into_iter().chain([rest]).chain(tail).collect()));
-                }
-                SmallRadius::End(end) => {
-                    let Some((piece, left)) = rest.cut_sharp_end(k, end)? else {
+        // the pieces that pass, in order, and those still to be read, the next one last
+        let (mut done, mut left): (Vec<Self>, Vec<Self>) = (Vec::new(), vec![self.clone()]);
+        let (mut ends, mut turns) = (0..SHARP_END_CUTS, 0..SHARP_TURN_CUTS);
+        while let Some(rest) = left.pop() {
+            match rest.small_radius(k, cuts)? {
+                SmallRadius::Nowhere => done.push(rest),
+                SmallRadius::End(end) if ends.next().is_some() => {
+                    let Some((piece, rest)) = rest.cut_sharp_end(k, end, cuts)? else {
                         return Ok(None);
                     };
-                    if end == 0 {
-                        head.push(piece);
+                    left.extend(if end == 0 {
+                        [rest, piece]
                     } else {
-                        tail.push(piece);
-                    }
-                    rest = left;
+                        [piece, rest]
+                    });
                 }
-                SmallRadius::Elsewhere => return Ok(None),
+                SmallRadius::Inside(at) if cuts == SharpCuts::Turns && turns.next().is_some() => {
+                    let Some(pieces) = rest.cut_sharp_turn(k, at)? else {
+                        return Ok(None);
+                    };
+                    left.extend(pieces.into_iter().rev());
+                }
+                SmallRadius::End(_) | SmallRadius::Inside(_) | SmallRadius::Unread => {
+                    return Ok(None);
+                }
             }
         }
-        Ok(None)
+        Ok((done.len() > 1).then_some(done))
     }
 
     /// Search for the minimum radius over the natural interval with the splitter's
-    /// threshold and spacing ([`bounded_scale`]). The derivative check's end criterion
+    /// threshold ([`SharpCuts`]) and spacing ([`bounded_scale`]). The derivative check's end criterion
     /// also identifies whether the minimum is at an end (within `EFF_ZERO` scaled
     /// by the interval).
-    fn small_radius(&self, k: &Kernel) -> Result<SmallRadius> {
+    fn small_radius(&self, k: &Kernel, cuts: SharpCuts) -> Result<SmallRadius> {
         let domain = self.natural_interval();
         let request = BoundingBoxRequest {
             normal: true,
@@ -2195,9 +2248,14 @@ impl BSplineCurve {
         let Some(bbox) =
             ignored(self.calculate_bounding_box(&domain, request))?.and_then(|b| b.normal)
         else {
-            return Ok(SmallRadius::Elsewhere);
+            return Ok(SmallRadius::Unread);
         };
-        let (tol, sep) = bounded_scale(bbox.size().length(), domain.length());
+        let (size_xyz, size_t) = (bbox.size().length(), domain.length());
+        let (speed, sep) = bounded_scale(size_xyz, size_t);
+        let tol = match cuts {
+            SharpCuts::Ends => speed,
+            SharpCuts::Turns => bounded_radius_tol(size_xyz, size_t),
+        };
         let (ok, solutions) = global_property_analysis(
             k,
             self,
@@ -2206,7 +2264,7 @@ impl BSplineCurve {
             sep,
         )?;
         if !ok {
-            return Ok(SmallRadius::Elsewhere);
+            return Ok(SmallRadius::Unread);
         }
         let Some(first) = solutions.first() else {
             return Ok(SmallRadius::Nowhere);
@@ -2218,7 +2276,7 @@ impl BSplineCurve {
         let t = first.param(0)?;
         let (on_end, other) = domain.is_value_on_boundary(t, EFF_ZERO * (1.0 + domain.length()));
         Ok(match on_end {
-            false => SmallRadius::Elsewhere,
+            false => SmallRadius::Inside(t),
             true if other == domain.max() => SmallRadius::End(0),
             true => SmallRadius::End(1),
         })
@@ -2229,7 +2287,12 @@ impl BSplineCurve {
     /// interval, from half the curve, until the piece passes; `(piece, rest)`, or `None`
     /// once the piece's bounding box is smaller than the zone tolerance (an edge that short
     /// is degenerate) or the interval halves no more.
-    fn cut_sharp_end(&self, k: &Kernel, end: usize) -> Result<Option<(Self, Self)>> {
+    fn cut_sharp_end(
+        &self,
+        k: &Kernel,
+        end: usize,
+        cuts: SharpCuts,
+    ) -> Result<Option<(Self, Self)>> {
         let domain = self.natural_interval();
         let (lo, hi) = (domain.min(), domain.max());
         let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
@@ -2255,7 +2318,7 @@ impl BSplineCurve {
             if !size.is_some_and(|size| size >= zone) {
                 return Ok(None);
             }
-            if piece.small_radius(k)? != SmallRadius::Nowhere {
+            if piece.small_radius(k, cuts)? != SmallRadius::Nowhere {
                 continue;
             }
             let rest_ivl = if end == 0 { [s, hi] } else { [lo, s] };
@@ -2271,6 +2334,174 @@ impl BSplineCurve {
             }
             return Ok(Some((piece, rest)));
         }
+    }
+
+    /// This curve cut round its sharp turn at the parameter `at`, inside it: the part before
+    /// the turn, the longest piece with `at` in its middle that passes test 14, and the part
+    /// after. A part whose box is smaller than the zone tolerance would be a degenerate edge,
+    /// so the piece takes it in and reaches the curve's end there. The piece's interval is
+    /// halved from the whole curve's length until it passes. `None` as
+    /// [`BSplineCurve::cut_sharp_end`].
+    fn cut_sharp_turn(&self, k: &Kernel, at: f64) -> Result<Option<Vec<Self>>> {
+        let domain = self.natural_interval();
+        let (lo, hi) = (domain.min(), domain.max());
+        let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
+        let request = BoundingBoxRequest {
+            normal: true,
+            pseudo: false,
+            polar: false,
+        };
+        // the curve on `[s, t]`, `None` where that is too short for an edge
+        let edge = |s: f64, t: f64| -> Result<Option<Self>> {
+            if s >= t {
+                return Ok(None);
+            }
+            let Some(part) = self.trimmed(k, s, t)? else {
+                return Ok(None);
+            };
+            let size = ignored(part.calculate_bounding_box(&part.natural_interval(), request))?
+                .and_then(|b| b.normal)
+                .map(|b| b.size().length());
+            Ok(size.is_some_and(|size| size >= zone).then_some(part))
+        };
+        let mut half = domain.length();
+        loop {
+            half *= 0.5;
+            let (a, b) = ((at - half).max(lo), (at + half).min(hi));
+            if !(a < at && at < b) {
+                return Ok(None);
+            }
+            let (before, after) = (edge(lo, a)?, edge(b, hi)?);
+            if before.is_none() && after.is_none() {
+                continue;
+            }
+            let a = if before.is_some() { a } else { lo };
+            let b = if after.is_some() { b } else { hi };
+            let Some(piece) = edge(a, b)? else {
+                return Ok(None);
+            };
+            if piece.small_radius(k, SharpCuts::Turns)? != SmallRadius::Nowhere {
+                continue;
+            }
+            let pieces: Vec<Self> = before.into_iter().chain([piece]).chain(after).collect();
+            // (the trims may snap to a knot, as in `cut_sharp_end`)
+            let spans: Vec<Extent1d> = pieces.iter().map(Self::natural_interval).collect();
+            let whole = spans.first().is_some_and(|s| s.min() == lo)
+                && spans.last().is_some_and(|s| s.max() == hi)
+                && spans
+                    .iter()
+                    .zip(spans.iter().skip(1))
+                    .all(|(s, t)| s.max() == t.min());
+            if whole {
+                return Ok(Some(pieces));
+            }
+        }
+    }
+
+    /// Not upstream (#42492): this curve with knots where its control
+    /// polygon turns back on itself as test #5 of the check reads a surface's net
+    /// ([`grid_has_non_monotonic_points_to_rounding`]), so that a wall swept from it passes.
+    /// `None` where it does not turn back, or still does after [`UNFOLD_ROUNDS`] rounds.
+    ///
+    /// The test reads the net and not the surface. A curve that turns round within a small part
+    /// of its interval has the whole turn at one control point. Each round halves only the spans
+    /// that hold the Greville parameter of such a point. Knot insertion keeps the curve and
+    /// brings the polygon to it.
+    ///
+    /// `about` is the axis (a point and a direction) the curve is turned about, `None` where it
+    /// is moved along a line. The net of a turned wall has the polygon itself on the arcs' ends
+    /// and, on the corners between them, the polygon carried out from the axis, by the square
+    /// root of 2 for a quarter turn, the longest arc one span takes. That bends its angles, so
+    /// both are read.
+    ///
+    /// # Errors
+    ///
+    /// Those of the test and of [`BSplineCurve::insert_knots`].
+    pub fn unfolded(&self, about: Option<(Point3, Vec3)>) -> Result<Option<Self>> {
+        let folds = |[a, b, c, d]: [Point3; 4]| {
+            grid_has_non_monotonic_points_to_rounding(&[a, a, b, b, c, c, d, d], 2, false, false)
+        };
+        let carried_out = |p: Point3, (base, axis): (Point3, Vec3)| {
+            let from = p - base;
+            let along = axis * (from.dot(axis) / axis.dot(axis));
+            base + along + (from - along) * std::f64::consts::SQRT_2
+        };
+        let mut refined: Option<Self> = None;
+        for _ in 0..UNFOLD_ROUNDS {
+            let Some(net) = refined.as_ref().unwrap_or(self).gw_nurb() else {
+                return Ok(None);
+            };
+            let (degree, knots) = (net.degree(), net.knots());
+            let points: Vec<Point3> = net.cpts().iter().map(|p| p.to_euclid()).collect();
+            let mut halves: Vec<f64> = Vec::new();
+            // the steps that carry a direction, each with the index of the point it ends at
+            let steps: Vec<(usize, Point3, Point3)> = points
+                .iter()
+                .zip(points.iter().skip(1))
+                .enumerate()
+                .filter(|(_, (p, q))| p.distance(**q) > step_within_rounding(**p, **q))
+                .map(|(i, (&p, &q))| (i + 1, p, q))
+                .collect();
+            for (&(from, a, b), &(to, c, d)) in steps.iter().zip(steps.iter().skip(1)) {
+                let turn = [a, b, c, d];
+                let turned = about.map(|line| turn.map(|p| carried_out(p, line)));
+                if !folds(turn)? && !turned.map_or(Ok(false), folds)? {
+                    continue;
+                }
+                // the points turned at are those from `from` up to the next step's start (more
+                // than one where they coincide); a point's Greville parameter is the mean of
+                // the `degree` knots after its first
+                for i in from..to {
+                    let own: Vec<f64> = knots.iter().skip(i + 1).take(degree).copied().collect();
+                    let at = own.iter().sum::<f64>() / own.len().max(1) as f64;
+                    for (&s, &t) in knots.iter().zip(knots.iter().skip(1)) {
+                        let mid = s + (t - s) * 0.5;
+                        if s <= at && at <= t && s < mid && mid < t {
+                            halves.push(mid);
+                        }
+                    }
+                }
+            }
+            if halves.is_empty() {
+                return Ok(refined);
+            }
+            halves.sort_by(f64::total_cmp);
+            halves.dedup();
+            let mut next = refined.as_ref().unwrap_or(self).clone();
+            next.insert_knots(&halves)?;
+            refined = Some(next);
+        }
+        Ok(None)
+    }
+
+    /// This curve cut to the interval of `piece` and with its knots: the piece of this curve
+    /// that `piece` is of a curve with the same knots.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::trim`] and [`BSplineCurve::insert_knots`].
+    pub(crate) fn cut_like(&self, k: &Kernel, piece: &Self) -> Result<Self> {
+        let mut copy = self.clone();
+        let mut interval = piece.natural_interval();
+        if interval != copy.natural_interval() {
+            copy.trim(k, &mut interval, TrimMode::Notify)?;
+        }
+        let knots = |c: &Self| {
+            c.gw_nurb()
+                .map(|net| net.knots().to_vec())
+                .unwrap_or_default()
+        };
+        let mut own = knots(&copy).into_iter().peekable();
+        let mut missing = Vec::new();
+        for u in knots(piece) {
+            if own.next_if(|v| *v <= u).is_none() {
+                missing.push(u);
+            }
+        }
+        if !missing.is_empty() {
+            copy.insert_knots(&missing)?;
+        }
+        Ok(copy)
     }
 
     /// A copy trimmed to `[lo, hi]` ([`BSplineCurve::trim`]), or `None` where the trim
@@ -5728,7 +5959,7 @@ mod tests {
 
     /// `pieces` are `c` cut exactly: they start and end where it does, meet consecutively
     /// at one parameter and one point, each passes test 14 and lies on `c`.
-    fn assert_cut_exactly(k: &Kernel, c: &BSplineCurve, pieces: &[BSplineCurve]) {
+    fn assert_cut_exactly(k: &Kernel, c: &BSplineCurve, pieces: &[BSplineCurve], cuts: SharpCuts) {
         assert!(pieces.len() >= 2);
         let ends = |p: &BSplineCurve| {
             let i = p.natural_interval();
@@ -5751,7 +5982,7 @@ mod tests {
             assert_eq!(ends(&w[0])[1], ends(&w[1])[0]);
         }
         for p in pieces {
-            assert_eq!(p.small_radius(k).unwrap(), SmallRadius::Nowhere);
+            assert_eq!(p.small_radius(k, cuts).unwrap(), SmallRadius::Nowhere);
             // the same curve: the piece's middle is the whole curve's point there
             let t = p.natural_interval().evaluate(0.5);
             let d = p.evaluate_point(t).unwrap() - c.evaluate_point(t).unwrap();
@@ -5765,9 +5996,12 @@ mod tests {
         // (the curve's size over 1e4)
         let k = Kernel::default();
         let c = sharp_cubic(0.05);
-        assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::End(1));
+        assert_eq!(
+            c.small_radius(&k, SharpCuts::Ends).unwrap(),
+            SmallRadius::End(1)
+        );
         let pieces = c.split_sharp_ends(&k).unwrap().expect("cut");
-        assert_cut_exactly(&k, &c, &pieces);
+        assert_cut_exactly(&k, &c, &pieces, SharpCuts::Ends);
     }
 
     #[test]
@@ -5784,9 +6018,12 @@ mod tests {
         ]
         .map(|[x, y]| [x, y, 0.0]);
         let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::End(0));
+        assert_eq!(
+            c.small_radius(&k, SharpCuts::Ends).unwrap(),
+            SmallRadius::End(0)
+        );
         let pieces = c.split_sharp_ends(&k).unwrap().expect("cut");
-        assert_cut_exactly(&k, &c, &pieces);
+        assert_cut_exactly(&k, &c, &pieces, SharpCuts::Ends);
     }
 
     #[test]
@@ -5798,8 +6035,66 @@ mod tests {
         let k = Kernel::default();
         let pts = [[0.0, 0.0], [10.0, 10.0], [0.01, 10.0], [10.0, 0.0]].map(|[x, y]| [x, y, 0.0]);
         let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::Elsewhere);
+        assert!(
+            matches!(c.small_radius(&k, SharpCuts::Ends).unwrap(), SmallRadius::Inside(t) if (t - 0.5).abs() < 1e-6)
+        );
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
+    }
+
+    /// #42492's cubics: from (0, 0) through (12, 5) and (24, 11), turning back to `end`.
+    fn back_turning_cubic(end: [f64; 2]) -> BSplineCurve {
+        let pts = [[0.0, 0.0], [12.0, 5.0], [24.0, 11.0], end].map(|[x, y]| [x, y, 0.0]);
+        curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    }
+
+    #[test]
+    fn a_cubic_that_turns_sharply_inside_is_cut_round_the_turn() {
+        // the turn lies inside all three, where the cut at an end finds nothing to cut
+        let k = Kernel::default();
+        for end in [[23.7, 10.9], [23.0, 10.6], [23.96, 10.985]] {
+            let c = back_turning_cubic(end);
+            let SmallRadius::Inside(at) = c.small_radius(&k, SharpCuts::Turns).unwrap() else {
+                panic!("{end:?}: the turn is inside");
+            };
+            assert!(c.split_sharp_ends(&k).unwrap().is_none(), "{end:?}");
+            let pieces = c.split_sharp_turns(&k).unwrap().expect("cut");
+            assert_cut_exactly(&k, &c, &pieces, SharpCuts::Turns);
+            // no cut goes through the turn
+            assert!(pieces.iter().all(|p| p.natural_interval().min() != at));
+        }
+    }
+
+    #[test]
+    fn a_cubic_whose_polygon_folds_takes_knots_and_stays_the_same_curve() {
+        let c = back_turning_cubic([23.7, 10.9]);
+        let folds = |c: &BSplineCurve| {
+            let points: Vec<Point3> = c
+                .gw_nurb()
+                .unwrap()
+                .cpts()
+                .iter()
+                .map(|p| p.to_euclid())
+                .collect();
+            points.windows(3).any(|w| {
+                let net = [w[0], w[0], w[1], w[1], w[2], w[2]];
+                grid_has_non_monotonic_points_to_rounding(&net, 2, false, false).unwrap()
+            })
+        };
+        assert!(folds(&c));
+        let refined = c.unfolded(None).unwrap().expect("knots");
+        assert!(!folds(&refined));
+        assert_eq!(refined.natural_interval(), c.natural_interval());
+        for i in 0..=100 {
+            let t = f64::from(i) / 100.0;
+            let d = refined.evaluate_point(t).unwrap() - c.evaluate_point(t).unwrap();
+            assert!(d.length() <= 1e-12, "{t}: {d:?}");
+        }
+        // an ordinary polygon takes none
+        assert!(issue_22184_cubic([18.0, 12.0])
+            .unfolded(None)
+            .unwrap()
+            .is_none());
+        assert!(refined.unfolded(None).unwrap().is_none());
     }
 
     #[test]
@@ -5810,7 +6105,10 @@ mod tests {
         // only grows away from the end: no piece passes, so the curve is left as given
         let k = Kernel::default();
         let c = sharp_cubic(1e-3);
-        assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::End(1));
+        assert_eq!(
+            c.small_radius(&k, SharpCuts::Ends).unwrap(),
+            SmallRadius::End(1)
+        );
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
     }
 
@@ -5819,7 +6117,10 @@ mod tests {
         // #22184's ordinary profile: the last control (18, 12)
         let k = Kernel::default();
         let c = issue_22184_cubic([18.0, 12.0]);
-        assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::Nowhere);
+        assert_eq!(
+            c.small_radius(&k, SharpCuts::Ends).unwrap(),
+            SmallRadius::Nowhere
+        );
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
     }
 }

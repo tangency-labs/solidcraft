@@ -4586,3 +4586,37 @@ fn a_step_shorter_than_the_tolerance_does_not_open_an_outline() {
         }
     }
 }
+
+/// #42492's outline, a cubic Bézier that turns back just before its end, extruded from -20 to -5.
+/// The far cap's curves are then placed on their own and take the cuts of the near cap's, so the
+/// walls meet both: a valid solid of the area, 133.08 along the Bézier (the integral of x dy, in
+/// fractions) plus 23.7 (40 - 10.9), times 15.
+#[test]
+fn an_outline_that_turns_back_extrudes_between_two_levels_below_its_plane() {
+    all_fixes();
+    let corners = [v(23.7, 10.9), v(23.7, 40.0), v(0.0, 40.0), v(0.0, 0.0)];
+    let mut segs = vec![Seg2::Cubic {
+        p0: v(0.0, 0.0),
+        p1: v(12.0, 5.0),
+        p2: v(24.0, 11.0),
+        p3: corners[0],
+    }];
+    segs.extend(corners.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }));
+    let region = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let plane = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+    };
+    let want = 15.0 * (133.08 + 23.7 * (40.0 - 10.9));
+    for (lo, hi) in [(-20.0, -5.0), (5.0, 20.0)] {
+        let body = extrude_planar_regions(&plane, std::slice::from_ref(&region), lo, hi).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{lo}: {}", report.text);
+        let got = body.volume(1e-10).unwrap();
+        assert!((got - want).abs() <= 1e-7 * want, "{lo}: {got} vs {want}");
+    }
+}

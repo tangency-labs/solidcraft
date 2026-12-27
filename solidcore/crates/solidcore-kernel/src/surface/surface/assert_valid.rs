@@ -1821,7 +1821,7 @@ pub fn grid_has_non_monotonic_points_to_rounding(
 /// homogeneous half of `Hom::euclid` has nothing to contribute here. The weight is
 /// in the bound through `|P| = |x| / |w|`, which a bound on the coordinates alone misses
 /// (a sphere's pole rows carry `w = sqrt(2) / 2`).
-fn step_within_rounding(p0: Point3, p1: Point3) -> f64 {
+pub(crate) fn step_within_rounding(p0: Point3, p1: Point3) -> f64 {
     let (l0, l1) = (p0.length(), p1.length());
     2.0 * UNIT * (l0 + l1) + gamma(3) * (l0 + l1)
 }

@@ -5645,6 +5645,112 @@ fn a_profile_bezier_with_an_ordinary_end_extrudes_one_wall_per_curve() {
     assert_eq!(body.counts().unwrap()[0], 5);
 }
 
+/// #42492's outlines: a cubic Bézier from (0, 0) through (12, 5) and (24, 11) that turns back
+/// just before its end `end`, closed by lines up to y = 40, along it to x = 0 and down. `p`
+/// places a point of the outline.
+fn back_turning_profile(p: impl Fn(f64, f64) -> [f64; 3], end: [f64; 2]) -> Vec<Curve> {
+    let corners = [end, [end[0], 40.0], [0.0, 40.0], [0.0, 0.0]].map(|[x, y]| p(x, y));
+    let mut curves = vec![Curve::Nurbs {
+        degree: 3,
+        points: [[0.0, 0.0], [12.0, 5.0], [24.0, 11.0], end]
+            .map(|[x, y]| {
+                let q = p(x, y);
+                [q[0], q[1], q[2], 1.0]
+            })
+            .to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }];
+    curves.extend(corners.windows(2).map(|w| Curve::Line {
+        start: w[0],
+        end: w[1],
+    }));
+    curves
+}
+
+/// #42492: a Bézier that turns back just inside its end, where the cut at a sharp end does not
+/// reach, extruded 5 mm: a valid solid of the outline's area times 5. By Green's theorem the
+/// area is the integral of x dy along the Bézier, exactly 133.08, 125.95 and 135.2273 (the
+/// polynomials integrated in fractions), plus x (40 - y) of its end for the line up from there.
+#[test]
+fn a_profile_bezier_that_turns_back_before_its_end_extrudes_to_a_solid() {
+    rig_fixes();
+    for (end, along) in [
+        ([23.7, 10.9], 133.08),
+        ([23.0, 10.6], 125.95),
+        ([23.96, 10.985], 135.2273),
+    ] {
+        let want = 5.0 * (along + end[0] * (40.0 - end[1]));
+        let body = extrude(
+            &back_turning_profile(|x, y| [x, y, 0.0], end),
+            Z,
+            5.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{end:?}: {e:?}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{end:?}");
+        let v = body.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "{end:?}: {v} vs {want}");
+    }
+}
+
+/// #42492's outlines set 40 mm out along X in the XZ plane and turned a whole turn about Z. By
+/// Pappus the volume is 2 pi (40 A + M), A the area as above and M the outline's integral of
+/// x^2 / 2 dy: 1067.500821428571, 983.121666666667 and 1094.106729333333 along the Bézier (in
+/// fractions) plus x^2 (40 - y) / 2 of its end.
+#[test]
+fn a_profile_bezier_that_turns_back_before_its_end_revolves_to_a_solid() {
+    rig_fixes();
+    for (end, along, moment) in [
+        ([23.7, 10.9], 133.08, 1067.500821428571),
+        ([23.0, 10.6], 125.95, 983.121666666667),
+        ([23.96, 10.985], 135.2273, 1094.106729333333),
+    ] {
+        let up = 40.0 - end[1];
+        let area = along + end[0] * up;
+        let want = TAU * (40.0 * area + moment + end[0] * end[0] * up / 2.0);
+        let profile = back_turning_profile(|x, y| [x + 40.0, 0.0, y], end);
+        let body =
+            revolve(&profile, [0.0; 3], Z, TAU, true).unwrap_or_else(|e| panic!("{end:?}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{end:?}: {}", report.text);
+        let v = body.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "{end:?}: {v} vs {want}");
+    }
+}
+
+/// A cubic Bézier with both handles on (10, 5), from (0, 0) to (0, 1.5) and closed by the line
+/// between those (#42492): its polygon turns back by 173 degrees at the doubled point, though the
+/// curve's bend is wide enough for the check. Extruded 5 mm it is a valid solid of five times the
+/// area, the integral of x dy along the Bézier: 27/4 mm^2.
+#[test]
+fn a_profile_bezier_with_both_handles_on_one_point_extrudes_to_a_solid() {
+    rig_fixes();
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [10.0, 5.0, 0.0, 1.0],
+                [10.0, 5.0, 0.0, 1.0],
+                [0.0, 1.5, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        Curve::Line {
+            start: [0.0, 1.5, 0.0],
+            end: [0.0; 3],
+        },
+    ];
+    let body = extrude(&profile, Z, 5.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = body.volume(1e-10).unwrap();
+    let want = 5.0 * 6.75;
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+}
+
 /// #22184's profile traversed the other way round: its Bézier starts with the sharp turn.
 fn reversed(profile: Vec<Curve>) -> Vec<Curve> {
     profile

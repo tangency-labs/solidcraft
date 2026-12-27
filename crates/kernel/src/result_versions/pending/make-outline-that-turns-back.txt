@@ -1,0 +1,1 @@
+make: an outline with a curve that turns back within a small part of its length, refused before, is swept to a solid, cut round the turn (#42492)

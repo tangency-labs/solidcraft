@@ -20,8 +20,8 @@
 //! face per piece, and lines and arcs still sweep into planes and cylinders. Curve sweeps
 //! along a path (`split_profiles` in `geometry`) keep upstream's split.
 //! Not upstream (#22184): the profile's split at its discontinuities also cuts a
-//! B-spline piece exactly where it turns too sharply at an end for the result's check
-//! (`BSplineCurve::split_sharp_ends`), so each edge passes it with the same geometry.
+//! B-spline piece exactly where it turns too sharply for the result's check
+//! (`BSplineCurve::split_sharp_turns`), so each edge passes it with the same geometry.
 //! Not upstream (WR-409, tangency-labs/solidcore#1113): a profile that bounds no planar
 //! face becomes wires joined where its curves meet (`join_profile_wire_ends`).
 //! Not upstream (WR-442, tangency-labs/solidcore#478): after a full turn's
@@ -320,47 +320,99 @@ fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BS
     Ok(out)
 }
 
-fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -> Result<()> {
+/// The curves of a profile cut where the swept walls need it. `about` is the axis the profile is
+/// turned about, `None` where it moves along a line. `far` is the same profile moved to the
+/// sweep's other end, where the caller placed it: it takes the same cuts, so that the walls meet
+/// both alike.
+fn split(
+    a: &impl PrimitiveAccess,
+    b: BrepId,
+    curves: &mut Vec<Option<Curve>>,
+    mut far: Option<&mut Vec<Option<Curve>>>,
+    about: Option<(Point3, Vec3)>,
+) -> Result<()> {
+    let k = a.kernel(b)?;
+    let tol = a.brep(b)?.tolerance();
     let mut index = 0;
+    let mut far_index = 0;
     while let Some(slot) = curves.get(index) {
         let curve = slot
             .as_ref()
             .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoCurveGiven))?;
-        let k = a.kernel(b)?;
         // `((SmBSplineCurve *)cr3DCurves[ii])->SubdivideAtDiscontinuity(..)`: the curve with
         // the NURB its own `GetOrCreateGwNurbPointer` makes (a line's lazy NURB), not a copy
         // of its bare base, which has none and refuses (`make_nurb`, 1001).
         let spline = matches!(curve.kind(), CurveKind::BSpline(_));
-        let curve = bspline_with_nurb(k, curve)?
-            .ok_or_else(|| SolidError::invalid_input(OP, "non B-spline continuity input"))?;
+        let with_nurb = |curve: &Curve| {
+            bspline_with_nurb(k, curve)?
+                .ok_or_else(|| SolidError::invalid_input(OP, "non B-spline continuity input"))
+        };
         // fork c8f6a31 (WR-662): SER(SubdivideAtDiscontinuity(..)).
-        let mut pieces = joined_free_form(k, &curve, a.brep(b)?.tolerance())?;
-        // Not upstream (#22184): a B-spline piece that turns too sharply at an end for the
-        // result's check (test 14) is cut there exactly, so each edge passes it with the
-        // profile's own geometry.
+        let mut pieces = joined_free_form(k, &with_nurb(curve)?, tol)?;
+        // Not upstream (#22184): a B-spline piece that turns too sharply for the result's
+        // check (test 14) is cut there exactly, so each edge passes it with the profile's own
+        // geometry. A piece whose control polygon alone turns back on itself takes knots there,
+        // so its wall passes test 5.
+        let mut sharp = false;
         if spline {
             let mut cut = Vec::new();
             for piece in pieces {
-                match piece.split_sharp_ends(k)? {
-                    Some(more) => cut.extend(more),
+                match piece.split_sharp_turns(k)? {
+                    Some(more) => {
+                        cut.extend(more);
+                        sharp = true;
+                    }
                     None => cut.push(piece),
+                }
+            }
+            for piece in &mut cut {
+                if let Some(refined) = piece.unfolded(about)? {
+                    *piece = refined;
+                    sharp = true;
                 }
             }
             pieces = cut;
         }
-        if pieces.len() > 1 {
-            let count = pieces.len();
-            curves.splice(
-                index..=index,
-                pieces.iter().cloned().map(|c| Some(Curve::from(c))),
-            );
-            index += count;
-        } else {
-            index += 1;
+        if let Some(far) = far.as_deref_mut() {
+            let curve = far
+                .get(far_index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoCurveGiven))?;
+            let whole = with_nurb(curve)?;
+            let same = if sharp {
+                pieces
+                    .iter()
+                    .map(|piece| whole.cut_like(k, piece))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                joined_free_form(k, &whole, tol)?
+            };
+            far_index = replace(far, far_index, same, sharp);
         }
+        index = replace(curves, index, pieces, sharp);
     }
     Ok(())
 }
+
+/// `pieces` put in the place of the curve at `index`, which stays where it is the only piece
+/// and not `changed`. Returns the index after them.
+fn replace(
+    curves: &mut Vec<Option<Curve>>,
+    index: usize,
+    pieces: Vec<BSplineCurve>,
+    changed: bool,
+) -> usize {
+    if pieces.len() < 2 && !changed {
+        return index + 1;
+    }
+    let next = index + pieces.len();
+    curves.splice(
+        index..=index,
+        pieces.into_iter().map(|c| Some(Curve::from(c))),
+    );
+    next
+}
+
 /// `(SmBSplineCurve*)` of a split piece: the B-spline every curve kind the split
 /// makes is built on.
 fn piece_as_bspline(curve: Curve) -> Result<BSplineCurve> {
@@ -634,8 +686,7 @@ impl PrimitiveCreation {
         let previous = a.kernel(brep)?.context.doing_boolean();
         a.kernel_mut(brep)?.context.set_doing_boolean(true);
         let result = (|| {
-            split(a, brep, &mut start)?;
-            split(a, brep, &mut end)?;
+            split(a, brep, &mut start, Some(&mut end), None)?;
             let profiles = (
                 start.into_iter().flatten().collect(),
                 end.into_iter().flatten().collect(),
@@ -672,7 +723,7 @@ impl PrimitiveCreation {
         a.kernel_mut(brep)?.context.set_doing_boolean(true);
         let result = (|| {
             if options.test_continuity {
-                split(a, brep, curves)?;
+                split(a, brep, curves, None, None)?;
             }
             if options.repetitions == 1 {
                 // Active USE_NEW_ANALYTICS branch, including distance==0.
@@ -1049,7 +1100,7 @@ impl PrimitiveCreation {
             // rotation: a full-turn ring with both caps on its seam, for a request of no volume
             refuse_vanishing_turn(angle_deg)?;
             if options.test_continuity {
-                split(a, brep, curves)?;
+                split(a, brep, curves, None, Some((axis_base, axis)))?;
             }
             if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
                 let axis = if angle_deg < 0.0 { -axis } else { axis };
