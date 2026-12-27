@@ -3949,8 +3949,8 @@ fn dragging_one_end_of_ten_pieces_of_a_long_spline_measures_two_of_them() {
 }
 
 /// A control point spline as a projection of another sketch's spline reads it.
-fn control_spline(points: &[[f64; 2]], periodic: bool) -> LinkGeom {
-    LinkGeom::Spline { pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(), control: true, degree: 3, periodic, nurbs: None }
+fn control_spline(points: &[[f64; 2]]) -> LinkGeom {
+    LinkGeom::Spline { pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(), control: true, degree: 3, periodic: false, nurbs: None }
 }
 
 /// Ids for the points of the spline `geom`: `p1`, `p2` and so on, a closed one by fit points with its
@@ -4004,8 +4004,8 @@ fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
     let kinds = [
         ("open", fit(&[[-30.0, 0.0], [-20.0, 16.0], [30.0, 0.0]])),
         ("closed", fit(&[[20.0, 0.0], [5.0, 12.0], [-20.0, 0.0], [0.0, -10.0], [20.0, 0.0]])),
-        ("open, control points", control_spline(&[[-30.0, 0.0], [-25.0, 20.0], [0.0, 12.0], [10.0, 20.0], [30.0, 0.0]], false)),
-        ("closed, control points", control_spline(&[[20.0, 0.0], [12.0, 18.0], [-10.0, 9.0], [-20.0, -4.0], [3.0, -12.0]], true)),
+        ("open, control points", control_spline(&[[-30.0, 0.0], [-25.0, 20.0], [0.0, 12.0], [10.0, 20.0], [30.0, 0.0]])),
+        ("closed, control points", control_spline(&[[20.0, 0.0], [12.0, 18.0], [-10.0, 9.0], [-20.0, -4.0], [3.0, -12.0], [20.0, 0.0]])),
     ];
     for ((kind, geom), by_ids) in kinds.into_iter().flat_map(|kind| [(kind.clone(), true), (kind, false)]) {
         let what = format!("{kind}, by {}", if by_ids { "ids" } else { "shape" });
@@ -4136,8 +4136,8 @@ fn a_piece_stays_on_its_loop_of_a_figure_eight_and_on_a_source_moved_by_its_leng
 #[test]
 fn a_piece_of_a_spline_with_handles_is_released_in_place_when_that_is_reversed() {
     let chain = [
-        control_spline(&[[-30.0, 0.0], [-28.0, 8.0], [-25.0, 14.0], [-20.0, 16.0]], false),
-        control_spline(&[[-20.0, 16.0], [-10.0, 20.0], [20.0, 9.0], [30.0, 0.0]], false),
+        control_spline(&[[-30.0, 0.0], [-28.0, 8.0], [-25.0, 14.0], [-20.0, 16.0]]),
+        control_spline(&[[-20.0, 16.0], [-10.0, 20.0], [20.0, 9.0], [30.0, 0.0]]),
     ];
     let ids = ["p1", "p2", "p3"].map(String::from);
     let mut sk = Sketch::new();
@@ -4385,11 +4385,11 @@ fn the_ids_of_a_spline_count_unless_it_hangs_on_projected_points() {
     assert!(!counts(&sk, through));
 }
 
-/// Twelve points round a circle of radius 20, by fit points and by control points, with a piece over
-/// the quarter from the fourth to the seventh. By fit points the spline starts at the first and by
-/// control points at the second. Without that point it starts a twelfth of the way on, and reversed as
-/// well it runs from another place the other way. The piece stays on its quarter, but for what the point
-/// less does to the shape: about 2.5 mm by control points, where a twelfth is 10.
+/// Twelve points round a circle of radius 20, with a piece over the quarter from the fourth to the
+/// seventh. Without the first point the spline starts a twelfth of the way on, and reversed as well it
+/// runs from there the other way. The piece stays on its quarter, but for what the point less does to
+/// the shape, 0.2 mm by calculation, where a twelfth of the way is 10. By control points nothing tells
+/// where the start was, once its point is gone: the piece is released where it is.
 #[test]
 fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
     let far = 300.0_f64.sqrt();
@@ -4398,43 +4398,67 @@ fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
     let points: Vec<[f64; 2]> = (0..12).map(|i| turned(quarter[i % 3], i / 3)).collect();
     let ring = |points: &[[f64; 2]], control: bool| {
         let mut points = points.to_vec();
-        if control {
-            return control_spline(&points, true);
-        }
         points.push(points[0]);
-        fit(&points)
+        if control { control_spline(&points) } else { fit(&points) }
     };
     for control in [false, true] {
         let geom = ring(&points, control);
         let ids = point_ids(&geom);
         let (mut sk, link, curve) = projected(geom);
         note(&mut sk, &ids, true);
-        // The fourth point is a quarter of the way round. By control points the curve starts at the second.
-        let first = if control { 2.0 / 12.0 } else { 3.0 / 12.0 };
         let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
-        let (from, to) = (place(first), place(first + 0.25));
+        let (from, to) = (place(3.0 / 12.0), place(6.0 / 12.0));
         let piece = cut(&mut sk, curve, from, to);
         let before = along(&sk, &piece);
-        for (gone, reversed) in [(0, false), (0, true), (1, false), (1, true)] {
-            let (mut fewer, mut left) = (points.clone(), ids[..12].to_vec());
-            fewer.remove(gone);
-            left.remove(gone);
+        for reversed in [false, true] {
+            let (mut fewer, mut left) = (points[1..].to_vec(), ids[1..12].to_vec());
             if reversed {
                 fewer.reverse();
                 left.reverse();
             }
-            if !control {
-                left.push(left[0].clone());
-            }
+            left.push(left[0].clone());
+            let what = format!("control {control}, reversed {reversed}");
             let mut now = sk.clone();
             note(&mut now, &left, true);
             let update = now.update_link_detail(&link, &[ring(&fewer, control)]).unwrap();
-            assert!(update.released.is_empty(), "{update:?}");
+            assert_eq!(update.released, if control { vec![piece.clone()] } else { Vec::new() }, "{what}");
             let miss = along(&now, &piece).iter().zip(&before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
-            assert!(miss < 4.0, "control {control}, without {gone}, reversed {reversed}: {miss} off");
-            assert_refreshed(&now, "a point less");
+            assert!(miss < if control { 1e-9 } else { 1.0 }, "{what}: {miss} off");
         }
     }
+}
+
+/// The ids of a spline drawn in the sketch, in its order. One that ends where it starts is closed, and
+/// has one id there, the same whichever way it runs, whether one point lies there or two. A periodic
+/// one by control points is projected as an open spline from the first to the last, so it counts as
+/// open.
+#[test]
+fn a_closed_spline_has_one_id_where_it_starts_and_ends() {
+    let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|p| Vec2::new(p[0], p[1]));
+    let order = |twice: bool, loop_of_controls: bool, reversed: bool| {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<usize> = square.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        if !loop_of_controls {
+            pts.push(if twice { sk.add_point(square[0], None).unwrap() } else { pts[0] });
+        }
+        if reversed {
+            pts.reverse();
+        }
+        let kind = CurveKind::Spline { pts, control: loop_of_controls, degree: 3, periodic: true, nurbs: None, handles: Vec::new() };
+        let spline = sk.add_curve(kind, None).unwrap();
+        sk.point_order(&sk.curves[spline].id).unwrap()
+    };
+    for twice in [false, true] {
+        let (was, now) = (order(twice, false, false), order(twice, false, true));
+        assert!(was.closed && now.closed);
+        assert_eq!(was.points, ["p1", "p2", "p3", "p4", "p1"]);
+        assert_eq!(now.points, ["p1", "p4", "p3", "p2", "p1"]);
+        assert_eq!(was.turned_to(&now), Some(true));
+    }
+    let (was, now) = (order(false, true, false), order(false, true, true));
+    assert!(!was.closed && !now.closed);
+    assert_eq!(was.points, ["p1", "p2", "p3", "p4"]);
+    assert_eq!(was.turned_to(&now), Some(true));
 }
 
 /// A release that keeps `cut_order` without knowing it can store the projection again from a source

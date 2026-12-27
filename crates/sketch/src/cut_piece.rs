@@ -86,11 +86,6 @@ impl Place {
     }
 }
 
-/// Of a curve with a start of its own: where that is on it once it is reversed and closed, as a
-/// share of its length. `None` within: at another place, which only the shape tells.
-#[derive(Clone, Copy, Debug)]
-struct OwnStart(Option<f64>);
-
 /// A piece as it is stored, and the places of its ends, of which the first is in the first turn.
 #[derive(Clone, Debug)]
 struct Piece {
@@ -120,6 +115,11 @@ fn flat(q: &HPoint) -> Option<Vec2> {
 
 fn lifted(p: Vec2) -> Vec3 {
     Vec3::new(p.x, p.y, 0.0)
+}
+
+/// Whether a curve with these ends is closed.
+pub(crate) fn at_one_place(first: Vec2, last: Vec2) -> bool {
+    first.dist(last) < 1e-9
 }
 
 /// The clamped B-spline over `points`, its inner knots evenly spaced, as a control spline without
@@ -197,7 +197,7 @@ impl Source {
         }
         let knots: Vec<f64> = knots.iter().map(|k| if *k >= hi { 1.0 } else { (k - lo) / (hi - lo) }).collect();
         let rational = ctrl.windows(2).any(|w| matches!(w, [a, b] if a.w != b.w));
-        let closed = flat(ctrl.first()?)?.dist(flat(ctrl.last()?)?) < 1e-9;
+        let closed = at_one_place(flat(ctrl.first()?)?, flat(ctrl.last()?)?);
         let start = flat(ctrl.first()?)?;
         if ctrl.iter().all(|q| flat(q) == Some(start)) {
             return None;
@@ -334,46 +334,24 @@ impl Source {
         Some([share(a)?, share(b)?])
     }
 
-    /// The place of point `at` of the `points` it is drawn through or by, as a share of its length: a
-    /// closed curve has a span from each to the next. `None` where it has another number of spans.
-    fn share_of_point(&self, at: f64, points: usize) -> Option<f64> {
+    /// The place of point `at` of the `points` this closed curve is drawn through, as a share of its
+    /// length: it has a span from each to the next. `None` where it has another number of spans.
+    fn share_of_point(&self, at: usize, points: usize) -> Option<f64> {
         let mut breaks = self.knots.clone();
         breaks.dedup();
-        if breaks.len() != points + 1 {
-            return None;
-        }
-        let at = at.rem_euclid(points as f64);
-        let k = (at.floor() as usize).min(points - 1);
-        let (a, b) = (*breaks.get(k)?, *breaks.get(k + 1)?);
-        self.share_at(a + (b - a) * (at - k as f64))
+        (breaks.len() == points + 1).then(|| breaks.get(at).copied()).flatten().and_then(|u| self.share_at(u))
     }
 
     /// Where the start of this closed curve is on `new`, as a share of its length, by the points both
-    /// run through. A spline by control points starts between two of them, or at one's middle knot.
+    /// run through. `None` where none of them tells, as for a control point spline that has lost the
+    /// point it starts at.
     fn start_on(&self, new: &Source, was: &SourceOrder, now: &SourceOrder, reversed: bool) -> Option<f64> {
         let (old, fresh) = (was.once(), now.once());
-        let at_a_point = was.starts_at_a_point() && now.starts_at_a_point();
-        // How many points after its first a spline by control points of this degree starts.
-        let first = |degree: usize| if at_a_point { 0.0 } else { (degree as f64 - 1.0) * 0.5 };
-        let (from, to) = (first(self.degree), first(new.degree));
-        let place = |id: &String| fresh.iter().position(|q| q == id).map(|i| i as f64);
-        let around = |i: f64| old.get(i as usize % old.len().max(1)).and_then(place);
-        let there = [around(from.floor()), around(from.ceil())];
-        if (at_a_point || !reversed) && there == [Some(from.floor()), Some(from.ceil())] {
-            return Some(0.0);
-        }
-        if let [Some(a), Some(b)] = there {
-            let (apart, round) = ((a - b).abs(), fresh.len() as f64);
-            if apart < 1.5 {
-                return new.share_of_point((a + b) * 0.5 - to, fresh.len());
-            }
-            if apart > round - 1.5 {
-                return new.share_of_point(round - 0.5 - to, fresh.len());
-            }
-        }
-        // Its start is gone: by the first point that is still there.
-        let (i, j) = old.iter().enumerate().find_map(|(i, id)| Some((i as f64, place(id)?)))?;
-        let (was, is) = (self.share_of_point(i - from, old.len())?, new.share_of_point(j - to, fresh.len())?);
+        let place = |id: &String| fresh.iter().position(|q| q == id);
+        // By the first point that is still there, mostly the start itself.
+        let (i, j) = old.iter().enumerate().find_map(|(i, id)| Some((i, place(id)?)))?;
+        let share = |of: &Source, at: usize, points: usize| if at == 0 { Some(0.0) } else { of.share_of_point(at, points) };
+        let (was, is) = (share(self, i, old.len())?, share(new, j, fresh.len())?);
         Some(if reversed { is + was } else { is - was })
     }
 
@@ -401,11 +379,11 @@ impl Source {
     /// change ends when it is tilted) have none. An open edge that seems reversed has to be so as
     /// clearly as any other curve. Nothing is told of a closed curve that was opened or an open one
     /// closed. `None` where the shapes don't tell.
-    fn read_as(&self, new: &Source, start: Option<OwnStart>) -> Option<bspline::Carried> {
+    fn read_as(&self, new: &Source, start: Option<f64>) -> Option<bspline::Carried> {
         let (was, now) = (|s: f64| self.point_at_share(s).map(lifted), |s: f64| new.point_at_share(s).map(lifted));
         match start {
             _ if self.closed != new.closed => Some(bspline::Carried::default()),
-            Some(OwnStart(start)) => bspline::carried_from_start(was, now, self.closed, start),
+            Some(_) => bspline::carried_from_start(was, now, self.closed, start),
             None => bspline::carried_edge(was, now, self.closed),
         }
     }
@@ -1074,16 +1052,12 @@ impl Sketch {
         }
     }
 
-    /// `None` for a curve without a start of its own: a model edge, or an ellipse. A curve of another
-    /// sketch has the one it was drawn with. Reversed it has the same, if it is closed, but for a
-    /// periodic control point spline, which starts between two of its points.
-    fn own_start(&self, curve: &Curve) -> Option<OwnStart> {
+    /// Where a curve with a start of its own has that start once it is reversed: a closed curve of
+    /// another sketch where it was. `None` for a model edge, and for an ellipse.
+    fn own_start(&self, curve: &Curve) -> Option<f64> {
         let link = self.link(curve.link.as_deref()?)?;
-        match (&link.source, &curve.kind) {
-            (LinkSource::SketchCurve { .. }, CurveKind::Spline { control: true, periodic: true, .. }) => Some(OwnStart(None)),
-            (LinkSource::SketchCurve { .. }, CurveKind::Spline { .. } | CurveKind::Conic { .. }) => Some(OwnStart(Some(0.0))),
-            _ => None,
-        }
+        let drawn = matches!(link.source, LinkSource::SketchCurve { .. });
+        (drawn && matches!(curve.kind, CurveKind::Spline { .. } | CurveKind::Conic { .. })).then_some(0.0)
     }
 
     fn place_cut_piece(&mut self, ci: usize, new: &Source, reading: bspline::Carried, span: [f64; 2]) -> bool {

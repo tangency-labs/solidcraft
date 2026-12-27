@@ -11,14 +11,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 
+use crate::cut_piece::at_one_place;
 use crate::link::near_point;
 use crate::model::{CurveKind, Sketch};
 
 /// The ids of the points of a spline or conic, in the order it runs through them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceOrder {
-    /// None for a drawn 3D curve, which nothing reverses. A closed spline by fit points has its first
-    /// point again at the end, one by control points doesn't.
+    /// None for a drawn 3D curve, which nothing reverses. One that ends where it starts has the same
+    /// id there and there.
     pub points: Vec<String>,
     /// It ends where it starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -59,11 +60,6 @@ impl SourceOrder {
             [first, between @ .., last] if first == last => self.points.get(..=between.len()).unwrap_or(&[]),
             all => all,
         }
-    }
-
-    /// Closed, it starts at its first point. One by control points starts between some of them.
-    pub(crate) fn starts_at_a_point(&self) -> bool {
-        self.points.len() > 1 && self.points.first() == self.points.last()
     }
 
     /// Whether the curve runs the other way in the order `now`. Where one that was open and is has both
@@ -109,12 +105,22 @@ impl Sketch {
             return None;
         }
         let curve = self.curves.get(ci).filter(|c| c.link.is_none())?;
-        let (points, closed) = match &curve.kind {
-            CurveKind::Spline { pts, periodic, .. } => (pts.clone(), *periodic || pts.first() == pts.last()),
+        // A periodic one by control points is projected as an open one, from the first to the last.
+        let (points, periodic) = match &curve.kind {
+            CurveKind::Spline { pts, control, periodic, .. } => (pts.clone(), *periodic && !*control),
             CurveKind::Conic { a, b, .. } => (vec![*a, *b], false),
             _ => return None,
         };
-        let points = points.into_iter().map(|p| self.points.get(p).map(|p| p.id.clone())).collect::<Option<_>>()?;
+        let closed = periodic || at_one_place(self.point(*points.first()?)?, self.point(*points.last()?)?);
+        let mut points = points.into_iter().map(|p| self.points.get(p).map(|p| p.id.clone())).collect::<Option<Vec<_>>>()?;
+        // Two points may lie there, drawn one by one: of whichever comes first, one id.
+        if closed && let Some(id) = points.first().min(points.last()).cloned() {
+            points.pop();
+            points.push(id.clone());
+            if let Some(first) = points.first_mut() {
+                *first = id;
+            }
+        }
         Some(SourceOrder { points, closed, replaced: Vec::new() })
     }
 

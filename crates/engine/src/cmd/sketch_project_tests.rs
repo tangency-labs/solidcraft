@@ -11271,8 +11271,9 @@ fn a_profile_on_a_projected_arch_stays_closed_when_the_arch_gains_a_point() {
 
 /// A piece trimmed from a projected spline is the same stretch of it when the source is reversed,
 /// and goes along when it is then moved by (1, 2), with a save and an open before that or not, and
-/// after Undo and Redo. The hill keeps its part right of x = -10, and the closed spline its half left
-/// of x = 0. The S curve is the same after half a turn: only its points say that it was reversed.
+/// after Undo and Redo. The hill keeps its part right of x = -10, the closed spline its half left of
+/// x = 0, and the loop all from where it first gets there. The S curve is the same after half a turn:
+/// only its points say that it was reversed.
 #[test]
 fn a_piece_stays_on_its_part_when_its_source_is_reversed_and_then_moved() {
     let s_points: Vec<[f64; 2]> = [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0].map(at_s).to_vec();
@@ -11280,11 +11281,16 @@ fn a_piece_stays_on_its_part_when_its_source_is_reversed_and_then_moved() {
         ("hill", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}), -10.0, [-30.0, 0.0]),
         ("S curve", json!({"points": s_points}), -10.0, at_s(-30.0)),
         ("ring", json!({"points": [[20, 0], [5, 12], [-20, 0], [0, -10]], "periodic": true}), 0.0, [20.0, 0.0]),
+        // Two points where it starts and ends.
+        ("ring closed by hand", json!({"points": [[20, 0], [5, 12], [-20, 0], [0, -10], [20, 0]], "periodic": true}), 0.0, [20.0, 0.0]),
+        // Projected as an open spline from the first point to the last.
+        ("loop of control points", json!({"points": [[20, 0], [12, 18], [-10, 9], [-20, -4], [3, -12]], "periodic": true}), 0.0, [20.0, 0.0]),
     ];
     for (what, points, x, away) in cases {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
-        run(&mut s, "sketch.spline.fit_point", points);
+        let by = if what.contains("control") { "sketch.spline.control_point" } else { "sketch.spline.fit_point" };
+        run(&mut s, by, points);
         run(&mut s, "sketch.finish", json!({}));
         let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
         run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
