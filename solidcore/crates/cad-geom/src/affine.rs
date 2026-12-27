@@ -47,7 +47,7 @@ pub fn linear_determinant(m: &Matrix) -> f64 {
 /// of its sines and cosines, and a matrix that is a rigid motion only within some tolerance can
 /// stretch by as much: each has its own number, just above 1.
 ///
-/// The square of the largest singular value of L is the largest eigenvalue of LᵀL, whose entries
+/// The square of the largest singular value of L is the largest eigenvalue of `LᵀL`, whose entries
 /// are the dot products of the images of the axes; no eigenvalue is past the largest absolute row
 /// sum. For a uniform scale with any turn or mirror, and for scales along the axes, that sum is
 /// the eigenvalue itself; for a shear it is above it.
@@ -1494,7 +1494,7 @@ mod turned_about_axis_tests {
 
     /// By hand, the largest singular value rounded up: 1 for a turn and for a mirror; 2 for a
     /// scale of 2, turned or mirrored too; the largest of three scales along the axes. A shear by
-    /// 1 stretches its long diagonal by (1 + √5)/2 = 1.618; its LᵀL is [[1, 1], [1, 2]], whose row
+    /// 1 stretches its long diagonal by (1 + √5)/2 = 1.618; its `LᵀL` is [[1, 1], [1, 2]], whose row
     /// sum gives √3 = 1.732, above it.
     #[test]
     fn the_most_a_map_stretches_is_never_below_what_it_does() {
