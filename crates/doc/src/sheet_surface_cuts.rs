@@ -479,6 +479,56 @@ fn ends_bends(
     })
 }
 
+/// The bends (their zones' places in `dev`) the walls `group` of `q`'s body end: a bend whose zone
+/// or one of whose panels the walls `reach` among the flat's `pieces`, along one of whose two
+/// tangent lines an edge of the walls runs, as `folded` reads it in the flat: the new end of a
+/// panel beside a bend that a cut took whole, flush with it. An edge runs along a line where one
+/// of the chords between its points at `sag` shares a stretch with it, within `near`
+/// ([`cad_geom::runs_along::share_a_stretch`]); one that only crosses the line or meets it at a
+/// point does not (an edge across the sheet's thickness lies at one point of the flat).
+fn bends_ended(
+    q: &Query,
+    folded: &Folded,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    (group, reach): (&[usize], &BTreeSet<usize>),
+    sag: f64,
+    near: f64,
+) -> Vec<usize> {
+    let beside = |z: usize, panels: &[usize; 2]| {
+        reach.iter().any(|k| match pieces.get(*k).map(|p| p.0) {
+            Some(Piece::Zone(w) | Piece::Tab(w, _)) if w == z => true,
+            Some(Piece::Panel(i) | Piece::Tab(_, i)) => panels.contains(&i),
+            _ => false,
+        })
+    };
+    // The walls' edges in the flat, as the chords between their points; an edge with a point the
+    // flat does not read is left out.
+    let mut chords: Vec<Seg2> = Vec::new();
+    for f in group {
+        for l in q.face_loops(*f).unwrap_or_default() {
+            let TopoLoop::Edges(edges) = l else { continue };
+            for (e, _) in edges {
+                let points = q.edge_points(e as usize, sag).unwrap_or_default();
+                let Some(flat) = points.iter().map(|(_, p)| folded.read(*p).map(|(_, d)| d.at)).collect::<Option<Vec<Vec2>>>() else { continue };
+                chords.extend(flat.iter().zip(flat.iter().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }));
+            }
+        }
+    }
+    dev.zones
+        .iter()
+        .enumerate()
+        .filter(|(z, zone)| {
+            beside(*z, &zone.panels)
+                && [zone.near, zone.far].into_iter().any(|[a, b]| {
+                    let line = Seg2::Line { a, b };
+                    chords.iter().any(|c| cad_geom::runs_along::share_a_stretch(c, &line, near))
+                })
+        })
+        .map(|(z, _)| z)
+        .collect()
+}
+
 /// A round that gives a flat panel material back can grow both broad faces. The face comparison
 /// includes these grown faces in `walls`, even though they are the rims of the round. Their
 /// outlines can reach the bend. The other faces must run square through the panel, meeting one
@@ -2820,6 +2870,10 @@ fn onto_panels(
     // Folded, the pieces of the flat (by their places in its list) that some wall of the cut
     // reaches.
     let mut touched: BTreeSet<usize> = BTreeSet::new();
+    // Folded, the bends (by their zones' places) the cut's walls end, an edge of them running along
+    // a tangent line of the bend: the only ones it can have taken whole with no wall across them
+    // while both their panels still hold them (see below).
+    let mut ended: BTreeSet<usize> = BTreeSet::new();
     // Panels lying face to face that a cut took through both of at once.
     let mut through_laps: BTreeSet<usize> = BTreeSet::new();
     // Unfolded, the flat's pieces: what of a panel's chart lies on another's material there.
@@ -2862,6 +2916,9 @@ fn onto_panels(
         let groups = if flat.is_none() { wall_groups(now, &qb, &folded, &pieces, &frames, walls, t, tol, sag)? } else { Vec::new() };
         for (group, reach) in groups {
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
+            if !sk.unfolded {
+                ended.extend(bends_ended(&qb, &folded, &dev, &pieces, (group.as_slice(), &reach), sag, tol * 10.0));
+            }
             // Walls that lie where bends end are the ends of the panels beside them, whichever of
             // the two a rounding reads them in: the panels' own reading takes them, and whether
             // the cut took the bend is read below.
@@ -3260,7 +3317,12 @@ fn onto_panels(
     // that no wall reaches is read by region (see [`held`]), and whether the body still has it at
     // one point of it; where it has not, the stretch is a cut of the sheet's. A cut that ends
     // where the bend does takes the stretch and nothing of the panel beside it, which by region
-    // holds it still (#39520): there it went if the body had it before the cut.
+    // holds it still (#39520): there it went if the body had it before the cut. Such a cut ends
+    // the panel there, with an edge along the bend's tangent line (`ended`). A stretch its panels
+    // hold that no wall of the cut ends or reaches is one the cut left, and it stays without a
+    // reading: a point of it can be read wrong where the bend ends at a tear relief, as there the
+    // bend's end lies on the side of the sheet beside it, and a ray along the bend meets those two
+    // faces at once.
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
             let (Piece::Zone(z), false, false) = (*piece, region.outer.segs.is_empty(), touched.contains(&k)) else { continue };
@@ -3281,7 +3343,8 @@ fn onto_panels(
                     Err(ShadowStep::Cancel(why)) => Err(why),
                     Err(ShadowStep::Keep) => Ok(false),
                 };
-                if across.iter().any(|r| region_holds(r, inner))
+                if !ended.contains(&z)
+                    || across.iter().any(|r| region_holds(r, inner))
                     || !is(now, solidcraft_kernel::PointClass::Outside)?
                     || !is(was, solidcraft_kernel::PointClass::Inside)?
                 {
