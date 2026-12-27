@@ -107,7 +107,7 @@ pub const GROWTH: f64 = 1.0 + REACH;
 /// its sag there, `(L / 32)^2 / (8 r)` for a curve `L` long curving at radius `r`, is missed.
 const SAMPLES: u32 = 32;
 
-/// A proved bound on how far `piece` (a moved edge's piece, [`offset_by_pieces`]) strays from `s`
+/// A proved bound on how far `piece` (a moved edge's piece, [`offset_measured`]) strays from `s`
 /// over `dom` ([`curve_surface_gap_bound_over_seams`], held to `tol`: past it, infinite), or `None`
 /// where it is not enclosed: a kernel that skips its proofs ("Certify geometry" off), a
 /// procedural blend (its net, which the bound reads, only approximates the definition it
@@ -146,7 +146,7 @@ fn moved_edge_gap(
 }
 
 /// The fraction of the tolerance below which the proved bound on a moved edge's distance from
-/// its surface stops tightening ([`offset_by_pieces`]: the bound is held to the tolerance, so a
+/// its surface stops tightening ([`offset_measured`]: the bound is held to the tolerance, so a
 /// hundredth of it is the scale asked).
 const GAP_BOUND_FLOOR: f64 = 1.0e-2;
 
@@ -773,6 +773,14 @@ fn corner(
     })
 }
 
+/// Whether a moved edge is proved on its surface as it is made ([`offset_measured`]) or is only
+/// tried: read at its spans' middles and no more, for a search that proves what it settles on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Proof {
+    Now,
+    Later,
+}
+
 /// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
 /// within a tenth of `tol` (measured at each span's middle and quarter points against the
 /// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece whose distance
@@ -790,29 +798,8 @@ fn corner(
 /// makes no piece.
 /// Where two pieces' offsets do not meet within the tolerance the curve turns at the knot (a
 /// corner, the offsets `2 d sin(a / 2)` apart for a turn `a`): refused.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn offset_by_pieces(
-    k: &Kernel,
-    s: &Surface,
-    dom: &Extent2d,
-    curve: &Curve,
-    ivl: &Extent1d,
-    distance: f64,
-    side: Side,
-    tol: f64,
-) -> Result<Curve> {
-    offset_measured(k, s, dom, curve, ivl, distance, side, tol, Proof::Now).map(|(c, _)| c)
-}
-
-/// Whether a moved edge is proved on its surface as it is made ([`offset_by_pieces`]) or is only
-/// tried: read at its spans' middles and no more, for a search that proves what it settles on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Proof {
-    Now,
-    Later,
-}
-
-/// [`offset_by_pieces`], with the farthest it measured the offset from the geodesics' own ends;
+///
+/// Gives the offset with the farthest it measured the offset from the geodesics' own ends;
 /// with [`Proof::Later`], neither read between the middles nor proved on the surface.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn offset_measured(
@@ -871,7 +858,23 @@ pub(super) fn offset_measured(
     Ok((end_to_end(pieces, tol)?, worst))
 }
 
-/// The ends of the pieces the offset of `curve` over `ivl` is made in ([`offset_by_pieces`]): its
+/// [`offset_measured`]'s curve alone, proved as it is made.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn offset_by_pieces(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    curve: &Curve,
+    ivl: &Extent1d,
+    distance: f64,
+    side: Side,
+    tol: f64,
+) -> Result<Curve> {
+    offset_measured(k, s, dom, curve, ivl, distance, side, tol, Proof::Now).map(|(c, _)| c)
+}
+
+/// The ends of the pieces the offset of `curve` over `ivl` is made in ([`offset_measured`]): its
 /// own, and each knot of the curve's own form between (a conic's are its rational quarters'),
 /// farther than `tol` along the curve from either end. One that cannot be read is a failure, not a
 /// curve without joints.
