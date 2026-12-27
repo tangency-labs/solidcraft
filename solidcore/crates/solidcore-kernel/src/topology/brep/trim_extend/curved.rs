@@ -2949,6 +2949,7 @@ mod tests {
             &edge.interval,
             5.0,
             Side::Left,
+            None,
             TOL,
         );
         assert!(
@@ -3633,6 +3634,7 @@ mod tests {
             &edge.interval,
             5.0,
             Side::Left,
+            None,
             TOL,
         ) {
             Err(SolidError::Unsupported { reason, .. }) => {
@@ -3944,6 +3946,7 @@ mod tests {
             &ivl,
             2.0,
             Side::Left,
+            None,
             TOL,
         )
         .unwrap();
@@ -3990,6 +3993,7 @@ mod tests {
                 &ivl,
                 2.0,
                 Side::Left,
+                None,
                 TOL
             ),
             Err(SolidError::Unsupported { .. })
