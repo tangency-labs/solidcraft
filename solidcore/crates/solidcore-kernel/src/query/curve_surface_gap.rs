@@ -6857,7 +6857,6 @@ fn bisected_surface_gap_bound(
             }
         }
     }
-    let feet_box = uv_window(&feet);
     // the first pieces with their ends' nearest points, over seams one across a seam cut there
     let mut starts: Vec<(f64, f64, [Point2; 2])> = Vec::new();
     for (ts, ws) in cuts.windows(2).zip(feet.windows(2)) {
@@ -6870,6 +6869,10 @@ fn bisected_surface_gap_bound(
             }
         }
     }
+    // (the ends the pieces cut at a seam were given on it are in the box as well: the net of a
+    // cone is off it most there, and that is part of the bound)
+    let ends: Vec<Point2> = starts.iter().flat_map(|&(_, _, ends)| ends).collect();
+    let feet_box = uv_window(&ends);
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
     // `enough`; infinite past `over_limit`, paired with the UV box of all endpoints visited)
     let run = |cn: &NurbsCurve,
@@ -6961,21 +6964,24 @@ fn bisected_surface_gap_bound(
     // surface ([`bisection_residual`]) is taken off `enough` and added to the bound, rounded
     // up, so a bound past the net's is not taken for the surface's. Limit a cone's residual to
     // the UV box the pieces actually visit, recomputed if intermediate drops widen it.)
-    let Some(to_surface) = bisection_residual(k, surface, &net, feet_box)? else {
+    let Some(at_first) = bisection_residual(k, surface, &net, feet_box)? else {
         return Ok(None);
     };
+    // (the largest residual a finite bound was given)
+    let widest = Cell::new(at_first);
     let with_surface_residual = |b: f64, used_box: Option<UvBox>| -> Result<Option<f64>> {
         if b == f64::INFINITY {
             return Ok(Some(f64::INFINITY));
         }
         let res = if used_box == feet_box {
-            to_surface
+            at_first
         } else {
             let Some(r) = bisection_residual(k, surface, &net, used_box)? else {
                 return Ok(None);
             };
             r
         };
+        widest.set(widest.get().max(res));
         if res == 0.0 {
             return Ok(Some(if b > over || !b.is_finite() {
                 f64::INFINITY
@@ -6990,55 +6996,76 @@ fn bisected_surface_gap_bound(
             bound
         }))
     };
-    let net_enough = if to_surface > 0.0 {
-        (Ivl::from(enough) - Ivl::from(to_surface)).lo
-    } else {
-        enough
-    };
-    let net_over = if to_surface > 0.0 {
-        (Ivl::from(over) - Ivl::from(to_surface)).lo
-    } else {
-        over
-    };
-    // (#22467: when the caller only needs to prove the gap is within a finite `enough` and the
-    // pair is far from the origin, try a centred pass capped at `target` first so exact
-    // far-origin curves close without exhausting `MAX_PIECES` before `recentred_retry`. Any
-    // curve whose true gap exceeds `enough` aborts on the endpoint check and falls through to
-    // the uncentred pass, keeping exact raised tolerances bit-exact.)
-    let target = net_enough.min(net_over);
-    if net_enough.is_finite()
-        && target > 0.0
-        && (net.far_from_origin || curve_is_far_from_origin(&cn))
-    {
-        if let Some((b, used_box)) = run(&cn, &net, net_enough, target, true)? {
-            if b.is_finite() && b <= target {
-                if let Some(bound) = with_surface_residual(b, used_box)? {
-                    if bound.is_finite() && bound <= enough && bound <= over {
-                        return Ok(Some(bound));
+    let bounded = |to_surface: f64| -> Result<Option<f64>> {
+        let net_enough = if to_surface > 0.0 {
+            (Ivl::from(enough) - Ivl::from(to_surface)).lo
+        } else {
+            enough
+        };
+        let net_over = if to_surface > 0.0 {
+            (Ivl::from(over) - Ivl::from(to_surface)).lo
+        } else {
+            over
+        };
+        // (#22467: when the caller only needs to prove the gap is within a finite `enough` and the
+        // pair is far from the origin, try a centred pass capped at `target` first so exact
+        // far-origin curves close without exhausting `MAX_PIECES` before `recentred_retry`. Any
+        // curve whose true gap exceeds `enough` aborts on the endpoint check and falls through to
+        // the uncentred pass, keeping exact raised tolerances bit-exact.)
+        let target = net_enough.min(net_over);
+        if net_enough.is_finite()
+            && target > 0.0
+            && (net.far_from_origin || curve_is_far_from_origin(&cn))
+        {
+            if let Some((b, used_box)) = run(&cn, &net, net_enough, target, true)? {
+                if b.is_finite() && b <= target {
+                    if let Some(bound) = with_surface_residual(b, used_box)? {
+                        if bound.is_finite() && bound <= enough && bound <= over {
+                            return Ok(Some(bound));
+                        }
                     }
                 }
             }
         }
-    }
-    let first = match run(&cn, &net, net_enough, over, false)? {
-        Some((b, used_box)) => with_surface_residual(b, used_box)?,
-        None => None,
+        let first = match run(&cn, &net, net_enough, over, false)? {
+            Some((b, used_box)) => with_surface_residual(b, used_box)?,
+            None => None,
+        };
+        if first.is_some_and(|g| g <= enough) {
+            return Ok(first);
+        }
+        recentred_retry(first, [enough, over], &cn, &net, |cn, net, moved_enough| {
+            let moved_net_enough = if to_surface > 0.0 {
+                (Ivl::from(moved_enough) - Ivl::from(to_surface)).lo
+            } else {
+                moved_enough
+            };
+            let Some((b, used_box)) = run(cn, net, moved_net_enough, over, false)? else {
+                return Ok(None);
+            };
+            with_surface_residual(b, used_box)
+        })
     };
-    if first.is_some_and(|g| g <= enough) {
-        return Ok(first);
+    let mut to_surface = at_first;
+    let mut bound = bounded(to_surface)?;
+    if over_seams {
+        // a piece whose curve only touches the seam between its ends takes the box to it, and the
+        // residual there may carry a bound closed just under `enough` past it: the pieces are cut
+        // again to close with that residual counted
+        for _ in 0..RESIDUAL_ROUNDS {
+            if bound.is_some_and(|g| g <= enough) || widest.get() <= to_surface {
+                break;
+            }
+            to_surface = widest.get();
+            bound = bounded(to_surface)?;
+        }
     }
-    recentred_retry(first, [enough, over], &cn, &net, |cn, net, moved_enough| {
-        let moved_net_enough = if to_surface > 0.0 {
-            (Ivl::from(moved_enough) - Ivl::from(to_surface)).lo
-        } else {
-            moved_enough
-        };
-        let Some((b, used_box)) = run(cn, net, moved_net_enough, over, false)? else {
-            return Ok(None);
-        };
-        with_surface_residual(b, used_box)
-    })
+    Ok(bound)
 }
+
+/// How often [`bisected_surface_gap_bound`] cuts its pieces again at most, over seams, for a net's
+/// distance from its surface found larger than counted.
+const RESIDUAL_ROUNDS: usize = 3;
 
 /// A parameter of a surface with its range.
 type ParamRange = (crate::nurbs::b_spline_surface::SurfParamType, f64, f64);
@@ -18613,12 +18640,12 @@ mod tests {
             .unwrap();
         let round = Surface::from(round);
         let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
-        let bound = |from: f64, to: f64, off: f64| {
+        let bound = |degrees: &dyn Fn(f64) -> f64, off: f64| {
             let params: Vec<f64> = (0..=256).map(|i| f64::from(i) / 256.0).collect();
             let points: Vec<Vec3> = params
                 .iter()
                 .map(|t| {
-                    let at = (from + (to - from) * t).to_radians();
+                    let at = degrees(*t).to_radians();
                     let r = 10.0 + off;
                     Vec3::new(r * det::cos(at), r * det::sin(at), 8.0 + 4.0 * t)
                 })
@@ -18654,10 +18681,20 @@ mod tests {
             (31.7, -29.0),
             (-0.4, 60.0),
         ] {
-            let on = bound(from, to, 0.0);
+            let way = |t: f64| from + (to - from) * t;
+            let on = bound(&way, 0.0);
             assert!(on.is_some_and(|g| g <= 1e-6), "{from} to {to}: {on:?}");
-            let off = bound(from, to, 2e-5);
+            let off = bound(&way, 2e-5);
             assert!(off.is_some_and(|g| g > 1e-6), "{from} to {to}: {off:?}");
+        }
+        // up to the seam and a millionth of a degree (1.7e-7) past it halfway along a first piece,
+        // and back, from either side: no piece's ends are across it
+        for side in [1.0, -1.0] {
+            let way = |t: f64| side * (30.0 * (t - 0.515_625) * (t - 0.515_625) - 1e-6);
+            let on = bound(&way, 0.0);
+            assert!(on.is_some_and(|g| g <= 1e-6), "touching, {side}: {on:?}");
+            let off = bound(&way, 2e-5);
+            assert!(off.is_some_and(|g| g > 1e-6), "touching, {side}: {off:?}");
         }
     }
 
