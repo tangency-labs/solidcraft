@@ -26,6 +26,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use super::lift_residual::{self, Homogeneous};
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_over_piece, partials_hull, NurbsCurve,
 };
@@ -1105,6 +1106,27 @@ impl LiftCurve {
         }
     }
 
+    /// The curve moved by `-about` as polynomials over `[a, b]` ([`lift_residual`]). `None`
+    /// where `[a, b]` is not within one knot span and the curve's domain.
+    fn over(&self, a: f64, b: f64, about: [f64; 3]) -> Option<Homogeneous> {
+        match self {
+            // affine in the parameter: its two ends are its coefficients, and its weight, 1,
+            // is written in the same degree
+            Self::Line(le) => {
+                let [p, q] = [a, b].map(|t| le.eval_point(Ivl::from(t)));
+                let [ox, oy, oz] = about.map(Ivl::from);
+                Some([
+                    vec![p.x - ox, q.x - ox],
+                    vec![p.y - oy, q.y - oy],
+                    vec![p.z - oz, q.z - oz],
+                    vec![Ivl::from(1.0); 2],
+                ])
+            }
+            Self::Nurbs { nc, dom, .. } => (dom.min() <= a && b <= dom.max())
+                .then(|| lift_residual::curve_over(nc, a, b, about))?,
+        }
+    }
+
     fn derivs(&self, t: Ivl, order: usize) -> Result<[V3<Ivl>; 3]> {
         let missing =
             || SolidError::port_invariant(OP, "a curve's derivative over a part is missing");
@@ -1206,6 +1228,44 @@ enum LiftSurface {
         cfg: OffsetDomCfg,
         ext: Option<(Nurbs, Extent2d)>,
     },
+}
+
+impl LiftSurface {
+    /// The bound of [`lift_residual`] on the lift's distance over the part `[a, b]`, for a
+    /// surface with an exact net and a UV curve without weights. `None` where it has none.
+    fn residual_over(
+        &self,
+        (uv, uv_box): (&LiftCurve, (Point2, Point2)),
+        curve: &LiftCurve,
+        (a, b): (f64, f64),
+        about: [f64; 3],
+    ) -> Option<f64> {
+        let Self::Nurbs { net, dom, oob_mode } = self else {
+            return None;
+        };
+        if let LiftCurve::Nurbs { nc, .. } = uv {
+            if nc.pw.iter().skip(3).step_by(4).any(|&w| w != 1.0) {
+                return None;
+            }
+        }
+        let [u, v, _, _] = uv.over(a, b, [0.0; 3])?;
+        // a polynomial's values lie in its coefficients' hull, and in the whole curve's box
+        let range = |x: &[Ivl], from: f64, to: f64| {
+            let lo = x.iter().fold(f64::INFINITY, |m, x| m.min(x.lo));
+            let hi = x.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.hi));
+            Ivl::new(lo.max(from), hi.min(to))
+        };
+        let (low, high) = uv_box;
+        let (in_u, in_v) = (range(&u, low.x, high.x), range(&v, low.y, high.y));
+        let run_on = matches!(oob_mode, NurbsOobMode::ExtrapolateEndSpans);
+        let within = ivl_inside(in_u, dom.min().x, dom.max().x)
+            && ivl_inside(in_v, dom.min().y, dom.max().y);
+        if !(within || run_on) {
+            return None;
+        }
+        let curve = curve.over(a, b, about)?;
+        lift_residual::residual_bound(net, [&u, &v], [in_u, in_v], &curve, about, run_on)
+    }
 }
 
 struct CurveSpanEval {
@@ -2079,8 +2139,17 @@ impl<'k> LiftAhead<'k> {
 /// ([`offset_partials_over_parts`], [`offset_crossed_knot_jumps`]), paired with line,
 /// conic or B-spline UV and 3D curves. `ivl` is cut at the domain bounds and inner knots
 /// of `uv` and `curve`, so each part lies on one polynomial piece of both, and each part
-/// is enclosed and halved until its bound is at most `tol`. Returns the largest certified
-/// part bound over `ivl`.
+/// is enclosed and halved until its bound is at most `tol`. Where a part's Taylor enclosure
+/// is wider than `tol` (its width grows with the distance from the origin, and halving it
+/// takes thousands of parts), the part is bounded by the polynomial the distance is
+/// ([`lift_residual`]), a proof over the whole part too. There is such a bound where the
+/// surface has an exact net, the UV curve has no weights, the part's UV box lies in one knot
+/// span of the net and inside its domain (a B-spline surface's end spans also hold past it;
+/// on a cone or a cylinder a UV line that ends on the domain's edge does not count as inside,
+/// as its enclosure reaches past the edge by a rounding), and the degree of the distance's
+/// numerator, `(p + q)` times the UV curve's degree plus the 3D curve's, is one the binomials
+/// are kept to (17). Elsewhere the part is halved. Returns the largest certified part bound
+/// over `ivl`.
 ///
 /// # Errors
 ///
@@ -2117,7 +2186,10 @@ pub fn certified_lift(
     let (uv_min, uv_max) = uv_c.uv_bounds(lo, hi)?;
     let srf = LiftSurface::of(k, surface, uv_min, uv_max)?;
 
-    let eval_span = |a: f64, b: f64| -> Result<LiftPart> {
+    let [start, _, _] = c3_c.derivs(Ivl::from(lo), 0)?;
+    let about = [start.x, start.y, start.z].map(Ivl::mid);
+
+    let enclosed = |a: f64, b: f64| -> Result<LiftPart> {
         let m = 0.5 * (a + b);
         let t = Ivl::new(a, b);
         let dt = t - Ivl::from(m);
@@ -2141,6 +2213,16 @@ pub fn certified_lift(
             dt,
             half_r2,
         })
+    };
+    let eval_span = |a: f64, b: f64| -> Result<LiftPart> {
+        let mut part = enclosed(a, b)?;
+        if a < b && part.bound > tol && part.at_middle <= tol {
+            let exact = srf.residual_over((&uv_c, (uv_min, uv_max)), &c3_c, (a, b), about);
+            if let Some(bound) = exact.filter(|&bound| bound < part.bound) {
+                part.bound = bound;
+            }
+        }
+        Ok(part)
     };
 
     for end_t in [lo, hi] {
@@ -2830,6 +2912,88 @@ mod tests {
             false,
         ));
         certified_lift(k, &flat, &uv, &line, Extent1d::from_min_max(0.0, 1.0), 1e-6)
+    }
+
+    /// A quarter of a cylinder of radius 5 and height 8 whose foot is centred `far` from the
+    /// origin in x (twice that in y, half in z), and one edge `apart` from it with the UV
+    /// line under that edge: a ruling moved outwards, or the arc a quarter of the way up moved
+    /// along its axis. Its lift within `tol`.
+    fn far_lift(k: &Kernel, straight: bool, far: f64, apart: f64, tol: f64) -> Result<f64> {
+        use crate::curve::line::Line;
+        use crate::math::Point3;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let (r, height, half) = (5.0, 8.0, 0.5_f64.sqrt());
+        let (ox, oy, oz) = (far, -2.0 * far, 0.5 * far);
+        let quarter = [(r, 0.0, 1.0), (r, r, half), (0.0, r, 1.0)];
+        let at = |(x, y, w): (f64, f64, f64), z: f64| {
+            CPoint::new((ox + x) * w, (oy + y) * w, (oz + z) * w, w)
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = quarter.map(|c| vec![at(c, 0.0), at(c, height)]).to_vec();
+        let cylinder = Surface::from(BSplineSurface::from_nurb(
+            NlSurface::new(net, 2, 1, knots.clone(), vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+            false,
+        ));
+        let line = |a: Point3, b: Point3, dim| Curve::from(Line::from_points(a, b, dim));
+        let (uv, edge) = if straight {
+            // (the net's middle in u is the quarter's middle, at 45 degrees)
+            let side = (r + apart) * half;
+            let on = |z: f64| Point3::new(ox + side, oy + side, oz + z);
+            (
+                line(Point3::new(0.5, 0.0, 0.0), Point3::new(0.5, 1.0, 0.0), 2),
+                line(on(0.0), on(height), 3),
+            )
+        } else {
+            let arc = quarter.map(|c| at(c, 0.25 * height + apart)).to_vec();
+            (
+                line(Point3::new(0.0, 0.25, 0.0), Point3::new(1.0, 0.25, 0.0), 2),
+                Curve::from(BSplineCurve::from_nurb(
+                    NlCurve::new(arc, 2, knots).unwrap(),
+                    3,
+                    false,
+                )),
+            )
+        };
+        certified_lift(
+            k,
+            &cylinder,
+            &uv,
+            &edge,
+            Extent1d::from_min_max(0.0, 1.0),
+            tol,
+        )
+    }
+
+    /// Far from the origin the enclosures of the surface and of the edge, each on its own, are
+    /// together at least some 30 last places of the coordinates wide on these edges, and over
+    /// 100 on most, however short the part: halving never proves a lift within 16. That takes
+    /// [`lift_residual`]'s bound, for a straight edge as for an arc. What it proves is the
+    /// distance the edge was moved by, to those 16.
+    fn proved_far_out(straight: bool) {
+        let k = Kernel::default();
+        for far in [1e4, 2e5, 7e6] {
+            // (the largest coordinate is y's, twice `far` and the cylinder's own size)
+            let rounding = 16.0 * f64::EPSILON * (2.0 * far + 13.0);
+            for apart in [0.0, 1e-5] {
+                let bound = far_lift(&k, straight, far, apart, apart + rounding);
+                assert!(
+                    matches!(bound, Ok(b) if b >= apart - rounding && b <= apart + rounding),
+                    "{far:e} out, {apart:e} apart: {bound:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_straight_edge_far_from_the_origin_is_proved_to_a_few_last_places() {
+        proved_far_out(true);
+    }
+
+    #[test]
+    fn an_arc_far_from_the_origin_is_proved_to_a_few_last_places() {
+        proved_far_out(false);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! | [`proved_trim_gap`]  | none     |
 //! | [`held_in_domain`]   | none     |
 //! | [`lifted_trim`]      | none     |
+//! | [`paced_trim`]       | none     |
 //!
 //! An edge on a round is a curve in space and a trim, a curve in the round's parameters.
 //! The round's face is cut where the trim runs, so the trim must map onto the edge: the
@@ -31,7 +32,9 @@ use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
+use crate::nurbs::knots::Side;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -41,6 +44,14 @@ const OP: &str = "blend::blend_corner::proved_trim::lifted_trim";
 
 /// The most intervals a lifted trim is cut into.
 const MOST: usize = 256;
+
+/// A surface's point and first partials, from the left at a knot.
+const FIRST_ORDER: EvaluateFlags = EvaluateFlags {
+    u_side: Side::Left,
+    v_side: Side::Left,
+    only_upper_half: true,
+    non_zero_tangents: false,
+};
 
 /// A proved bound on how far the trim `uv` of `surface` stands from its edge `curve`: for
 /// every `t` of `ivl`, the interval the two share, `surface(uv(t))` is within the returned distance of
@@ -120,46 +131,160 @@ pub fn lifted_trim(
     tol: f64,
 ) -> Result<Option<Curve>> {
     let ivl = curve.natural_interval();
-    let (t0, t1) = (ivl.min(), ivl.max());
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let from = curve.evaluate_point(k, t0)?;
+    let from = curve.evaluate_point(k, ivl.min())?;
     let dropped = surface.drop_point::<NoObject>(k, from, &domain, &DropPointOptions::default())?;
     if !dropped.success || dropped.gap > tol {
         return Ok(None);
     }
-    let mut count: usize = 8;
-    loop {
-        k.check_cancelled(OP)?;
-        let mut params = Vec::new();
+    proved_through_feet(k, surface, curve, tol, |params| {
         let mut feet = Vec::new();
         let mut guess = dropped.result_uv;
-        for ii in 0..=count {
-            let t = if ii == count {
-                t1
-            } else {
-                t0 + (t1 - t0) * (ii as f64 / count as f64)
-            };
+        for &t in params {
             let Some(foot) = foot_on_surface(k, surface, curve.evaluate_point(k, t)?, guess)?
             else {
                 return Ok(None);
             };
             guess = foot;
-            params.push(t);
             feet.push(Point3::new(foot.x, foot.y, 0.0));
         }
         // a foot at an end of the edge on a pole of the round takes the free parameter the
         // trim arrives at it with
+        let count = params.len().saturating_sub(1);
         for (end, near, next) in [
             (0, 1, 2),
             (count, count.saturating_sub(1), count.saturating_sub(2)),
         ] {
             on_pole_as_arrived(k, surface, &domain, &mut feet, [end, near, next], tol)?;
         }
+        Ok(Some(feet))
+    })
+}
+
+/// The trim that runs where `line`, a curve in the parameters of `surface`, runs, at the
+/// pace of the edge `curve`: the curve through the points of `line` whose points on the
+/// surface are nearest the edge's, at the edge's own parameters, from the line's start to
+/// its end, cut finer until its distance from the edge is proved within `tol`
+/// ([`proved_trim_gap`]). A straight `line` between the ends of the edge can lie on it and
+/// still pass its points at other parameters. The face is cut where it was: only the pace
+/// changes. `None` where the nearest point is not found (the surface does not move along
+/// `line` there) or the distance is not proved at [`MOST`] intervals.
+///
+/// # Errors
+///
+/// Those of the evaluations, the fit and the enclosure; cancellation.
+pub fn paced_trim(
+    k: &Kernel,
+    surface: &Surface,
+    line: &Curve,
+    curve: &Curve,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let own = line.natural_interval();
+    proved_through_feet(k, surface, curve, tol, |params| {
+        let count = params.len().saturating_sub(1);
+        let mut feet = Vec::new();
+        let mut at = own.min();
+        for (ii, &t) in params.iter().enumerate() {
+            at = if ii == 0 {
+                own.min()
+            } else if ii == count {
+                own.max()
+            } else {
+                match nearest_along(k, surface, line, curve.evaluate_point(k, t)?, at)? {
+                    Some(at) => at,
+                    None => return Ok(None),
+                }
+            };
+            feet.push(line.evaluate_point(k, at)?);
+        }
+        Ok(Some(feet))
+    })
+}
+
+/// The parameter of `line`, a curve in the parameters of `surface`, whose point on the
+/// surface is nearest `point`, from the guess `at`: Gauss-Newton on the distance along the
+/// line, held in the line's interval. `None` where the surface does not move along the line,
+/// or the steps do not come down to a billionth of the interval in 40 (the trim through the
+/// points is proved against its edge, so they need no more).
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn nearest_along(
+    k: &Kernel,
+    surface: &Surface,
+    line: &Curve,
+    point: Point3,
+    mut at: f64,
+) -> Result<Option<f64>> {
+    let own = line.natural_interval();
+    let small = 1e-9 * (own.max() - own.min());
+    for _ in 0..40 {
+        let along = line.evaluate(k, at, 1, true, false)?;
+        let (Some(&uv), Some(&d)) = (along.first(), along.get(1)) else {
+            return Ok(None);
+        };
+        let on = surface.evaluate(k, Point2::new(uv.x, uv.y), 1, 1, FIRST_ORDER)?;
+        let part = |i: usize, j: usize| on.get(i).and_then(|row| row.get(j)).copied();
+        let (Some(p), Some(su), Some(sv)) = (part(0, 0), part(1, 0), part(0, 1)) else {
+            return Ok(None);
+        };
+        let moves = su * d.x + sv * d.y;
+        let square = moves.dot(moves);
+        if square.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        let next = (at + moves.dot(point - p) / square)
+            .max(own.min())
+            .min(own.max());
+        let step = (next - at).abs();
+        at = next;
+        if step <= small {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// The trim of the edge `curve` through the points `feet` gives for even steps of the edge's
+/// parameters (its ends exact), cut from 8 intervals to at most [`MOST`] until its distance
+/// from the edge is proved within `tol` ([`proved_trim_gap`]), held in the surface's domain
+/// ([`held_in_domain`]). `None` where `feet` has none or the distance is not proved.
+///
+/// # Errors
+///
+/// Those of `feet`, the fit and the enclosure; cancellation.
+fn proved_through_feet(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    tol: f64,
+    mut feet: impl FnMut(&[f64]) -> Result<Option<Vec<Point3>>>,
+) -> Result<Option<Curve>> {
+    let ivl = curve.natural_interval();
+    let (t0, t1) = (ivl.min(), ivl.max());
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let mut count: usize = 8;
+    loop {
+        k.check_cancelled(OP)?;
+        let params: Vec<f64> = (0..=count)
+            .map(|ii| {
+                if ii == count {
+                    t1
+                } else {
+                    t0 + (t1 - t0) * (ii as f64 / count as f64)
+                }
+            })
+            .collect();
+        let Some(points) = feet(&params)? else {
+            return Ok(None);
+        };
         let mut fitted = BSplineCurve::create_interpolating_curve_with_params(
             ParamMethod::ChordLength,
             2,
             3,
-            &feet,
+            &points,
             &[],
             None,
             false,
@@ -405,6 +530,78 @@ mod tests {
         let gap = proved_trim_gap(&k, &surface, &trim, &edge, ivl, tol).unwrap();
         assert!(gap.is_some_and(|g| g <= tol), "{gap:?}");
         assert!(lifted_trim(&k, &surface, &across(1e-3), tol)
+            .unwrap()
+            .is_none());
+    }
+
+    /// Two edges that run along a straight trim at another pace, `w(t) = 0.7 t + 0.3 t^2` of
+    /// the way at `t` (0.075 off the line's pace at the middle): across the trough,
+    /// `S(w, 1/2) = (w, 1/2, w^2 / 2)`, and along the fan's side `u = 0` into its pole,
+    /// `S(0, 1 - w) = (w - 1, 1 - w, 1 - w)`. The line lies on each edge and is not its trim
+    /// at the edge's parameters. The paced trim is `w` along the line at every `t`, on the line
+    /// (on the fan's side exactly, to the pole) and with the line's ends. An edge 1e-3 beside
+    /// the line has none within 1e-6.
+    #[test]
+    fn a_line_run_at_another_pace_than_its_edge_is_paced_to_it_and_stays_where_it_is() {
+        let k = Kernel::default();
+        let tol = 1e-6;
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let pace = |t: f64| 0.7 * t + 0.3 * t * t;
+        let line = |p: [f64; 2], q: [f64; 2]| {
+            Curve::from(Line::from_points(
+                Point3::new(p[0], p[1], 0.0),
+                Point3::new(q[0], q[1], 0.0),
+                2,
+            ))
+        };
+        // w's Bezier points are 0, 0.35, 1; at degree 4 they are 0, 0.175, 0.4, 0.675, 1, and
+        // those of w^2 / 2 = 0.245 t^2 + 0.21 t^3 + 0.045 t^4 are 0, 0, 0.245 / 6,
+        // 0.245 / 2 + 0.21 / 4 and 1/2
+        let across = |beside: f64| {
+            let y = 0.5 + beside;
+            Curve::from(spline(
+                &[
+                    [0.0, y, 0.0],
+                    [0.175, y, 0.0],
+                    [0.4, y, 0.245 / 6.0],
+                    [0.675, y, 0.175],
+                    [1.0, y, 0.5],
+                ],
+                3,
+            ))
+        };
+        let into_pole = Curve::from(spline(
+            &[[-1.0, 1.0, 1.0], [-0.65, 0.65, 0.65], [0.0, 0.0, 0.0]],
+            3,
+        ));
+        let on_trough = line([0.0, 0.5], [1.0, 0.5]);
+        for (surface, line, edge) in [
+            (trough(), on_trough.clone(), across(0.0)),
+            (fan(), line([0.0, 1.0], [0.0, 0.0]), into_pole),
+        ] {
+            assert_eq!(
+                proved_trim_gap(&k, &surface, &line, &edge, ivl, tol).unwrap(),
+                None
+            );
+            let trim = paced_trim(&k, &surface, &line, &edge, tol)
+                .unwrap()
+                .unwrap();
+            for i in 0..=32 {
+                let t = f64::from(i) / 32.0;
+                let uv = trim.evaluate_point(&k, t).unwrap();
+                let own = line.evaluate_point(&k, pace(t)).unwrap();
+                assert!(uv.distance(own) < tol, "{t}: {uv:?}, not {own:?}");
+            }
+            for t in [0.0, 1.0] {
+                assert_eq!(
+                    trim.evaluate_point(&k, t).unwrap(),
+                    line.evaluate_point(&k, t).unwrap()
+                );
+            }
+            let gap = proved_trim_gap(&k, &surface, &trim, &edge, ivl, tol).unwrap();
+            assert!(gap.is_some_and(|g| g <= tol), "{gap:?}");
+        }
+        assert!(paced_trim(&k, &trough(), &on_trough, &across(1e-3), tol)
             .unwrap()
             .is_none());
     }
