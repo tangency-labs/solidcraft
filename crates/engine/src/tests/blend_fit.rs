@@ -4364,6 +4364,32 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
             assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
         }
     }
+    // two whose trace ran on past the edge's end onto the cylinder's axis and stopped there without
+    // failing: the first came out by one offset, 3000 mm³ too much off, the second was refused
+    for (radius, height, cutter, base, axis, pick, size, want) in [
+        (
+            20.0,
+            33.183,
+            565.915,
+            [11.598763997, 7.108729446, 0.0],
+            [0.852607489, 0.522551883, -0.139737],
+            [19.780188132, -2.957052155, 12.27771],
+            5.2337,
+            39_059.602_482,
+        ),
+        (10.0, 32.724, 363.62, [0.0, -9.745637, 0.0], [0.0, -1.0, 0.044776], [3.910970185, -9.203494565, 12.10788], 2.9932, 9_992.785_474),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": radius, "height": height, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": cutter, "height": cutter, "axis": axis, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [pick], "distance": size}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-7 * want, "radius {radius}, chamfer {size}: {got} against {want}");
+    }
 }
 
 /// #41804: `chamfer-across-a-seam-0.74.0.sc` was saved by the 0.74.0 release CLI from the report's

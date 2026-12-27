@@ -263,9 +263,9 @@ pub fn with_traces_ending_at_the_edge<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// `f`, and whether a trace of a blend it makes on this thread was led astray past the edge's end:
-/// it failed while it ran on there, or a rail's end was found on the ball of another edge that the
-/// same two faces meet along. Nothing is built differently. Where neither happened,
-/// [`with_traces_ending_at_the_edge`] has nothing to mend. Within that nothing is noted.
+/// it failed or could not go on while it ran on there, or a rail's end was found on the ball of
+/// another edge that the same two faces meet along. Nothing is built differently. Where neither
+/// happened, [`with_traces_ending_at_the_edge`] has nothing to mend. Within that nothing is noted.
 pub fn watching_traces_past_the_edge<T>(f: impl FnOnce() -> T) -> (T, bool) {
     if traces_end_at_the_edge() {
         return (f(), false);

@@ -3052,15 +3052,16 @@ fn c4_trace(
         };
         let mut points = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
         let stat = do_point_intersection(fi, ops, cx, &mut points, args);
+        // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces at the
+        // edge. On the first pass only: a later one goes on from a point the pass before did not
+        // reach, inside the edge, and always runs back past its start
+        let first_past_the_edge = loop_count == 1 && (args.extend_before || args.extend_after);
         if let Err(e) = stat.as_ref() {
+            if first_past_the_edge {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
             if e.is_unported_or_cancelled() {
                 return stat;
-            }
-            // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces
-            // at the edge. On the first pass only: a later one goes on from a point the pass
-            // before did not reach, inside the edge, and always runs back past its start
-            if loop_count == 1 && (args.extend_before || args.extend_after) {
-                crate::blend::fillet_executive::session::note_trace_past_the_edge();
             }
         }
         st.store.write_back(cx.fillets, &st.tsect_pnts, &points)?;
@@ -3073,6 +3074,12 @@ fn c4_trace(
         // Check all points, after the first one, to make sure
         // that they were properly processed by DoPointIntersection().
         let Some(ii) = c4_first_missed_point(&st.store, cx.fillets, &st.tsect_pnts)? else {
+            // (tangency-labs/solidcraft#41804: a trace that came through all of them and then could
+            // not go on, as where the ball's centre comes onto a cylinder's axis, is led astray too:
+            // the pass succeeds, but its curve may be missing or no rail's)
+            if first_past_the_edge && fi.base.base.trace_broke_off {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
             // quit with success when all FoundPoints have been processed
             break;
         };
