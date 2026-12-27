@@ -58,10 +58,8 @@
 //!
 //! Deviations:
 //! - **Zero tests far from the origin (#18634).** [`base_is_degenerate_curve`] calls a
-//!   derivative zero within the caller's tolerance (at least `SM_EFF_ZERO`), or within
-//!   `SM_EFF_ZERO (1 + max |P|)` only when the length it spans across the domain side is
-//!   too, not whenever it is within `max(tol, SM_EFF_ZERO (1 + max |P|))` (every zero
-//!   here is one upstream finds too). [`base_is_degenerate_point`] floors its
+//!   tangent zero when its speed and its length across its side are within the caller's
+//!   tolerance or `SM_EFF_ZERO (1 + max |P|)`. [`base_is_degenerate_point`] floors its
 //!   tolerance with `max(1000 SM_EFF_ZERO, SM_EFF_ZERO (1 + max(|P0|, |P1|)))`, not
 //!   upstream's `1000 SM_EFF_ZERO (1 + |P0| + |P1|)`; the scaled part is the Level 2
 //!   check's own coincidence resolution (`SmBSplineCurve` tests 3 and 4,
@@ -3758,7 +3756,7 @@ pub fn base_is_degenerate_point(
     // scaled zero of sP0 and sP1 (#18634: upstream scales the thousandfold floor,
     // `1000 * SM_EFF_ZERO * (1 + |P0| + |P1|)`, which refused faces far from the origin
     // that the Level 2 check accepts)
-    let uv_size2 = uv_domain.max_dimension() * uv_domain.max_dimension();
+    let span = uv_domain.size();
     let scaled_zero = pv0[0][0]
         .max_dimension()
         .max(pv1[0][0].max_dimension())
@@ -3766,8 +3764,9 @@ pub fn base_is_degenerate_point(
     let tol = tol_3d.max(1000.0 * EFF_ZERO).max(scaled_zero);
     let tol2 = tol * tol;
     let near = |a: Vec3, b: Vec3| a.distance_squared(b) < tol2;
-    let zero_derivs = |pv: &[[Vec3; 2]; 2]| {
-        pv[1][0].length_squared() * uv_size2 < tol2 && pv[0][1].length_squared() * uv_size2 < tol2
+    let zero_derivs = |&[[_, sv], [su, _]]: &[[Vec3; 2]; 2]| {
+        (su * span.x.max(1.0)).length_squared() < tol2
+            && (sv * span.y.max(1.0)).length_squared() < tol2
     };
 
     // when corner points are close and have zero 1st derivatives
@@ -3829,8 +3828,8 @@ pub fn base_is_degenerate_point(
 /// `SmSurface::IsDegenerateCurve` (base body): the domain is an iso-parameter line,
 /// or the corners, four interior points, four diagonal points and the centre all have
 /// parallel first derivatives, or all have a vanishing `Su` (or all a vanishing `Sv`):
-/// within `max(opt_3d_tol, SM_EFF_ZERO)`, or within the scaled zero
-/// `SM_EFF_ZERO (1 + max |P|)` only when its length times the domain side is too
+/// both the speed and its length across the corresponding domain side are within
+/// `max(opt_3d_tol, SM_EFF_ZERO (1 + max |P|))`
 /// (upstream: within `max(scaled zero, opt_3d_tol)`, #18634). A domain that is a point
 /// is not a curve.
 ///
@@ -3915,29 +3914,24 @@ pub fn base_is_degenerate_curve(
     let mut d2: Option<[[[Vec3; 2]; 2]; 4]> = None;
     let mut d3: Option<[[Vec3; 2]; 2]> = None;
 
-    // pick a tangent tolerance: a derivative is zero within the caller's tolerance (at
-    // least SM_EFF_ZERO), or within the scaled zero of the two corners when the length
-    // it spans across the domain side, `|S_u| * u-side` or `|S_v| * v-side`, is too
+    // The derivatives on the unit square are Su * du and Sv * dv by the chain rule.
+    // For a short interval retain the native speed test. A narrow unit-speed
+    // side of a thin box still has a well-defined direction.
     // (#18634: upstream takes the derivative alone against `max(tol, SM_EFF_ZERO * (1 +
-    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero;
-    // every derivative zero here is zero upstream too)
+    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero.)
     let tol = opt_3d_tol.max(EFF_ZERO);
-    let tol_square = tol * tol;
     let scaled_zero =
         EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
-    let scaled_zero_square = scaled_zero * scaled_zero;
-    let u_side = uv_domain.x_length();
-    let v_side = uv_domain.y_length();
+    let tangent_tol = tol.max(scaled_zero);
+    let tol_square = tangent_tol * tangent_tol;
 
     // Nearly parallel nonzero derivatives collapse a surface onto a curve only when the
     // cross-span width `min(|S_u| * du, |S_v| * dv) * |u_hat x v_hat|` fits inside the
     // caller's 3D tolerance (plus translation-invariant cross-product rounding) (#32979).
     // Zero-length derivatives are left to the consistent-direction zero loop below so a
     // surface where `S_u` vanishes at one probe and `S_v` at another is not called a curve.
-    let flat = |d: &[[Vec3; 2]; 2]| {
-        let su = d[1][0];
-        let sv = d[0][1];
-        if !su.is_parallel_to(sv, angle_tol_deg) {
+    let flat = |&[[_, sv], [su, _]]: &[[Vec3; 2]; 2]| {
+        if !(su * du.max(1.0)).is_parallel_to(sv * dv.max(1.0), angle_tol_deg) {
             return false;
         }
         let su_len = su.length();
@@ -3956,7 +3950,7 @@ pub fn base_is_degenerate_curve(
         if sin_theta == 0.0 {
             return true;
         }
-        let short_span = (su_len * u_side).min(sv_len * v_side);
+        let short_span = (su_len * du).min(sv_len * dv);
         let width_tol = tol.max(16.0 * f64::EPSILON * short_span);
         short_span * sin_theta <= width_tol
     };
@@ -3989,17 +3983,12 @@ pub fn base_is_degenerate_curve(
     }
 
     // Surface degenerates to Curve when all Su (then all Sv) values are zero
-    for (i, j) in [(1, 0), (0, 1)] {
-        let side = if i == 1 {
-            uv_domain.x_length()
-        } else {
-            uv_domain.y_length()
-        };
+    for (i, j, side) in [(1, 0, du), (0, 1, dv)] {
         let zero = |d: &[[Vec3; 2]; 2]| {
-            let speed_square = block_at(d, i, j).length_squared();
-            is_zero_to_tol(speed_square, tol_square)
-                || (is_zero_to_tol(speed_square, scaled_zero_square)
-                    && is_zero_to_tol(speed_square * (side * side), scaled_zero_square))
+            is_zero_to_tol(
+                (block_at(d, i, j) * side.max(1.0)).length_squared(),
+                tol_square,
+            )
         };
         if d0.iter().all(zero) {
             // check sample points
@@ -5799,6 +5788,67 @@ mod tests {
         let d = s.natural_uv_domain_if_built();
         assert!(!s.is_periodic(k, &d, SurfParamType::U).unwrap());
         assert!(!s.is_analytic().unwrap());
+    }
+
+    #[test]
+    fn degeneracy_measures_each_tangent_over_its_own_parameter_interval() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = &Kernel::default();
+        let long = 67_108_864.0;
+        for (u, v) in [
+            (1.0, 1.0),
+            (long, 1.0),
+            (1.0, long),
+            (long, long),
+            (1e12, 1e12),
+            (1e12, 1.0),
+            (1e-6, 1.0),
+            (1.0, 1e-6),
+        ] {
+            let row = |x| vec![CPoint::new(x, 0.0, 0.0, 1.0), CPoint::new(x, 7.0, 0.0, 1.0)];
+            let net = NlSurface::new(
+                vec![row(0.0), row(4.0)],
+                1,
+                1,
+                vec![0.0, 0.0, u, u],
+                vec![0.0, 0.0, v, v],
+            )
+            .unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(net, false));
+            let curve = |domain: Option<Extent2d>| {
+                s.is_degenerate_curve(k, EFF_ZERO_DEG, domain.as_ref(), DEGENERATE_TOL_3D)
+                    .unwrap()
+            };
+            assert!(!curve(None), "u = {u}, v = {v}");
+            let uv = Point2::new(0.5 * u, 0.5 * v);
+            let (_, su, sv) = s.evaluate_1st_derivatives(k, uv, true, true).unwrap();
+            assert!((su.x * u - 4.0).abs() < 1e-12);
+            assert!((sv.y * v - 7.0).abs() < 1e-12);
+            let normal = s.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
+            assert!((normal - Vec3::Z).length() < 1e-12);
+            // A strip half the tolerance wide has a zero tangent only when
+            // the native speed is also within tolerance.
+            let thin_u = u * (0.5 * DEGENERATE_TOL_3D / 4.0);
+            let thin_v = v * (0.5 * DEGENERATE_TOL_3D / 7.0);
+            let slow_u = 4.0 / u < DEGENERATE_TOL_3D;
+            let slow_v = 7.0 / v < DEGENERATE_TOL_3D;
+            // A parameter interval below UV resolution is itself an iso-line.
+            assert_eq!(
+                curve(Some(Extent2d::from_bounds(0.0, 0.0, thin_u, v))),
+                thin_u < EFF_ZERO || slow_u
+            );
+            assert_eq!(
+                curve(Some(Extent2d::from_bounds(0.0, 0.0, u, thin_v))),
+                thin_v < EFF_ZERO || slow_v
+            );
+            let tiny = Extent2d::from_bounds(0.0, 0.0, thin_u, thin_v);
+            assert_eq!(
+                base_is_degenerate_point(k, &s, DEGENERATE_TOL_3D, Some(&tiny)).unwrap(),
+                slow_u && slow_v
+            );
+        }
     }
 
     /// #32979: a surface whose first derivatives are nearly parallel everywhere (below

@@ -387,8 +387,7 @@ impl Query {
     /// turned where the face's shell uses the face against it.
     #[must_use]
     pub fn face_normal(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
-        let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
-        let n = su.cross(sv).normalized()?;
+        let n = self.surfaces.get(f)?.as_ref()?.natural_normal(uv)?;
         Some(if self.record.faces.get(f)?.forward? {
             n
         } else {

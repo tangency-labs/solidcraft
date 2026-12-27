@@ -59,6 +59,178 @@ fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
+const LONG: f64 = 67_108_864.0;
+
+fn rectangle(u0: f64, u1: f64, v1: f64, width: f64, height: f64) -> Surface {
+    Surface::Spline {
+        u_knots: vec![u0, u0, u1, u1],
+        v_knots: vec![0.0, 0.0, v1, v1],
+        points: net(&[
+            &[[0.0, 0.0, 0.0], [0.0, height, 0.0]],
+            &[[width, 0.0, 0.0], [width, height, 0.0]],
+        ]),
+    }
+}
+
+#[test]
+fn rectangle_keeps_its_area_and_parameters_across_knot_scales() {
+    for (u0, u1, v1) in [
+        (0.0, 1.0, 1.0),
+        (0.0, LONG, 1.0),
+        (0.0, 1.0, LONG),
+        (0.0, LONG, LONG),
+        (0.0, 1e9, 1.0),
+        (0.0, 1e-6, 1.0),
+        (0.0, 1.0, 1e-6),
+        (0.0, 1e-6, 1e-6),
+        (-LONG / 2.0, LONG / 2.0, 1.0),
+        (1000.0, 1000.0 + LONG, 1.0),
+        (0.0, 1e12, 1.0),
+    ] {
+        let surface = rectangle(u0, u1, v1, 4.0, 7.0);
+        let (r, facts) = sheet_from_surface(&surface)
+            .unwrap_or_else(|e| panic!("u = {u0}..{u1}, v = 0..{v1}: {e:?}"));
+        assert_eq!(r.faces.len(), 1);
+        assert_eq!(facts.knots[0], [u0, u0, u1, u1]);
+        assert_eq!(facts.knots[1], [0.0, 0.0, v1, v1]);
+        let (b, _) = Body::from_record(&r, false).unwrap();
+        for level in [crate::CheckLevel::Geometry, crate::CheckLevel::All] {
+            let report = b.check(level).unwrap();
+            assert!(report.is_valid(), "{report:?}");
+        }
+        let a = b.area(1e-8).unwrap();
+        assert!((a - 28.0).abs() < 1e-8, "{a}");
+        let uv = [u0 + (u1 - u0) * 0.25, v1 * 0.5];
+        assert!(near(point(&r, uv), [1.0, 3.5, 0.0], TOL));
+        assert!(near(outward(&r, uv), [0.0, 0.0, 1.0], TOL));
+        let (_, su, sv) = ExactSurface::new(&r.faces[0].surface)
+            .unwrap()
+            .derivs(uv[0], uv[1])
+            .unwrap();
+        assert!((su.x * (u1 - u0) - 4.0).abs() < TOL);
+        assert!((sv.y * v1 - 7.0).abs() < TOL);
+    }
+}
+
+#[test]
+fn scaled_rectangle_queries_use_the_original_parameters() {
+    for (u, v) in [(LONG, 1.0), (1.0, LONG), (LONG, LONG)] {
+        let (r, _) = sheet_from_surface(&rectangle(0.0, u, v, 4.0, 7.0)).unwrap();
+        let (b, order) = Body::from_record(&r, false).unwrap();
+        let (lo, hi) = b.bounds().unwrap();
+        assert!(near(lo, [0.0; 3], TOL) && near(hi, [4.0, 7.0, 0.0], TOL));
+
+        let p = solidcore_record::Vec3::new(1.0, 3.5, 2.0);
+        let (uv, distance) = Query::new(&r).face_foot(0, p, [0.5 * u, 0.25 * v]).unwrap();
+        assert!(near(point(&r, uv), [1.0, 3.5, 0.0], TOL), "{uv:?}");
+        assert!((distance - 2.0).abs() < TOL);
+        let hit = b
+            .face_hit_by_ray(&order, [p.x, p.y, p.z], [0.0, 0.0, -1.0])
+            .unwrap()
+            .unwrap();
+        assert!(near(hit.point, [1.0, 3.5, 0.0], TOL));
+        assert!(near(point(&r, hit.uv), hit.point, TOL));
+    }
+}
+
+#[test]
+fn scaled_sheets_distinguish_collapsed_nets_from_a_boundary_pole() {
+    for u in [1.0, LONG] {
+        for (width, height) in [(4.0, 0.0), (0.0, 7.0), (0.0, 0.0)] {
+            assert!(matches!(
+                sheet_from_surface(&rectangle(0.0, u, 1.0, width, height)),
+                Err(NetSheetRefusal::Degenerate)
+            ));
+        }
+        let patch = |points| Surface::Spline {
+            u_knots: vec![0.0, 0.0, u, u],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points,
+        };
+        let line = patch(net(&[
+            &[[0.0; 3], [1.0, 2.0, 3.0]],
+            &[[2.0, 4.0, 6.0], [3.0, 6.0, 9.0]],
+        ]));
+        assert!(matches!(
+            sheet_from_surface(&line),
+            Err(NetSheetRefusal::Degenerate)
+        ));
+        let triangle = patch(net(&[&[[0.0; 3], [4.0, 0.0, 0.0]], &[[0.0, 7.0, 0.0]; 2]]));
+        let (r, facts) = sheet_from_surface(&triangle).unwrap();
+        assert_eq!(facts.poles, [Side::UMax]);
+        assert!((area(&r) - 14.0).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn invalid_knot_ranges_are_refused_before_evaluation() {
+    for end in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let fault = if end == 0.0 {
+            NetFault::EmptyDomain
+        } else {
+            NetFault::Knots
+        };
+        for (u, v) in [(end, 1.0), (1.0, end)] {
+            assert!(matches!(
+                sheet_from_surface(&rectangle(0.0, u, v, 4.0, 7.0)),
+                Err(NetSheetRefusal::Net(e)) if e == fault
+            ));
+        }
+    }
+}
+
+#[test]
+fn curved_sheets_keep_their_shape_on_long_intervals() {
+    let linear = vec![0.0, 0.0, LONG, LONG];
+    // A saddle z = xy / 4.
+    let saddle = net(&[
+        &[[0.0; 3], [0.0, 7.0, 0.0]],
+        &[[4.0, 0.0, 0.0], [4.0, 7.0, 7.0]],
+    ]);
+    let (r, _) = built(
+        [1, 1],
+        Some([linear.clone(), linear.clone()]),
+        &saddle,
+        None,
+    );
+    let mid = [LONG / 2.0; 2];
+    assert!(near(point(&r, mid), [2.0, 3.5, 1.75], TOL));
+
+    // A quadratic with an interior knot at the midpoint, z = x² / 4.
+    let quadratic = vec![0.0, 0.0, 0.0, LONG / 2.0, LONG, LONG, LONG];
+    let parabola = [(0.0, 0.0), (1.0, 0.0), (3.0, 2.0), (4.0, 4.0)]
+        .map(|(x, z)| vec![[x, 0.0, z], [x, 7.0, z]]);
+    let (r, _) = built([2, 1], Some([quadratic, linear.clone()]), &parabola, None);
+    for x in [1.0, 2.0, 3.0] {
+        let p = point(&r, [x * LONG / 4.0, LONG / 2.0]);
+        assert!(near(p, [x, 3.5, x * x / 4.0], TOL));
+    }
+
+    // A rational quarter cylinder of radius 4 and height 7.
+    let circle = vec![0.0, 0.0, 0.0, LONG, LONG, LONG];
+    let cylinder = net(&[
+        &[[4.0, 0.0, 0.0], [4.0, 0.0, 7.0]],
+        &[[4.0, 4.0, 0.0], [4.0, 4.0, 7.0]],
+        &[[0.0, 4.0, 0.0], [0.0, 4.0, 7.0]],
+    ]);
+    let h = FRAC_1_SQRT_2;
+    let weights = [vec![1.0; 2], vec![h; 2], vec![1.0; 2]];
+    let (r, _) = built([2, 1], Some([circle, linear]), &cylinder, Some(&weights));
+    assert!(near(point(&r, mid), [4.0 * h, 4.0 * h, 3.5], TOL));
+    assert!(near(outward(&r, mid), [h, h, 0.0], TOL));
+    assert!((area(&r) - 14.0 * PI).abs() < 1e-6);
+
+    // Bicubic Bézier patch with z = x³.
+    let cubic = vec![0.0, 0.0, 0.0, 0.0, LONG, LONG, LONG, LONG];
+    let patch = [0.0, 1.0, 2.0, 3.0].map(|x| {
+        [0.0, 1.0, 2.0, 3.0]
+            .map(|y| [x, y, if x == 3.0 { 27.0 } else { 0.0 }])
+            .to_vec()
+    });
+    let (r, _) = built([3, 3], Some([cubic.clone(), cubic]), &patch, None);
+    assert!(near(point(&r, mid), [1.5, 1.5, 3.375], TOL));
+}
+
 /// M1, I1, I2, I4: a plane of 2 × 2 points is its square, 100 mm², four edges and four vertices,
 /// facing +z (∂S/∂u × ∂S/∂v); its record is the net bit for bit, and it reads back untrimmed,
 /// the same way up, with the same net.
@@ -660,4 +832,166 @@ fn a_long_thin_box_has_four_sides_and_no_pole() {
     assert_eq!(s.facts.closed, [false, false]);
     assert_eq!((s.facts.edges, s.facts.vertices), (4, 4));
     assert!((area(&r) - 100.0).abs() < 1e-9, "{}", area(&r));
+}
+
+#[test]
+fn short_unit_speed_sides_retain_their_tangents() {
+    crate::make_box([0.; 3], [10., 10., 1e-8]).unwrap();
+    let side = 3e-5;
+    let (r, _) = sheet_from_surface(&rectangle(0., side, side, side, side)).unwrap();
+    assert!(near(outward(&r, [side / 2.; 2]), [0., 0., 1.], TOL));
+}
+
+#[test]
+fn intersect_and_imprint_across_long_intervals() {
+    for span in [1., 2e6, LONG] {
+        let (r, _) = sheet_from_surface(&rectangle(0., span, span, 4., 7.)).unwrap();
+        let sheet = || Body::from_record(&r, false).unwrap().0;
+        let tool = || crate::make_box([1., -1., -1.], [1., 9., 2.]).unwrap();
+        // Two parallel cuts at x = 1 and x = 2 leave a 1 by 7 strip.
+        let cut = crate::boolean::boolean(sheet(), tool(), crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        assert!((cut.area(1e-8).unwrap() - 7.0).abs() < 1e-8);
+        let (imprint, changed) = crate::boolean::imprint(sheet(), tool()).unwrap();
+        assert!(changed);
+        assert_eq!(imprint.to_record().unwrap().0.faces.len(), 3);
+        assert!((imprint.area(1e-8).unwrap() - 28.0).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn a_thickened_octant_keeps_its_volume_on_long_intervals() {
+    // Two rational quarter turns, with u around Z and v towards the pole.
+    let h = FRAC_1_SQRT_2;
+    let weights = [1., h, 1.].map(|a| vec![a, a * h, a]);
+    let quarter = [(1., 0.), (1., 1.), (0., 1.)];
+    let points = quarter.map(|(x, y)| {
+        quarter
+            .map(|(a, b)| [5. * a * x, 5. * a * y, 5. * b])
+            .to_vec()
+    });
+    let knots = vec![0., 0., 0., LONG, LONG, LONG];
+    let (r, _) = built(
+        [2, 2],
+        Some([knots.clone(), knots]),
+        &points,
+        Some(&weights),
+    );
+    let b = Body::from_record(&r, false).unwrap().0;
+    crate::thicken(&b, 0.5, false).unwrap();
+    let volume = b.volume(1e-7).unwrap();
+    // One eighth of the shell between radii 5 and 11/2.
+    let expected = 331.0 * PI / 48.0;
+    assert!((volume - expected).abs() < expected * 1e-7, "{volume}");
+}
+
+#[test]
+fn knot_insertion_preserves_the_cone_tip_normal_and_offset() {
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::nurbs::knots::Side as KnotSide;
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::{Direction, Surface as Net};
+    use solidcore::nurbs::srf_tool::p1::insert_knots;
+
+    // Quadratic profile with ends on a radius 1000 circle at angles
+    // 0, 0.51, 1.139 and 1.7 radians and controls at the tangent crossings.
+    let apex = CPoint::new(69300.7, 81900.3, 57450., NOW);
+    let rows = [
+        (70300., 81900.),
+        (70300., 82160.67477164656),
+        (70172.74450764575, 82388.1772468829),
+        (70013.9421847478, 82672.07793253659),
+        (69718.5029285058, 82808.21544736481),
+        (69456.84992041855, 82928.78436133185),
+        (69171.15550570448, 82891.66481045246),
+    ]
+    .map(|(x, y)| vec![CPoint::new(x, y, 56700., NOW), apex]);
+    let knots = vec![0., 0., 0., 30., 30., 67., 67., 100., 100., 100.];
+    let net = Net::new(rows.to_vec(), 2, 1, knots, vec![0., 0., 50., 50.]).unwrap();
+    let (a, b) = (0.1234 * 100., (0.1234 + 1e-5) * 100.);
+    let refined = insert_knots(&net, &[a, a, b, b], Direction::U).unwrap();
+    let cone = KernelSurface::from(BSplineSurface::from_nurb(refined.clone(), false));
+    let k = Kernel::default();
+    // The normal is constant on a ruling, including its limit at the tip.
+    for u in [a, (a + b) / 2., b] {
+        let normal = |v| {
+            let n = cone
+                .evaluate_normal(&k, Point2::new(u, v), KnotSide::Left, KnotSide::Left)
+                .unwrap();
+            [n.x, n.y, n.z]
+        };
+        for v in [50., 50_f64.next_down(), 50. - 1e-10] {
+            assert!(near(normal(v), normal(0.), 5e-9), "u = {u}, v = {v}");
+        }
+    }
+    let surface = Surface::Spline {
+        u_knots: refined.u_knots().to_vec(),
+        v_knots: refined.v_knots().to_vec(),
+        points: refined
+            .rows()
+            .map(|row| row.iter().map(|p| [p.x, p.y, p.z]).collect())
+            .collect(),
+    };
+    let (record, _) = sheet_from_surface(&surface).unwrap();
+    let body = Body::from_record(&record, false).unwrap().0;
+    crate::offset_sheet(&body, 20.).unwrap();
+    assert!(body.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
+#[test]
+fn extract_patch_preserves_the_cone_tip_normal_and_offset() {
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::nurbs::geom::Rectangle;
+    use solidcore::nurbs::knots::Side as KnotSide;
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::{Direction, Surface as Net};
+    use solidcore::nurbs::srf_tool::p1::{extract_patch, insert_knots};
+
+    // Quadratic profile on a radius 1000 circle (angles 0, 0.51, 1.139, 1.7).
+    let apex = CPoint::new(770.7, 910.3, 1380., NOW);
+    let rows = [
+        (1770., 910.),
+        (1770., 1170.674771646561),
+        (1642.7445076457511, 1398.1772468829076),
+        (1483.9421847477865, 1682.0779325365927),
+        (1188.5029285058004, 1818.2154473648138),
+        (926.8499204185445, 1938.7843613318576),
+        (641.1555057044753, 1901.6648104524686),
+    ]
+    .map(|(x, y)| vec![CPoint::new(x, y, 630., NOW), apex]);
+    let knots = vec![0., 0., 0., 300., 300., 670., 670., 1000., 1000., 1000.];
+    let net = Net::new(rows.to_vec(), 2, 1, knots, vec![0., 0., 50., 50.]).unwrap();
+    let (a, b) = (0.1234 * 1000., (0.1234 + 1e-5) * 1000.);
+    let refined = insert_knots(&net, &[a, a, b, b], Direction::U).unwrap();
+    let trimmed = extract_patch(&refined, Rectangle::new(30., 903., 0., 50.)).unwrap();
+    assert_ne!(
+        trimmed.cpt(0, trimmed.m()).unwrap(),
+        trimmed.cpt(trimmed.n(), trimmed.m()).unwrap(),
+    );
+    let cone = KernelSurface::from(BSplineSurface::from_nurb(trimmed.clone(), false));
+    let k = Kernel::default();
+    for u in [a, (a + b) / 2., b] {
+        let normal = |v| {
+            let n = cone
+                .evaluate_normal(&k, Point2::new(u, v), KnotSide::Left, KnotSide::Left)
+                .unwrap();
+            [n.x, n.y, n.z]
+        };
+        for v in [50., 50_f64.next_down()] {
+            assert!(near(normal(v), normal(0.), 5e-9), "u = {u}, v = {v}");
+        }
+    }
+    let surface = Surface::Spline {
+        u_knots: trimmed.u_knots().to_vec(),
+        v_knots: trimmed.v_knots().to_vec(),
+        points: trimmed
+            .rows()
+            .map(|row| row.iter().map(|p| [p.x, p.y, p.z]).collect())
+            .collect(),
+    };
+    let (record, _) = sheet_from_surface(&surface).unwrap();
+    let body = Body::from_record(&record, false).unwrap().0;
+    crate::offset_sheet(&body, 20.).unwrap();
+    assert!(body.check(crate::CheckLevel::All).unwrap().is_valid());
 }

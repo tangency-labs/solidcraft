@@ -613,6 +613,15 @@ impl EvalSurface {
         }))
     }
 
+    /// Convert a spline's tangents to derivatives on the unit square. A plane or
+    /// revolution keeps its native coordinates.
+    pub(super) fn spline_spans(&self) -> [f64; 2] {
+        match self {
+            Self::Nurbs(_) => [0, 1].map(|d| self.interval(d).map_or(1.0, |(a, b)| b - a)),
+            _ => [1.0, 1.0],
+        }
+    }
+
     /// Point and unit normal (`S_u × S_v`, oriented as the surface) at `(u, v)`. At a
     /// degenerate point (a cone's apex, a sphere's pole) the normal is the limit there from
     /// the second derivatives, oriented by NLib's rule. [`EvalError::Unevaluable`] where the
@@ -621,6 +630,22 @@ impl EvalSurface {
     pub fn eval(&self, u: f64, v: f64) -> Result<(Vec3, Vec3), EvalError> {
         let unevaluable = || EvalError::Unevaluable(format!("the surface at ({u}, {v})"));
         let (p, du, dv) = self.derivs(u, v).ok_or_else(unevaluable)?;
+        let [u_span, v_span] = self.spline_spans().map(|span| span.max(1.0));
+        // Summing weighted points can leave a small residual along a pole,
+        // especially far from the origin. Before amplifying it, check the
+        // iso-line itself. A small but regular tangent must survive.
+        let limit = crate::surface::surface::p2::derivative_limit(p);
+        let tangent = |d, t: Vec3, span| {
+            if matches!(self, Self::Nurbs(_))
+                && t.len2() <= limit * limit
+                && matches!(super::collapse::collapsed(self, [u, v], d, 0.0), Ok(true))
+            {
+                Vec3::ZERO
+            } else {
+                t * span
+            }
+        };
+        let (du, dv) = (tangent(0, du, u_span), tangent(1, dv, v_span));
         let n = self.oriented(du.cross(dv));
         if let Some(n) = n
             .normalized()
@@ -634,6 +659,7 @@ impl EvalSurface {
         // vanishes too, there is no normal (NLib's NL_GEO_ERR).
         let at_end = |d: usize, t: f64| self.interval(d).is_some_and(|(_, hi)| t >= hi);
         let (_, suv, _) = self.second(u, v).ok_or_else(unevaluable)?;
+        let suv = suv * u_span * v_span;
         let m = if du.len2() <= dv.len2() {
             suv.cross(if at_end(1, v) { -dv } else { dv })
         } else {

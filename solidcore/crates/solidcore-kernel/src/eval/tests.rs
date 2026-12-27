@@ -927,6 +927,86 @@ fn bilinear_nurbs_patch_and_derivatives() {
     assert!(close(dv, Vec3::new(0.0, 1.0, 0.5), 1e-12), "{dv:?}");
 }
 
+#[test]
+fn spline_surface_normal_on_long_intervals_including_a_pole() {
+    // S = (0, 4s, 7t(1-s)) with s = u/U, t = v/V. The +X normal
+    // extends to the collapsed edge at s = 1.
+    let long = 67_108_864.0;
+    for (u, v) in [(1.0, 1.0), (long, 1.0), (1.0, long), (long, long)] {
+        let s = EvalSurface::nurbs(
+            [1, 1],
+            [vec![0.0, 0.0, u, u], vec![0.0, 0.0, v, v]],
+            [2, 2],
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 4.0, 0.0, 1.0],
+                [0.0, 0.0, 7.0, 1.0],
+                [0.0, 4.0, 0.0, 1.0],
+            ],
+        );
+        for at in [0.5 * u, u] {
+            let (_, normal) = s.eval(at, 0.5 * v).unwrap();
+            assert!(close(normal, Vec3::X, 1e-12));
+        }
+    }
+}
+
+/// A rational circle of radius 40 joined to its apex 40 above the centre.
+/// Each generator has limiting outward normal (radial + Z) / sqrt(2).
+#[test]
+fn cone_pole_normals_survive_translation_and_knot_scaling() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (1., 0.),
+        (1., 1.),
+        (0., 1.),
+        (-1., 1.),
+        (-1., 0.),
+        (-1., -1.),
+        (0., -1.),
+        (1., -1.),
+        (1., 0.),
+    ];
+    for [x, y, z] in [[0.; 3], [120_000., 0., 0.], [80_000., 80_000., 40_000.]] {
+        for (u, v) in [
+            (1., 1.),
+            (100., 50.),
+            (1000., 50.),
+            (6283., 1000.),
+            (67_108_864., 1.),
+        ] {
+            let mut ctrl = Vec::new();
+            for (r, level) in [(40., z), (0., z + 40.)] {
+                for (i, (a, b)) in ring.into_iter().enumerate() {
+                    let w = if i % 2 == 0 { 1. } else { h };
+                    ctrl.push([(x + r * a) * w, (y + r * b) * w, level * w, w]);
+                }
+            }
+            let knots = [0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.].map(|t| t * u / 4.);
+            let s = EvalSurface::nurbs([2, 1], [knots.to_vec(), vec![0., 0., v, v]], [9, 2], ctrl);
+            for i in 0..24 {
+                let t = (i % 6) as f64 / 6.;
+                let (a, b) = (1. - t, t);
+                let c = 2. * h * a * b;
+                let den = a * a + c + b * b;
+                let (rx, ry) = ((a * a + c) / den, (b * b + c) / den);
+                let (nx, ny) = match i / 6 {
+                    0 => (rx, ry),
+                    1 => (-ry, rx),
+                    2 => (-rx, -ry),
+                    _ => (ry, -rx),
+                };
+                let expected = Vec3::new(nx, ny, 1.) * h;
+                let (_, normal) = s.eval(u * i as f64 / 24., v).unwrap();
+                assert!(
+                    close(normal, expected, 1e-10),
+                    "{x} {u} {v} {i}: {normal:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A weighted bicubic-by-quadratic patch against the rational de Boor of its homogeneous net
 /// (a test oracle), and its derivatives against central differences.
 #[test]

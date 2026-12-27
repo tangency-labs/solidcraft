@@ -285,7 +285,10 @@ pub fn base_evaluate_normal<S: SurfaceEvaluate + ?Sized>(
             return Ok(normal);
         }
 
-        // Check for sSu and sSv both being small
+        // Compare each tangent with the length limit over its own interval.
+        let span = surface.natural_uv_domain_with_nurb(k)?.size();
+        su *= span.x.max(1.0);
+        sv *= span.y.max(1.0);
         let mut l_u = su.length();
         let mut l_v = sv.length();
         if l_u > deriv_lim {

@@ -192,14 +192,18 @@ impl Domain {
 /// Damped Gauss–Newton (Levenberg–Marquardt) for the parameters nearest to `p`, from `start`.
 /// Returns the parameters and their distance to `p`.
 fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f64; 2], f64)> {
+    // Damping is isotropic on the unit square. In native parameters a long knot
+    // interval makes even the minimum damping dominate that direction's derivative.
+    let [du, dv] = s.spline_spans();
     let mut uv = dom.clamp(start);
     let (mut q, mut su, mut sv) = s.derivs(uv[0], uv[1])?;
     let mut dist = q.dist(p);
     let mut lambda = 1e-6;
     for _ in 0..60 {
         let r = p - q;
-        let (a, b, c) = (su.len2(), su.dot(sv), sv.len2());
-        let (g0, g1) = (su.dot(r), sv.dot(r));
+        let (tu, tv) = (su * du, sv * dv);
+        let (a, b, c) = (tu.len2(), tu.dot(tv), tv.len2());
+        let (g0, g1) = (tu.dot(r), tv.dot(r));
         let scale = a + c;
         if !(scale > 0.0) || !scale.is_finite() {
             break;
@@ -209,17 +213,19 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         if !(det.abs() > 0.0) {
             break;
         }
-        let step = [(c2 * g0 - b * g1) / det, (a2 * g1 - b * g0) / det];
-        let next = dom.clamp([uv[0] + step[0], uv[1] + step[1]]);
-        let Some((nq, nsu, nsv)) = s.derivs(next[0], next[1]) else {
+        let [u, v] = uv;
+        let step_u = (c2 * g0 - b * g1) / det;
+        let step_v = (a2 * g1 - b * g0) / det;
+        let next @ [nu, nv] = dom.clamp([u + step_u * du, v + step_v * dv]);
+        let Some((nq, nsu, nsv)) = s.derivs(nu, nv) else {
             break;
         };
         let nd = nq.dist(p);
         if nd <= dist {
-            let moved = (next[0] - uv[0]).abs() + (next[1] - uv[1]).abs();
+            let moved = (nu - u).abs() / du + (nv - v).abs() / dv;
             (uv, q, su, sv, dist) = (next, nq, nsu, nsv, nd);
             lambda = (lambda * 0.1).max(1e-12);
-            if moved <= 1e-15 * (1.0 + uv[0].abs() + uv[1].abs()) {
+            if moved <= 1e-15 * (1.0 + nu.abs() / du + nv.abs() / dv) {
                 break;
             }
         } else {
