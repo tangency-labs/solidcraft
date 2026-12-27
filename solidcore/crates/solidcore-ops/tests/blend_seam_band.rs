@@ -1317,7 +1317,7 @@ fn a_cross_hole_s_rim_that_both_seams_cut_close_together_blends_as_one_edge() {
 }
 
 /// Both rims of solidcraft#39945's hole of 14 in the rod of 20: one after the other, either
-/// first, and both in one round. The rod's seam, moved off the one rim, crosses the other in
+/// first, and both in one step. The rod's seam, moved off the one rim, crosses the other in
 /// the middle where that is not asked with it, so the later blend runs across it, or the seam
 /// crosses the blend already there. Each rim takes off what it does alone.
 #[test]
@@ -1348,12 +1348,14 @@ fn both_rims_of_a_cross_hole_blend_where_the_seams_end_close_together() {
             }
         }
     }
-    let part = cross_drilled_rod(rod, hole);
-    let picks = [rim(&part, 1.0), rim(&part, -1.0)].concat();
-    let want: f64 = bare - 2.0 * 11.645_204;
-    let got = blended_counts(&part, Blend::Round, 0.6, &picks);
-    if !matches!(&got, Ok((v, _)) if rel(*v, want) < 1e-7) {
-        failed.push(format!("both at once: {got:?}, not {want}"));
+    for (kind, off) in [(Blend::Chamfer, 7.423_630), (Blend::Round, 11.645_204)] {
+        let part = cross_drilled_rod(rod, hole);
+        let picks = [rim(&part, 1.0), rim(&part, -1.0)].concat();
+        let want: f64 = bare - 2.0 * off;
+        let got = blended_counts(&part, kind, 0.6, &picks);
+        if !matches!(&got, Ok((v, _)) if rel(*v, want) < 1e-7) {
+            failed.push(format!("{kind:?}, both at once: {got:?}, not {want}"));
+        }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
