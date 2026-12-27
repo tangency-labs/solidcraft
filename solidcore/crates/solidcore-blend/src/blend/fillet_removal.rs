@@ -157,6 +157,14 @@ fn refused(reason: R) -> SolidError {
     SolidError::blend(OP, BlendFailure::RemovalRefused(reason))
 }
 
+/// [`refused`], keeping `cause`, the error of the stage the refusal comes from.
+#[track_caller]
+fn refused_for(reason: R, cause: SolidError) -> SolidError {
+    Failure::new(OP, BlendFailure::RemovalRefused(reason))
+        .caused_by(cause)
+        .into_error()
+}
+
 /// The removal stops, for `stop` ([`BlendFailure::RemovalStopped`], with the stop's kind
 /// and status).
 #[track_caller]
