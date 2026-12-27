@@ -2069,6 +2069,18 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     assert_eq!(flat_circles(&mut s).len(), 1);
 }
 
+/// #41109: an M2 nut takes the hole two makers print for it, 4.25 mm.
+#[test]
+fn an_m2_nut_cuts_its_mounting_hole() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M2", "position": [50, 30, T]}));
+    assert_eq!(reply["hardware"]["part"], "nut.m2");
+    assert_eq!(warning(&reply), "", "a centre 30 mm from every edge");
+    let want = v0 - PI * 2.125 * 2.125 * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
 /// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
 /// what the command answered, and not as 1 mm less 5.08 mm.
 #[test]
@@ -2167,6 +2179,7 @@ fn press_in_hardware_refuses_what_the_table_or_the_sheet_cannot_hold() {
     };
     assert!(p(json!({"kind": "nut", "thread": "M7"})).contains("the table has no nut in `M7`"));
     assert!(p(json!({"kind": "standoff", "thread": "M6", "length": "8 mm"})).contains("its sizes are M3, M4, M5"));
+    assert!(p(json!({"kind": "flush_nut", "thread": "M2"})).contains("its sizes are M2.5, M3, M4, M5, M6"));
     assert!(p(json!({"kind": "nut", "thread": "1/4-20 UNC"})).contains("the table has no nut"));
     assert!(p(json!({"kind": "nut", "thread": "M3", "diameter": "4.5 mm"})).contains("an M3 nut takes a hole of 4.25 to 4.33 mm"));
     assert!(
@@ -3673,4 +3686,63 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
+}
+
+/// #39520: a box that takes a whole bend and ends exactly where the bend does, `radius + t` from
+/// the corner, takes no more than the bend. The bend came back whole, without a message. What is
+/// left is the flat of the plate and of the flange, 100 long and `t` thick: 60 and 30 less where
+/// the bend ends, and less what a box goes past it on one side.
+#[test]
+fn a_cut_that_ends_where_a_bend_does_takes_the_bend() {
+    // (The last bend ends at no round number: there its end is read a rounding inside it or out.)
+    for (t, k, radius) in [(3.0, 0.44, 1.0), (1.0, 0.44, 10.0), (2.057254237, 0.33, 3.189016338)] {
+        let end = radius + t;
+        let left = 100.0 * t * (60.0 - end + 30.0 - end);
+        let cut = |s: &mut Session, x: f64, length: f64, y: f64, z: f64| {
+            run(s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": y + 5.0, "height": z + 5.0, "operation": "cut"}));
+        };
+        let near = |s: &Session, want: f64, what: &str| {
+            let v = exact_volume(s);
+            assert!((v - want).abs() < 1e-6 * want, "{what}, {t} thick, radius {radius}: {v} vs {want}");
+        };
+
+        let mut s = bend_of(t, k, radius);
+        cut(&mut s, -5.0, 110.0, end, end);
+        near(&s, left, "ending with the bend");
+        run(&mut s, "sheet.unfold", json!({}));
+        near(&s, left, "unfolded");
+        run(&mut s, "sheet.refold", json!({}));
+        near(&s, left, "refolded");
+
+        // 1 mm into the plate, or into the flange, and ending with the bend on the other side.
+        for (y, z) in [(end + 1.0, end), (end, end + 1.0)] {
+            let mut s = bend_of(t, k, radius);
+            cut(&mut s, -5.0, 110.0, y, z);
+            near(&s, left - 100.0 * t, "past the bend on one side");
+        }
+    }
+
+    // One half of the bend, whose end is a wall across it, and then the other half.
+    let mut s = bend_of(1.0, 0.44, 10.0);
+    for (x, want) in [(-5.0, 6800.0 + 50.0 * PI / 4.0 * 21.0), (50.0, 6800.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": 55, "width": 16, "height": 16, "operation": "cut"}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "from x = {x}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-cut-flush-with-a-bend-0.71.0.sc` is the part of #39520 as the 0.71.0 release saved it,
+/// its bend still there after the cut that took it (100 mm of the quarter ring between radius 1 and
+/// 4): it opens as saved, says that it came out differently, and Undo shows it without the bend.
+#[test]
+fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-flush-with-a-bend-0.71.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 24600.0 + 100.0 * PI / 4.0 * 15.0;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
