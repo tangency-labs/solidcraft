@@ -21,7 +21,7 @@
 //! and so holds between the zone's edges where it holds on both. It is read at points of all the
 //! edges of S and of the zone, with a margin of [`CLEAR`] tolerances.
 //!
-//! **At a crease** (solidcraft#39522) the two offsets run on to the corner between them, or end
+//! **At a crease** with the face before it (solidcraft#39522) the two offsets run on to the corner between them, or end
 //! there: a point of the edge where S has the normal `n` and the face across it `m` moves by
 //! `d (n + m) / (1 + n·m)` where both are flat, and that has to lie beyond E' as well. Where the two
 //! go on smoothly it is `d n` again. Curved faces' offsets meet beside that corner, by how the two
@@ -384,6 +384,14 @@ fn beyond(depth: f64, moves: [f64; 2], wall: f64, margin: f64) -> bool {
 /// Whether the plane's offset by `wall` passes the offsets of the whole piece and of its zone, up
 /// to their corners with the faces beside them (see the module's documentation). `false` where a
 /// point cannot be read.
+///
+/// The corners are asked for only at a foot, a piece that the face before it meets at a crease. The
+/// last piece of a round runs on smoothly into the one before it, whose offset goes on from its own,
+/// and at its ends and beside the walls a curvature often cannot be read: with the corners asked for
+/// there, 36 of 116 shells of blocks with a varying round were refused that build without
+/// (solidcraft#39522 review).
+/// Pinned by `a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds` and
+/// `a_shell_passes_the_last_piece_of_a_varying_round` (solidcore-ops).
 fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> Result<bool> {
     let margin = CLEAR * b.tolerance();
     for f in [Some(last.piece), last.zone].into_iter().flatten() {
@@ -399,8 +407,9 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
                 return Ok(false);
             };
             // at its edge on the plane the piece has no corner of its own: the plane's offset,
-            // which is to pass it, cuts it off there
-            let across = if e == last.outer {
+            // which is to pass it, cuts it off there; and a piece that runs on smoothly into the
+            // round before it goes by its normal alone
+            let across = if last.creased.is_empty() || e == last.outer {
                 None
             } else {
                 eu::radial(b, u)?
