@@ -10974,10 +10974,42 @@ fn the_move_of_a_projected_or_fixed_point_says_which_one_it_is() {
     run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}, "name": "OnTop"}));
     // The corners of the face come into the sketch as projected points: they follow the solid.
     let e = s.execute("sketch.move", &json!({"entities": ["p8"], "translate": [6.0, 0.0], "angle": 0.0, "copy": false})).unwrap_err().to_string();
-    assert!(e.contains("point `p8` is projected and cannot move"), "{e}");
+    assert!(e.contains("point `p8` is projected and follows its source: change the source, or use Break Link on it first"), "{e}");
     // The origin is fixed by the sketch itself.
     let e = s.execute("sketch.move", &json!({"entities": ["origin"], "translate": [6.0, 0.0]})).unwrap_err().to_string();
     assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
+}
+
+/// #35219: Scale on geometry projected from another sketch is refused, and the refusal names the
+/// way out: change the source, or Break Link. After Break Link the same Scale takes the geometry.
+#[test]
+fn the_scale_of_projected_geometry_names_break_link_and_scales_after_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let refs: Vec<Value> = ["l1", "l2", "l3", "l4"].iter().map(|c| json!({"sketch": 1, "curve": c})).collect();
+    run(&mut s, "sketch.project", json!({"refs": refs}));
+    let entities = json!(["l1", "l2", "l3", "l4", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"]);
+    let scale = json!({"entities": entities.clone(), "base": [0, 0], "factor": 0.75});
+    let e = s.execute("sketch.scale", &scale).unwrap_err().to_string();
+    assert!(e.contains("point `p2` is projected and follows its source: change the source, or use Break Link on it first"), "{e}");
+    run(&mut s, "sketch.break_link", json!({"entities": entities}));
+    run(&mut s, "sketch.scale", scale);
+    let sk = sketch(&s);
+    let mut corners: Vec<(i64, i64)> = sk
+        .points
+        .iter()
+        .filter(|x| x.id != "origin")
+        .map(|x| {
+            assert!(x.link.is_none(), "{} is still projected", x.id);
+            ((x.pos.x * 1000.0).round() as i64, (x.pos.y * 1000.0).round() as i64)
+        })
+        .collect();
+    corners.sort_unstable();
+    corners.dedup();
+    assert_eq!(corners, vec![(0, 0), (0, 15000), (30000, 0), (30000, 15000)], "{:?}", sk.points);
 }
 
 /// #24823: a turn or scale about the origin leaves the origin where it is, so a line that ends on
