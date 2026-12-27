@@ -8,8 +8,8 @@
 //!   meets that rim again elsewhere: the cut runs from the rim to the rim, and parts what it cuts.
 //!   Met there alone, the rim is one the cut hangs on: from a sheet's border to a hole, or from one
 //!   hole to another, it parts nothing. Such a side is continued too, but only where no side meets the
-//!   inside, since the tool continued past that one may meet the rim again. A rim here is
-//!   whole: the border of the sheet, or of one hole.
+//!   inside, since the tool continued past that one may meet the rim again. A rim here is the
+//!   whole border of the sheet, or of one hole.
 //! - **The rim, after a split:** a point where the side meets the rim on an edge that lies on
 //!   the tool's own surface counts as inside. After a split by the continued tool the cut's
 //!   edges lie on the tool, and the side meets the target where the cut's edge inside the box
