@@ -34,15 +34,38 @@ pub(super) struct Held<'a> {
 impl<'a> Held<'a> {
     /// What `f` keeps of the `count` picks from its pick `first` on.
     pub(super) fn of(f: &'a Feature, first: usize, count: usize) -> Self {
-        // Places that aren't one a name were kept for other picks (0.72.0 changes only the names).
-        let refs = if f.edge_refs.len() == f.edge_names.len() { slots(&f.edge_refs, first, count) } else { &[] };
-        Held { names: slots(&f.edge_names, first, count), refs }
+        Held { names: slots(&f.edge_names, first, count), refs: slots(f.edge_places(), first, count) }
     }
 }
 
 fn slots<T>(list: &[T], first: usize, count: usize) -> &[T] {
     let from = list.get(first..).unwrap_or_default();
     from.get(..count.min(from.len())).unwrap_or_default()
+}
+
+impl Feature {
+    /// The places kept of the picks `edge_names` names. Places that aren't one a name were kept for
+    /// other picks: releases that keep none for this kind change only the names.
+    fn edge_places(&self) -> &[EdgeRef] {
+        if self.edge_refs.len() == self.edge_names.len() { &self.edge_refs } else { &[] }
+    }
+
+    /// Where the edge of pick `i` was when it was named ([`EdgeRef::NONE`] if that isn't kept), and
+    /// its name. `None` for a pick with no name.
+    pub fn edge_pick(&self, i: usize) -> Option<(EdgeRef, String)> {
+        let name = self.edge_names.get(i).filter(|n| !n.is_empty())?;
+        Some((self.edge_places().get(i).cloned().unwrap_or(EdgeRef::NONE), name.clone()))
+    }
+}
+
+/// `picks` as a feature saves them ([`Feature::edge_refs`], [`Feature::edge_names`]): nothing where no
+/// pick has a name, and no places where none is kept, as in a design saved before they were.
+pub fn picks_to_keep(picks: Vec<(EdgeRef, String)>) -> (Vec<EdgeRef>, Vec<String>) {
+    let (refs, names): (Vec<EdgeRef>, Vec<String>) = picks.into_iter().unzip();
+    if names.iter().all(String::is_empty) {
+        return Default::default();
+    }
+    (if refs.iter().any(EdgeRef::is_kept) { refs } else { Vec::new() }, names)
 }
 
 /// The picks a feature can't be sure of, to be said in its result.
@@ -124,7 +147,7 @@ impl<'a> PickBody<'a> {
     /// Whether the edge `hit`, found by its name, is by its place too the edge picked at `p`, which
     /// ran and lay as `held` says. An edge known by its faces' exact history alone needs no place,
     /// and a pick that keeps none (a design saved before) has nothing to be judged by. Nor has one
-    /// outside the box it keeps: 0.72.0 names an edge picked again and leaves the old place.
+    /// outside the box it keeps: 0.75.0 names an edge picked again and leaves the old place.
     fn is_the_picked(&self, hit: &EdgeHit, p: Vec3, held: Option<&EdgeRef>) -> bool {
         if hit.verified {
             return true;

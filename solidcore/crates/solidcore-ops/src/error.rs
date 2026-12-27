@@ -222,6 +222,13 @@ pub enum Error {
         /// The middle of the edge that would be left sharp.
         at: Option<[f64; 3]>,
     },
+    /// A round of an end edge of a narrow strip whose two long edges are rounded with it, where
+    /// their rounds take the strip away and leave some of what the end edge's own round would
+    /// take: that end edge.
+    StripEndLeftOver {
+        /// The middle of the end edge.
+        at: Option<[f64; 3]>,
+    },
     /// Chamfers of the two long edges of a narrow strip that would take away all the material a
     /// boss stands on.
     ChamferUnderBoss {
@@ -626,10 +633,13 @@ pub enum Error {
     /// the edge closes: its slope along the edge at the start differs from its slope at the end
     /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
     /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
-    /// only where they nearly coincide. Given in place of the round's own failure to build (a
-    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
-    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
-    /// `cause`. A law with one slope at both ends has no such corner.
+    /// only where they nearly coincide. A circular rim is then built from another place on it (the
+    /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
+    /// in place of the round's own failure to build (a generic kernel failure,
+    /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
@@ -916,6 +926,7 @@ impl Error {
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
@@ -1086,6 +1097,7 @@ impl Error {
             // names no measure yet; a revolve's turn: another angle, which the refusal names, or
             // a whole turn
             Error::StripEdgeLeftSharp { .. }
+            | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
@@ -1224,7 +1236,7 @@ impl Error {
 }
 
 /// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
-/// Both read the same message; which a cut reaches first can differ by platform.
+/// The first two read the same message; which a cut reaches first can differ by platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OpenLoop {
@@ -1242,6 +1254,13 @@ pub enum OpenLoop {
         /// Whether the Boolean left out an edge of the intersection it could not place on
         /// its faces before it refused ([`OpenLoop::edge_left_out`]).
         edge_left_out: bool,
+    },
+    /// The loop closes, but round one piece of the cut only: a separate piece of one operand is
+    /// on the wrong side of the other, and the result is wrong at `at`
+    /// (tangency-labs/solidcraft#39067). It has its own message.
+    PieceMisplaced {
+        /// The point, on the piece.
+        at: [f64; 3],
     },
     /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
     /// face imprint certifies, or give the edge a tolerance that covers its length (the
@@ -1275,6 +1294,7 @@ impl OpenLoop {
         match *self {
             OpenLoop::SectorsDisagree { edge_left_out, .. }
             | OpenLoop::EdgeOverreaches { edge_left_out, .. } => edge_left_out,
+            OpenLoop::PieceMisplaced { .. } => false,
         }
     }
 }
@@ -2069,6 +2089,12 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
+    /// below its contact line.
+    HoleInBand,
+    /// A round over both floor edges of a groove would bury a boss on the floor, or on a side
+    /// below its contact line.
+    BossInBand,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -2126,6 +2152,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::HoleInBand => {
+                "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
+            }
+            RoomReason::BossInBand => {
+                "the round would remove the boss inside its band, which it cannot keep yet: round it smaller, or make the boss after the round"
             }
         }
     }
@@ -2329,6 +2361,13 @@ impl std::fmt::Display for Error {
                 }
                 write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
             }
+            Error::StripEndLeftOver { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the long edges of the narrow face it ends: their rounds take that face away and leave a piece of this edge sharp; leave this edge out, or use a smaller radius")
+            }
             Error::ChamferUnderBoss { at } => {
                 write!(f, "the chamfer would take away all the material under the boss")?;
                 if let Some([x, y, z]) = at {
@@ -2452,14 +2491,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+            Error::BandFeatureLost { kind, at } => {
+                // rounding only (3.7e-16) reads as 0, not as a coordinate or -0.000
+                let [x, y, z] = at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
                 let what = match kind {
                     crate::blend::BandFeatureKind::Hole => "hole",
                     crate::blend::BandFeatureKind::Boss => "boss",
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),
@@ -2476,7 +2517,11 @@ impl std::fmt::Display for Error {
                 "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(OpenLoop::PieceMisplaced { at: [x, y, z] }) => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at ({x:.4}, {y:.4}, {z:.4}): the result would keep or lose it whole. Move one of the bodies very slightly and try again"
+            ),
+            // one message for both others: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(open) => {
                 f.write_str(solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN)?;
                 if open.edge_left_out() {
@@ -2836,6 +2881,12 @@ fn typed(e: SolidError) -> Error {
                         edge_left_out,
                     })
                 }
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    misplaced: Some(at),
+                    ..
+                }) => Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                }),
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
                     edge,
@@ -3974,6 +4025,7 @@ mod remedy_tests {
                 None,
             ),
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
@@ -4249,6 +4301,12 @@ mod remedy_tests {
                 SOME_SIZE,
             ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
+            (
+                Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [1.0, 2.0, 3.0],
+                }),
+                None,
+            ),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,

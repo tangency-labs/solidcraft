@@ -41,9 +41,12 @@ pub const SHARED: &[(&str, &str)] = &[
     ("cs", include_str!("../locales/cs.json")),
     ("da", include_str!("../locales/da.json")),
     ("de", include_str!("../locales/de.json")),
+    ("el", include_str!("../locales/el.json")),
     ("en", SHARED_ENGLISH),
     ("en-GB", include_str!("../locales/en-GB.json")),
     ("es", include_str!("../locales/es.json")),
+    ("eu", include_str!("../locales/eu.json")),
+    ("fa", include_str!("../locales/fa.json")),
     ("fi", include_str!("../locales/fi.json")),
     ("fr", include_str!("../locales/fr.json")),
     ("gl", include_str!("../locales/gl.json")),
@@ -66,6 +69,7 @@ pub const SHARED: &[(&str, &str)] = &[
     ("pt-PT", include_str!("../locales/pt-PT.json")),
     ("ro", include_str!("../locales/ro.json")),
     ("ru", include_str!("../locales/ru.json")),
+    ("sk", include_str!("../locales/sk.json")),
     ("sr", include_str!("../locales/sr.json")),
     ("sv", include_str!("../locales/sv.json")),
     ("tr", include_str!("../locales/tr.json")),
@@ -280,7 +284,9 @@ impl Catalog {
 /// measured) and `ui.model_gdt.measure` (what a model dimension measures) are rows of their
 /// dialogs rather than the Measure command (#28027), and the joint plate's and its fabrication
 /// rules' words are read by id only so its "Arc" (a plate outline) doesn't replace shared
-/// labels (#21885).
+/// labels (#21885). `drawing.paper.` are the words a drawing prints, read by id in the
+/// drawing's own language: the assembly template's "Assembly" is a kind of drawing, not the
+/// Assembly label beside it (#19884).
 const READ_BY_ID_ONLY: &[&str] = &[
     "ui.joint_plate_title",
     "ui.joint_plate.",
@@ -296,6 +302,7 @@ const READ_BY_ID_ONLY: &[&str] = &[
     "ui.tab_slot.layout",
     "ui.drawing_panel.layout",
     "update.button",
+    "drawing.paper.",
 ];
 
 fn is_read_by_id_only(id: &str) -> bool {
