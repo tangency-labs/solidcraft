@@ -1328,8 +1328,14 @@ impl NowBuilt {
         if s.model.results.iter().any(|r| r.error.is_some()) {
             return NowBuilt::default();
         }
+        // A step whose work reaches a body a link made is left to [`building_now`]: that body follows
+        // its file and is never kept as saved, and what else the step did is shown with it (#41275).
+        let rebuilt = s.model.state();
+        let linked =
+            |name: &String| [saved_state, &rebuilt].iter().any(|state| state.body(name).is_some_and(|body| linked_component(&s.doc, body).is_some()));
         let failed: BTreeSet<u64> = failed_steps(saved)
             .filter(|id| s.model.result(*id).is_some_and(|r| !r.skipped) && s.doc.feature(*id).is_some_and(|f| !f.suppressed))
+            .filter(|id| !reached(&s.doc, &s.model, *id).iter().any(linked))
             .collect();
         if failed.is_empty() {
             return NowBuilt::default();

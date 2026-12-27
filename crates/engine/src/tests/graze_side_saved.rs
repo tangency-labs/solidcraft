@@ -420,7 +420,7 @@ fn a_ball_on_a_posts_wall_refused_by_0_69_0_joins_when_its_design_is_opened() {
 /// the result") and saved the design with `Revolve1` failing and `Part` the cylinder alone. The
 /// curves the two surfaces cross in now end on that point
 /// (`boolean-intersection-ends-at-near-node-on-domain-side.txt`): opened, the saved cylinder is
-/// shown, the rebuild says it came out differently and keeps it, and after Undo `Revolve1` builds.
+/// shown, then `Revolve1` built, the note naming it, and Undo shows the cylinder as saved.
 ///
 /// By hand: the disc is 2 z(r) high at radius r, and the cylinder holds the angle
 /// `2 acos((r^2 + 12^2 - 13^2) / (24 r))` of the circle of radius r (all of it up to r = 1), so the
@@ -437,10 +437,10 @@ fn a_cylinder_a_hair_past_a_turned_rim_refused_by_0_70_0_builds_on_open() {
     let saved = measured(&mut opened);
     assert!(rel(saved.0, cylinder) < 1e-9 && saved.1 == 3, "shown as 0.70.0 saved it: {saved:?} against {cylinder}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Part came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Part");
     let kept = measured(&mut opened);
     assert!(rel(kept.0, cylinder) < 1e-9 && kept.1 == 3, "kept as saved: {kept:?} against {cylinder}");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert_eq!(error(&opened), None, "Revolve1 builds: {said}");
     let built = measured(&mut opened);
     assert!(rel(built.0, shared) < 1e-8, "{built:?} against {shared}");
