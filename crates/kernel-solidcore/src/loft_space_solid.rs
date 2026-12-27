@@ -62,7 +62,8 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
         return Err(KernelError::Invalid(format!("loft section {} is not closed: a solid loft takes closed loops", k + 1)));
     }
     // No rails: the fit says nothing. Closed sections: nor does how open halves are matched.
-    let (walls, numbers) = lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::Scale, true, homogeneous_spacing, false)?;
+    // Between loops about one plane there is a ring, and no volume: refused by the last argument.
+    let (walls, numbers) = lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::Scale, true, homogeneous_spacing, false, false)?;
     let [first, last] = ends_of(&walls, sections)?;
     let caps = [closed_end(&walls, &first, 1)?, closed_end(&walls, &last, sections.len())?];
     if meet(&caps)? {

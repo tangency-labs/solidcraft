@@ -41,7 +41,7 @@ use solidcore_record::{
 pub use solidcore::error::fill::{FillFailure, FillSide};
 pub use solidcore::prism::fill::{Contour, FillNote, FillOptions};
 pub use solidcore::prism::measure::Interval;
-pub use solidcore::prism::placement::LoopPlacement;
+pub use solidcore::prism::placement::{LoopPlacement, Nesting};
 pub use solidcore::prism::profile::ProfileRefusal;
 
 use crate::body::Contract;
@@ -1400,6 +1400,16 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
     convert::loop2(lp).placement(&convert::loop2(other), tol)
 }
 
+/// Whether each of the closed `loops` (in one plane's coordinates, of any curves) lies inside the
+/// next, or each holds the next, farther than `tol` apart
+/// ([`solidcore::prism::placement::nesting`]); else the first place where that ends. `None`
+/// where a pair is not decided.
+#[must_use]
+pub fn loop_nesting(loops: &[Loop2], tol: f64) -> Option<Nesting> {
+    let loops: Vec<_> = loops.iter().map(convert::loop2).collect();
+    solidcore::prism::placement::nesting(&loops, tol)
+}
+
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
 /// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
 /// ([`kp::loop_crosses`]): what a loop moved past a neck does
@@ -1696,7 +1706,7 @@ impl Answer for Vec<PlanarFaceOn> {}
 impl Answer for Vec<SectionRegion> {}
 impl Answer for Vec<Region2> {}
 
-/// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
+/// Every planar face of `body` lying in `plane` (its boundary within `tolerance` of it), with its
 /// outward unit normal and its regions in the plane's coordinates ([`sheet::planar_face_regions`]),
 /// in the record's face order. Nothing is changed.
 ///
@@ -1720,18 +1730,8 @@ pub fn planar_faces_on(
             let Some(normal) = normal else {
                 return Ok(false);
             };
-            let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
-            for &e in &loops.edges {
-                let ends = [
-                    solidcore::topology::edge::start_vertex(b, e)?,
-                    solidcore::topology::edge::end_vertex(b, e)?,
-                ];
-                for v in ends.into_iter().flatten() {
-                    let level = kp::height(&frame, b.vertex(v)?.point);
-                    if level.is_nan() || level.abs() > tolerance {
-                        return Ok(false);
-                    }
-                }
+            if !sheet::boundary_in_plane(k, b, face, &frame, tolerance)? {
+                return Ok(false);
             }
             let natural =
                 measure::outward_is_natural(b, face).ok_or(solidcore::SolidError::Unsupported {

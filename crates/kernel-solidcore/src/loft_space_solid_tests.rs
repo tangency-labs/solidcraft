@@ -218,12 +218,23 @@ fn a_stopped_look_for_a_crossing_is_a_stop() {
     }
 }
 
+/// Bent loops about one mean plane bound a ring and no volume: a solid loft refuses them, where
+/// a surface loft makes the band between them (#33031).
+#[test]
+fn a_solid_loft_between_bent_loops_about_one_plane_is_refused() {
+    let sections = [quad(10.0, 0.0, 2.0, 0, false), quad(20.0, 0.0, 2.0, 0, false)];
+    let e = loft(&sections).unwrap_err();
+    assert!(matches!(&e, KernelError::Invalid(why) if why.contains("no volume between them")), "{e:?}");
+    let band = crate::loft_sheet_space_with_rails(&sections, &[], crate::RailFit::Scale).unwrap();
+    assert_eq!((band.is_surface(), band.face_count()), (true, 4));
+}
+
 /// A loft stopped while its walls are made, or at any later step, says it was stopped, not that it
 /// can't be made: the walls alone too, which Surface Loft makes the same way.
 #[test]
 fn a_loft_stopped_at_any_step_is_a_stop() {
     let sections = [quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 30.0, 2.0, 0, false)];
-    let walls = || crate::surfaces::lofted_sheet_space(&sections, None, &[], crate::RailFit::Scale, true, false, false).map(|_| ());
+    let walls = || crate::surfaces::lofted_sheet_space(&sections, None, &[], crate::RailFit::Scale, true, false, false, false).map(|_| ());
     let (answer, spent) = solidcraft_smlib::stop::within_polls(1, walls);
     assert!(spent && matches!(answer, Err(KernelError::Stopped(_))), "the walls: {answer:?}");
     let mut stops = 0;
