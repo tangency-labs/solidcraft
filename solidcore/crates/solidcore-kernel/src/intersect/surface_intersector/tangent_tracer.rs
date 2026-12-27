@@ -1601,8 +1601,8 @@ const BRANCH_SINE: f64 = 1e-6;
 ///
 /// Along one branch the surfaces cross at an angle, so it never vanishes and keeps its side of the
 /// way travelled, but for a point where another branch meets it: there it is 0 and changes sides
-/// ([`TangentTracer::branches_meet_between`]). The branch next to it bounds the same strip of the surfaces from its other side,
-/// and there it runs against the way travelled. Two cylinders of nearly equal radius that touch on
+/// ([`TangentTracer::branches_meet_between`]). The branch next to it bounds the same strip of the
+/// surfaces from its other side, and there it runs against the way travelled. Two cylinders of nearly equal radius that touch on
 /// one side pass each other on the other side in two branches a neck apart: a step longer than the
 /// neck went from one branch to the other, straight across it. The direction the march otherwise
 /// goes on in, its last chord's turned on by as much again, swings from side to side where a
