@@ -510,8 +510,10 @@ fn chain_seam_turns(
         let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
-        let Some((turned, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
-            .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+        let Some((turned, _, _)) =
+            seam_in_gap(k, b, f, &on, tol, stored_arc)?.filter(|&(_, by, width)| {
+                by.min(360.0 - by) > k.tolerances.ang_tol_deg && is_wide_gap(k, width)
+            })
         else {
             continue;
         };
@@ -691,8 +693,13 @@ pub fn turn_seams(
 /// input's and the edges the turned seam split are whole again. A turn of another surface is
 /// left as it is.
 ///
+/// The surface goes back facing the way the face faces now (solidcraft#40888): the blend's
+/// stitch reverses the face of a bore, whose surface then has U and V exchanged against the one
+/// kept from before the blend. Given that one as it was, the face would be read inside out, and
+/// its seam be made across the hole the blend opened in it, not on the face either side of it.
+///
 /// # Errors
-/// Those of the face walk and [`turn_seam`].
+/// Those of the face walk, of reversing the surface and of [`turn_seam`].
 pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
     for t in turned {
         let Some(placed) = cylinder_placed(&t.turned) else {
@@ -700,15 +707,31 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
         };
         let mut on = Vec::new();
         for &f in b.face_list() {
-            if b.face(f)?.surface.as_ref().and_then(cylinder_placed) == Some(placed) {
-                on.push(f);
+            let Some(now) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if cylinder_placed(now) == Some(placed) {
+                on.push((f, uv_exchanged(now) != uv_exchanged(&t.turned)));
             }
         }
-        for f in on {
-            turn_seam(k, b, f, t.was.clone())?;
+        for (f, reversed) in on {
+            let mut was = t.was.clone();
+            if reversed {
+                was.swap_uv(k)?;
+            }
+            turn_seam(k, b, f, was)?;
         }
     }
     Ok(())
+}
+
+/// Whether a cylinder's U and V are exchanged, which reverses its normal; `None` for any other
+/// surface.
+fn uv_exchanged(s: &Surface) -> Option<bool> {
+    match s.kind() {
+        SurfaceKind::Cone(c) if c.is_cylinder() => Some(c.rev().swap_uv()),
+        _ => None,
+    }
 }
 
 /// A turned surface's placement and radius, a cylinder's ([`cylinder_placed`]) or a sphere's: no
@@ -730,12 +753,7 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
     }
 }
 
-/// The surface of face `f` (a cylinder, cone, sphere, torus or other surface of revolution
-/// closed about its axis) turned about its axis so that its seam lies in the middle of the
-/// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
-/// back a closed boundary whose window is the arc's own, its points within `tol` of the
-/// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
-/// leave no gap, or `f` has no surface.
+/// Whether a gap `width` degrees wide ([`analytic_seam_in_gap`]) is one to put a seam in.
 ///
 /// A gap no wider than twice the kernel's angular tolerance is none, as for the gaps between
 /// vertices ([`crate::topology::brep::seam_turn::cone_seam_in_vertex_gap`]): two arcs that meet
@@ -743,6 +761,19 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
 /// would put the seam on that vertex. A post as wide as the bar it stands on, all of its foot
 /// blended with the bar's rims, had its seam put on the point where a rim runs tangentially
 /// into the foot, five edges meeting there, and the round was refused (solidcraft#36264).
+#[must_use]
+pub fn is_wide_gap(k: &Kernel, width: f64) -> bool {
+    width > 2.0 * k.tolerances.ang_tol_deg
+}
+
+/// The surface of face `f` (a cylinder, cone, sphere, torus or other surface of revolution
+/// closed about its axis) turned about its axis so that its seam lies in the middle of the
+/// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
+/// back a closed boundary whose window is the arc's own, its points within `tol` of the
+/// surface), with the turn in degrees, in `[0, 360)` from the input's seam, and the gap's width
+/// in degrees. `None` where they leave no gap, or `f` has no surface.
+///
+/// A gap can be one of rounding alone ([`is_wide_gap`]).
 ///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
@@ -752,7 +783,7 @@ pub fn analytic_seam_in_gap(
     f: FaceId,
     arcs: &[EdgeId],
     tol: f64,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     seam_in_gap(k, b, f, arcs, tol, step_arc)
 }
 
@@ -767,7 +798,7 @@ fn seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
     read: ArcReader,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -789,11 +820,8 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    let least = 2.0 * k.tolerances.ang_tol_deg;
-    Ok(match (placed.u.angle, placed.u.gap) {
-        (Some(by), Some(gap)) if gap.length() > least => Some((placed.surface, by)),
-        _ => None,
-    })
+    let width = placed.u.gap.map_or(0.0, |gap| gap.length());
+    Ok(placed.u.angle.map(|by| (placed.surface, by, width)))
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in

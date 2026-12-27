@@ -1,0 +1,12 @@
+{
+  "ar": { "Replace source mesh": "استبدال الشبكة المصدر" },
+  "de": { "Replace source mesh": "Quellnetz ersetzen" },
+  "en": { "Replace source mesh": "Replace source mesh" },
+  "es": { "Replace source mesh": "Reemplazar la malla de origen" },
+  "fr": { "Replace source mesh": "Remplacer le maillage source" },
+  "he": { "Replace source mesh": "החלפת רשת המשולשים המקורית" },
+  "ja": { "Replace source mesh": "元のメッシュを置き換える" },
+  "pl": { "Replace source mesh": "Zastąp siatkę źródłową" },
+  "vi": { "Replace source mesh": "Thay thế lưới nguồn" },
+  "zh": { "Replace source mesh": "替换源网格" }
+}
