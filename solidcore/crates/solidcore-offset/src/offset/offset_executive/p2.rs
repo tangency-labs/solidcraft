@@ -2245,11 +2245,15 @@ impl OffsetExecutive {
                     ));
                 }
             }
+            let has_split_opening = options.offset.distance < 0.0
+                && input_is_manifold
+                && super::open_splits::any(kernel, original, faces)?;
             let mut s5_walls_touch: Option<SolidError> = None;
             if !original.faces().is_empty()
                 && options.offset.extend_convex_edges
                 && options.offset.merge_results
                 && (input_is_manifold || options.create_offset_solid)
+                && !has_split_opening
             {
                 let spec = if input_is_manifold {
                     crate::offset::construction::mitres::OffsetSpec::Shell {
