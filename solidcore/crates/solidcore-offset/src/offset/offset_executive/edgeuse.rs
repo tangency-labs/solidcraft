@@ -1556,6 +1556,36 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn in_round_end(&self, face: Handle) -> bool {
+        matches!(face.object, Object::Topology(Arena::Original, EntityRef::Face(f))
+            if self.inner.round_ends.faces.contains(&f))
+    }
+
+    fn round_end_rail(&self, edgeuse: Handle) -> Option<Handle> {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+            return None;
+        };
+        let &across = self.inner.round_ends.rails.get(&u)?;
+        Some(Handle::topology(
+            Arena::Original,
+            EntityRef::Edgeuse(across),
+        ))
+    }
+
+    fn round_end_side(&self, edgeuse: Handle) -> Option<[(Handle, Handle); 2]> {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+            return None;
+        };
+        self.inner.round_ends.sides.get(&u).map(|at| {
+            at.map(|(v, across)| {
+                (
+                    Handle::topology(Arena::Original, EntityRef::Vertex(v)),
+                    Handle::topology(Arena::Original, EntityRef::Edgeuse(across)),
+                )
+            })
+        })
+    }
+
     fn band_opposite(&self, edge: Handle) -> Option<Handle> {
         match edge.object {
             Object::Topology(Arena::Original, EntityRef::Edge(e)) => self
@@ -1580,6 +1610,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     fn note_unmated_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unmated_edgeuses.insert(u);
+        }
+    }
+
+    fn is_parted(&self, edge: Handle) -> bool {
+        match edge.object {
+            Object::Topology(Arena::Original, EntityRef::Edge(e)) => {
+                self.inner.parted_edges.contains(&e)
+            }
+            _ => false,
         }
     }
 
@@ -1799,6 +1838,50 @@ pub(super) fn build(
     backend.take_output(made)
 }
 
+/// Not upstream (solidcraft#39735): [`OffsetGeometryCreation::insets_part`] of the edge of
+/// `edgeuse` and `other`, whose offsets are `offsets`.
+///
+/// # Errors
+///
+/// Those of [`OffsetGeometryCreation::insets_part`].
+pub(super) fn insets_part(
+    kernel: &Kernel,
+    executive: &mut OffsetExecutive,
+    original: &mut Brep,
+    offset: &mut Brep,
+    [edgeuse, other]: [EdgeuseId; 2],
+    offsets: [EdgeuseId; 2],
+    notifications: CapNotifications<'_>,
+) -> Result<bool> {
+    let creator = executive.geometry_creator();
+    let mut backend = EdgeBrep {
+        kernel,
+        original,
+        offset,
+        curves: Vec::new(),
+        surfaces: Vec::new(),
+        records: notifications.records,
+        attributes: notifications.attributes,
+        context: notifications.context,
+        original_key_of: notifications.original_key_of,
+        offset_key_of: notifications.offset_key_of,
+        marks: MarkSource::Records,
+    };
+    let mut exec = Executive {
+        inner: executive,
+        original_key_of: notifications.original_key_of,
+        offset_key_of: notifications.offset_key_of,
+        made: BTreeMap::new(),
+    };
+    creator.insets_part(
+        kernel,
+        &mut backend,
+        &mut exec,
+        [edgeuse, other].map(|u| Handle::topology(Arena::Original, EntityRef::Edgeuse(u))),
+        offsets.map(|u| Handle::topology(Arena::Offset, EntityRef::Edgeuse(u))),
+    )
+}
+
 /// A mate [`work_out_mates_ahead`] works out: the two offset faces, in mate order, and
 /// for each its own surface, its margin and its extension if the executive has made it.
 struct MateAhead<'a> {
@@ -1897,7 +1980,7 @@ pub(super) fn work_out_mates_ahead(
         if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
-        let round = exec.carries_round;
+        let round = &exec.carries_round;
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
