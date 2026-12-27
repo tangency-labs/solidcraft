@@ -174,9 +174,14 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
     }
 }
 
-/// The flat cut takes nothing but the chamfer's own corner: where it would run into a pin on the
-/// flat, or into a hole beside the edge, the chamfer is refused as it was before and the part stays
-/// as it is. Without the pin or the hole the same size builds.
+/// The flat cut takes nothing but the chamfer's own corner. Where it would run into a hole beside the
+/// edge, the chamfer is refused as it was before and the part stays as it is. A pin on the flat keeps
+/// its place and goes on down to the chamfer. Without the pin or the hole the same size builds.
+///
+/// Test change (decision 207): main refuses the chamfer that runs
+/// under the pin; it builds, and what the shaft had under the pin stays. Per slice of the pin at `x`
+/// that is down to the chamfer's flat, from (x0 - 6.516, 0) to its end on the shaft, and past that end
+/// down to the shaft's own wall. The second distance is an arc round the shaft (decision 99).
 #[test]
 fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
@@ -192,7 +197,24 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
             }
             let before = volume(&mut s);
             let made = s.execute("solid.chamfer", &json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": second, "flip": flip}));
-            if blocked {
+            if blocked && !flip {
+                made.unwrap();
+                let (from, far) = (x - first, (-c).det_atan2(x) - second / r);
+                let (px, py) = (r * far.det_cos(), c + r * far.det_sin());
+                let chord = across(r, second);
+                let cut = 10.0 * (first * -py / 2.0 + sliver(r, chord));
+                let n = 200_000;
+                let kept: f64 = (0..n)
+                    .map(|i| {
+                        let t = (f64::from(i) + 0.5) * PI / f64::from(n);
+                        let at = 3.22 - 0.725 * t.det_cos();
+                        let deep = if at <= px { py * (from - at) / (px - from) } else { (r * r - at * at).max(0.0).sqrt() - c };
+                        deep.max(0.0) * 2.0 * (0.725 * t.det_sin()) * (0.725 * t.det_sin()) * PI / f64::from(n)
+                    })
+                    .sum();
+                let (got, want) = (volume(&mut s), before - cut + kept);
+                assert!((got - want).abs() < 1e-5, "{got} against {want}");
+            } else if blocked {
                 let refused = made.unwrap_err().to_string();
                 assert!(refused.contains("the largest that fits is"), "{refused}");
                 assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");

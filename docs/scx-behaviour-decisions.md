@@ -1747,3 +1747,11 @@ Each entry says:
 - **Not told:** an edit saved before this, which has no box, and a surface whose parameters run from a negative to the same positive number.
 - **Decided:** this port, 2026-12-27 (parity).
 - **Tests:** engine `an_edit_face_says_what_an_earlier_feature_did_to_its_face`; doc `a_surface_with_one_interval_negated_was_turned_over`.
+
+### 207. A pin or boss that a round or chamfer runs under stays, and goes on down to it
+- **The case:** a pin of radius 0.725 stands on the flat of a cut shaft (radius 4.176, the middle 0.867 past the flat, 10 long), and a chamfer of 6.516 on the flat and 0.796 round the shaft runs under it.
+- **SolidCraft on solidcore:** refuses the chamfer as too large.
+- **Now:** it builds. The pin keeps its place, and what the shaft had under it stays, down to the chamfer: 191.973848 mm³ of 215.655891, where the chamfer alone takes 24.804124 and 1.122080 stays under the pin (both worked out by hand).
+- **Only** where that makes one valid body. A chamfer that would run into a hole beside the edge is still refused.
+- **Decided:** scx, its rule since early December for rounds and chamfers alike; confirmed 2026-12-27.
+- **Tests:** engine `a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone`.

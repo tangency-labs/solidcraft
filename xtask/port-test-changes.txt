@@ -232,6 +232,7 @@ crates/engine/src/tests/chamfer_beside_a_seam_saved.rs::a_chamfer_0_69_0_made_to
 crates/engine/src/tests/chamfer_beside_a_seam_saved.rs::a_chamfer_on_a_holes_rim_has_its_size_where_its_end_runs_over_the_seam D99 the distance is an arc along the wall; the volumes integrated under that rule
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked D99 both distances are arcs round their faces, not chords
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked D99 the second distance is an arc round the shaft, not a chord
+crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone D207 a chamfer that runs under a pin builds, the pin goes on down to it; the volume derived
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built D99 46.984695 has the chamfer's foot on the shaft a chord from the edge; measured round the shaft it is 46.984831
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_saved_by_0_72_0_at_the_wrong_edge_opens_as_saved_and_says_so D99 the distance is an arc round the bite; the rebuilt volume derived
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge D99 the distance is an arc round its face, not a chord
