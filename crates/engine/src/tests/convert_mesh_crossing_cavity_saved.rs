@@ -62,12 +62,13 @@ fn warns_of_parts_kept_apart(s: &Session) -> bool {
 /// `mesh-parts-on-an-edge-0.71.0.sc`, saved by SolidCraft 0.71.0: a mesh of a 20 x 20 x 2 mm plate and
 /// two 6 x 6 mm boxes sunk into it, 5 and 4.5 high, standing corner to corner, made a solid by Convert
 /// Mesh. 0.71.0 left the three as overlapping shells and counted what they share twice:
-/// `800 + 180 + 162 = 1142` mm3. United they are `800 + 36 * 4 + 36 * 3 = 1052` mm3.
+/// `800 + 180 + 162 = 1142` mm3.
 ///
 /// The design keeps the body it was saved with, whose faces its features may name (#40036), and Convert
-/// Mesh warns of the volume. The same mesh converted anew is united.
+/// Mesh warns of the volume. The same mesh converted anew gives the same shells, as the two boxes meet
+/// along an edge alone, and warns that they could not be united.
 #[test]
-fn mesh_parts_on_an_edge_0_71_0_left_overlapping_stay_until_converted_anew() {
+fn mesh_parts_on_an_edge_0_71_0_left_overlapping_stay_so() {
     let (mut s, said) = opened("mesh-parts-on-an-edge-0.71.0.sc");
     assert!(!said.contains("came out differently") && s.kept_as_saved().is_empty(), "{said}");
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
@@ -79,8 +80,10 @@ fn mesh_parts_on_an_edge_0_71_0_left_overlapping_stay_until_converted_anew() {
     let (id, body) = (feature.id, body.to_string());
     run(&mut s, "timeline.delete", json!({"features": [id]}));
     run(&mut s, "mesh.convert", json!({"body": body}));
-    let united = volume(&mut s);
-    assert!(rel(united, 1052.0) < 1e-9, "converted anew: {united}");
+    let anew = volume(&mut s);
+    assert!(rel(anew, 1142.0) < 1e-9, "converted anew: {anew}");
+    let warned = s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("couldn't be united"));
+    assert!(warned, "{:?}", s.model.results);
 }
 
 /// The volume and the box of the body `name`.
@@ -124,6 +127,26 @@ fn blocks_on_a_converted_mesh_of_two_parts_stay_on_their_faces() {
                 assert!(near(post.1, [0.0, 0.0, 7.0, 1.0, 1.0, 7.0 + depth]), "{name}, {what}: {post:?}");
             }
         }
+    }
+}
+
+/// `convert-mesh-touching-boxes-0.72.0.sc`, saved by the 0.72.0 release CLI: a 20 x 20 x 2 mm plate (800 mm3), two
+/// 6 x 6 mm boxes from z = 1 to 5 (144 mm3) and to 4.5 (126 mm3), corner to corner, and a pyramid with a folded base
+/// (30 * 6 / 3 = 60 mm3), made a solid by Convert Mesh, with a 1 mm block on top of the lower box. As the boxes meet
+/// along an edge alone, 0.72.0 left the parts as shells, 1130 mm3, and the sketch names a facet of the mesh. United,
+/// the faces have other numbers, and the block jumped to another face without a word.
+#[test]
+fn a_block_on_parts_0_72_0_left_apart_for_a_shared_edge_stays_on_its_face() {
+    let (s, said) = opened("convert-mesh-touching-boxes-0.72.0.sc");
+    assert!(!said.contains("came out differently") && s.kept_as_saved().is_empty(), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (what, mut s) in [("opened", s), ("rebuilt", rebuilt)] {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+        let (volume, _) = body_of(&mut s, "Mesh");
+        assert!(rel(volume, 1130.0) < 1e-9, "{what}: {volume}");
+        let (volume, at) = body_of(&mut s, "Peg");
+        let want = [0.0, 0.0, 4.5, 1.0, 1.0, 5.5];
+        assert!(rel(volume, 1.0) < 1e-9 && at.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {volume}, {at:?}");
     }
 }
 

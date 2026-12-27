@@ -526,6 +526,11 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("sketch.cut", "params must be an object"));
     }
     let entities = chosen(s, p, "sketch.cut")?;
+    // Said by Cut's own name: its scissors are taken for Trim's (#38965), and the copy this is
+    // built on would answer as `sketch.copy`.
+    if entities.is_empty() {
+        return Err(crate::EngineError::Other("Cut: select sketch curves or points first. To shorten a curve at a crossing, use Trim".into()));
+    }
     let mut q = if p.is_null() { json!({}) } else { p.clone() };
     q["entities"] = json!(entities);
     let out = copy(s, &q)?;
