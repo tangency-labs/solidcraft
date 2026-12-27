@@ -23140,3 +23140,130 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
         }
     }
 }
+
+/// A plate, then a peg joined to it and a hole cut through it in turn, `n` of them clear of each
+/// other; `odd` changes a feature's kind.
+fn drilled_plate(n: usize, odd: impl Fn(usize, FeatureKind) -> FeatureKind) -> Document {
+    let mut doc = Document::new("plate");
+    let plate = FeatureKind::Box {
+        corner: point_expr(Vec3::new(0.0, 0.0, 0.0)),
+        length: "100".into(),
+        width: "60".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(plate, None).unwrap();
+    for i in 0..n {
+        let (x, y) = (8.0 + 10.0 * (i % 9) as f64, 8.0 + 11.0 * (i / 9) as f64);
+        let (z, height, operation) = if i % 2 == 0 { (5.0, "12", Operation::Join) } else { (-1.0, "12", Operation::Cut) };
+        let kind = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(x, y, z)),
+            axis: dir_expr(Vec3::Z),
+            radius: "2.5".into(),
+            height: height.into(),
+            operation,
+            references: vec![],
+        };
+        doc.add_feature(odd(i, kind), None).unwrap();
+    }
+    doc
+}
+
+/// The model of `doc` with each feature evaluated after the one before it, as they are drawn.
+fn evaluated_in_turn(doc: &Document) -> Model {
+    let mut model = Model::new();
+    for n in 1..=doc.features.len() {
+        let mut part = doc.clone();
+        part.features.truncate(n);
+        model.evaluate(&part);
+    }
+    model
+}
+
+/// How many bodies of `model`'s states were not made yet.
+fn unmade(model: &Model) -> usize {
+    model.results.iter().flat_map(|r| &r.state.bodies).filter(|b| !b.body.is_made()).count()
+}
+
+fn assert_same_results(a: &Model, b: &Model, what: &str) {
+    assert_eq!(a.results.len(), b.results.len(), "{what}");
+    for (x, y) in a.results.iter().zip(&b.results) {
+        assert_eq!((&x.error, &x.warning, x.skipped, x.fingerprint()), (&y.error, &y.warning, y.skipped, y.fingerprint()), "{what}: {}", x.name);
+        assert_eq!(x.state.bodies.len(), y.state.bodies.len(), "{what}: {}", x.name);
+        for (p, q) in x.state.bodies.iter().zip(&y.state.bodies) {
+            assert_eq!(p.name, q.name, "{what}: {}", x.name);
+            assert_eq!(crate::naming::face_names(p), crate::naming::face_names(q), "{what}: {}", x.name);
+            assert_eq!(crate::naming::edge_names(p), crate::naming::edge_names(q), "{what}: {}", x.name);
+            assert!(p.body.record() == q.body.record(), "{what}: the body of {} differs", x.name);
+        }
+    }
+}
+
+/// Holes and pegs that do not touch each other are made in one operation, and each leaves the body,
+/// names and key it leaves evaluated on its own (#17793).
+#[test]
+fn features_clear_of_each_other_are_made_together() {
+    let doc = drilled_plate(30, |_, kind| kind);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    // (all but the last hole's: nothing has read them)
+    assert_eq!(unmade(&model), 29);
+    assert_same_results(&model, &evaluated_in_turn(&doc), "made together");
+}
+
+/// A run ends at a feature that crosses another's tool, and one that fails says so itself.
+#[test]
+fn features_that_cross_or_fail_are_not_made_with_the_others() {
+    let doc = drilled_plate(30, |i, kind| match kind {
+        FeatureKind::Cylinder { axis, operation, references, height, .. } if i == 12 || i == 24 => FeatureKind::Cylinder {
+            // the 12th cuts into the hole before it; the 24th misses the plate
+            base: point_expr(if i == 12 { Vec3::new(30.0, 19.0, -1.0) } else { Vec3::new(500.0, 0.0, 0.0) }),
+            axis,
+            radius: "3".into(),
+            height,
+            operation: if i == 12 { Operation::Cut } else { operation },
+            references,
+        },
+        kind => kind,
+    });
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(unmade(&model) > 8, "{}", unmade(&model));
+    assert_same_results(&model, &evaluated_in_turn(&doc), "with a crossing and a miss");
+}
+
+/// Features made together are evaluated again from the one that changed, and those before it stay.
+#[test]
+fn a_changed_feature_among_those_made_together() {
+    let doc = drilled_plate(30, |_, kind| kind);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut without = doc.clone();
+    without.features[10].suppressed = true;
+    model.evaluate(&without);
+    assert_same_results(&model, &evaluated_in_turn(&without), "one suppressed");
+    model.evaluate(&doc);
+    assert_same_results(&model, &evaluated_in_turn(&doc), "and back");
+}
+
+/// A saved design does not hold the bodies nothing has made yet, and opens with every result.
+#[test]
+fn features_made_together_are_saved_unmade() {
+    let doc = drilled_plate(30, |_, kind| kind);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).unwrap();
+    assert_eq!(unmade(&model), 29, "saving made them");
+    let reopened = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!(unmade(&reopened), 29, "opening made them");
+    let turn = evaluated_in_turn(&doc);
+    assert_same_results(&reopened, &turn, "opened");
+    // and a feature added to the opened design is evaluated on its last body alone
+    let more = drilled_plate(31, |_, kind| kind);
+    let mut reopened = Model::adopt(&doc, &saved).unwrap();
+    reopened.evaluate(&more);
+    assert_same_results(&reopened, &evaluated_in_turn(&more), "one added");
+}
