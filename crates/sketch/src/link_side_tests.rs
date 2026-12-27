@@ -713,12 +713,16 @@ fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grow
 
 /// A short upright line held 100 from a box's projected left edge, its row's middle on the box's
 /// middle axis (#42192's sketch): the right edge moved far in one step brought it back on the left
-/// edge's other side, end for end, which left the edge's point on the same side along the line.
+/// edge's other side, end for end, which left the edge's point on the same side along the line. Held
+/// upright as a line, or by its two ends.
 #[test]
 fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_moves_far() {
-    for (length, from, half, y, size, far) in
-        [(700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), (520.0, 75.0, 55.0, 30.0, 1.5, 980.0), (860.0, 120.0, 80.0, 45.0, 2.0, 1600.0)]
-    {
+    for ((length, from, half, y, size, far), by_ends) in [
+        ((700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), false),
+        ((520.0, 75.0, 55.0, 30.0, 1.5, 980.0), false),
+        ((860.0, 120.0, 80.0, 45.0, 2.0, 1600.0), false),
+        ((700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), true),
+    ] {
         let v = Vec2::new;
         let right_edge = |x: f64| vec![LinkGeom::Line(v(x, -half), v(x, half))];
         let back_edge = |x: f64| vec![LinkGeom::Line(v(x, half), v(0.0, half))];
@@ -746,10 +750,12 @@ fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_move
         let (edge_point, _) = ends(&sk, l1);
         let (down_start, _) = ends(&sk, down);
         let (_, row_end) = ends(&sk, row);
+        let (low, high) = ends(&sk, left);
+        let upright = if by_ends { ConstraintKind::VerticalPoints { p: low, q: high } } else { ConstraintKind::Vertical { l: left } };
         for kind in [
             ConstraintKind::Coincident { p: 0, q: mid_start },
             ConstraintKind::Midpoint { p, l: left },
-            ConstraintKind::Vertical { l: left },
+            upright,
             ConstraintKind::Midpoint { p: mid_end, l: l2 },
             ConstraintKind::Midpoint { p: axis_start, l: mid },
             ConstraintKind::Midpoint { p: axis_end, l: l3 },
@@ -776,10 +782,12 @@ fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_move
     }
 }
 
-/// A level line from one linked point to straight below another, and a point held 5 above it: where
-/// the points cross over, the line has to come back end for end, and the point stays above it.
+/// A level line from one linked point to straight below another, and a circle centred on that other
+/// one that touches the line. Where the second point goes past the first and below it, the line has
+/// to come back end for end with the circle on its other side: the only solution, with nothing to
+/// report.
 #[test]
-fn a_point_above_a_level_line_stays_there_when_its_links_turn_the_line() {
+fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
     let v = Vec2::new;
     let point = |at: Vec2| vec![LinkGeom::Point(at)];
     let mut sk = Sketch::new();
@@ -789,24 +797,20 @@ fn a_point_above_a_level_line_stays_there_when_its_links_turn_the_line() {
     let (a0, b0) = (sk.link_points(&start)[0], sk.link_points(&end)[0]);
     let l = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
     let (a, b) = sk.curves[l].kind.ends().unwrap();
-    let p = sk.add_point(v(10.0, 5.0), None).unwrap();
+    let round = sk.add_circle(v(40.0, 20.0), 20.0, None, None).unwrap();
+    let CurveKind::Circle { c: centre, .. } = sk.curves[round].kind else { panic!("a circle") };
     for kind in [
         ConstraintKind::Coincident { p: a, q: a0 },
         ConstraintKind::Horizontal { l },
         ConstraintKind::VerticalPoints { p: b0, q: b },
-        ConstraintKind::DistanceX { p: a0, q: p, value: 10.0 },
-        ConstraintKind::PointLineDistance { p, l, value: 5.0 },
+        ConstraintKind::Coincident { p: centre, q: b0 },
+        ConstraintKind::Tangent { a: l, b: round },
     ] {
         sk.add_constraint(kind, None).unwrap();
     }
     assert!(solve(&mut sk).ok());
-    for x in [25.0, -30.0, -400.0] {
-        let sk = follow(&sk, |sk| assert!(!sk.update_link(&end, &point(v(x, 20.0))).unwrap()));
-        assert!(
-            sk.points[b].pos.dist(v(x, 0.0)) < 1e-6 && sk.points[p].pos.dist(v(10.0, 5.0)) < 1e-6,
-            "{x}: {:?} {:?}",
-            sk.points[b].pos,
-            sk.points[p].pos
-        );
-    }
+    let (sk, report, _) = evaluate(&sk, |sk| assert!(!sk.update_link(&end, &point(v(-30.0, -20.0))).unwrap()));
+    assert!(report.keeps_orientation() && report.failing.is_empty(), "{:?} {:?}", report.failing, report.folded);
+    let CurveKind::Circle { r, .. } = sk.curves[round].kind else { panic!("a circle") };
+    assert!(sk.points[b].pos.dist(v(-30.0, 0.0)) < 1e-6 && (r - 20.0).abs() < 1e-6, "{:?} {r}", sk.points[b].pos);
 }

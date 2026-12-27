@@ -1,1 +1,1 @@
-sketch: a point keeps its side of a line held level or upright, also where the line would come back end for end (#42192)
+sketch: when projected geometry moves far, a point, circle or diameter keeps its side of a line held level or upright, also where the line would come back end for end (#42192)

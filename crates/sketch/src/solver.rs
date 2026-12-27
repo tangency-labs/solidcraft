@@ -3371,7 +3371,8 @@ pub fn flips_from_stored(solved: &Sketch, stored: &Sketch) -> Vec<String> {
     flips(solved, stored, Turned::Both, 0.0)
 }
 
-/// [`flips_from_stored`] without the senses of parallel and perpendicular lines: the turns a
+/// [`flips_from_stored`] without the senses of parallel and perpendicular lines and the sides of
+/// level and upright ones along the axes: the turns a
 /// solve after a link move must not make. A turned sense only asks for the walk
 /// ([`solve_after_link_move`]): where the walk cannot keep it either, the links may run the line
 /// through zero length, which turns it end for end as the only solution.
@@ -3384,7 +3385,8 @@ pub fn side_flips_from_stored(solved: &Sketch, stored: &Sketch) -> Vec<String> {
 enum Turned {
     /// The sides and turns a value edit keeps too ([`orients`]).
     Sides,
-    /// The senses of parallel and perpendicular lines ([`senses`]).
+    /// What only asks for the walk: the senses of parallel and perpendicular lines ([`senses`]) and
+    /// the sides of level and upright lines ([`level_sides`]).
     Senses,
     Both,
 }
@@ -3411,6 +3413,7 @@ fn flips(solved: &Sketch, stored: &Sketch, which: Turned, reach: f64) -> Vec<Str
         checked = orients(&before, &blocks);
     }
     if which != Turned::Sides {
+        checked.extend(level_sides(&before, &now, &blocks, reach));
         checked.extend(senses(&before, &now, &blocks, reach));
     }
     let mut out: Vec<String> = Vec::new();
@@ -4393,7 +4396,7 @@ impl ValueEdit {
 
 /// The orientations the driving constraints of `sub` leave open: triangles of distances and
 /// line lengths (coincident points count as one, the corners of a triangle of lines), and the
-/// sides of unsigned offsets (along an axis from a line held level or upright). Each with the constraints that set it; capped.
+/// sides of unsigned offsets. Each with the constraints that set it; capped.
 fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> {
     use std::collections::{BTreeMap, BTreeSet};
     let free = |p: usize| s.lay.pvar.get(p).copied().flatten().is_some();
@@ -4469,24 +4472,6 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 }
             }
             _ => {}
-        }
-    }
-    // Which side of a line a point is on is read along the line, so a line that comes back end for
-    // end on the point's other side seems to have kept it. A line held level or upright has a way
-    // along it of its own: there the side is above or below it, left or right of it.
-    let held: BTreeMap<usize, bool> = sub
-        .iter()
-        .filter_map(|(b, _)| match b {
-            Block::User(_, ConstraintKind::Horizontal { l }) => Some((*l, true)),
-            Block::User(_, ConstraintKind::Vertical { l }) => Some((*l, false)),
-            _ => None,
-        })
-        .collect();
-    for (o, _) in &mut out {
-        if let Orient::OfLine(p, l, size) = *o
-            && let Some((&level, (a, _))) = held.get(&l).zip(line(l))
-        {
-            *o = if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) };
         }
     }
     // A distance between two points on one line leaves which way along it open: the other
@@ -4590,6 +4575,48 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
         }
     }
     out
+}
+
+/// The sides [`orients`] reads along a line that `sub` holds level or upright, read along the axis
+/// across it instead: above or below, left or right. A line that comes back end for end on the other
+/// side of its point keeps the side read along it (#42192). Where the links leave no other solution
+/// that is no fault, so, as a sense does, it only asks for the walk; and as there, a line no longer
+/// than `reach` in either state has none.
+fn level_sides(before: &State, now: &State, sub: &[(Block, Vec<usize>)], reach: f64) -> Vec<(Orient, Vec<usize>)> {
+    let ends = |l: usize| match before.sk.curves.get(l).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => Some((*a, *b)),
+        _ => None,
+    };
+    // By the two ends of the line, in order: whether it is level.
+    let held: std::collections::BTreeMap<(usize, usize), bool> = sub
+        .iter()
+        .filter_map(|(b, _)| {
+            let Block::User(_, kind) = b else { return None };
+            let ((p, q), level) = match **kind {
+                ConstraintKind::Horizontal { l } => (ends(l)?, true),
+                ConstraintKind::Vertical { l } => (ends(l)?, false),
+                ConstraintKind::HorizontalPoints { p, q } => ((p, q), true),
+                ConstraintKind::VerticalPoints { p, q } => ((p, q), false),
+                _ => return None,
+            };
+            Some(((p.min(q), p.max(q)), level))
+        })
+        .collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let length = |s: &State, l: usize| {
+        let (a, b) = s.line(l);
+        a.dist(b)
+    };
+    let across = |(o, cs): (Orient, Vec<usize>)| {
+        let Orient::OfLine(p, l, size) = o else { return None };
+        let (a, b) = ends(l)?;
+        let level = *held.get(&(a.min(b), a.max(b)))?;
+        let short = length(before, l).min(length(now, l)) <= reach;
+        (!short).then_some((if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) }, cs))
+    };
+    orients(before, sub).into_iter().filter_map(across).collect()
 }
 
 /// The senses of the lines the driving constraints of `sub` hold parallel or square to each other
