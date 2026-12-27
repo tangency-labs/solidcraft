@@ -10589,6 +10589,49 @@ fn in_design_lists_material_and_imported_looks_with_their_sources() {
     );
 }
 
+/// #42376: Split Face hands the body's own colour on to its result. The body still is the imported
+/// one: its opacity and the colours of its single faces stay, on both pieces of a split face, also
+/// after a second split and in an exported file.
+#[test]
+fn split_face_keeps_the_face_colours_of_an_imported_body_with_a_colour_of_its_own() {
+    // Each shown imported colour: the bodies that have it, its faces, and its opacity.
+    let shown = |s: &mut Session| -> std::collections::BTreeMap<String, (usize, usize, f64)> {
+        let list = run(s, "appearance.list", json!({}));
+        let count = |look: &Value, key: &str| look[key].as_array().map_or(0, Vec::len);
+        let looks = list["in_design"].as_array().unwrap().iter();
+        looks
+            .map(|l| {
+                (l["color"].as_str().unwrap().to_owned(), (count(l, "imported_bodies"), count(l, "imported_faces"), l["opacity"].as_f64().unwrap()))
+            })
+            .collect()
+    };
+    let expect = |red: usize, green: usize| {
+        [("#336699", (1, 0, 0.5)), ("#ff0000", (0, red, 1.0)), ("#00ff00", (0, green, 1.0))].map(|(color, at)| (color.to_owned(), at)).into()
+    };
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut source, "appearance.assign", json!({"bodies": ["B"], "color": "#336699", "opacity": 0.5}));
+    run(&mut source, "appearance.assign", json!({"body": "B", "faces": [[15, 10, 10]], "color": "#ff0000"}));
+    run(&mut source, "appearance.assign", json!({"body": "B", "faces": [[0, 10, 5]], "color": "#00ff00"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-split-colours-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    run(&mut source, "file.export_step", json!({"path": path("in.step")}));
+
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path("in.step")}));
+    assert_eq!(shown(&mut s), expect(1, 1), "as imported");
+    run(&mut s, "solid.split_face", json!({"body": "B", "faces": [[15, 10, 10]], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    assert_eq!(shown(&mut s), expect(2, 1), "the red face in two");
+    run(&mut s, "solid.split_face", json!({"body": "B", "faces": [[0, 10, 5]], "plane": {"origin": [0, 10, 0], "normal": [0, 1, 0]}}));
+    assert_eq!(shown(&mut s), expect(2, 2), "the green face in two as well");
+    run(&mut s, "file.export_step", json!({"path": path("out.step")}));
+    let mut again = Session::default();
+    run(&mut again, "file.insert_step", json!({"path": path("out.step")}));
+    assert_eq!(shown(&mut again), expect(2, 2), "exported and read again");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A face look on a counterbore's floor does not move to the top face, which lies within pick
 /// distance of its point, while the counterbore is suppressed, rolled back or deleted (#23861).
 #[test]
