@@ -16,7 +16,9 @@ use solidcore_kernel::Result;
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::Vec3;
 
-use super::faceted::{ShellBox, check_crossings, placed, winding};
+use super::faceted::{
+    ShellBox, TEXT_DECIMALS_ROUNDING, TEXT_DIGITS_ROUNDING, check_crossings, placed, winding,
+};
 use super::geometry::normalize;
 use super::{ReconstructionError, TriMesh, invalid, mesh_size};
 
@@ -422,25 +424,77 @@ fn encloses(positions: &[Vec3], facets: &[[u32; 3]]) -> bool {
 /// Parts that share a whole face meet with four facets at each side of it. Only where that leaves a shell
 /// open are such sides told apart by where the material lies ([`Across`]): inside the facets, or, for a
 /// mesh written inside out, outside them. The wrong one of the two folds the shared face flat on itself.
-/// Pinned by `parts_that_share_a_whole_face_are_told_apart`.
+///
+/// How far the file rounded the corners is not known, so each such side is read twice, as single
+/// precision and as text round them, and the reading that gives the most shells is taken: a side read
+/// the wrong way joins two parts, and never takes one apart into pieces that enclose something.
+/// Pinned by `parts_that_share_a_whole_face_are_told_apart` and
+/// `turned_parts_that_share_a_wall_are_told_apart_with_rounded_corners`.
 fn closed_shells(mesh: &TriMesh) -> Option<Vec<Vec<usize>>> {
-    let closed = |across| -> Option<Vec<Vec<usize>>> {
-        shells_of(mesh, across)?
+    let closed = |across, rounding| -> Option<Vec<Vec<usize>>> {
+        shells_of(mesh, across, rounding)?
             .into_iter()
             .map(|(shell, closed)| closed.then_some(shell))
             .collect()
     };
-    closed(Across::Nothing).or_else(|| {
-        [Across::Inside, Across::Outside]
+    closed(Across::Nothing, Rounding::Single).or_else(|| {
+        [Rounding::Single, Rounding::Text]
             .into_iter()
-            .filter_map(closed)
-            .find(|shells| {
-                shells.iter().all(|shell| {
-                    let facets = shell.iter().filter_map(|&i| mesh.triangles.get(i).copied());
-                    encloses(&mesh.positions, &facets.collect::<Vec<_>>())
-                })
-            })
+            .flat_map(|rounding| [Across::Inside, Across::Outside].map(|across| (across, rounding)))
+            .filter_map(|(across, rounding)| closed(across, rounding))
+            .filter(|shells| shells.iter().all(|shell| !flat(mesh, shell)))
+            .reduce(|most, next| if next.len() > most.len() { next } else { most })
     })
+}
+
+/// How far a file rounds the corners of a mesh.
+#[derive(Clone, Copy, PartialEq)]
+enum Rounding {
+    /// To single precision, as a binary STL and most readers do.
+    Single,
+    /// To a few digits of text.
+    Text,
+}
+
+impl Rounding {
+    /// The most (mm) it moves a corner of a facet with these corners.
+    fn of(self, corners: &[Vec3; 3]) -> f64 {
+        let largest = corners
+            .iter()
+            .flat_map(|p| p.to_array())
+            .fold(0f64, |m, c| m.max(c.abs()));
+        let coordinate = match self {
+            Rounding::Single => f64::from(f32::EPSILON) * 0.5 * largest,
+            Rounding::Text => TEXT_DECIMALS_ROUNDING.max(TEXT_DIGITS_ROUNDING * largest),
+        };
+        3f64.sqrt() * coordinate
+    }
+}
+
+/// Whether `shell` encloses no more than the rounding of its corners may, the coarsest there is: the
+/// two halves of a shared wall, folded flat on each other. Moving every corner by `e` moves the volume
+/// by up to `e` times the area.
+fn flat(mesh: &TriMesh, shell: &[usize]) -> bool {
+    let corners: Vec<[Vec3; 3]> = shell.iter().filter_map(|&i| corners_of(mesh, i)).collect();
+    let Some(&[from, ..]) = corners.first() else {
+        return true;
+    };
+    let (mut six, mut twice) = (0., 0.);
+    for facet in &corners {
+        let &[a, b, c] = facet;
+        let (a, b, c) = (a - from, b - from, c - from);
+        six += a.dot(b.cross(c));
+        twice += (b - a).cross(c - a).len() * Rounding::Text.of(facet);
+    }
+    let size = mesh_size(&corners.concat());
+    six.abs() / 6. <= (twice / 2.).max(1e-9 * size * size * size)
+}
+
+/// The corners of a facet of `mesh`.
+fn corners_of(mesh: &TriMesh, facet: usize) -> Option<[Vec3; 3]> {
+    let &[a, b, c] = mesh.triangles.get(facet)?;
+    let at = |i: u32| mesh.positions.get(i as usize).copied();
+    Some([at(a)?, at(b)?, at(c)?])
 }
 
 /// How [`shells_of`] joins the facets of a side that more than two have.
@@ -454,8 +508,12 @@ enum Across {
     Outside,
 }
 
-/// Facets round a side whose directions differ by less than this, in quarter turns, lie on each other.
+/// Two facets round a side lie on each other where their directions differ by less than the rounding of
+/// their corners may turn the two, in quarter turns; by less than this in any case.
 const ON_EACH_OTHER: f64 = 1e-9;
+/// The most the rounding of a facet's corners counts for, in quarter turns: a sliver as thin as the
+/// rounding has no direction.
+const MOST_TURNED: f64 = 0.1;
 
 /// The facets of `side` in pairs, each with the first facet the turn round the side meets behind it (or in
 /// front of it) that runs the other way along the side: the two bound one wedge of material. Where two
@@ -464,22 +522,34 @@ fn paired(
     mesh: &TriMesh,
     side: &[((u32, u32), bool, usize)],
     across: Across,
+    rounding: Rounding,
 ) -> Vec<(usize, usize)> {
     let all = || -> Option<Vec<(usize, usize)>> {
         let &((from, to), ..) = side.first()?;
         let at = |i: u32| mesh.positions.get(i as usize).copied();
         let (start, end) = (at(from)?, at(to)?);
         let along = normalize(end - start)?;
-        // which way a facet lies from the side, square to it
+        let length = (end - start).len();
+        // which way a facet lies from the side, square to it, and how far the rounding of its
+        // corners may have turned it: its third corner's, and the side's own carried on to there
         let lies = |facet: usize| {
             let corners = mesh.triangles.get(facet)?;
             let third = *corners.iter().find(|&&c| c != from && c != to)?;
             let to_it = at(third)? - start;
-            normalize(to_it - along * to_it.dot(along))
+            let square = to_it - along * to_it.dot(along);
+            let share = to_it.dot(along) / length;
+            let moved = rounding.of(&corners_of(mesh, facet)?);
+            let turned = moved * (1. + share.abs() + (1. - share).abs()) / square.len();
+            let turned = if turned < MOST_TURNED {
+                turned.max(ON_EACH_OTHER)
+            } else {
+                MOST_TURNED
+            };
+            Some((normalize(square)?, turned))
         };
         let opens = |forward: bool| forward == (across == Across::Inside);
         let &(_, _, first) = side.iter().find(|&&(_, forward, _)| opens(forward))?;
-        let zero = lies(first)?;
+        let (zero, first_turned) = lies(first)?;
         // behind a facet that runs forward is `lies x along`; one that runs back, in front of it, turns
         // the same way
         let quarter = zero.cross(along);
@@ -487,7 +557,7 @@ fn paired(
             .iter()
             .filter(|&&(_, _, i)| i != first)
             .map(|&(_, forward, i)| {
-                let lies = lies(i)?;
+                let (lies, turned) = lies(i)?;
                 let (c, s) = (lies.dot(zero), lies.dot(quarter));
                 let s = s / (c.abs() + s.abs());
                 // 0 to 4 in one turn, even near each quarter
@@ -496,21 +566,22 @@ fn paired(
                     (true, true) => s,
                     (true, false) => 4. + s,
                 };
-                let on_first = !(ON_EACH_OTHER..4. - ON_EACH_OTHER).contains(&turn);
+                let near = first_turned + turned;
+                let on_first = !(near..4. - near).contains(&turn);
                 let turn = match (on_first, opens(forward)) {
                     (true, true) => 0.,
                     (true, false) => 4.,
                     _ => turn,
                 };
-                Some((turn, opens(forward), i))
+                Some((turn, opens(forward), i, turned))
             })
             .collect::<Option<Vec<_>>>()?;
         round.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
-        for same in round.chunk_by_mut(|x, y| y.0 - x.0 < ON_EACH_OTHER) {
-            same.sort_by_key(|&(_, opens, _)| opens);
+        for same in round.chunk_by_mut(|x, y| y.0 - x.0 < x.3 + y.3) {
+            same.sort_by_key(|&(_, opens, ..)| opens);
         }
         let (mut open, mut pairs) = (vec![first], Vec::new());
-        for (_, opens, i) in round {
+        for (_, opens, i, _) in round {
             if opens {
                 open.push(i);
             } else {
@@ -526,7 +597,11 @@ fn paired(
 /// is closed: whether it runs along each of its sides as often one way as the other. Else it is
 /// open, or its facets do not agree on which way is out. A side two facets share joins them; one
 /// of more facets, where shells touch along an edge, does as `across` says.
-fn shells_of(mesh: &TriMesh, across: Across) -> Option<Vec<(Vec<usize>, bool)>> {
+fn shells_of(
+    mesh: &TriMesh,
+    across: Across,
+    rounding: Rounding,
+) -> Option<Vec<(Vec<usize>, bool)>> {
     // Each facet's sides (the two corners in order, whether the facet runs from the lower one),
     // sorted so that the facets of a side stand together.
     let mut sides: Vec<((u32, u32), bool, usize)> = mesh
@@ -543,7 +618,7 @@ fn shells_of(mesh: &TriMesh, across: Across) -> Option<Vec<(Vec<usize>, bool)>> 
         .flat_map(|side| match side {
             &[(_, _, a), (_, _, b)] => vec![(a, b)],
             _ if across == Across::Nothing => Vec::new(),
-            _ => paired(mesh, side, across),
+            _ => paired(mesh, side, across, rounding),
         })
         .flat_map(|(a, b)| [(a, b), (b, a)])
         .collect();

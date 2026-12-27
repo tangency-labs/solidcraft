@@ -211,11 +211,11 @@ pub(super) fn build(
 
 /// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
 /// its last place.
-const TEXT_DECIMALS_ROUNDING: f64 = 5e-4;
+pub(super) const TEXT_DECIMALS_ROUNDING: f64 = 5e-4;
 
 /// How far a text file with six significant digits (`%.6g`, an ASCII STL) moves a coordinate, as
 /// a share of the coordinate: half a unit in the sixth digit.
-const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
+pub(super) const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
 
 /// Refuse a cavity that crosses an outer shell and lies in no other, whatever the order of the
 /// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray

@@ -1,6 +1,7 @@
 //! Tests of telling a mesh's separate parts and their hollows apart ([`super`]).
 
 use solidcore_kernel::kernel::CancelToken;
+use solidcore_kernel::math::det::sin_cos;
 
 use super::*;
 
@@ -152,6 +153,73 @@ fn parts_that_share_a_whole_face_are_told_apart() {
         );
         let parts = parts_of(&rounded_apart(&mesh)).unwrap();
         assert_eq!(volumes(&parts), expected, "{name}, rounded apart");
+    }
+}
+
+/// #38132 review: two blocks with one whole wall in common, its halves split along different diagonals,
+/// turned freely, from 4 to 400 mm, written outward and inside out, are two parts also where the file
+/// rounded the corners, to single precision or to six digits. The rounding turns the halves of the wall
+/// by more than the last digit, and which lay behind the other was then left to chance: a side read the
+/// wrong way made one part of both.
+#[test]
+fn turned_parts_that_share_a_wall_are_told_apart_with_rounded_corners() {
+    let mut mesh = boxes(&[
+        ([0., 0., 0.], [1., 1., 1.], false),
+        ([1., 0., 0.], [1.7, 1., 1.], false),
+    ]);
+    // the second block's half of the wall: its first two facets on x = 1
+    let wall: Vec<usize> = (12..24)
+        .filter(|&i| {
+            mesh.triangles[i]
+                .iter()
+                .all(|&c| mesh.positions[c as usize].x == 1.)
+        })
+        .collect();
+    let ([a, b, c], [_, _, d]) = (mesh.triangles[wall[0]], mesh.triangles[wall[1]]);
+    (mesh.triangles[wall[0]], mesh.triangles[wall[1]]) = ([a, b, d], [b, c, d]);
+    let single = |c: f64| f64::from(c as f32);
+    let digits = |c: f64| format!("{c:.5e}").parse::<f64>().unwrap();
+    let roundings: [(&str, &dyn Fn(f64) -> f64); 2] =
+        [("single", &single), ("six digits", &digits)];
+    for turn in 0..12 {
+        // slanted axes and turns with no whole numbers in them
+        let k = f64::from(turn);
+        let (s1, c1) = sin_cos(0.31 + 0.53 * k);
+        let (s2, c2) = sin_cos(0.97 + 0.37 * k);
+        for size in [4., 37., 400.] {
+            for (name, round) in &roundings {
+                for inside_out in [false, true] {
+                    let mut mesh = mesh.clone();
+                    for p in &mut mesh.positions {
+                        let q = Vec3::new(c1 * p.x - s1 * p.y, s1 * p.x + c1 * p.y, p.z);
+                        let q = Vec3::new(q.x, c2 * q.y - s2 * q.z, s2 * q.y + c2 * q.z) * size;
+                        *p = Vec3::from(q.to_array().map(round));
+                    }
+                    if inside_out {
+                        mesh.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+                    }
+                    let what = format!("{name}, turn {turn}, {size} mm, inside out {inside_out}");
+                    let parts = parts_of(&mesh).unwrap();
+                    let found: Vec<f64> = parts
+                        .iter()
+                        .map(|part| {
+                            let all: Vec<usize> = (0..part.shells[0].len()).collect();
+                            let of = TriMesh {
+                                positions: part.positions.clone(),
+                                triangles: part.shells[0].clone(),
+                            };
+                            volume(&of, &all) / (size * size * size)
+                        })
+                        .collect();
+                    let right = found.len() == 2
+                        && found
+                            .iter()
+                            .zip([1., 0.7])
+                            .all(|(v, want)| (v - want).abs() < 1e-4);
+                    assert!(right, "{what}: {found:?}");
+                }
+            }
+        }
     }
 }
 
