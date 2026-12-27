@@ -11015,6 +11015,45 @@ fn break_link_takes_a_piece_of_a_projected_curve() {
     assert!(pieces.iter().all(|id| sk.curves[sk.curve_index(id).unwrap()].cut_from.is_none()));
 }
 
+/// `refined-projections-two-0.74.0.sc`, saved by the 0.74.0 release: two arches projected into
+/// `Lower`, with a line there on the end of the first. Each arch then got a point more and its end
+/// moved, so that release has the second projection as `s4` with the end `p15`, after a new point
+/// `p11` for the line. A post of radius 5 made after that stands on `p15`, at (280, 30). It still
+/// does, with the first projection kept as `s1`, and goes with the end of the arch as in that
+/// release, whether `Lower` is edited before or not.
+#[test]
+fn a_post_on_the_second_of_two_refined_projections_saved_by_0_74_0_still_stands_on_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/refined-projections-two-0.74.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.settle_recheck(true), Vec::<String>::new());
+    let lower = opened.doc.features.iter().find(|f| f.name == "Lower").unwrap().id;
+    let stands_at = |s: &Session, x: f64, y: f64, what: &str| {
+        has_areas(s, &[150.0 * std::f64::consts::PI], what);
+        let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        let ends = [b.min.x - (x - 5.0), b.max.x - (x + 5.0), b.min.y - (y - 5.0), b.max.y - (y + 5.0)];
+        assert!(ends.iter().all(|d| d.abs() < 1e-6), "{what}: {b:?}");
+        let now = &s.model.state().sketch(lower).unwrap().sketch;
+        assert!(now.curve_index("s1").is_some() && now.point_index("p15").is_some(), "{what}");
+    };
+    has_areas(&opened, &[150.0 * std::f64::consts::PI], "opened");
+    for edited in [false, true] {
+        let what = format!("`Lower` edited {edited}");
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        stands_at(&s, 280.0, 30.0, &what);
+        if edited {
+            run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
+            run(&mut s, "sketch.point", json!({"point": [-90, -90]}));
+            run(&mut s, "sketch.finish", json!({}));
+            stands_at(&s, 280.0, 30.0, &what);
+        }
+        run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+        run(&mut s, "sketch.move", json!({"entities": ["p3"], "translate": [1, 2]}));
+        run(&mut s, "sketch.finish", json!({}));
+        stands_at(&s, 281.0, 32.0, &format!("{what}, then the end moved"));
+    }
+}
+
 /// Every error and warning of the timeline.
 fn said(s: &Session) -> Vec<String> {
     s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect()
