@@ -712,7 +712,7 @@ fn extend_distance_schema(generator: &mut SchemaGenerator) -> Schema {
         "A distance that varies along one edge: a size at each of the edge's two ends, changing evenly along the edge between them (flat sheets of one face with straight edges, natural mode, neighbours on).",
     );
     json_schema!({
-        "description": "How far the edges move: one length for every edge, or a list with one entry per point of `edges`, in its order. An entry, or the whole where one edge is picked, can be a distance that varies along the edge.",
+        "description": "How far the edges move: one length for every edge, or a list with one entry per point of `edges`, in its order (points on one edge are one pick of it, and take one distance). An entry, or the whole where one edge is picked, can be a distance that varies along the edge.",
         "anyOf": [
             one.clone(),
             varying.clone(),
