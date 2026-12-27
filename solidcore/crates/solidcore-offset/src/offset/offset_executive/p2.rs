@@ -2352,48 +2352,18 @@ impl OffsetExecutive {
 
                 // Stitch lamina edges, for 4 progressively larger tolerances (or up
                 // to half the offset distance). SER_DELETE drops the shell.
-                let mut lamina = 1;
-                let mut stitch_tol_3d = tolerance / 10.0;
-                let mut ii = 0;
-                while ii < 4 && lamina > 0 {
-                    kernel.check_cancelled(OP_SHELL)?;
-                    // pBrepShell->StitchFaces(dStitchTol3d): the glues notify the shell's
-                    // own objects, whose attributes the MergeBrep above left in the
-                    // caller's stores, so the stitch runs on those (#1973)
-                    let key_of = notifications.result_key_of;
-                    let curve_ref = notifications.result_curve_ref;
-                    let (records, attributes) =
-                        (&mut *notifications.records, &mut *notifications.attributes);
-                    lamina = crate::geom::context::Context::with_notification_context(
+                let distance = options.offset.distance;
+                let lamina =
+                    stitch_sheet_to_offset(kernel, &mut shell, tolerance, distance, notifications)?;
+                if lamina > 0 {
+                    // (refused as it is: nothing that closes comes here)
+                    take_out_walls_inside(
                         kernel,
-                        |kernel, context| {
-                            let mut env = crate::topology::edge::NotifyEnv {
-                                records,
-                                attributes,
-                                context: Some(context),
-                                key_of,
-                            };
-                            let mut edits = BorrowedStitchEdits {
-                                env: &mut env,
-                                curve_identity: CurveIdentity::Legacy(curve_ref),
-                            };
-                            stitch_faces_with_context(
-                                kernel,
-                                &mut shell,
-                                stitch_tol_3d,
-                                None,
-                                false,
-                                None,
-                                Some(&mut edits),
-                            )
-                        },
-                    )??
-                    .lamina_edges;
-                    stitch_tol_3d *= 10.0;
-                    if stitch_tol_3d > options.offset.distance.abs() / 2.0 {
-                        break;
-                    }
-                    ii += 1;
+                        &mut shell,
+                        &sheet_faces,
+                        [tolerance, distance],
+                        notifications,
+                    )?;
                 }
                 // SER_DELETE: an error drops the shell
                 merge_sheet_side_walls(
@@ -2858,6 +2828,9 @@ impl OffsetExecutive {
                 };
 
             if self.extend_convex_edges() {
+                // (not upstream, solidcraft#39735) an inside edge whose faces' insets part ends
+                // on its rails, which its neighbours are cut at as at a tangent edge's offset
+                self.find_parted_edges(kernel, original, notifications)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2874,14 +2847,17 @@ impl OffsetExecutive {
                     if is_shell_tangent(kernel, original, edgeuse, radial)? {
                         continue;
                     }
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        edgeuse,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    if self.parted_edges.contains(&edge)
+                        || eu2::is_tangent_sector(
+                            kernel,
+                            original,
+                            edgeuse,
+                            self.tangency_tol_degrees(),
+                            false,
+                            true,
+                        )?
+                    {
                         self.mapped_edge_prefix(
                             kernel,
                             original,
@@ -6151,6 +6127,27 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.parted_edges.set_rounded(false);
+    let first = shell_cutting_zone_ends(kernel, original, options, faces);
+    let met = kernel.parted_edges.set_rounded(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.parted_edges.set_rounded(true);
+    let again = shell_trying_splits(kernel, original, options, faces);
+    kernel.parted_edges.set_rounded(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with a face through the end of a ball's zone
+/// taken as touching it, then cut.
+fn shell_cutting_zone_ends(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.zone_crossings.set_cut(false);
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
@@ -7183,6 +7180,118 @@ fn collapse_offset_status<T>(result: Result<T>) -> Result<T> {
             SolidError::failed_after(OP_OFFSET, "the offset could not be built", error)
         }
     })
+}
+
+/// The stitch of a sheet and its offset, merged into `shell` (cpp:300–325): from a tenth of the
+/// input's `tolerance`, ten times as wide each pass, at most four passes and never past half the
+/// `distance`, while an edge is free. Gives the number of edges left free.
+///
+/// # Errors
+///
+/// Those of the stitch; cancellation.
+fn stitch_sheet_to_offset(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    tolerance: f64,
+    distance: f64,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<u32> {
+    let mut lamina = 1;
+    let mut stitch_tol_3d = tolerance / 10.0;
+    let mut ii = 0;
+    while ii < 4 && lamina > 0 {
+        kernel.check_cancelled(OP_SHELL)?;
+        // pBrepShell->StitchFaces(dStitchTol3d): the glues notify the shell's
+        // own objects, whose attributes the MergeBrep above left in the
+        // caller's stores, so the stitch runs on those (#1973)
+        let key_of = notifications.result_key_of;
+        let curve_ref = notifications.result_curve_ref;
+        let (records, attributes) = (&mut *notifications.records, &mut *notifications.attributes);
+        lamina = crate::geom::context::Context::with_notification_context(
+            kernel,
+            |kernel, context| {
+                let mut env = crate::topology::edge::NotifyEnv {
+                    records,
+                    attributes,
+                    context: Some(context),
+                    key_of,
+                };
+                let mut edits = BorrowedStitchEdits {
+                    env: &mut env,
+                    curve_identity: CurveIdentity::Legacy(curve_ref),
+                };
+                stitch_faces_with_context(
+                    kernel,
+                    shell,
+                    stitch_tol_3d,
+                    None,
+                    false,
+                    None,
+                    Some(&mut edits),
+                )
+            },
+        )??
+        .lamina_edges;
+        stitch_tol_3d *= 10.0;
+        if stitch_tol_3d > distance.abs() / 2.0 {
+            break;
+        }
+        ii += 1;
+    }
+    Ok(lamina)
+}
+
+/// Not upstream (solidcraft#41784): takes out the walls of a thickened sheet that lie inside
+/// it, for a `shell` its stitch leaves open.
+///
+/// Where a crease of the sheet ends partway along a straight rim (a wall on a part of a floor's
+/// side), the offsets leave the triangle between the corner and the ends of the two faces'
+/// offset rims there, and `cap_vertex_gaps` fills it. Outward the triangle bounds the solid.
+/// Inward it lies in the floor's material, and the wall's own side runs over it too: merged
+/// with that side it is left as a face with one free edge, from the corner to the crease's
+/// offset. It also holds the edge up from the corner, which the sheet's wall is then not
+/// stitched to.
+///
+/// A face with a free edge has the same region on both its sides, so it bounds nothing. All
+/// such faces but the sheet's own (`sheet_faces`) go, and the stitch runs again (at
+/// `[tolerance, distance]`, as [`stitch_sheet_to_offset`] has them), up to four times. A shell
+/// that stays open is refused by the caller as before.
+///
+/// # Errors
+///
+/// Those of the topology queries, of the faces' removal and of the stitch; cancellation.
+fn take_out_walls_inside(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    sheet_faces: &[FaceId],
+    [tolerance, distance]: [f64; 2],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    for _ in 0..4 {
+        let mut inside = Vec::new();
+        for f in bp1::faces(shell, None)? {
+            if !sheet_faces.contains(&f)
+                && crate::topology::topology_traverser::has_lamina_edge(shell, f)?
+            {
+                inside.push(f);
+            }
+        }
+        if inside.is_empty() {
+            return Ok(());
+        }
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of: notifications.result_key_of,
+        };
+        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |kernel, env| {
+            crate::topology::brep::p5::remove_faces_notified(kernel, shell, true, &inside, env)
+        })?;
+        if stitch_sheet_to_offset(kernel, shell, tolerance, distance, notifications)? == 0 {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// The SolidCraft fork's sheet-thicken wall merge (`ShellBrep`'s sheet branch after the
