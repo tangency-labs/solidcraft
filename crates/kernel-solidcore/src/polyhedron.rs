@@ -324,7 +324,7 @@ pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result
     let wanted = |origins: &[FaceOrigin]| origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if faces.contains(face)));
     let numbers: Vec<usize> = made.faces.iter().enumerate().filter(|(_, f)| wanted(&f.origins)).map(|(i, _)| i).collect();
     let Some(moved) = crate::offset_backend::offset_faces_numbered(&healed, &numbers, distance)? else { return Ok(None) };
-    Ok(Some(offset_carried(b, &healed, moved)))
+    Ok(Some(offset_carried(b, &healed, moved, distance)))
 }
 
 /// Move the faces at the given points along their outward normals by `distance` (negative: into
@@ -340,19 +340,25 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-    let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
-    Ok(offset_carried(b, &healed, moved))
+    let moved = crate::offset_backend::offset_faces(&healed, at, distance)?;
+    Ok(offset_carried(b, &healed, moved, distance))
 }
 
-/// `moved`, made from `healed`, `b` healed, with what `b` holds: its history over `b`, `b`'s split
-/// lines and the rounds extended before.
-fn offset_carried(b: &Body, healed: &Body, moved: Body) -> Body {
+/// `moved`, made from `healed`, `b` healed, by moving its faces `picked` by `distance`, with what `b`
+/// holds: its history over `b`, `b`'s split lines and the rounds extended before.
+fn offset_carried(b: &Body, healed: &Body, (moved, picked): (Body, Vec<usize>), distance: f64) -> Body {
+    let landed: Vec<_> = picked
+        .iter()
+        .filter_map(|&face| healed.planar_face(face))
+        .filter_map(|p| solidcore_record::Plane::new(p.origin + p.normal() * distance, p.x, p.y))
+        .collect();
     // (an Offset Face of several faces can come here more than once: the rounds of each move)
     let extended = match (&b.rounds_extended, &moved.rounds_extended) {
         (Some(before), Some(now)) => Some(std::sync::Arc::new([before.as_slice(), now].concat())),
         (before, now) => now.clone().or_else(|| before.clone()),
     };
-    let mut moved = crate::record::after(moved, healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
+    let mut moved =
+        crate::record::after(moved, healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
     moved.rounds_extended = extended;
     moved
 }

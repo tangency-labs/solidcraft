@@ -739,7 +739,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
 
 /// [`offset_faces`] of the faces given by their numbers in `b`'s face order, where a point could
 /// name another face that lies there too (#41893). `None` where that order is not known.
-pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<(Body, Vec<usize>)>> {
     const NAME: &str = "offset faces";
     if let Some(&face) = faces.iter().find(|&&f| f >= b.face_count()) {
         return Err(KernelError::Invalid(format!("{NAME}: no face {face}")));
@@ -748,7 +748,7 @@ pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) ->
     let Some(numbers) = order.as_ref() else { return Ok(None) };
     let input = crate::offset::with_same_surface(b, faces);
     let smlib = in_smlib_order(NAME, &input, numbers)?;
-    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(|(moved, _)| Some(moved))
+    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(Some)
 }
 
 /// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its

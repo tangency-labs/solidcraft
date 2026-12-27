@@ -18,6 +18,7 @@ mod bvh;
 pub mod catmull_rom;
 pub mod cell;
 pub mod compare;
+pub mod date;
 pub mod dimension_gap;
 pub mod drawing_arrange;
 pub mod drawing_break;
@@ -117,6 +118,7 @@ pub use solidcraft_math::cubic_cleanup_chord;
 pub use solidcraft_math::cubic_cleanup_corners;
 pub use solidcraft_math::cubic_cleanup_corners_for_diagonal;
 pub use solidcraft_math::cubic_widest_placement;
+pub use solidcraft_math::quadratic_cleanup_chord;
 pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`cad_values::Vec3`],
