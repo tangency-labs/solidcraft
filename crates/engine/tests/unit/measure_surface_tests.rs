@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
 use std::f64::consts::TAU;
 
 use serde_json::Value;
@@ -462,4 +463,67 @@ fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
     let face = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6));
     let r = measure(&mut s, vec![face]);
     assert!(close(&r["items"][0]["radius"], 10.0, 1e-6), "{r}");
+}
+
+/// A point is farthest from a whole body where the body's exact edges and faces are, not the
+/// vertices of its display mesh (#34560): the reply's `max`. The point (20, 10, 20) is 30 from the
+/// centre of a ball of radius 10, so 40 from its far side; the mesh put it at 39.991. From the
+/// other bodies, by hand: a post's far rim, a cone's, a ring's far side (from its core circle, and
+/// the tube's radius), a block's corner. A construction point, a vertex and a point cloud's point
+/// read the same, from either end.
+#[test]
+fn a_point_measures_to_the_exact_farthest_point_of_a_whole_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-measure-farthest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let scan = dir.join("scan.xyz");
+    std::fs::write(&scan, "20 10 20\n21 10 20\n").unwrap();
+    let mut s = crate::session();
+    run(&mut s, "pointcloud.insert", json!({"path": scan.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let new = |mut p: Value, name: &str| {
+        p["operation"] = json!("new");
+        p["body_name"] = json!(name);
+        p
+    };
+    run(&mut s, "solid.sphere", new(json!({"radius": 10, "center": [0, 0, 0]}), "Ball"));
+    run(&mut s, "solid.cylinder", new(json!({"radius": 10, "height": 40, "base": [50, 50, 0]}), "Post"));
+    run(&mut s, "solid.cone", new(json!({"radius": 10, "top_radius": 4, "height": 12, "base": [50, 50, 100]}), "Cone"));
+    run(&mut s, "solid.torus", new(json!({"major": 20, "minor": 5, "center": [-10, -30, 5]}), "Ring"));
+    run(&mut s, "solid.box", new(json!({"corner": [100, 0, 0], "length": 10, "width": 20, "height": 30}), "Slab"));
+    run(&mut s, "solid.box", new(json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1}), "Block"));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 10, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "Q"}));
+    let q = Vec3::new(20.0, 10.0, 20.0);
+    let cloud = s.doc.point_clouds.first().unwrap().id;
+    let points = [
+        json!({"type": "construction_point", "name": "Q"}),
+        json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]}),
+        json!({"type": "point_cloud_point", "cloud": cloud, "index": 0, "point": [20, 10, 20]}),
+    ];
+    // Across the ring's axis the point is 30 and 40 over, 50, and 15 up: its core circle's far
+    // side is 70 across.
+    let far = [
+        ("Ball", 40.0),
+        ("Post", (60.0_f64 * 60.0 + 20.0 * 20.0).sqrt()),
+        ("Cone", (60.0_f64 * 60.0 + 80.0 * 80.0).sqrt().max((54.0_f64 * 54.0 + 92.0 * 92.0).sqrt())),
+        ("Ring", (70.0_f64 * 70.0 + 15.0 * 15.0).sqrt() + 5.0),
+        ("Slab", (90.0_f64 * 90.0 + 10.0 * 10.0 + 20.0 * 20.0).sqrt()),
+    ];
+    for (body, want) in far {
+        for point in &points {
+            let body = json!({"type": "body", "name": body});
+            for (items, at) in [(vec![point.clone(), body.clone()], "max_from"), (vec![body.clone(), point.clone()], "max_to")] {
+                let r = measure(&mut s, items);
+                assert!(close(&r["max"], want, 1e-9), "{want}: {r}");
+                let end = |key: &str| serde_json::from_value::<Vec3>(r[key].clone()).unwrap();
+                assert!(end(at).dist(q) < 1e-9, "{r}");
+                assert!((end("max_from").dist(end("max_to")) - want).abs() < 1e-9, "{r}");
+            }
+        }
+    }
+    // The far side of the ball is a third of the way out behind its centre.
+    let r = measure(&mut s, vec![points[0].clone(), json!({"type": "body", "name": "Ball"})]);
+    assert!(serde_json::from_value::<Vec3>(r["max_to"].clone()).unwrap().dist(q * (-1.0 / 3.0)) < 1e-6, "{r}");
 }
