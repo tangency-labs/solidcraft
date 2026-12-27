@@ -4,9 +4,10 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use solidcraft_feature_weld::weld_joints::DEFAULT_REACH_MM;
+use solidcraft_feature_weld::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, PartFace};
+use solidcraft_kernel::RunArc;
 
-use super::{WeldRecord, WeldSettings, WeldUnwelded, unwelded};
+use super::{Followed, WeldRecord, WeldSettings, WeldUnwelded, beads_cover, unwelded};
 use crate::{Model, ModelBody, ModelState};
 
 const UP: [f64; 3] = [0.0, 0.0, 1.0];
@@ -573,6 +574,113 @@ fn a_weld_from_to_seals_its_line_only_with_the_rest_of_it() {
     }
     let report = sealed(&[first, rest]);
     assert_eq!(report.unsealed, Vec::new());
+}
+
+/// A tee 3 m long: the wall 16 thick on the middle of the base.
+fn long_tee() -> Model {
+    evaluated(vec![boxed(1, [-40.0, -1600.0, 0.0], [80.0, 3200.0, 8.0]), boxed(2, [-8.0, -1500.0, 8.0], [16.0, 3000.0, 32.0])])
+}
+
+#[test]
+fn a_short_gap_between_two_welds_on_a_long_line_leaves_it_unsealed() {
+    // 10 mm between the welds, on a line looked at every 30 mm: 1500 and 1530 are both welded
+    let model = long_tee();
+    let st = model.state();
+    let weld = |id: u64, extent: [f64; 2]| {
+        let settings = WeldSettings { extent: Some(extent), ..on_joint(&st, "fillet", &[("z", 5.0)], None) };
+        WeldRecord { id, number: id as u32, ..record(settings) }
+    };
+    let sealed = |second: [f64; 2]| {
+        let welds = [weld(1, [0.0, 1500.0]), weld(2, second)];
+        unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap()
+    };
+    let apart = sealed([1510.0, 1490.0]);
+    for x in [-8.0, 8.0] {
+        assert!(has_line(&apart, [x, -1500.0, 8.0], [x, 1500.0, 8.0]), "{x}: {:?}", apart.unsealed);
+    }
+    assert_eq!(sealed([1500.0, 1500.0]).unsealed, Vec::new());
+}
+
+/// A built weld whose beads are `beads`.
+fn laid(beads: Vec<solidcraft_kernel::Body>) -> Followed {
+    Followed {
+        number: 1,
+        status: "built",
+        why: None,
+        joins: Vec::new(),
+        beads,
+        named: BTreeSet::new(),
+        tack: false,
+        settings: WeldSettings::default(),
+    }
+}
+
+#[test]
+fn a_bead_round_a_closed_foot_that_stops_short_of_its_start_leaves_that_line_open() {
+    // round the wall's foot, 2 (3000 + 16) = 6032 long, from y = 15 on one long side: 6022 of it is
+    // one bead that ends 10 mm short, at y = 25, between two of the places looked at 30 mm apart.
+    // The other long side is welded whole, and so closes this one across the wall: its own line is
+    // asked here
+    let model = long_tee();
+    let st = model.state();
+    let wall = part(&st, 2);
+    let foot = [[-8.0, 0.0, 8.0], [0.0, 1500.0, 8.0], [8.0, 0.0, 8.0], [0.0, -1500.0, 8.0]];
+    let whole = fillet_on(foot.map(|p| edge(wall, p)).to_vec());
+    let mut short = WeldSettings { extent: Some([0.0, 6022.0]), ..whole.clone() };
+    let at = [-8.0, 15.0, 8.0];
+    short.picks.insert("start".into(), vec![face(wall, face_at(&wall.body, [-1.0, 0.0, 0.0], at), at)]);
+    let bead = |settings: &WeldSettings| {
+        let bodies = crate::weld_follow::follow_weld(settings, &parts(&st)).built.unwrap().bodies;
+        assert_eq!(bodies.len(), 1);
+        laid(bodies)
+    };
+    let (whole, short) = (bead(&whole), bead(&short));
+    let inside = |y: f64| short.beads[0].contains([-8.0, y, 8.0].into());
+    assert!(inside(14.9) && !inside(15.1) && !inside(24.9) && inside(25.1));
+    let line = |x: f64| FoundJoint {
+        kind: JointKind::InsideCorner,
+        faces: [PartFace { part: 0, face: 0 }, PartFace { part: 1, face: 0 }],
+        edge: (1, 0),
+        path: [[x, -1500.0, 8.0], [x, 1500.0, 8.0]],
+        arc: None,
+        gap: [0.0; 2],
+        air: [x.signum() * std::f64::consts::FRAC_1_SQRT_2, 0.0, std::f64::consts::FRAC_1_SQRT_2],
+    };
+    assert!(beads_cover(&[&whole], &line(-8.0)) && beads_cover(&[&whole], &line(8.0)));
+    assert!(!beads_cover(&[&short], &line(-8.0)));
+    assert!(beads_cover(&[&short], &line(8.0)));
+}
+
+#[test]
+fn a_short_gap_between_two_beads_round_a_bend_leaves_it_open() {
+    // a quarter turn of radius 3000 (4712 long, looked at every 47) and two beads along it, the
+    // first up to 0.7 rad (2100 along), the second from there or 10 mm further on
+    use solidcraft_geom::PlaneGeom as _;
+    use std::f64::consts::FRAC_PI_2;
+    let axis = [0.0, 0.0, 1.0];
+    let joint = FoundJoint {
+        kind: JointKind::Flush,
+        faces: [PartFace { part: 0, face: 0 }, PartFace { part: 1, face: 0 }],
+        edge: (0, 0),
+        path: [[3000.0, 0.0, 0.0], [0.0, 3000.0, 0.0]],
+        arc: Some(RunArc { centre: [0.0; 3], axis, radius: 3000.0, sweep: FRAC_PI_2 }),
+        gap: [0.0; 2],
+        air: axis,
+    };
+    let disc = |r: f64| solidcraft_kernel::cylinder([0.0, 0.0, -5.0].into(), axis.into(), r, 10.0).unwrap();
+    let ring = solidcraft_kernel::boolean(&disc(3005.0), &disc(2995.0), solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    // the ring's part past the angle `t`, or before it, within half a turn
+    let cut = |body: &solidcraft_kernel::Body, t: f64, past: bool| {
+        let plane = cad_values::Plane::from_normal([0.0; 3].into(), [-cad_geom::det::sin(t), cad_geom::det::cos(t), 0.0]).unwrap();
+        solidcraft_kernel::half_space(body, &plane, past).unwrap().0.unwrap()
+    };
+    let quarter = cut(&cut(&ring, 0.0, true), FRAC_PI_2, false);
+    let covered = |from: f64| {
+        let weld = laid(vec![cut(&quarter, 0.7, false), cut(&quarter, from, true)]);
+        beads_cover(&[&weld], &joint)
+    };
+    assert!(covered(0.7));
+    assert!(!covered(0.7 + 10.0 / 3000.0));
 }
 
 #[test]

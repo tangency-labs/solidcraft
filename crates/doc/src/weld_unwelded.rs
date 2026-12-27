@@ -420,29 +420,79 @@ const OFF_LINE: f64 = 0.05;
 /// one (mm).
 const MOST_POINTS: f64 = 100.0;
 const POINTS_APART: f64 = 1.0;
+/// The shortest gap between two beads that leaves a line open (mm).
+const SHORTEST_GAP: f64 = 0.1;
 
 /// Whether the beads of `welds` together lie on the line of `joint` from end to end. The picks do
 /// not say it: a pick may be left out, a From/To welds a part of the line, and two lines may have
 /// the same two faces (the two feet of a notched wall). A tapered or rounded bead end thins out
 /// over the weld's size, so the line may stay open that far at its ends.
+///
+/// Points along the line are looked at, up to 1/100 of a long line apart; where two that follow
+/// each other are in no common bead, so is the place where the one bead gives way to the other
+/// ([`no_gap`]). One bead may leave a gap too, round a closed foot where it stops short of its own
+/// start: the middle between any two of the beads' corners along the line is looked at as well.
 fn beads_cover(welds: &[&Followed], joint: &FoundJoint) -> bool {
-    if welds.is_empty() {
+    let beads: Vec<&Body> = welds.iter().flat_map(|w| &w.beads).collect();
+    if beads.is_empty() {
         return false;
     }
     let length = joint_line(joint).length_mm;
     let shaped = |s: &WeldSettings| s.ends != "square" || s.last_end.as_deref().is_some_and(|end| end != "square");
     let thinned = welds.iter().filter(|w| shaped(&w.settings)).flat_map(|w| w.settings.size.values().copied()).fold(0.0, f64::max);
     let short = END_SHORT.max(thinned).min(0.25 * length);
+    // the beads at `along` mm of the line
+    let holding = |along: f64| -> Vec<usize> {
+        let Some(p) = point_along(joint, along / length) else { return Vec::new() };
+        let near =
+            [0.0, OFF_LINE, -OFF_LINE].map(|off| Vec3::from([p[0] + joint.air[0] * off, p[1] + joint.air[1] * off, p[2] + joint.air[2] * off]));
+        (0..beads.len()).filter(|&i| near.iter().any(|&q| beads[i].contains(q))).collect()
+    };
     let steps = ((length - 2.0 * short) / POINTS_APART).ceil().clamp(2.0, MOST_POINTS);
-    (0..=steps as usize).all(|i| {
-        let at = (short + (length - 2.0 * short) * i as f64 / steps) / length;
-        point_along(joint, at).is_some_and(|p| {
-            [0.0, OFF_LINE, -OFF_LINE].iter().any(|off| {
-                let q = Vec3::from([p[0] + joint.air[0] * off, p[1] + joint.air[1] * off, p[2] + joint.air[2] * off]);
-                welds.iter().flat_map(|w| &w.beads).any(|bead| bead.contains(q))
-            })
-        })
-    })
+    let mut places: Vec<f64> = (0..=steps as usize).map(|i| short + (length - 2.0 * short) * i as f64 / steps).collect();
+    let mut corners: Vec<f64> = beads.iter().flat_map(|bead| corners_along(bead, joint)).filter(|at| (short..=length - short).contains(at)).collect();
+    corners.sort_by(f64::total_cmp);
+    places.extend(corners.windows(2).filter(|w| w[1] - w[0] > SHORTEST_GAP).map(|w| 0.5 * (w[0] + w[1])));
+    places.sort_by(f64::total_cmp);
+    let held: Vec<(f64, Vec<usize>)> = places.into_iter().map(|at| (at, holding(at))).collect();
+    held.iter().all(|(_, beads)| !beads.is_empty()) && held.windows(2).all(|w| no_gap(&w[0], &w[1], &holding))
+}
+
+/// Whether no gap opens between two places of a line, each with the beads that hold it: one bead
+/// holds both, or, halving the way between them, every middle is in a bead down to
+/// [`SHORTEST_GAP`].
+fn no_gap(from: &(f64, Vec<usize>), to: &(f64, Vec<usize>), holding: &impl Fn(f64) -> Vec<usize>) -> bool {
+    let apart = |a: &[usize], b: &[usize]| !a.iter().any(|i| b.contains(i));
+    let (mut from, mut to) = (from.clone(), to.clone());
+    while apart(&from.1, &to.1) && to.0 - from.0 > SHORTEST_GAP {
+        let at = 0.5 * (from.0 + to.0);
+        let middle = (at, holding(at));
+        if middle.1.is_empty() {
+            return false;
+        }
+        if apart(&from.1, &middle.1) {
+            // a third bead between the two: both halves are looked at
+            if apart(&middle.1, &to.1) && !no_gap(&middle, &to, holding) {
+                return false;
+            }
+            to = middle;
+        } else {
+            from = middle;
+        }
+    }
+    true
+}
+
+/// How far along the straight line of `joint` (mm) each corner of `bead` lies, the ends of its
+/// lengths among them. Empty for an arc: no weld round a bend has a From/To.
+fn corners_along(bead: &Body, joint: &FoundJoint) -> Vec<f64> {
+    let [a, b] = joint.path;
+    let length = line_len(joint.path);
+    if joint.arc.is_some() || length <= 0.0 {
+        return Vec::new();
+    }
+    let along = |v: Vec3| ((v.x - a[0]) * (b[0] - a[0]) + (v.y - a[1]) * (b[1] - a[1]) + (v.z - a[2]) * (b[2] - a[2])) / length;
+    (0..bead.vertex_count()).filter_map(|i| bead.vertex_point(i)).map(along).collect()
 }
 
 /// The point `t` of the way along the line of `joint`, 0 its first end and 1 its last. `None` for
