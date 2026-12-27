@@ -4771,9 +4771,9 @@ impl<'target> FilletSession<'target> {
             let base = solver.base();
             let eu = base.edgeuse(0).ok()??;
             (crate::topology::edgeuse::p1::edge(target, eu).ok()? == Some(edge))
-                .then_some(base.chamfer)?
+                .then_some((base.chamfer?, base.chamfer_on_second))
         });
-        let Some(chamfer) = chamfer else {
+        let Some((chamfer, on_second)) = chamfer else {
             // a knife edge: its offsets are its distance, so the radius that fits is the
             // distance that fits
             let knife = self.objects.knife_chamfers.contains(&edge);
@@ -4788,8 +4788,9 @@ impl<'target> FilletSession<'target> {
         // its ball holds (`blend_corner::end::ball_touching_on`), its own setback's factor
         if let (FitKind::Radius, Some([d, d2])) = (fit.kind, chamfer.station_setbacks()) {
             let lambda = fit.size / d;
-            let [s1, _] = chamfer.scaled(lambda).setbacks();
-            return (d == d2 && lambda.is_finite() && lambda > 0.0).then_some(s1);
+            let [s0, s1] = chamfer.scaled(lambda).setbacks();
+            let d1 = if on_second { s1 } else { s0 };
+            return (d == d2 && lambda.is_finite() && lambda > 0.0).then_some(d1);
         }
         // a distance and an angle held at every station: its ball's radius follows the wedge, so
         // it sizes nothing, as for two setbacks that differ
@@ -4802,7 +4803,8 @@ impl<'target> FilletSession<'target> {
             FitKind::Scale => fit.size,
             FitKind::Radius | FitKind::Chord => return None,
         };
-        let [d1, _] = chamfer.scaled(lambda).setbacks();
+        let [s0, s1] = chamfer.scaled(lambda).setbacks();
+        let d1 = if on_second { s1 } else { s0 };
         (lambda.is_finite() && lambda > 0.0).then_some(d1)
     }
 
