@@ -470,11 +470,22 @@ fn one_spelling(path: &std::path::Path) -> Result<std::path::PathBuf> {
     std::fs::canonicalize(path).map(one_share_spelling)
 }
 
-/// `p` with its server and share in lower case, when it is on a network share.
+/// The name of a server or a share with its letters' case taken off, as Windows compares such names:
+/// letter by letter. A letter with no single partner in the other case stays as it is (`İ`, the
+/// Kelvin sign): two names a server tells apart must never be one here.
+fn folded(name: &str) -> String {
+    fn only(mut of: impl Iterator<Item = char>) -> Option<char> {
+        let first = of.next()?;
+        of.next().is_none().then_some(first)
+    }
+    name.chars().map(|c| only(c.to_lowercase()).filter(|l| only(l.to_uppercase()) == Some(c)).unwrap_or(c)).collect()
+}
+
+/// `p` with its server and share [`folded`], when it is on a network share.
 fn one_share_spelling(p: std::path::PathBuf) -> std::path::PathBuf {
     let Some(text) = p.to_str() else { return p };
     match share_of(text) {
-        Some((server, share, rest)) => std::path::PathBuf::from(format!(r"\\?\UNC\{}\{}\{rest}", server.to_lowercase(), share.to_lowercase())),
+        Some((server, share, rest)) => std::path::PathBuf::from(format!(r"\\?\UNC\{}\{}\{rest}", folded(&server), folded(&share))),
         None => p,
     }
 }
@@ -1015,7 +1026,7 @@ impl PathScope {
     /// Whether the user named a folder on this network share, in any case of its letters (the ones
     /// [`one_share_spelling`] folds).
     fn opens_share(&self, server: &str, share: &str) -> bool {
-        let key = |server: &str, share: &str| (server.to_lowercase(), share.to_lowercase());
+        let key = |server: &str, share: &str| (folded(server), folded(share));
         let asked = key(server, share);
         self.roots.iter().chain(&self.share_roots).filter_map(|r| share_of(r.to_str()?)).any(|(s, h, _)| key(&s, &h) == asked)
     }
@@ -2342,6 +2353,13 @@ mod tests {
         let accents = super::PathScope { roots: vec![super::one_share_spelling(r"\\nas\CADÉ\jobs".into())], ..Default::default() };
         assert_eq!(accents.text_refusal(r"\\NAS\CADÉ\jobs\x.sc"), None);
         assert!(accents.text_refusal(r"\\nas\CADE\jobs\x.sc").is_some());
+        // Names that only a looser rule for letters makes one are two shares: a dotted capital I and
+        // an i with a dot put over it, the Kelvin sign and a k.
+        for (named, other) in [("\u{130}", "i\u{307}"), ("\u{212a}", "k"), ("i\u{307}", "\u{130}"), ("K", "\u{212a}")] {
+            let scope = super::PathScope { roots: vec![super::one_share_spelling(format!(r"\\nas\{named}\jobs").into())], ..Default::default() };
+            assert_eq!(scope.text_refusal(&format!(r"\\nas\{named}\jobs\x.sc")), None, "{named:?}");
+            assert!(scope.text_refusal(&format!(r"\\nas\{other}\jobs\x.sc")).is_some(), "{named:?} opened {other:?}");
+        }
     }
 
     /// A plugin's granted folder keeps hidden names out, so where it meets the caller's scope it is

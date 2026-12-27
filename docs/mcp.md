@@ -336,7 +336,9 @@ opened, so a network path to any other share, or by another name of the same ser
 before anything connects. A path on a mapped drive names no server: the drive is resolved first, which can
 make Windows connect to its server, and the path is refused after that when it leads outside your
 folders. A folder the server itself links elsewhere (a junction on the NAS) can't be told
-from an ordinary one, so name only folders whose contents you trust.
+from an ordinary one, so name only folders whose contents you trust. `file.locks` and `where_used`
+keep to the network rule for files that a design names as well: with a `\\server\share` path they also
+need that server allowed under Preferences › General › Network locations, or the mapped drive's spelling.
 
 Paths are resolved before they are compared, so `..` and symlinks that lead out are refused
 (saving through a link writes the file it points to, so the link's target is what counts), and
@@ -345,7 +347,7 @@ a new file must go into a folder that exists (a missing folder inside an allowed
 `//server/share`, `\\?\UNC\…`, `\??\…`, `\\.\…`), drive-relative paths (`C:file`), a `:` in a
 file name (alternate data streams), reserved device names with any extension (`NUL`, `CON`,
 `COM1.txt`, …) and short 8.3 names (`PROGRA~1`) are refused before any file system call, and the
-resolved path is checked again, so a link or junction that leads to a share is refused too. This
+resolved path is checked again, so a link or junction that leads to a share is refused too, unless it ends in a folder you named there. This
 includes a `sketch.text` font given as a file path and the font file a design's text names when
 the design is opened; installed fonts named by family still work. Font reads, and only those,
 may also use the installed-font folders (the system's, the user's and those in
