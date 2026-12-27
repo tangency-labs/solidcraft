@@ -157,6 +157,7 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::cap_enclosure::{enclose_cap, CapBreps, CapVerdict, PairPatches};
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse as lu1;
 use crate::topology::topology as topo;
@@ -2017,6 +2018,35 @@ pub fn create_uv_trim_curves_notified(
     opt_uv_curves: Option<(&mut [Option<Curve>], &[OrientType])>,
     env: Option<&mut NotifyEnv<'_>>,
 ) -> Result<UvTrimCurveGaps> {
+    create_uv_trim_curves_in(k, b, f, adjust_tolerances, opt_uv_curves, env, None)
+}
+
+/// Not upstream: [`create_uv_trim_curves`] with neither candidates nor tolerance edits, for
+/// a caller that does not read the gaps. The loops `kept` holds and nothing has written
+/// since are passed over (their trim curves exist and meet, so there is nothing to make or
+/// mend); a loop found so is noted in it ([`KeptLoops`]).
+///
+/// # Errors
+///
+/// Those of [`create_uv_trim_curves`].
+pub(crate) fn create_uv_trim_curves_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    kept: Option<&mut KeptLoops>,
+) -> Result<()> {
+    create_uv_trim_curves_in(k, b, f, false, None, None, kept).map(|_| ())
+}
+
+fn create_uv_trim_curves_in(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    adjust_tolerances: bool,
+    opt_uv_curves: Option<(&mut [Option<Curve>], &[OrientType])>,
+    env: Option<&mut NotifyEnv<'_>>,
+    kept: Option<&mut KeptLoops>,
+) -> Result<UvTrimCurveGaps> {
     // queried before the surface owner is cleared, as upstream: the surface is still
     // face-owned, so `GetSingularities`' approximation tolerance
     // (`SmTol::GetApproxTol3d(this)`) is the face's
@@ -2035,7 +2065,8 @@ pub fn create_uv_trim_curves_notified(
     // (recorded on the B-rep: a nested `smsurf_GetSurfaceCache` of the face's surface
     // then finds no face, so it does not build the face's UV trim curves itself)
     b.begin_surface_owner_cleared(f);
-    let result = create_uv_trim_curves_body(k, b, f, adjust_tolerances, opt_uv_curves, &pre, env);
+    let result =
+        create_uv_trim_curves_body(k, b, f, adjust_tolerances, opt_uv_curves, &pre, env, kept);
     // SmRescueSurfaceOwner's destructor restores the owner on every return
     b.end_surface_owner_cleared(f);
     if let Some(s) = b.face_mut(f)?.surface.as_mut() {
@@ -2063,6 +2094,7 @@ fn create_uv_trim_curves_body(
     mut opt_uv_curves: Option<(&mut [Option<Curve>], &[OrientType])>,
     pre: &PreRescue,
     mut env: Option<&mut NotifyEnv<'_>>,
+    mut kept: Option<&mut KeptLoops>,
 ) -> Result<UvTrimCurveGaps> {
     let mut mean_cs_gap = 0.0;
     let mut max_cs_gap = 0.0_f64;
@@ -2081,7 +2113,12 @@ fn create_uv_trim_curves_body(
 
     let loopuses = upward_loopuses(b, f)?;
     for lu in loopuses {
+        if kept.as_deref().is_some_and(|kept| kept.holds(b, lu)) {
+            continue;
+        }
         let edgeuses = lu1::edgeuses(b, lu, None, None)?;
+        // whether every edge use's trim curve starts where its clockwise neighbour's ends
+        let mut ends_meet = true;
         for &eu in &edgeuses {
             total_dropped += 1;
 
@@ -2169,6 +2206,7 @@ fn create_uv_trim_curves_body(
             let mut gap_at_pole = false;
 
             if uv_gap_size > uv_scaled_zero {
+                ends_meet = false;
                 let uv0 = Point2::new(uv_pnt0.x, uv_pnt0.y);
                 let uv1 = Point2::new(uv_pnt1.x, uv_pnt1.y);
 
@@ -2239,6 +2277,11 @@ fn create_uv_trim_curves_body(
                         crate::geom::tol::vertex_tol_covering_gap(gap_3d, b.vertex(v)?.point);
                     vertex::set_tolerance(b, v, cover, true, true)?;
                 }
+            }
+        }
+        if let Some(kept) = kept.as_deref_mut() {
+            if ends_meet {
+                kept.keep(b, lu, &edgeuses);
             }
         }
     }
