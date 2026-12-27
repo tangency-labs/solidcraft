@@ -50,6 +50,15 @@ const ON_FACE: f64 = 4.0 * 10.0;
 /// equilateral triangle over the radius of the circle in it.
 const PIECE: f64 = ON_FACE * 2.0 * 1.732_050_807_568_877_2;
 
+/// How near a proved bound on an edge's distance from its faces is worked out, in the finer
+/// tolerance: one up to twice it is as good as a smaller one. The exact bound on a round's end arc
+/// that lies 1.15 times the tolerance off its trim takes seconds, a blend a twentieth of one.
+const ENOUGH: f64 = 2.0;
+
+/// The fit tolerance, likewise, that a bound past [`ENOUGH`] is worked out for: it is cut to a
+/// thousandth of it, so a tenth of the finer tolerance.
+const FIT: f64 = 100.0;
+
 /// The tolerances a body came with, while a blend is worked on it at a finer one.
 pub struct WorkedFiner {
     body: f64,
@@ -372,19 +381,21 @@ fn straight_off_plane(
 
 /// The tolerance edge `e` of `b` needs at least, but no less than `finer`: a proved bound over the
 /// whole edge on how far it lies from each of its faces and from its trims on them. Its own where
-/// that is no more than `finer` already, or where a bound is not found or passes it.
+/// that is no more than `finer` already, or where a bound is not found or passes it. Any bound up to
+/// [`ENOUGH`] times `finer` does.
 fn off_faces(k: &Kernel, b: &Brep, e: EdgeId, finer: f64) -> Result<f64> {
     let own = edge::tolerance(b, e)?;
     let mut most = finer;
     if own <= finer {
         return Ok(own);
     }
+    let (enough, fit) = ((ENOUGH * finer).min(own), FIT * finer);
     for &eu in &b.edge(e)?.edgeuses {
         let Some(f) = eu1::face(b, eu)? else {
             continue;
         };
         let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
-            let bound = edge_face_gap_bound(k, b, e, f, finer, [finer, own])?;
+            let bound = edge_face_gap_bound(k, b, e, f, fit, [enough, own])?;
             most = most.max(bound.unwrap_or(own));
             continue;
         };
@@ -397,7 +408,7 @@ fn off_faces(k: &Kernel, b: &Brep, e: EdgeId, finer: f64) -> Result<f64> {
         let bound = match straight_off_plane(k, b, e, f, trim)? {
             Some(gap) => Some(gap),
             // the trim's points lie on the face, so this bounds the way to the face too
-            None => trim_deviation_bound(k, b, eu, trim, finer, [finer, own], None)?,
+            None => trim_deviation_bound(k, b, eu, trim, fit, [enough, own], None)?,
         };
         most = most.max(bound.unwrap_or(own));
     }
