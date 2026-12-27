@@ -301,6 +301,43 @@ fn a_mesh_written_inside_out_reads_the_same() {
     );
 }
 
+/// Which way round a mesh is written is read off its corners as written: joining near corners moves
+/// the top of the flat pyramid here, 0.1 mm over a base of 1000 mm, to the other side of the base, so
+/// that it encloses less than nothing, and more of it than the two boxes enclose.
+#[test]
+fn a_part_that_joining_turns_does_not_turn_the_mesh() {
+    let mut mesh = boxes(&[([333., 333., -2.1], [335., 335., -0.1], false)]);
+    let corners = [
+        [0., 0., 0.],
+        [1000., 0., 0.],
+        [0., 1000., 0.],
+        [333., 333., 0.1],
+    ];
+    for facet in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+        let n = mesh.positions.len() as u32;
+        mesh.positions
+            .extend(facet.map(|i: usize| Vec3::from(corners[i])));
+        mesh.triangles.push([n, n + 1, n + 2]);
+    }
+    let far = mesh.positions.len();
+    add_box(
+        &mut mesh,
+        [1_000_000., 0., 0.],
+        [1_000_010., 10., 10.],
+        false,
+    );
+    mesh.positions[far].x += 1e-9;
+    let volumes = volumes(&parts_of(&mesh).unwrap());
+    let exact = [8., 1e5 / 6., 1000.];
+    assert_eq!(volumes.len(), exact.len(), "{volumes:?}");
+    for (found, exact) in volumes.iter().zip(exact) {
+        assert!(
+            matches!(found[..], [v] if (v - exact).abs() < 1e-3 * exact),
+            "{volumes:?}"
+        );
+    }
+}
+
 /// One closed surface stays as it is, and so does a mesh with an open or a wrongly wound part:
 /// the fitter reads those, and refuses them in its own words.
 #[test]

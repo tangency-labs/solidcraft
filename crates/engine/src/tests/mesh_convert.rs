@@ -1536,6 +1536,45 @@ fn reconstruct_beside_a_kept_mesh_adds_a_body_for_every_part() {
     place(&mut s, 19.);
     check(&s, 19.);
     check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), 19.);
+
+    // A placement stored for a later part places it, and the mesh's is not added to it.
+    s.doc_mut().body_offsets.insert("Mesh Solid (2)".into(), solidcraft_doc::rigid(Vec3::new(100., 0., 0.), Vec3::ZERO, Vec3::Z, 0.));
+    s.refresh();
+    assert_no_errors(&s);
+    let world = s.world_state().unwrap();
+    for (name, at) in [("Mesh Solid", [19., 3.]), ("Mesh Solid (2)", [130., 0.])] {
+        let b = world.bodies.iter().find(|b| b.definition_name() == name).unwrap().body.mesh().bounds();
+        assert!((b.min.x - at[0]).abs() < 1e-6 && (b.min.y - at[1]).abs() < 1e-6, "{name}: {b:?}");
+    }
+}
+
+/// #38132 review: a configuration that builds the conversion decides what its parts are made of and
+/// look like where it has a column for them, also where its cell is the default: such a part takes
+/// nothing from the first one, and a part without a column does.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_configuration_that_builds_the_conversion_keeps_its_parts_default_looks() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let feature = s.doc.features.last().unwrap().clone();
+    let part = "Mesh (2)";
+    run(&mut s, "config.configure", json!({"features":[feature.name.clone()],"materials":[part],"appearances":[part]}));
+    let suppress = format!("suppress:{}", feature.name);
+    let (material, look) = (format!("material:{part}"), format!("appearance:{part}"));
+    let default = s.doc.config_current(&solidcraft_doc::config::Column::Material(part.into())).unwrap();
+    for (row, off) in [("Without", true), ("With", false)] {
+        run(&mut s, "config.row", json!({"name":row,"values":{suppress.clone():off,material.clone():default,look.clone():""}}));
+    }
+    run(&mut s, "config.activate", json!({"row":"Without"}));
+    assert_eq!(body_names(&s), ["Mesh"]);
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "config.activate", json!({"row":"With"}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    let found: Vec<_> =
+        ["Mesh (2)", "Mesh (3)"].map(|b| (s.doc.materials.get(b).cloned(), s.doc.appearances.bodies.get(b).map(|l| l.name.clone()))).into();
+    assert_eq!(found, [(None, None), (Some("Steel".into()), Some("white".into()))]);
 }
 
 /// #36008: a part that cannot be rebuilt refuses the whole conversion, naming the part and where

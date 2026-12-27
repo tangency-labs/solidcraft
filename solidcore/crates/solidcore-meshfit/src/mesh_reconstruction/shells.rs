@@ -110,28 +110,16 @@ pub fn separate_parts(
     let Some(shells) = shells.filter(|shells| shells.len() > 1) else {
         return Ok(Vec::new());
     };
-    let mut volumes: Vec<f64> = shells.iter().map(|shell| volume(&mesh, shell)).collect();
+    let volumes: Vec<f64> = shells.iter().map(|shell| volume(&mesh, shell)).collect();
     // Facets folded flat on each other bound no part: the fitter says so.
     if volumes.iter().any(|v| !v.is_finite() || *v == 0.) {
         return Ok(Vec::new());
     }
-    let inside_out = volumes.iter().sum::<f64>() < 0.;
     if lost {
         return Err(invalid(
             "one of the separate parts, or a hollow in one, is smaller than a millionth of the whole mesh and would be lost: convert it without the parts far from it",
         )
         .into());
-    }
-    if inside_out {
-        // The whole mesh is written inside out.
-        let written = written.iter_mut().flat_map(|m| &mut m.triangles);
-        for triangle in mesh.triangles.iter_mut().chain(written) {
-            let [a, b, c] = *triangle;
-            *triangle = [a, c, b];
-        }
-        for v in &mut volumes {
-            *v = -*v;
-        }
     }
     // A shell's own facets first, then the ones folded away: without those it would not be closed
     // over the corners it was written with.
@@ -144,8 +132,19 @@ pub fn separate_parts(
     }
     // Which part a hollow is in is read off the corners as written, the ones the parts get: joining
     // can move a corner of a hollow from one part into another.
-    let mesh = written.unwrap_or(mesh);
-    let volumes: Vec<f64> = whole.iter().map(|shell| volume(&mesh, shell)).collect();
+    let mut mesh = written.unwrap_or(mesh);
+    let mut volumes: Vec<f64> = whole.iter().map(|shell| volume(&mesh, shell)).collect();
+    // So is which way round the mesh is written: joining can turn a shell a corner of which lies
+    // close to the opposite face, and one large shell would then turn every other.
+    if volumes.iter().sum::<f64>() < 0. {
+        for triangle in &mut mesh.triangles {
+            let [a, b, c] = *triangle;
+            *triangle = [a, c, b];
+        }
+        for v in &mut volumes {
+            *v = -*v;
+        }
+    }
     let mut parts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (shell, holder) in holders(k, &mesh, &whole, &volumes)?.into_iter().enumerate() {
         match holder {

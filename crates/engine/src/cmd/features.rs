@@ -2174,14 +2174,30 @@ type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
-/// already has its own (kept under its name from before) keeps it.
+/// already has its own (kept under its name from before) keeps it, and so does one whose material or
+/// appearance is a column of the active configuration: the row says what it has, also where that is
+/// the default ([`Session::inherit_new_copy_appearances`] does the same).
 fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+    use solidcraft_doc::config::Column;
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
+    let columns: &[Column] = if s.doc.configs.active.is_some() { &s.doc.configs.columns } else { &[] };
+    let set_by_row: std::collections::BTreeSet<(bool, String)> = columns
+        .iter()
+        .filter_map(|column| match column {
+            Column::Material(name) => Some((true, name.clone())),
+            Column::Appearance(name) => Some((false, name.clone())),
+            _ => None,
+        })
+        .collect();
+    let own_material =
+        |doc: &solidcraft_doc::Document, piece: &str| doc.materials.contains_key(piece) || set_by_row.contains(&(true, piece.to_string()));
+    let own_look =
+        |doc: &solidcraft_doc::Document, piece: &str| doc.appearances.bodies.contains_key(piece) || set_by_row.contains(&(false, piece.to_string()));
     let needs = |piece: &str, from: &str| {
-        (!s.doc.materials.contains_key(piece) && inherited_material(&s.doc, from).is_some())
-            || (!s.doc.appearances.bodies.contains_key(piece) && s.doc.appearances.bodies.contains_key(from))
+        (!own_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+            || (!own_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
@@ -2189,7 +2205,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     }
     let doc = s.doc_mut();
     for (piece, from) in pieces {
-        if !doc.materials.contains_key(piece)
+        if !own_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
@@ -2197,7 +2213,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);
         }
-        if !doc.appearances.bodies.contains_key(piece)
+        if !own_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);

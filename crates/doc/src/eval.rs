@@ -19003,14 +19003,20 @@ fn newly_separated_pieces(
 fn apply_piece_offset(pieces: &mut [ModelBody], offset: Option<&Mat>) -> Result<()> {
     if let Some(m) = offset.filter(|m| !crate::is_identity(m)) {
         for piece in pieces.iter_mut().skip(1) {
-            let traced = piece.traced();
-            let split_from = piece.split_from.clone();
-            *piece = piece.remade(Traced::step(kernel::transform_matrix(&piece.body, *m)?, &[&traced]));
-            piece.split_from = split_from;
-            piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
-            piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
+            offset_piece(piece, m)?;
         }
     }
+    Ok(())
+}
+
+/// Take the offset `m` into the geometry of `piece`.
+fn offset_piece(piece: &mut ModelBody, m: &Mat) -> Result<()> {
+    let traced = piece.traced();
+    let split_from = piece.split_from.clone();
+    *piece = piece.remade(Traced::step(kernel::transform_matrix(&piece.body, *m)?, &[&traced]));
+    piece.split_from = split_from;
+    piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
+    piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
     Ok(())
 }
 
@@ -42344,11 +42350,18 @@ fn eval_feature_kind(
                 };
                 made.push(ModelBody::traced_new(name.clone(), solid, f.id));
             }
-            apply_piece_offset(&mut made, offset.as_ref())?;
             if *keep_mesh {
+                // So are the other parts' solids: one with a stored placement of its own is placed by
+                // that alone, the rest take the mesh's.
+                if let Some(offset) = offset.as_ref().filter(|m| !crate::is_identity(m)) {
+                    for part in made.iter_mut().skip(1).filter(|part| !doc.body_offsets.contains_key(&part.name)) {
+                        offset_piece(part, offset)?;
+                    }
+                }
                 st.bodies.extend(made);
                 return Ok(());
             }
+            apply_piece_offset(&mut made, offset.as_ref())?;
             let mut made = made.into_iter();
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = made.next().ok_or_else(|| DocError::Invalid("the mesh has no part to convert".into()))?;
