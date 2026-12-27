@@ -12153,60 +12153,12 @@ fn splits_across_the_seam_of_a_thickened_closed_loft_pass_the_full_check() {
     }
 }
 
-/// The report's loft through three ellipses (30 x 20 at x = 0, 20 x 12 at x = 100, 11.18 x 6
-/// about (200, 0, 5) with its long axis leaning), as SolidCraft built it: one closed wall whose
-/// seam lies in no plane, and two flat ends.
-fn loft_through_three_ellipses() -> Body {
-    use solidcore_record::brep::Brep as Record;
-    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
-        .unwrap();
-    let record: Record = serde_json::from_str(include_str!(
-        "../../tests/data/issue_35613_loft_through_three_ellipses.record.json"
-    ))
-    .unwrap();
-    Body::from_record(&record, true).unwrap().0
-}
-
-/// `body` written to its record and read back from it, as a body goes from one operation of
-/// SolidCraft to the next.
+/// `body` written to its record ([`Body::to_record`], the kernel's own writer) and read back
+/// from it. SolidCraft writes a body through its flat arrays instead; that path is tested in
+/// its `kernel-solidcore` crate (`a_loft_through_three_ellipses_grown_sharp_cuts_a_block`).
 fn through_its_record(body: &Body) -> Body {
     let (record, _) = body.to_record().unwrap();
     Body::from_record(&record, true).unwrap().0
-}
-
-/// [`loft_through_three_ellipses`] grown by 3 with sharp edges and cut from the report's block
-/// x -20..220, y and z -60..60, the grown loft read back from its record first. The seam of the
-/// wall's offset is not the seam of the net the grown loft is written with: left as the offset
-/// built it, the seam edge ended 2.4e-7 beside the net's seam, and test #36 ("Face Near missing
-/// Seam") refused the grown loft read back. The grown loft and the cut block pass SMLib's full
-/// check.
-///
-/// The volumes are computed without the kernel's offset: the wall's own net, as the record
-/// holds it, moved 3 along its exact normal and carried on past its ends by its last spans'
-/// own polynomials, between the planes x = -3 and x = 203, the area inside each section
-/// x = const summed by Gauss quadrature. That gives 247 004.70 for the grown loft (the same
-/// sum at distance 0 gives the loft's own 170 463.316 to 1e-5), and 240 x 120 x 120 less it
-/// for the block (0.28 less with the kernel's extension of the base past the ends). The grown
-/// loft states its wall within 3e-4 (a ten-thousandth of the distance) over a wall of 25 000:
-/// 7.5 at most.
-#[test]
-fn a_loft_through_three_ellipses_grown_sharp_cuts_a_block() {
-    let tool = loft_through_three_ellipses();
-    offset_solid(&tool, 3.0, false).unwrap();
-    let tool = through_its_record(&tool);
-    let report = tool.check(crate::CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "the grown loft: {}", report.text);
-    let grown = volume(&tool);
-    assert!((grown - 247_004.70).abs() < 7.5, "{grown}");
-    let block = make_box([-20.0, -60.0, -60.0], [240.0, 120.0, 120.0]).unwrap();
-    let cut = crate::boolean::boolean(block, tool, crate::BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
-    assert!(cut.is_manifold_solid().unwrap());
-    let report = cut.check(crate::CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "the cut block: {}", report.text);
-    let left = volume(&cut);
-    assert!((left - 3_208_995.30).abs() < 7.5, "{left}");
 }
 
 /// A grown solid grown again: the prism of height 7.4 over #38184's first closed spline (its
@@ -12251,13 +12203,16 @@ fn a_grown_closed_prism_is_grown_again() {
 
 /// #38184's first loft (a solid through two closed splines at z = 0 and z = 7.4, its wall one
 /// closed face with a seam) grown by 0.5 with sharp edges: the wall of the grown solid is the
-/// net its record was written with before, and the solid read back from its record passes
-/// SMLib's full check, whose test #36 asks that the seam edge lies on the wall's seam.
+/// net SolidCraft's flat arrays are written with, and the solid, as it is and read back from
+/// its record, passes SMLib's full check, whose test #36 asks that the seam edge lies on the
+/// wall's seam.
 ///
-/// The net written before is made here as it was then: the kernel's offset as it leaves the
-/// body, the wall an implicit offset, and of that wall the record writer's choice
-/// ([`written_net::written_face_surface`], at the tolerances the body states). The grown
-/// solid's wall has that net's knots and control points, bit for bit, and keeps no definition:
+/// This proves that `offset_solid` puts the writer's own choice in the body, not which net
+/// that choice is: the expected net is the same function's
+/// ([`written_net::written_face_surface`], which the flat arrays' writer calls), asked here
+/// for the wall of the body the kernel's offset leaves, at the tolerances that body states.
+/// (For this loft it is not the plain certified net at that tolerance.) The grown solid's wall
+/// has that net's knots and control points, bit for bit, and keeps no definition:
 /// [`Body::to_record`] writes a spline the body holds as it is.
 #[test]
 fn a_grown_closed_lofts_wall_is_its_written_net() {
@@ -12308,7 +12263,7 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
         (knots(nurb.u_knots()), knots(nurb.v_knots()), points)
     };
 
-    // the net written before: the writer's, of the body the kernel's offset leaves
+    // the net the flat arrays' writer makes of the wall of the body the kernel's offset leaves
     let left = loft();
     let written = session::with_body("the offset as the kernel leaves it", &left, |k, b| {
         let options = OffsetOptions {
@@ -12332,7 +12287,9 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
         let net = written_net::written_face_surface(k, &made, *f, surface, record)
             .map_err(|(_, e)| e)?
             .unwrap();
-        let part = written_net::bspline_surface_part(k, &net)?.unwrap();
+        let SurfaceKind::BSpline(part) = net.kind() else {
+            panic!("the written net is no spline");
+        };
         Ok(Some(bits(part.gw_nurb().unwrap())))
     })
     .unwrap()
@@ -12361,10 +12318,82 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
     .unwrap();
     assert_eq!(held.len(), 1, "one spline wall");
     assert!(held[0] == written, "the wall is not the net written before");
+    let report = grown.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "as grown: {}", report.text);
     let report = through_its_record(&grown)
         .check(crate::CheckLevel::All)
         .unwrap();
-    assert!(report.is_valid(), "{}", report.text);
+    assert!(report.is_valid(), "read back: {}", report.text);
+}
+
+/// A spheroid (a sphere of radius 10 scaled by 1.5, 1.5 and 2.5: one rational face with a seam
+/// between its two poles) grown by 0.5 with sharp edges. Its wall is put on the net it is
+/// written with, and the seam's two UV trims stay exact iso lines of two points on the sides of
+/// that net's box. One of the two lies in the slot of the use's mate: read from the uses' own
+/// slots alone it was lost in the swap and dropped again as a fit of 301 points up to 1.1e-16
+/// beside the side, and Edit Face refused the face as trimmed (on a rational surface a trim is
+/// on a side exactly or not at all).
+#[test]
+fn a_grown_spheroids_seam_keeps_its_exact_trims() {
+    use crate::surface_cvs::{face_edit_net, field_of_moves, untrimmed_face, FieldLocks};
+    use solidcore_record::brep::{Curve2, Loop};
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let spheroid = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+    spheroid
+        .transform(&[
+            [1.5, 0.0, 0.0, 0.0],
+            [0.0, 1.5, 0.0, 0.0],
+            [0.0, 0.0, 2.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let spheroid = through_its_record(&spheroid);
+    offset_solid(&spheroid, 0.5, false).unwrap();
+    let (record, _) = spheroid.to_record().unwrap();
+    let [wall] = record.faces.as_slice() else {
+        panic!("{} faces", record.faces.len());
+    };
+    let [Loop::Edges { edges }] = wall.loops.as_slice() else {
+        panic!("the wall's loops");
+    };
+    // the seam's two uses: an edge the loop runs twice
+    let seam: Vec<_> = edges
+        .iter()
+        .filter(|a| edges.iter().filter(|b| b.edge == a.edge).count() == 2)
+        .collect();
+    assert_eq!(seam.len(), 2, "the seam's uses");
+    let mut sides = Vec::new();
+    for used in seam {
+        let Curve2::Spline { points, .. } = &used.pcurve else {
+            panic!("a seam trim that is no plain spline: {:?}", used.pcurve);
+        };
+        assert_eq!(points.len(), 2, "{points:?}");
+        let side = (0..2).find_map(|axis| {
+            let at = points[0][axis];
+            (points.iter().all(|p| p[axis].to_bits() == at.to_bits())
+                && wall.domain[axis].contains(&at))
+            .then_some((axis, at.to_bits()))
+        });
+        sides.push(side.unwrap_or_else(|| panic!("a seam trim off the box's sides: {points:?}")));
+    }
+    assert_eq!(sides[0].0, sides[1].0, "{sides:?}");
+    assert_ne!(sides[0].1, sides[1].1, "{sides:?}");
+    // Edit Face: its condition, its net and a move of one control point
+    assert!(
+        untrimmed_face(wall).is_ok(),
+        "{:?}",
+        untrimmed_face(wall).err()
+    );
+    let net = face_edit_net(&record, 0, 10_000).unwrap();
+    assert_eq!(net.edit_refusal(), None);
+    field_of_moves(
+        &record,
+        0,
+        &[((2, 1), [0.0, -0.05, 0.0])],
+        FieldLocks::default(),
+    )
+    .unwrap();
 }
 
 /// The rounded rectangle `x` in [x0, x1], `z` in [z0, z1] with corners of radius 8 on the plane

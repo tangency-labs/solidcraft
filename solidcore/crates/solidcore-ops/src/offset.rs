@@ -2278,13 +2278,13 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
                         reason: "the grown body does not contain the body it was grown from",
                     }));
                 }
-                // (a runaway offset fit raises the body's tolerance: its other faces are stated
-                // at it, as [`replace_closed`] states them)
+                // (the nets are made at the tolerances the faces state once a runaway offset
+                // fit has raised the body's, as [`replace_closed`] states them)
                 solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
                 if let Err(e) = seams_onto_written_nets(k, &mut made) {
                     return Ok(Err(status(e, &|_| None)));
                 }
-                Ok(finish_closed(k, made, Expect::SOLID)?.map(|r| *b = r))
+                replace_closed(k, b, made, Expect::SOLID)
             }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
@@ -2292,17 +2292,19 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
 }
 
 /// The faces of the grown body `made` that hold an implicit offset and have a seam edge, each
-/// given the net its record is written with ([`written_net::written_face_surface`]) as a plain
-/// net, and its seam edge put on that net's seam. Such a face's seam edge was lifted from the
-/// exact offset, so it lies within the face's tolerance of the written net but not on the net's
-/// seam, and the check of the body read back from its record refuses a vertex an edge leaves
-/// beside the seam (`SmFace` test #36, "Face Near missing Seam"). A face with no seam edge has
-/// no such edge: it stays the implicit offset, written as before. `made`'s faces must state the
-/// tolerances the record states ([`solidcore::topology::face::p3::raise_faces_to_body_tolerance`]).
+/// given the net SolidCraft's writer of its flat arrays writes for it
+/// ([`written_net::written_face_surface`]) as a plain net, and its seam edge put on that net's
+/// seam. Such a face's seam edge was lifted from the exact offset, so it lies within the face's
+/// tolerance of the written net but not on the net's seam, and the check of the body read back
+/// from those arrays refuses a vertex an edge leaves beside the seam (`SmFace` test #36, "Face
+/// Near missing Seam"). A face with no seam edge has no such edge: it stays the implicit offset,
+/// written as before. `Body::to_record` writes the faces changed here as the plain nets they
+/// now are, without the offset as their definition. `made`'s faces must state the tolerances
+/// that writer states ([`solidcore::topology::face::p3::raise_faces_to_body_tolerance`]).
 ///
 /// # Errors
-/// The kernel's: a net the writer cannot make within the face's tolerance (the body could not be
-/// written either), and those of the swap and of the seam's curve.
+/// The kernel's: a net that cannot be made within the face's tolerance (the flat arrays could
+/// not be written either), and those of the swap and of the seam's curve.
 fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result<()> {
     let seamed = seamed_implicit_offset_faces(made)?;
     if seamed.is_empty() {
@@ -2312,21 +2314,23 @@ fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result
         written_net::record_tolerance(made, written_net::max_zone_tol(made).map_err(|(_, e)| e)?);
     let mut nets = Vec::with_capacity(seamed.len());
     for f in seamed {
-        let Some(surface) = made.face(f)?.surface.as_ref() else {
-            continue;
+        // (a face of `seamed` has a surface, an implicit offset; one without would have no
+        // net, the defect below)
+        let net = match made.face(f)?.surface.as_ref() {
+            Some(surface) => written_net::written_face_surface(k, made, f, surface, record)
+                .map_err(|(_, e)| e)?,
+            None => None,
         };
-        let mut net = written_net::written_face_surface(k, made, f, surface, record)
-            .map_err(|(_, e)| e)?
-            .ok_or_else(|| {
-                solidcore::error::Failure::new(
-                    "offset_solid",
-                    OffsetFailure::Defect {
-                        why: "the fit of a face's offset surface gave no surface",
-                    },
-                )
-                .into_error()
-            })?;
-        // (the record holds the net alone, not the offset it was certified against)
+        let mut net = net.ok_or_else(|| {
+            solidcore::error::Failure::new(
+                "offset_solid",
+                OffsetFailure::Defect {
+                    why: "the fit of a face's offset surface gave no surface",
+                },
+            )
+            .into_error()
+        })?;
+        // (the flat arrays hold the net alone, not the offset it was certified against)
         net.clear_definition();
         nets.push((f, net));
     }

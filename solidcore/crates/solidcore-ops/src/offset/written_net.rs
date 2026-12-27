@@ -1,51 +1,28 @@
 //! The B-spline a body's record holds for a face whose surface has no B-spline form (an implicit
-//! offset), and the tolerances it is made to. The record's writer calls it for every such face;
-//! [`super::offset_solid`] calls it for the faces with a seam edge, so that the body holds the
-//! net it is written with and the seam edge is that net's seam. One place makes the choice, so
-//! the two cannot differ.
+//! offset), and the tolerances it is made to. SolidCraft's writer of the flat arrays
+//! (`flat_from_brep` in its `smlib` crate, the way every body leaves an operation there) calls
+//! it for every such face; [`super::offset_solid`] calls it for the faces with a seam edge, so
+//! that the body holds the net those arrays are written with and the seam edge is that net's
+//! seam. The two call one function, so they cannot differ. `Body::to_record`, the kernel's own
+//! writer, never makes this choice: it writes such a face of a grown solid as the plain net the
+//! body now holds, without the definition.
 
 use solidcore::geom::tol::approx_tol3d;
-use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::p1 as bl;
+use solidcore::topology::brep::p3::with_nurb;
 use solidcore::topology::{edge, vertex, Brep, FaceId};
 use solidcore::{Kernel, SolidError};
 use solidcore_record::brep::approximation_tolerance;
 
 use super::{certified_offset_net, offset_joints_meet};
 
-/// A kernel error with the upstream call it came from, as the record's writer names it in its
-/// own error.
+/// A kernel error with the upstream call it came from, as the flat arrays' writer names it in
+/// its own error.
 pub type Called<T> = Result<T, (&'static str, SolidError)>;
 
 fn called(call: &'static str) -> impl Fn(SolidError) -> (&'static str, SolidError) {
     move |e| (call, e)
-}
-
-/// The `SmBSplineSurface` part of a surface that is one (`IsKindOf(SmBSplineSurface_TYPE)`), its
-/// NURB made first (`GetOrCreateGwNurbPointer`); `None` for the other kinds.
-///
-/// # Errors
-/// The kernel's, of making the NURB.
-pub fn bspline_surface_part<'s>(
-    k: &Kernel,
-    s: &'s Surface,
-) -> solidcore::Result<Option<&'s BSplineSurface>> {
-    Ok(match s.kind_with_nurb(k)? {
-        SurfaceKind::BSpline(b) => Some(b),
-        // A procedural round (solidcore#2274) and a Ball corner's
-        // patch (solidcore#2319, `fixes.fillet_blend_corner`) are their nets, as the fork casts them
-        // to `SmBSplineSurface`: the face goes out as that NURBS, exactly.
-        SurfaceKind::BallPatch(bp) => Some(bp.net()),
-        SurfaceKind::ProceduralBlend(pb) => Some(pb.net()),
-        SurfaceKind::Plane(p) => Some(p.base()),
-        SurfaceKind::Cone(c) => Some(c.rev().base()),
-        SurfaceKind::Sphere(s) => Some(s.base().base()),
-        SurfaceKind::Torus(t) => Some(t.base().base()),
-        SurfaceKind::SurfOfRevolution(r) => Some(r.base()),
-        SurfaceKind::SurfOfExtrusion(e) => Some(e.base()),
-        _ => None,
-    })
 }
 
 /// `SmFace::GetTolerance`: the face's own zone tolerance.
@@ -140,7 +117,7 @@ pub fn written_face_surface(
 /// # Errors
 /// The kernel's, each with its call: a certificate that is unported or cancelled, the fit's
 /// failure to reach `tol` where no certified net is within it, the making of a NURB.
-pub fn approximate_face_surface(
+fn approximate_face_surface(
     k: &Kernel,
     surface: &Surface,
     tol: f64,
@@ -188,10 +165,7 @@ fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> solidcore::Resul
     let base = offset
         .extended_base_surface()
         .unwrap_or_else(|| offset.base_surface());
-    if bspline_surface_part(k, base)?
-        .and_then(|part| part.gw_nurb())
-        .is_none()
-    {
+    if with_nurb(k, base)?.is_none_or(|part| part.gw_nurb().is_none()) {
         return Ok(false);
     }
     Ok(!has_interior_c0_knot(k, base)?)
@@ -214,7 +188,8 @@ fn net_is_tangent_continuous(
     let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
         return Ok(false);
     };
-    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
+    let part = with_nurb(k, net)?;
+    let Some(nurb) = part.as_ref().and_then(|part| part.gw_nurb()) else {
         return Ok(false);
     };
     Ok(offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
@@ -223,7 +198,8 @@ fn net_is_tangent_continuous(
 /// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
 /// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
 fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> solidcore::Result<bool> {
-    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
+    let part = with_nurb(k, net)?;
+    let Some(nurb) = part.as_ref().and_then(|part| part.gw_nurb()) else {
         return Ok(false);
     };
     let (p, q) = nurb.degrees();

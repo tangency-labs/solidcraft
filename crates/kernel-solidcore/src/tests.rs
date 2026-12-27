@@ -1258,6 +1258,38 @@ fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
     assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
 }
 
+/// #35613: a loft through three ellipses (30 x 20 at x = 0, 20 x 12 at x = 100, 11.18 x 6 about
+/// (200, 0, 5) with its long axis leaning; one closed wall whose seam lies in no plane, and two
+/// flat ends), grown by 3 with sharp edges as a cut's tool and cut from the report's block
+/// x -20..220, y and z -60..60. The grown loft's wall leaves the offset as a net, and the seam of
+/// the wall's offset is not that net's seam: the seam edge ended 2.4e-7 beside it, and SMLib's
+/// check refused the tool (test #36, "Face Near missing Seam"). The tool and the cut block pass
+/// the full check.
+///
+/// The volumes are computed without the kernel's offset: the wall's own net, as the loft's record
+/// holds it, moved 3 along its exact normal and carried on past its ends by its last spans' own
+/// polynomials, between the planes x = -3 and x = 203, the area inside each section x = const
+/// summed by Gauss quadrature. That gives 247 004.70 for the grown loft (the same sum at distance
+/// 0 gives the loft's own 170 463.316 to 1e-5), and 240 x 120 x 120 less it for the block (0.28
+/// less with the kernel's extension of the base past the ends). The grown loft states its wall
+/// within 3e-4 (a ten-thousandth of the distance) over a wall of 25 000: 7.5 at most.
+#[test]
+fn a_loft_through_three_ellipses_grown_sharp_cuts_a_block() {
+    let record = serde_json::from_str(include_str!("../tests/fixtures/issue_35613_loft_through_three_ellipses.record.json")).unwrap();
+    let loft = Body::from_record(record).unwrap();
+    let tool = offset_tool(&loft, None, 3.0, None).unwrap_or_else(|e| panic!("the grown loft: {e}"));
+    let chk = tool.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "the grown loft: {}", chk.text);
+    let grown = measure(&tool).unwrap().volume;
+    assert!((grown - 247_004.70).abs() < 7.5, "{grown}");
+    let block = box_solid(Vec3::new(-20.0, -60.0, -60.0), Vec3::new(220.0, 60.0, 60.0)).unwrap();
+    let cut = boolean(&block, &tool, BoolOp::Cut).unwrap_or_else(|e| panic!("the cut: {e}")).unwrap();
+    let chk = cut.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "the cut block: {}", chk.text);
+    let left = measure(&cut).unwrap().volume;
+    assert!((left - 3_208_995.30).abs() < 7.5, "{left}");
+}
+
 /// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
 /// rolling-ball corners at its four corners (the corner balls the change above builds, here
 /// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in

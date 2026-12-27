@@ -270,9 +270,24 @@ pub(super) fn bspline_curve_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<
     c.bspline_part(k).map_err(sc(call))
 }
 
-/// The `SmBSplineSurface` part of a surface that is one ([`written_net::bspline_surface_part`]).
+/// The `SmBSplineSurface` part of a surface that is one (`IsKindOf(SmBSplineSurface_TYPE)`), its
+/// NURB made first (`GetOrCreateGwNurbPointer`); `None` for the other kinds.
 pub(super) fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Option<&'s BSplineSurface>> {
-    written_net::bspline_surface_part(k, s).map_err(sc("SmSurface::GetOrCreateGwNurbPointer"))
+    Ok(match s.kind_with_nurb(k).map_err(sc("SmSurface::GetOrCreateGwNurbPointer"))? {
+        SurfaceKind::BSpline(b) => Some(b),
+        // A procedural round (solidcore#2274) and a Ball corner's
+        // patch (solidcore#2319, `fixes.fillet_blend_corner`) are their nets, as the fork casts them
+        // to `SmBSplineSurface`: the face goes out as that NURBS, exactly.
+        SurfaceKind::BallPatch(bp) => Some(bp.net()),
+        SurfaceKind::ProceduralBlend(pb) => Some(pb.net()),
+        SurfaceKind::Plane(p) => Some(p.base()),
+        SurfaceKind::Cone(c) => Some(c.rev().base()),
+        SurfaceKind::Sphere(s) => Some(s.base().base()),
+        SurfaceKind::Torus(t) => Some(t.base().base()),
+        SurfaceKind::SurfOfRevolution(r) => Some(r.base()),
+        SurfaceKind::SurfOfExtrusion(e) => Some(e.base()),
+        _ => None,
+    })
 }
 
 // ---- export: FlatFromBrep ----------------------------------------------------------------------

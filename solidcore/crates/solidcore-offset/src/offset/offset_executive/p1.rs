@@ -10,6 +10,8 @@
 //! | `notify_edge_and_vertices` (private) | `sm_NotifyEdgeAndVertices` |
 //! | [`OffsetExecutive::replace_implicit_offsets`] | `ReplaceImplicitOffsets` |
 //! | `seams_onto_iso_curves`, `seam_iso_curve` (private) | none (a replaced face's seams onto its net's seam) |
+//! | `net_onto_face` (private) | `ReplaceImplicitOffsets`' swap of one face |
+//! | [`seamed_implicit_offset_faces`], [`seamed_faces_onto_nets`] | none (a grown solid's faces with a seam edge given the net they are written with) |
 //! | [`certified_offset_surface`] | none (the net `ReplaceImplicitOffsets` puts in an offset face's place, certified; WR-718) |
 //! | [`OffsetExecutive::remove_excess_faces`] | `RemoveExcessFaces` |
 //! | `forget_seconds`, `forget_firsts`, `removed_faces_edgeuses` (private) | `sm_ForgetSeconds`, `sm_ForgetFirsts`, `RemoveExcessFaces`' `sGone` |
@@ -5815,12 +5817,20 @@ pub fn seamed_implicit_offset_faces(brep: &Brep) -> Result<Vec<FaceId>> {
 
 /// Not upstream: each face of `nets` given its net in place of the implicit offset it holds
 /// ([`net_onto_face`]), then its seam edges put on the net's seam ([`seams_onto_iso_curves`]).
-/// For a body whose implicit offset faces are written as nets later (a grown solid's, by the
-/// record's writer): the net of a face with a seam is put in the body here, so that the seam
-/// edge is the seam of the surface the body is written with. The net must be the one the writer
-/// writes for the face, within the tolerance the face already states, as no tolerance is raised
-/// here and nothing is shrunk; then the faces not in `nets` are written as before. `notifications`
-/// must be keyed by `brep`'s identities.
+/// For a body whose implicit offset faces are written as nets later (a grown solid's, by
+/// SolidCraft's writer of its flat arrays): the net of a face with a seam is put in the body
+/// here, so that the seam edge is the seam of the surface the body is written with. The net must
+/// be the one that writer writes for the face, within the tolerance the face already states:
+/// the face's tolerance is not raised and nothing is shrunk, so the faces not in `nets` are
+/// written as before. An edge or a vertex is raised only to the gap measured for a trim made
+/// new here (a use whose trim is not kept, and the seam edge on its new curve).
+///
+/// A trim kept across the swap raises nothing, unlike in
+/// [`OffsetExecutive::replace_implicit_offsets`], whose net is new to the body's record: here
+/// the writer wrote this same net with this same trim under the edge's same tolerance before
+/// the net was in the body, so the kept trim's gap on the net is the one the written body
+/// already had, and a raise would change bodies that were written so. `notifications` must be
+/// keyed by `brep`'s identities.
 ///
 /// # Errors
 ///
@@ -5852,7 +5862,12 @@ pub fn seamed_faces_onto_nets(
 /// (`SmBrep::ReplaceSurface`, the old surface to the deleted list), its uses' UV trims kept where
 /// they are trims on the net too ([`keeps_trim_on_net`]; `kept_on` is called with the edge of
 /// each use whose trim is kept, before the other uses get theirs), the uses without one given a
-/// new drop, and the face notified again (`POST_EDIT`). The swap of
+/// new drop, and the face notified again (`POST_EDIT`). A use's trim may lie in its mate's slot
+/// (one side of a spheroid's seam): `ReplaceSurface` empties that slot too, so the trim is read
+/// as the use reads it and put back into the slot it lay in ([`held_uv_trims`]), never into
+/// the use's own. Read from the uses' own slots alone it was lost, and the drop made in its
+/// place on the net was a fit of 301 points beside the box's side where an exact iso line of
+/// two points stood. The swap of
 /// [`OffsetExecutive::replace_implicit_offsets`] and of [`seamed_faces_onto_nets`].
 ///
 /// # Errors
@@ -6527,12 +6542,15 @@ fn without_sliver_ends(
     }
 }
 
-/// The UV trims the uses of face `f`'s loops hold, each with its use.
+/// The UV trims the uses of face `f`'s loops read, each with the use whose slot holds it: the
+/// use's own, or its mate's where the use holds none (`GetUVTrimCurve`,
+/// [`eu::uv_trim_curve`]: a pair shares the curve one of its two uses holds). Each slot comes
+/// once: the walk takes the upward face use's uses, and a use's mate is in the mate face use.
 fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held = Vec::new();
-    for eu in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
-        if let Some(c) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            held.push((eu, c.clone()));
+    for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if let (Some(c), Some(slot)) = eu::uv_trim_curve(brep, u)? {
+            held.push((slot, c.clone()));
         }
     }
     Ok(held)
