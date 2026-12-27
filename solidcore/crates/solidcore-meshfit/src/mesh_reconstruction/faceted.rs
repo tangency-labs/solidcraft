@@ -514,6 +514,56 @@ impl ShellBox {
         })
     }
 
+    /// The box of a shell that is closed only once near corners are joined: `near` has its facets over
+    /// the joined corners, `written` the same facets over their own, and after them the ones that
+    /// joining folds away.
+    ///
+    /// Over the joined corners the shell winds round nothing beyond its box. Moving a facet's corners
+    /// to where they were written sweeps a strip along each of its sides, so beyond the box the shell
+    /// as written winds round a point by at most the solid angle of all strips and folded facets. A
+    /// surface of the area `A`, no nearer than `m`, takes at most `A / (4 pi m^2)` of the full sphere,
+    /// which a margin of `sqrt(A / pi)` keeps to a quarter, half of what counts as inside.
+    pub(super) fn rounded_apart(
+        near: &TriMesh,
+        written: &TriMesh,
+        shell: &[usize],
+    ) -> Option<Self> {
+        let place = |mesh: &TriMesh, i: usize| -> Option<[Vec3; 3]> {
+            let t = mesh.triangles.get(i)?;
+            let [a, b, c] = t.map(|v| mesh.positions.get(v as usize).copied());
+            Some([a?, b?, c?])
+        };
+        let joined = |i: &usize| *i < near.triangles.len();
+        let own: Vec<usize> = shell.iter().copied().filter(joined).collect();
+        let mut bounds = Self::of(near, &own)?;
+        let mut area = 0.;
+        for i in shell {
+            let now = place(written, *i)?;
+            let [a, b, c] = now;
+            if joined(i) {
+                let [p, q, r] = place(near, *i)?;
+                let moved = [a - p, b - q, c - r]
+                    .iter()
+                    .fold(0f64, |most, by| most.max(by.length()));
+                let round = (q - p).length() + (r - q).length() + (p - r).length();
+                area += moved * (round + 1.5 * moved);
+            } else {
+                area += (b - a).cross(c - a).length() / 2.;
+            }
+            for p in now {
+                for (axis, c) in p.to_array().into_iter().enumerate() {
+                    *bounds.lo.get_mut(axis)? = bounds.lo.get(axis)?.min(c);
+                    *bounds.hi.get_mut(axis)? = bounds.hi.get(axis)?.max(c);
+                }
+            }
+        }
+        if !area.is_finite() {
+            return None;
+        }
+        bounds.margin = bounds.margin.max((area / std::f64::consts::PI).sqrt());
+        Some(bounds)
+    }
+
     /// True only when `q` is certainly outside the shell's box, inflated by the margin.
     pub(super) fn excludes(&self, q: Vec3) -> bool {
         let c = [q.x, q.y, q.z];
@@ -640,7 +690,7 @@ fn format_validity_failure(
 #[cfg(test)]
 thread_local! {
     /// (calls, triangles walked) of `winding` on this thread, for the parity and count tests.
-    static WINDING_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static WINDING_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]

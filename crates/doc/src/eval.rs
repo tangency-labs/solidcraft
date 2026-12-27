@@ -42335,10 +42335,16 @@ fn eval_feature_kind(
             };
             let mut names = BodyNames::new(st);
             names.taken.extend([name.clone(), others.clone()]);
+            // The mesh goes, so where the first part has a name of its own, another can ask for the
+            // mesh's. The parts without a name are still numbered after it (#38132 review).
+            let mut free = !*keep_mesh && name != source.name;
             let mut made: Vec<ModelBody> = Vec::with_capacity(converted.len());
             for (k, solid) in converted.into_iter().enumerate() {
                 if k > 0 {
-                    made.push(ModelBody::traced_new(names.part_name(&f.body_names, k, &others), solid, f.id));
+                    let asked = free && f.body_names.get(k).is_some_and(|n| n.trim() == source.name);
+                    free &= !asked;
+                    let name = if asked { source.name.clone() } else { names.part_name(&f.body_names, k, &others) };
+                    made.push(ModelBody::traced_new(name, solid, f.id));
                     continue;
                 }
                 // Beside a kept mesh the first solid is a new body too. As Reduce Mesh's copy does,
@@ -42361,7 +42367,16 @@ fn eval_feature_kind(
                 st.bodies.extend(made);
                 return Ok(());
             }
-            apply_piece_offset(&mut made, offset.as_ref())?;
+            // The part with the mesh's name has the placement stored under it, and a first part with a
+            // name of its own the one stored under that. The rest lie where the mesh does.
+            if let Some(offset) = offset.as_ref().filter(|m| !crate::is_identity(m)) {
+                for (k, part) in made.iter_mut().enumerate() {
+                    let placed = (k == 0 || part.name == source.name) && doc.body_offsets.contains_key(&part.name);
+                    if !placed {
+                        offset_piece(part, offset)?;
+                    }
+                }
+            }
             let mut made = made.into_iter();
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = made.next().ok_or_else(|| DocError::Invalid("the mesh has no part to convert".into()))?;

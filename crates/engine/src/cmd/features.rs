@@ -8394,6 +8394,47 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
     carry_looks(s, &new);
     if renamed {
         carry_exchanged_looks(s, before, &parts);
+        // A name given up keeps nothing, or the part would get that back with the name (#38132 review).
+        let given_up = names_given_up(s, id, &mesh, before);
+        if !given_up.is_empty() {
+            drop_looks(s.doc_mut(), &given_up);
+        }
+    }
+}
+
+/// Whether a body, or a feature besides the mesh conversion `id`, has the name `name`. The converted
+/// `mesh` has its own.
+fn named_elsewhere(s: &Session, id: u64, mesh: &str, name: &String) -> bool {
+    *name != mesh
+        && (s.model.state().bodies.iter().any(|b| b.name == *name) || s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
+}
+
+/// The names of `before` that no part of the mesh conversion `id` has any more, nor anything else, and
+/// under which a look is still kept.
+fn names_given_up(s: &Session, id: u64, mesh: &str, before: &[String]) -> Vec<String> {
+    let now = s.doc.feature(id).map_or(&[][..], |f| &f.body_names);
+    let given_up = |name: &&String| !name.is_empty() && **name != mesh && !now.contains(name) && !named_elsewhere(s, id, mesh, name);
+    let kept = |name: &String| {
+        s.doc.materials.contains_key(name) || s.doc.appearances.bodies.contains_key(name) || s.doc.identification.bodies.contains_key(name)
+    };
+    before.iter().filter(given_up).filter(|name| kept(name)).cloned().collect()
+}
+
+/// Take away the material, the appearance and the identification colour kept under `names`. A column of
+/// the active configuration keeps its own: its row says what that name has.
+pub(super) fn drop_looks(doc: &mut solidcraft_doc::Document, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let (material_set, look_set) = looks_set_by_row(doc);
+    for name in names {
+        if !material_set.contains(name) {
+            doc.materials.remove(name);
+        }
+        if !look_set.contains(name) {
+            doc.appearances.bodies.remove(name);
+        }
+        doc.identification.bodies.remove(name);
     }
 }
 
@@ -8449,10 +8490,7 @@ fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String]) {
 pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[String]) {
     let Some(f) = s.doc.feature(id) else { return };
     let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
-    let elsewhere = |name: &String| {
-        *name != body.0
-            && (s.model.state().bodies.iter().any(|b| b.name == *name) || s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
-    };
+    let elsewhere = |name: &String| named_elsewhere(s, id, &body.0, name);
     let new: Vec<(String, String)> = f
         .body_names
         .iter()
@@ -8462,20 +8500,12 @@ pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[Str
         .collect();
     let ours = |names: &[String]| -> Vec<String> { names.iter().map(|name| if elsewhere(name) { String::new() } else { name.clone() }).collect() };
     let (old_names, names) = (ours(before), ours(&f.body_names));
-    let given_up: Vec<String> =
-        before.iter().filter(|old| !old.is_empty() && **old != body.0 && !f.body_names.contains(old) && !elsewhere(old)).cloned().collect();
+    let mesh = body.0.clone();
     carry_looks(s, &new);
     carry_exchanged_looks(s, &old_names, &names);
-    let kept = |doc: &solidcraft_doc::Document, name: &String| {
-        doc.materials.contains_key(name) || doc.appearances.bodies.contains_key(name) || doc.identification.bodies.contains_key(name)
-    };
-    if given_up.iter().any(|name| kept(&s.doc, name)) {
-        let doc = s.doc_mut();
-        for name in &given_up {
-            doc.materials.remove(name);
-            doc.appearances.bodies.remove(name);
-            doc.identification.bodies.remove(name);
-        }
+    let given_up = names_given_up(s, id, &mesh, before);
+    if !given_up.is_empty() {
+        drop_looks(s.doc_mut(), &given_up);
     }
 }
 

@@ -132,12 +132,16 @@ pub fn separate_parts(
     }
     // Which part a hollow is in is read off the corners as written, the ones the parts get: joining
     // can move a corner of a hollow from one part into another.
-    let mut mesh = written.unwrap_or(mesh);
+    let (mut mesh, mut near) = match written {
+        Some(written) => (written, Some(mesh)),
+        None => (mesh, None),
+    };
     let mut volumes: Vec<f64> = whole.iter().map(|shell| volume(&mesh, shell)).collect();
     // So is which way round the mesh is written: joining can turn a shell a corner of which lies
     // close to the opposite face, and one large shell would then turn every other.
     if volumes.iter().sum::<f64>() < 0. {
-        for triangle in &mut mesh.triangles {
+        let near = near.iter_mut().flat_map(|near| &mut near.triangles);
+        for triangle in mesh.triangles.iter_mut().chain(near) {
             let [a, b, c] = *triangle;
             *triangle = [a, c, b];
         }
@@ -146,7 +150,10 @@ pub fn separate_parts(
         }
     }
     let mut parts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (shell, holder) in holders(k, &mesh, &whole, &volumes)?.into_iter().enumerate() {
+    for (shell, holder) in holders(k, &mesh, near.as_ref(), &whole, &volumes)?
+        .into_iter()
+        .enumerate()
+    {
         match holder {
             Some(part) => parts.entry(part).or_default().push(shell),
             None => {
@@ -684,10 +691,12 @@ fn shells_of(
     Some(shells)
 }
 
-/// For each shell, the part whose hollow it is; `None` for the outside of a part.
+/// For each shell, the part whose hollow it is; `None` for the outside of a part. `near`: the mesh's
+/// facets over the joined corners, where `mesh` has them rounded apart.
 fn holders(
     k: &Kernel,
     mesh: &TriMesh,
+    near: Option<&TriMesh>,
     shells: &[Vec<usize>],
     volumes: &[f64],
 ) -> std::result::Result<Vec<Option<usize>>, ReconstructionError> {
@@ -704,7 +713,13 @@ fn holders(
     outsides.sort_by(|&a, &b| volume_of(a).total_cmp(&volume_of(b)).then(a.cmp(&b)));
     let boxes: Vec<_> = outsides
         .iter()
-        .map(|&part| shells.get(part).and_then(|ts| ShellBox::of(mesh, ts)))
+        .map(|&part| {
+            let shell = shells.get(part)?;
+            match near {
+                Some(near) => ShellBox::rounded_apart(near, mesh, shell),
+                None => ShellBox::of(mesh, shell),
+            }
+        })
         .collect();
     for hollow in hollows {
         let shell = shells

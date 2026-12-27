@@ -3989,7 +3989,16 @@ fn apply_feature_body_renames(
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let mut unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
     // A mesh conversion that is suppressed or failed makes no solids to rename either.
-    unbuilt.extend(super::unbuilt_conversions(s).into_iter().map(|(id, _)| id));
+    let conversions = super::unbuilt_conversions(s);
+    // What is kept under the name of a part that is not built waits for that part. A body that takes
+    // the name now is not of the mesh, and has only what it had (#38132 review).
+    let waiting: Vec<String> = pairs
+        .iter()
+        .map(|(_, target)| target)
+        .filter(|target| st.body(target).is_none() && conversions.iter().any(|(_, names)| names.contains(target)))
+        .cloned()
+        .collect();
+    unbuilt.extend(conversions.into_iter().map(|(id, _)| id));
     let follows: Vec<(String, String, String)> = pairs
         .iter()
         .flat_map(|(old, target)| {
@@ -4005,6 +4014,9 @@ fn apply_feature_body_renames(
         })
         .collect();
     let mut taken: HashSet<String> = HashSet::new();
+    // The names bodies have now: a part that is not built yet may be stored under one of them, and the
+    // look kept under it is that body's (#38132 review).
+    let live: HashSet<String> = if follows.is_empty() { HashSet::new() } else { st.bodies.iter().map(|b| b.name.clone()).collect() };
     let mut copies_named_elsewhere: Vec<bool> = Vec::new();
     if !follows.is_empty() {
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
@@ -4145,12 +4157,13 @@ fn apply_feature_body_renames(
             let before = f.body_names.clone();
             let asked = f.requested_body_names.clone();
             let by_hand = |i: usize, stored: &String| asked.get(i).is_some_and(|name| name == stored);
+            let converts = matches!(f.kind, FeatureKind::MeshConvert { .. });
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
                 if !*named_elsewhere && numbers_after(f, old) {
                     let renamed: Vec<(usize, String)> = before
                         .iter()
                         .enumerate()
-                        .filter(|(i, stored)| !by_hand(*i, stored))
+                        .filter(|(i, stored)| !by_hand(*i, stored) && !(converts && live.contains(*stored)))
                         .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
                         // One that would be longer than a name may be keeps the name it has.
                         .filter(|(_, new)| new.chars().count() <= MAX_BODY_NAME)
@@ -4192,6 +4205,7 @@ fn apply_feature_body_renames(
             }
         }
     }
+    super::features::drop_looks(d, &waiting);
     d.rename_body_keys_batch(pairs);
     d.rename_body_keys_batch(&renamed_copies);
     if !d.canvases.is_empty() {

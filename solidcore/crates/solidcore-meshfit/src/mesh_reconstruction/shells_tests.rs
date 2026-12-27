@@ -3,6 +3,7 @@
 use solidcore_kernel::kernel::CancelToken;
 use solidcore_kernel::math::det::sin_cos;
 
+use super::super::faceted::WINDING_COUNTS;
 use super::*;
 
 /// The box from `lo` to `hi`, wound outward, or into it (a hollow) when `hollow`, added to
@@ -595,4 +596,63 @@ fn far_from_the_origin_a_hollow_keeps_its_part_and_cancelling_stops() {
     stop.cancel();
     k.set_cancel_token(stop);
     assert!(separate_parts(&k, &mesh.positions, &mesh.triangles).is_err());
+}
+
+/// #38132 review: a hollow is compared only with the parts near it, also where every part has a corner
+/// rounded apart. Of 27 boxes, each with a hollow in it, every hollow looks at its own box alone;
+/// without the boxes of such parts it would look at those before it too, 378 in all.
+#[test]
+fn hollows_look_at_the_parts_near_them_also_with_corners_rounded_apart() {
+    let mut whole = TriMesh::default();
+    let mut apart = TriMesh::default();
+    for i in 0..27 {
+        let at = [i % 3, i / 3 % 3, i / 9].map(|n| f64::from(n) * 12.);
+        let shell = |by: f64| (at.map(|c| c + by), at.map(|c| c + 10. - by));
+        for (by, hollow) in [(0., false), (4., true)] {
+            let (lo, hi) = shell(by);
+            let first = apart.positions.len();
+            add_box(&mut whole, lo, hi, hollow);
+            add_box(&mut apart, lo, hi, hollow);
+            if !hollow {
+                apart.positions[first].x += 1e-9;
+            }
+        }
+    }
+    let read = |mesh: &TriMesh| {
+        WINDING_COUNTS.with(|c| c.set((0, 0)));
+        let parts = volumes(&parts_of(mesh).unwrap());
+        (parts, WINDING_COUNTS.with(std::cell::Cell::get).0)
+    };
+    let expected = vec![vec![1000., -8.]; 27];
+    assert_eq!(read(&whole), (expected.clone(), 27));
+    assert_eq!(read(&apart), (expected, 27));
+}
+
+/// The box of a shell with corners rounded apart holds every corner as written, and its margin grows
+/// with what the corners were moved by: a point in the strip that a moved corner sweeps is never
+/// called outside.
+#[test]
+fn the_box_of_corners_rounded_apart_grows_with_what_they_moved_by() {
+    let near = boxes(&[([0., 0., 0.], [10., 10., 10.], false)]);
+    let shell: Vec<usize> = (0..12).collect();
+    // The facets of `boxes` share no corner, so join them as `separate_parts` does.
+    let joined_facets = joined(&near.positions, &near.triangles, written_at).unwrap();
+    let near = TriMesh {
+        positions: near.positions,
+        triangles: joined_facets.kept,
+    };
+    for by in [1e-9, 1e-3, 1.] {
+        let mut written = TriMesh {
+            positions: near.positions.clone(),
+            triangles: joined_facets.written.clone(),
+        };
+        written.positions[near.positions.len() - 1].x += by;
+        let bounds = ShellBox::rounded_apart(&near, &written, &shell).unwrap();
+        assert!(!bounds.excludes(Vec3::new(10. + by, 5., 5.)), "{by}");
+        for q in [[13., 5., 5.], [5., -4., 5.], [30., 30., 30.]].map(Vec3::from) {
+            let out = winding(&written, &shell, q).unwrap().abs();
+            assert!(!bounds.excludes(q) || out < 0.25, "{by}: {q:?} winds {out}");
+        }
+        assert!(bounds.excludes(Vec3::new(30., 30., 30.)), "{by}");
+    }
 }
