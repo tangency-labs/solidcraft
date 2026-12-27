@@ -7014,7 +7014,9 @@ fn blend_routes(
                             }
                     ));
             if square_runs && !options.square_wall_runs {
-                SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !any_concave(body, order, edges) {
+                    SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             } else if square_runs {
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
@@ -8151,6 +8153,17 @@ fn rims_then_feet(
     } = asked;
     #[cfg(test)]
     RIMS_TURNS.with(|n| n.set(n.get() + 1));
+    // the asked blend is of several edges, which rolls past a face it is bigger than whatever is
+    // asked ([`blend_session`]): so do its turns, a lone edge's among them. Where one kept its
+    // edges, the caller built all of a refused blend once more to roll past
+    // (tangency-labs/solidcraft#41317)
+    let options = BlendOptions {
+        edge_overflow: match options.edge_overflow {
+            EdgeOverflow::KeepEdges => EdgeOverflow::RollPast,
+            other => other,
+        },
+        ..options
+    };
     let (out, copied) = body.copy_counted()?;
     if copied != seen {
         return Err(Error::ChangedMeanwhile);
@@ -9351,6 +9364,33 @@ fn full_round_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+/// Whether one of `edges` of `body` (through `order`) is concave. [`square_walls`] has no answer to
+/// a blend of such an edge ([`round_into_wall::blend_into_walls`] and
+/// [`round_into_wall::separate_square_runs`] plan convex edges only), so its refusal is not counted
+/// for the caller's last try, which would build the whole blend again to be refused again
+/// (tangency-labs/solidcraft#41317). `false` where it cannot be read. The thread's note and failure
+/// code stay as the refusal left them.
+fn any_concave(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> bool {
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let read = native_places(body, order, edges).and_then(|places| {
+        measure_body("any_concave", body, |k, b| {
+            let native = b.edge_list().to_vec();
+            for place in places.into_iter().flatten() {
+                let Some(&e) = native.get(place) else {
+                    return Ok(Ok(false));
+                };
+                if is_concave_edge(k, b, e)? {
+                    return Ok(Ok(true));
+                }
+            }
+            Ok(Ok::<_, Error>(false))
+        })?
+    });
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    matches!(read, Ok(true))
 }
 
 /// The blend `kind` of `asked`, refused as running into walls all square to its face, cut off by

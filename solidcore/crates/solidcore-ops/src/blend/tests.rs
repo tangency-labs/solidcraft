@@ -743,6 +743,7 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     let round = |b: &Body, picks: &[usize], r: f64| {
         blend(b, Blend::Round, picks, &[r], &[], Corners::Filled).map(|_| ())
     };
+    let kept = edges_kept();
     let refused = std::cell::RefCell::new(Vec::new());
     for _ in 0..2 {
         let built = turns(&|| refused.borrow_mut().push(round(&disc, &picks, 1.5)));
@@ -751,11 +752,16 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     let refused = refused.into_inner();
     assert!(refused[0].is_err(), "it builds now: take another part");
     assert_eq!(refused[0], refused[1]);
+    // the turns roll past as the blend of several edges does: a caller has nothing to ask again
+    assert_eq!(edges_kept(), kept);
     let bar = on(
         crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
         crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
     );
     let picks = edges_at(&bar, 10.0, -1e-6);
+    // the last try for square walls answers convex edges only: the foot makes it one it does not
+    assert!(any_concave(&bar, None, &picks));
+    assert!(!any_concave(&bar, None, &edges_at(&bar, 0.0, -20.0)));
     assert_eq!(turns(&|| round(&bar, &picks, 1.0).unwrap()), 1);
     let disc = disc_with_post_at(8.333);
     let picks = edges_at(&disc, 12.168, -20.0);
