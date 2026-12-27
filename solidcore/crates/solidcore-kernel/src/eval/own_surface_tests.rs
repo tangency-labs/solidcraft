@@ -334,6 +334,39 @@ fn a_side_farther_off_a_knot_than_its_edge_allows_stays_where_it_is() {
     assert!((last - 5_000.000_05).abs() < 1e-9, "{last}");
 }
 
+/// S(u, v) = (100 u, v, 0) with a knot at u = 1/2, up to u = 1/2 + 5e-9. On the knot, that side and
+/// the ends of the two beside it move by 5e-7 mm. The side's own edge, of tolerance 2e-5 mm, allows
+/// 1e-5. Edges beside it of 2e-5 mm do too; one of 1e-7 mm allows 5e-8, and the side stays where it
+/// is and nothing moves.
+#[test]
+fn a_side_goes_onto_a_knot_only_as_far_as_the_edges_beside_it_allow() {
+    let past = 0.500_000_005_f64;
+    let flat = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 50.0, 100.0]
+            .iter()
+            .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect(),
+    };
+    // the loop: along v = 0, up the side near the knot, back along v = 1, down u = 0
+    let of = box_loop([[0.0, past], [0.0, 1.0]]);
+    for (low, top, end) in [
+        (2e-5, 2e-5, 0.5),
+        (1e-7, 1e-7, past),
+        (1e-7, 2e-5, past),
+        (2e-5, 1e-7, past),
+    ] {
+        let mut edges = uses(&of);
+        edges[0].tolerance = low;
+        edges[2].tolerance = top;
+        let made = own_surface(&flat, &edges).unwrap().unwrap();
+        assert_eq!(made.domain, [[0.0, end], [0.0, 1.0]], "{low} {top}");
+        let want = if end == past { 0.0 } else { 5e-7 };
+        assert!((made.moved - want).abs() < 1e-12, "{}", made.moved);
+    }
+}
+
 /// An outline with a step holds a third value; one that leaves the surface's range (a face over
 /// a closed surface's start) is no box of it.
 #[test]
@@ -518,6 +551,75 @@ fn a_parameter_line_is_where_it_was_asked_for_beside_a_knot_too() {
     }
     for value in [0.0, 1.0] {
         assert_eq!(line(value), Err(NoLine::Outside([0.0, 1.0])));
+    }
+}
+
+/// The same surface, its face from u = 1/2 - 5e-9 on, just short of the knot. A line at
+/// 1/2 - 3e-9 is inside the face, at x = 499.999997; the face's own end and what is before it are
+/// not. A face that ends two roundings short of the knot ends on it.
+#[test]
+fn a_parameter_line_is_judged_by_the_face_s_own_ends_beside_a_knot() {
+    let flat = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 500.0, 1000.0]
+            .iter()
+            .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect(),
+    };
+    let start = 0.499_999_995_f64;
+    let part = box_loop([[start, 1.0], [0.0, 1.0]]);
+    let line = |value: f64| parameter_line(&flat, &uses(&part), Held::U, value).unwrap();
+    for value in [0.499_999_997, 0.5] {
+        let made = line(value).unwrap();
+        assert_eq!(made.value, value);
+        let [x, y, z, _] = made.points[0];
+        near([x, y, z], [1000.0 * value, 0.0, 0.0]);
+    }
+    for value in [start, 0.499_999_993] {
+        assert_eq!(line(value), Err(NoLine::Outside([start, 1.0])));
+    }
+    let part = box_loop([[0.5 - 2.0 * f64::EPSILON, 1.0], [0.0, 1.0]]);
+    assert_eq!(
+        parameter_line(&flat, &uses(&part), Held::U, 0.5).unwrap(),
+        Err(NoLine::Outside([0.5, 1.0]))
+    );
+}
+
+/// S(u, v) = (`length` u, v, 0) with a knot at u = 1/2, its face up to u = 1/2 + 5e-9, and the line
+/// v = 1/2 along u. On a surface 100 mm long the knot is 5e-7 mm short of the face's end: edges of
+/// tolerance 2e-5 mm allow 1e-5 and the line ends on the knot, at x = 50; edges of 1e-7 mm allow
+/// 5e-8, and it reaches the end. On one 10 m long the knot is 5e-5 mm short, more than either
+/// allows, and the line reaches x = 5000.00005.
+#[test]
+fn a_parameter_line_reaches_its_face_s_end_beside_a_knot() {
+    let past = 0.500_000_005_f64;
+    let part = box_loop([[0.0, past], [0.0, 1.0]]);
+    for (length, tolerance, end) in [
+        (100.0, 2e-5, 0.5),
+        (100.0, 1e-7, past),
+        (10_000.0, 2e-5, past),
+    ] {
+        let flat = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: [0.0, 0.5, 1.0]
+                .iter()
+                .map(|&u| vec![[u * length, 0.0, 0.0], [u * length, 1.0, 0.0]])
+                .collect(),
+        };
+        let mut edges = uses(&part);
+        for edge in &mut edges {
+            edge.tolerance = tolerance;
+        }
+        let made = parameter_line(&flat, &edges, Held::V, 0.5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(made.uv, [[0.0, 0.5], [end, 0.5]], "{length} {tolerance}");
+        assert_eq!(made.knots.last(), Some(&end));
+        let [x, y, z, _] = made.points[made.points.len() - 1];
+        assert!((x - length * end).abs() < 1e-9, "{x}");
+        near([0.0, y, z], [0.0, 0.5, 0.0]);
     }
 }
 

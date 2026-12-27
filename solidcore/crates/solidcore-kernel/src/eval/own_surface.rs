@@ -22,8 +22,8 @@ use crate::math::Vec3;
 use crate::nurbs::math::gamma;
 
 /// How close to a knot of the surface a side is taken to be on it, as a share of 1 + the
-/// surface's range, where that moves no point of the surface under it by more than its edges allow
-/// ([`Run::allowed`]): a cut there would leave a span their tolerance does not tell from none.
+/// surface's range, where every edge that moves with it allows that ([`Run::allowed`]): a cut there
+/// would leave a span their tolerance does not tell from none.
 const ON_KNOT: f64 = 1e-8;
 
 /// One use of an edge in a face's loop.
@@ -158,6 +158,18 @@ impl<'a> Grid<'a> {
             knots.get(self.count(axis))?,
         );
         (lo < hi && (hi - lo).is_finite()).then_some((lo, hi))
+    }
+
+    /// The knot of the surface's range along `axis` that `from` and `to` are within `near` of; of
+    /// several, the one nearest their middle.
+    fn knot_near(&self, axis: usize, [from, to]: [f64; 2], near: f64) -> Option<f64> {
+        let (lo, hi) = self.range(axis)?;
+        let middle = (from + to) / 2.0;
+        at(self.knots, axis)
+            .iter()
+            .copied()
+            .filter(|k| (lo..=hi).contains(k) && (from - near..=to + near).contains(k))
+            .min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()))
     }
 
     /// The net's lines along `axis`: the rows' columns for u, the rows for v.
@@ -316,6 +328,21 @@ impl Run {
         SIDE_GAP.min(self.tolerance / 2.0)
     }
 
+    /// A bound (mm) of how far the surface under this run moves when it is put on its side of
+    /// `domain`: onto the side's value, and its ends inside the sides beside it. `speed` is the
+    /// surface's along u and v ([`Grid::speed`]).
+    fn moved(&self, (axis, high): Side, domain: [[f64; 2]; 2], speed: [f64; 2]) -> f64 {
+        let along = 1 - axis;
+        let ([low, top], [start, end]) = (at(domain, axis), at(domain, along));
+        let side = if high { top } else { low };
+        let (lo, hi) = (at(self.lo, axis), at(self.hi, axis));
+        let across = (lo - side).abs().max((hi - side).abs());
+        let past = (start - at(self.lo, along))
+            .max(at(self.hi, along) - end)
+            .max(0.0);
+        shift(across, at(speed, axis)) + shift(past, at(speed, along))
+    }
+
     /// The parameter this run holds: the one it stays within `band` of, the other not.
     fn held(&self, band: [f64; 2]) -> Option<usize> {
         let still = |axis| at(self.hi, axis) - at(self.lo, axis) <= at(band, axis);
@@ -400,33 +427,43 @@ fn box_of(
                 return None;
             }
         }
-        let range = grid.range(axis)?;
-        let snap = ON_KNOT * (1.0 + (range.1 - range.0));
-        // Whether every edge on a side allows the side at `value`. The gap a pole leaves has no
-        // edge: the surface is one point there.
-        let allowed = |high: bool, value: f64| {
-            runs.iter()
-                .zip(&sides)
-                .filter(|&(r, &side)| side == (axis, high) && !r.gap)
-                .all(|(r, _)| {
-                    let by = (at(r.lo, axis) - value)
-                        .abs()
-                        .max((at(r.hi, axis) - value).abs());
-                    shift(by, at(speed, axis)) <= r.allowed()
-                })
-        };
-        let place = |high: bool, from: f64, to: f64| {
-            let middle = (from + to) / 2.0;
-            let knot = at(grid.knots, axis)
+        *out = [(least + low) / 2.0, (high + most) / 2.0];
+    }
+    // A side near a knot goes onto it where every edge the box then moves allows it: those on the
+    // side, and those beside it, whose ends go with it. One that is past what it allows as it is
+    // must only not move farther: the middle of several edges can be too far for one that the knot
+    // is not. The gap a pole leaves has no edge: the surface is one point there.
+    for axis in [0, 1] {
+        let (lo, hi) = grid.range(axis)?;
+        let near = ON_KNOT * (1.0 + (hi - lo));
+        for high in [false, true] {
+            let [low, top] = at(domain, axis);
+            let value = if high { top } else { low };
+            let strayed = runs
                 .iter()
-                .copied()
-                .filter(|&k| range.0 <= k && k <= range.1 && from - snap <= k && k <= to + snap)
-                .min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()))
-                .filter(|&k| allowed(high, k));
-            let value = knot.unwrap_or(middle);
-            (range.0 <= value && value <= range.1).then_some(value)
-        };
-        *out = [place(false, least, low)?, place(true, high, most)?];
+                .zip(&sides)
+                .filter(|&(_, &side)| side == (axis, high))
+                .fold([value; 2], |[from, to], (r, _)| {
+                    [from.min(at(r.lo, axis)), to.max(at(r.hi, axis))]
+                });
+            let Some(knot) = grid.knot_near(axis, strayed, near) else {
+                continue;
+            };
+            let mut on_knot = domain;
+            if let Some(ends) = on_knot.get_mut(axis) {
+                *ends = if high { [low, knot] } else { [knot, top] };
+            }
+            let allowed = runs.iter().zip(&sides).all(|(r, &side)| {
+                let by = r.moved(side, on_knot, speed);
+                r.gap || by <= r.allowed() || by <= r.moved(side, domain, speed)
+            });
+            if allowed {
+                domain = on_knot;
+            }
+        }
+        if at(domain, axis).iter().any(|x| !(lo..=hi).contains(x)) {
+            return None;
+        }
     }
     // Once round: every run the same way about the box, and as far each way as its two sides.
     let mut travelled = [0.0_f64; 2];
@@ -497,23 +534,7 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
             }
             continue;
         }
-        let along = 1 - axis;
-        let [start, end] = at(domain, along);
-        let off = [
-            (
-                (at(r.lo, axis) - side)
-                    .abs()
-                    .max((at(r.hi, axis) - side).abs()),
-                at(speed, axis),
-            ),
-            (
-                (start - at(r.lo, along))
-                    .max(at(r.hi, along) - end)
-                    .max(0.0),
-                at(speed, along),
-            ),
-        ];
-        let by: f64 = off.into_iter().map(|(by, speed)| shift(by, speed)).sum();
+        let by = r.moved((axis, high), domain, speed);
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
         if !(by <= allowed) {
             return Ok(None);
@@ -563,13 +584,12 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
     }))
 }
 
-/// How far a loop reaches in its surface's parameters, `[[u0, u1], [v0, v1]]`, by its pcurves'
-/// control points; `None` for a loop with a pcurve whose reach they do not give.
-fn reach(uses: &[LoopUse<'_>]) -> Option<[[f64; 2]; 2]> {
-    let runs: Vec<Run> = uses.iter().map(Run::of).collect::<Option<_>>()?;
+/// How far a loop's runs reach in its surface's parameters, `[[u0, u1], [v0, v1]]`; `None` for no
+/// run.
+fn reach(runs: &[Run]) -> Option<[[f64; 2]; 2]> {
     let first = runs.first()?;
     let (mut lo, mut hi) = (first.lo, first.hi);
-    for r in &runs {
+    for r in runs {
         lo = [lo[0].min(r.lo[0]), lo[1].min(r.lo[1])];
         hi = [hi[0].max(r.hi[0]), hi[1].max(r.hi[1])];
     }
@@ -649,31 +669,45 @@ pub fn parameter_line(
             "a surface's knots span no parameters".into(),
         ));
     };
-    let reach = reach(uses);
-    // `x` of `axis`, or the knot nearest it within `near`.
-    let on_knot = |axis: usize, near: f64, x: f64| {
-        at(grid.knots, axis)
-            .iter()
-            .copied()
-            .filter(|k| (k - x).abs() <= near)
-            .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
-            .unwrap_or(x)
-    };
-    // The face's ends: as its pcurves hold them, and on the knots those stray from.
+    // A pcurve whose control points do not give its reach leaves the loop's unknown.
+    let runs: Vec<Run> = uses
+        .iter()
+        .map(Run::of)
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    // The face's ends, as its pcurves hold them.
+    let reach = reach(&runs);
     let ends = |axis: usize, (lo, hi): (f64, f64)| {
-        let held = reach.map_or([lo, hi], |r| at(r, axis).map(|x| x.clamp(lo, hi)));
-        let near = ON_KNOT * (1.0 + (hi - lo));
-        (held, held.map(|x| on_knot(axis, near, x).clamp(lo, hi)))
+        reach.map_or([lo, hi], |r| at(r, axis).map(|x| x.clamp(lo, hi)))
     };
-    let ([held_low, held_high], [low, high]) = ends(axis, across);
-    let (_, [from, to]) = ends(along, length);
-    // The value asked for is kept, wherever a knot is. Only one that a knot worked out in a few
-    // operations could be (the same knot, made again by an edit upstream) is that knot.
+    // The value asked for and the ends it lies between are kept, wherever a knot is. Only one that
+    // a knot worked out in a few operations could be (the same knot, made again by an edit
+    // upstream) is that knot.
     let rounding = gamma(16) * across.0.abs().max(across.1.abs());
-    let value = on_knot(axis, rounding, value);
+    let on_knot = |x: f64| grid.knot_near(axis, [x, x], rounding).unwrap_or(x);
+    let value = on_knot(value);
+    let [held_low, held_high] = ends(axis, across);
+    let [low, high] = [on_knot(held_low), on_knot(held_high)];
     if !(value - low.max(held_low) > rounding && high.min(held_high) - value > rounding) {
         return Ok(Err(NoLine::Outside([low, high])));
     }
+    // The line ends where the face does, or on a knot near there where the edges that reach that
+    // far allow the move, as a side of the face's own surface does ([`box_of`]).
+    let (speed, near) = (grid.speed(along), ON_KNOT * (1.0 + (length.1 - length.0)));
+    let [from, to] = ends(along, length).map(|end| {
+        let reaches = |r: &&Run| {
+            [r.lo, r.hi]
+                .iter()
+                .any(|&x| (at(x, along) - end).abs() <= near)
+        };
+        let allowed = |k: f64| {
+            let by = shift((k - end).abs(), speed);
+            runs.iter().filter(reaches).all(|r| by <= r.allowed())
+        };
+        grid.knot_near(along, [end, end], near)
+            .filter(|&k| allowed(k))
+            .unwrap_or(end)
+    });
     let (_, rows) = grid.cut(axis, across.0, value)?;
     grid.rows = rows;
     let last = grid.lines(along).pop().unwrap_or_default();
