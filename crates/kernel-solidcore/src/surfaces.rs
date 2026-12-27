@@ -763,6 +763,49 @@ fn edge_from_point(e: &b::Edge, p: Vec3, on: f64) -> Option<(f64, bool)> {
     ends.chain(halves).filter(|(d, _)| d.is_finite()).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, t)| (d, inside(t)))
 }
 
+/// The edges of a body the points `at` pick, one per point: each the edge nearest its point
+/// ([`edge_near`]), but at a point where a face's own seam ends on an open edge of the sheet (where a
+/// round tube's seam meets its rim, [r, 0, h]) that open edge, as [`rim_at_seam_end`] finds it. Such a
+/// point stays on the seam where another of the points picks the same seam along its length or at its other
+/// end: the rims at its two ends are no one chain.
+pub(crate) fn edges_picked(body: &Body, at: &[Vec3]) -> Vec<Option<usize>> {
+    let on = body.size() * 1e-9 + 1e-9;
+    let nearest: Vec<Option<usize>> = at.iter().map(|p| edge_near(body, *p)).collect();
+    let rims: Vec<Option<usize>> = nearest.iter().zip(at).map(|(e, p)| rim_at_seam_end(body.record(), on, *p, (*e)?)).collect();
+    let along = |seam: usize| {
+        let mut on_seam = nearest.iter().zip(&rims).zip(at).filter(|((e, _), _)| **e == Some(seam)).map(|((_, rim), p)| (rim, *p));
+        let Some((rim, first)) = on_seam.next() else { return false };
+        rim.is_none() || on_seam.any(|(rim, p)| rim.is_none() || p.dist(first) > 2.0 * on)
+    };
+    nearest
+        .iter()
+        .zip(&rims)
+        .map(|(e, rim)| match (*e, *rim) {
+            (Some(seam), Some(rim)) if !along(seam) => Some(rim),
+            _ => *e,
+        })
+        .collect()
+}
+
+/// The edge of `record` a pick at `p` takes instead of `taken`, the edge found nearest it: where
+/// `taken` is a face's own seam and `p` is at its end (within `on`), the first open edge of that face
+/// (used once) that ends there too and is not a pole's edge of no length. `None` where the pick stays:
+/// also where the seam ends on an edge between two faces, as a coil's does on its end section, since
+/// a path along the seam is picked by its end there.
+fn rim_at_seam_end(record: &Brep, on: f64, p: Vec3, taken: usize) -> Option<usize> {
+    let is_seam = |e: &b::Edge| matches!(e.uses.as_slice(), [first, rest @ ..] if !rest.is_empty() && rest.iter().all(|u| u.face == first.face));
+    let is_here = |c: &ExactCurve, t: f64| c.point(t).is_some_and(|q| q.dist(p) <= on);
+    // An edge that ends at `p`, and does not lie there whole.
+    let ends_here = |e: &b::Edge| {
+        let [t0, t1] = e.interval;
+        ExactCurve::read(e.parameters()).is_ok_and(|c| (is_here(&c, t0) || is_here(&c, t1)) && !is_here(&c, 0.5 * (t0 + t1)))
+    };
+    let face = record.edges.get(taken).filter(|e| is_seam(e) && ends_here(e))?.uses.first()?.face;
+    // (another sheet of the body can have an edge that ends there too)
+    let is_open = |e: &b::Edge| matches!(e.uses.as_slice(), [one] if one.face == face);
+    record.edges.iter().position(|e| is_open(e) && ends_here(e))
+}
+
 /// A chain of a body's edges: each edge (its index in the body's edge order) and whether the
 /// chain runs along it.
 pub(crate) type Chain = Vec<(usize, bool)>;
@@ -785,16 +828,36 @@ pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
     chained(body, picked_edges(body, at, false)?)
 }
 
-/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`nearest_rim_edge`]).
+/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`nearest_rim_edge`]), but
+/// the seam's where another of the picks takes that seam along its length (#38869). Picks at both ends of
+/// one seam mean the seam where the rims there are not one chain.
 pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
-    let mut edges: Vec<usize> = Vec::new();
-    for p in at {
-        let (_, e) = nearest_rim_edge(body.record(), *p, body.size() * 0.05 + 1e-6).ok_or_else(|| invalid(format!("no edge at {p}")))?;
-        if !edges.contains(&e) {
-            edges.push(e);
+    let (record, reach) = (body.record(), body.size() * 0.05 + 1e-6);
+    let picked = at
+        .iter()
+        .map(|p| nearest_rim_edge(record, *p, reach).map(|(_, e)| e).ok_or_else(|| invalid(format!("no edge at {p}"))))
+        .collect::<Result<Vec<usize>>>()?;
+    let seams: Vec<usize> = picked.iter().copied().filter(|&e| crate::smooth_edges::runs_down_its_face(record, e)).collect();
+    // On an edge: within a billionth of the body's size.
+    let on = body.size() * 1e-9 + 1e-9;
+    let is_on = |e: usize, p: Vec3| record.edges.get(e).and_then(|e| edge_from_point(e, p, on)).is_some_and(|(d, _)| d <= on);
+    let chain = |seams: &[usize]| {
+        let mut edges: Vec<usize> = Vec::new();
+        for (p, e) in at.iter().zip(&picked) {
+            let e = seams.iter().copied().find(|&seam| is_on(seam, *p)).unwrap_or(*e);
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
         }
-    }
-    chained(body, edges)
+        chained(body, edges)
+    };
+    chain(&seams).or_else(|refused| {
+        let picked_at = |v: u32| record.vertices.get(v as usize).is_some_and(|v| at.iter().any(|p| v3(v.point).dist(*p) <= on));
+        let at_both_ends = |e: &b::Edge| e.vertices[0] != e.vertices[1] && e.vertices.iter().all(|&v| picked_at(v));
+        let ends = record.edges.iter().enumerate().filter(|&(i, e)| at_both_ends(e) && crate::smooth_edges::runs_down_its_face(record, i));
+        let ends: Vec<usize> = ends.map(|(i, _)| i).collect();
+        if ends.is_empty() { Err(refused) } else { chain(&ends).map_err(|_| refused) }
+    })
 }
 
 /// [`picked_chain`] where a pick takes the whole edge the user sees: every piece a seam of a
@@ -805,14 +868,14 @@ pub(crate) fn picked_whole_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, boo
     chained(body, picked_edges(body, at, true)?)
 }
 
-/// The edges of `body` nearest the points `at`, each once, in pick order; with `whole`, each
-/// with the other pieces of the edge the user sees after it. An edge in so many pieces that the
+/// The edges of `body` the points `at` pick ([`edges_picked`]), each once, in pick order; with
+/// `whole`, each with the other pieces of the edge the user sees after it. An edge in so many pieces that the
 /// gathering stopped at its limit ([`crate::topo::MAX_PIECES`]) may not be whole: only its
 /// picked piece is taken.
 fn picked_edges(body: &Body, at: &[Vec3], whole: bool) -> Result<Vec<usize>> {
     let mut edges: Vec<usize> = Vec::new();
-    for p in at {
-        let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+    for (p, e) in at.iter().zip(edges_picked(body, at)) {
+        let e = e.ok_or_else(|| invalid(format!("no edge at {p}")))?;
         let pieces = if whole {
             match crate::topo::whole_edge(body, e) {
                 one if one.len() == 1 => crate::topo::whole_rim(body, e),
@@ -2849,10 +2912,10 @@ impl Sewing {
 /// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
 /// Each face is the offset of the one it came from. A component the joined offset cannot be made
 /// of (the construction cannot close it, would leave a face out, the faces face different ways
-/// or three share an edge, or any other error of its own) is moved apart with the smooth ones,
-/// and said: one [`OffsetKeptApart`] each, with the body. So nothing the face-by-face offset
-/// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
-/// face-by-face offset's own refusal, is an error.
+/// or three share an edge, or any other error of its own) is offset face by face with the smooth
+/// ones. Each component the stitch leaves apart gives one [`OffsetKeptApart`]. So nothing the
+/// face-by-face offset (`corners: "apart"`, 0.66.0) builds is refused (#32959). Only a stop or
+/// cancel, or the face-by-face offset's own refusal, is an error.
 pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let r = body.record();
     if distance == 0.0 {
@@ -2891,7 +2954,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
             // any error of the joined offset but a stop moves the faces apart, its words said
             Err(e) => Some(unless_stopped(e)?),
         };
-        // the faces move apart, as `corners: "apart"` moves them, and the caller is told
+        // The face-by-face offset can still sew these faces together.
         if let Some(mut note) = note {
             note.faces.clone_from(faces);
             kept_apart.push(note);
@@ -2901,11 +2964,11 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
     // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
     if made.is_empty() {
-        return Ok((offset_faces(body, picked, distance, tolerance)?, kept_apart));
+        return Ok((offset_faces_noted(body, picked, distance, tolerance, &mut kept_apart)?, kept_apart));
     }
     if !smooth.is_empty() {
         smooth.sort_unstable();
-        made.push(offset_faces(body, &smooth, distance, tolerance)?);
+        made.push(offset_faces_noted(body, &smooth, distance, tolerance, &mut kept_apart)?);
     }
     // Each component's faces with their histories over `body`, put side by side unsewn: the
     // components share no edge in `body`, so their offsets share none either. Where they cannot
@@ -2916,13 +2979,52 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     }
 }
 
+/// A failed joined offset need not leave a gap: the individual offsets can still sew together
+/// (#38604). Drop a component's note only when the stitch's history shows all its faces joined
+/// to the same neighbours, once per shared edge. One shell alone can still have an open seam.
+fn offset_faces_noted(body: &Body, picked: &[usize], distance: f64, tolerance: f64, notes: &mut Vec<OffsetKeptApart>) -> Result<Body> {
+    let moved = offset_faces(body, picked, distance, tolerance)?;
+    let Some(history) = moved.history().filter(|_| !notes.is_empty()) else { return Ok(moved) };
+    // Each source face's unique offset, or None where a face split.
+    let mut offsets = std::collections::BTreeMap::new();
+    for (i, f) in history.faces.iter().enumerate() {
+        if let [FaceOrigin::Offset { operand: 0, face }] = f.origins.as_slice() {
+            offsets.entry(*face).and_modify(|index| *index = None).or_insert(Some(i));
+        }
+    }
+    let neighbours = |b: &Body, face: usize| {
+        let r = b.record();
+        let mut across = Vec::new();
+        for e in crate::face_edge_indices(b, face) {
+            match r.edges.get(e)?.uses.as_slice() {
+                [u, v] if u.face != v.face => across.push(if u.face as usize == face { v.face as usize } else { u.face as usize }),
+                [_, _, _, ..] => return None,
+                _ => {}
+            }
+        }
+        Some(across)
+    };
+    notes.retain(|note| {
+        note.faces.iter().any(|&face| {
+            let Some(&Some(i)) = offsets.get(&face) else { return true };
+            let (Some(before), Some(mut actual)) = (neighbours(body, face), neighbours(&moved, i)) else { return true };
+            let mut expected: Vec<_> = before.into_iter().filter_map(|f| offsets.get(&f).copied().flatten()).collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            expected.is_empty() || expected != actual
+        })
+    });
+    Ok(moved)
+}
+
 /// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
 /// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
 /// words. A stop or cancel passes through.
 fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let mut note = unless_stopped(e)?;
     note.faces = picked.to_vec();
-    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+    let mut notes = vec![note];
+    Ok((offset_faces_noted(body, picked, distance, tolerance, &mut notes)?, notes))
 }
 
 /// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
@@ -9605,6 +9707,26 @@ mod tests {
             }
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }
+    }
+
+    /// #38869, review: where a tube's seam meets its rim, (5, 0, 10), the tube's own rim is taken, not an
+    /// open edge of another sheet that ends there too, whichever comes first.
+    #[test]
+    fn a_seams_end_takes_the_rim_of_its_own_face() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let (at, on) = (Vec3::new(5.0, 0.0, 10.0), 1e-8);
+        let mut record = tube.record().clone();
+        let seam = record.edges.iter().position(|e| e.uses.len() == 2).unwrap();
+        let rim = rim_at_seam_end(&record, on, at, seam).unwrap();
+        let mut other = record.edges[rim].clone();
+        other.uses[0].face += 1;
+        record.edges.insert(0, other);
+        assert_eq!(rim_at_seam_end(&record, on, at, seam + 1), Some(rim + 1));
+        // without a rim of its own there, the pick stays on the seam
+        record.edges.remove(rim + 1);
+        let seam = record.edges.iter().position(|e| e.uses.len() == 2).unwrap();
+        assert_eq!(rim_at_seam_end(&record, on, at, seam), None);
     }
 
     /// Without the stitch's history no seam can be traced to the moved faces it joins, so none is
