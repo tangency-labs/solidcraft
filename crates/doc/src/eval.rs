@@ -39276,6 +39276,10 @@ fn eval_feature(
                 result = Ok(());
             }
         }
+    } else if keeping_edges && overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::rolled_past) {
+        // Built, but wider than its faces reach: no round ends on their far edges, and it moved
+        // one (#41793).
+        append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);

@@ -414,6 +414,12 @@ impl FilletOverflowScope {
     pub fn cut_past(&self) -> bool {
         false
     }
+
+    /// Whether a round made meanwhile rolled past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        false
+    }
 }
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a

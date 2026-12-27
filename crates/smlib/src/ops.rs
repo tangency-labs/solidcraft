@@ -92,6 +92,8 @@ pub struct OverflowScope {
     rides_at: u64,
     /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
     cut_at: u64,
+    /// [`solidcore_ops::rounds_rolled_past`] when the scope was made.
+    rolled_at: u64,
 }
 
 impl OverflowScope {
@@ -118,6 +120,13 @@ impl OverflowScope {
     pub fn cut_past(&self) -> bool {
         solidcore_ops::chamfers_cut_past() != self.cut_at
     }
+
+    /// Whether a lone round made on this thread since the scope was made was to keep edges and
+    /// rolled past a far edge of its faces all the same ([`solidcore_ops::rounds_rolled_past`]).
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        solidcore_ops::rounds_rolled_past() != self.rolled_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -133,6 +142,7 @@ pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
         kept_at: solidcore_ops::edges_kept(),
         rides_at: solidcore_ops::edge_rides_left(),
         cut_at: solidcore_ops::chamfers_cut_past(),
+        rolled_at: solidcore_ops::rounds_rolled_past(),
     }
 }
 

@@ -3208,6 +3208,60 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
 }
 
+/// A fillet keeping its edges that builds, but is wider than both its faces, moves both their far
+/// edges and says so (#41793): r 10 on an 80 x 5 x 5 bar, the body a `roll_past` fillet builds.
+/// One that fits its faces (r 4), and one that ends on the far edge of the narrow face (r 6 on a
+/// bar 10 wide), have nothing to say.
+#[test]
+fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
+    let fillet = |width: &str, radius: &str, overflow| {
+        let mut doc = Document::new("bar");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "80".into(),
+                width: width.into(),
+                height: "5".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(40.0, 0.0, 5.0))],
+            radius: radius.into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+            saved_radii: Vec::new(),
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
+        (warning, record)
+    };
+    let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
+    let (warning, kept) = fillet("5", "10", keep);
+    assert_eq!(warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
+    let (rolled_warning, rolled) = fillet("5", "10", roll);
+    assert_eq!(rolled_warning, None, "asked to roll past, it does as asked");
+    assert_eq!(kept, rolled, "the body is the `roll_past` body");
+    assert_eq!(fillet("5", "4", keep).0, None);
+    assert_eq!(fillet("10", "6", keep).0, None);
+}
+
 /// The same for a chamfer keeping its edges (#36390), in its own words.
 #[test]
 fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
