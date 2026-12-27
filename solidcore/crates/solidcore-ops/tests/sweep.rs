@@ -4882,6 +4882,81 @@ fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
     well_made(&b, "five corners", [6, 13, 9], 14_763_083.0 / 60_000.0);
 }
 
+/// Two sections standing on one line, the shorter base inside the longer one
+/// (tangency-labs/solidcraft#40869). The wall between the bases has no area and is left out, and
+/// the longer base is split where the shorter one ends, so the caps meet along the line. In these
+/// cases a corner on the line comes out of the skin one unit in the last place beside it, where
+/// the stitch did not look for the base to split: "the result is not a closed solid".
+///
+/// Volumes by the divergence theorem over the ruled walls (the caps' planes hold the origin and
+/// add nothing): triangles 8 high on bases of 10 and 8, 96; with one end shared, 304/3; trapezoids
+/// 8 high with a top of 2, 416/3. Half discs of radius `R` = 5 and `r` = 4 about one centre: at
+/// `u` of the way and angle `t` the wall's integrand is `R r (R - u (R - r)) sin t`, so the volume
+/// is 1/3 * 20 * 9/2 * 2 = 60. The faces are the two caps and the walls that have an area.
+#[test]
+fn a_loft_between_sections_of_two_lengths_on_one_line_closes() {
+    rig_fixes();
+    let flat = |pts: &[[f64; 2]]| -> Vec<Curve> {
+        polygon(&pts.iter().map(|p| [p[0], p[1], 0.0]).collect::<Vec<_>>())
+    };
+    let up = |pts: &[[f64; 2]]| -> Vec<Curve> {
+        polygon(&pts.iter().map(|p| [p[0], 0.0, p[1]]).collect::<Vec<_>>())
+    };
+    let half = |axis: [f64; 3], radius: f64| {
+        vec![
+            line([-radius, 0.0, 0.0], [radius, 0.0, 0.0]),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis,
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: 0.0,
+                end: PI,
+            },
+        ]
+    };
+    let ten = [[-5.0, 0.0], [5.0, 0.0], [0.0, 8.0]];
+    let top_ten = [[-5.0, 0.0], [5.0, 0.0], [1.0, 8.0], [-1.0, 8.0]];
+    let top_eight = [[-4.0, 0.0], [4.0, 0.0], [1.0, 8.0], [-1.0, 8.0]];
+    for (case, first, second, count, volume) in [
+        (
+            "triangles",
+            flat(&ten),
+            up(&[[-4.0, 0.0], [4.0, 0.0], [0.0, 8.0]]),
+            4,
+            96.0,
+        ),
+        (
+            "triangles sharing an end",
+            flat(&ten),
+            up(&[[-4.0, 0.0], [5.0, 0.0], [0.0, 8.0]]),
+            4,
+            304.0 / 3.0,
+        ),
+        ("trapezoids", flat(&top_ten), up(&top_eight), 5, 416.0 / 3.0),
+        (
+            "half discs",
+            half(Z, 5.0),
+            half([0.0, -1.0, 0.0], 4.0),
+            3,
+            60.0,
+        ),
+    ] {
+        for sections in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            let leaves = [LoftLeave::default(); 2];
+            let b = loft_leaving(&sections, 1, true, leaves, false)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(faces(&b), count, "{case}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            assert!(rel(b.volume(1e-8).unwrap(), volume) < 1e-9, "{case}");
+        }
+    }
+}
+
 /// A tapered duct of squares lofts with flat sides: six faces, every one a plane (the skin would
 /// make the sides bilinear B-spline surfaces), and the frustum's volume.
 #[test]
