@@ -364,14 +364,23 @@ fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, histor
 /// `a_crowned_patch_keeps_the_walls_it_had` (engine).
 fn either_offset_edges(name: &str, b: &Body, attempt: impl FnMut() -> Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
     let deferred = crate::validation::step() == crate::validation::Step::Defer;
+    // a check that was stopped or failed inside says nothing of the result: its end is the answer
+    // (#40645 review)
+    let ended = std::cell::RefCell::new(None);
     let refused = |made: &Result<(Body, Option<History>)>| match made {
         Err(e) => !ends_the_search(e) && !stopped(),
-        Ok((body, history)) if deferred => smlib_operand_ordered(b)
-            .and_then(|(sb, _)| check_result(name, b, &sb, body, history))
-            .is_err_and(|e| crate::validation::is_result_only_check_refusal(&e)),
+        Ok((body, history)) if deferred => match smlib_operand_ordered(b).and_then(|(sb, _)| check_result(name, b, &sb, body, history)) {
+            Err(e) if ends_the_search(&e) => {
+                ended.replace(Some(e));
+                false
+            }
+            Err(e) => crate::validation::is_result_only_check_refusal(&e),
+            Ok(()) => false,
+        },
         Ok(_) => false,
     };
-    solidcore_ops::session::settling_offset_edges(attempt, |made| !refused(made))
+    let made = solidcore_ops::session::settling_offset_edges(attempt, |made| !refused(made));
+    ended.into_inner().map_or(made, Err)
 }
 
 /// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
