@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::backend::{Backend, DesignState, Revisions};
 
 /// Why a rollback was refused, for the reply's `rollback_refused`.
-const REFUSED: &str = "the design also changed outside these steps while they ran (someone else edited it, or the app finished rebuilding \
+pub(crate) const REFUSED: &str = "the design also changed outside these steps while they ran (someone else edited it, or the app finished rebuilding \
      a design saved by another version), and going back would have removed that change: the steps that ran are still in the design. \
      Inspect it, and undo or delete what they made before sending them again";
 

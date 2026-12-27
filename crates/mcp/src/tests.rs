@@ -12780,8 +12780,7 @@ enum Edits {
 
 /// A server bridged to an app that runs the engine and wants a batch's steps one by one, as it
 /// does for some of them. A person at its window makes a box around the first cylinder or the
-/// first change of parameters. An `old`
-/// app does not say the revisions around a command.
+/// first change of parameters. An `old` app does not say the revisions around a command.
 fn app_with_a_person(edits: Edits, old: bool) -> (Server, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
     use crate::Backend;
     use std::sync::Mutex;
@@ -12889,6 +12888,8 @@ fn check_parameters_keeps_what_someone_else_made_meanwhile() {
     let good = json!({"set": {"len": 60}, "report": ["measure", "errors"]});
     // The values go in, and the report then fails.
     let bad = json!({"set": {"len": 60}, "report": ["measure"], "bodies": ["Nope"]});
+    // The change itself is refused: no value goes in.
+    let refused = json!({"set": {"len": "20 mm +"}, "report": ["measure"]});
 
     // Nobody else at the design, and an app that does not say its revisions: it goes back, as before.
     for old in [false, true] {
@@ -12900,16 +12901,19 @@ fn check_parameters_keeps_what_someone_else_made_meanwhile() {
     }
 
     for edits in [Edits::During, Edits::After] {
-        for args in [&good, &bad] {
+        for (args, tried) in [(&good, 6000.0), (&bad, 6000.0), (&refused, 3000.0)] {
             let (mut s, _) = start(edits, false);
             let reply = raw_tool(&mut s, "check_parameters", args.clone());
             assert_eq!(reply["result"]["isError"], true, "{edits:?} {args}: {reply}");
             let body = tool_body(&reply);
             assert_eq!(body["restored"], false, "{edits:?} {args}: {body}");
             assert!(body["restore_error"].as_str().is_some_and(|w| w.contains("someone else")), "{edits:?} {args}: {body}");
+            // Undo would take their box back first.
+            assert!(!body["restore_error"].as_str().unwrap().contains("undo"), "{edits:?} {args}: {body}");
+            assert!(body["note"].as_str().is_some_and(|n| n.contains("not undo")), "{edits:?} {args}: {body}");
             assert_eq!(body["previous"], json!({"len": "20 mm + 10 mm"}), "{edits:?} {args}: {body}");
             assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
-            assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "the tried value stays: {edits:?} {args}");
+            assert!((volume(&mut s) - tried).abs() < 1e-6, "what went in stays: {edits:?} {args}");
             // As the note says: the value goes back, and their box stays.
             tool(&mut s, "set_parameter", json!({"name": "len", "value": body["previous"]["len"]}));
             assert!((volume(&mut s) - 3000.0).abs() < 1e-6, "{edits:?} {args}");

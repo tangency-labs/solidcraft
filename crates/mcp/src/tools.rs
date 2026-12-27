@@ -429,7 +429,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              don't evaluate; `cylinders`: every cylindrical face as {body, radius, origin, axis, faces, name}, the halves the \
              kernel splits one cylinder into merged (origin is the axis point closest to the world origin). The reply ends with \
              `restored: true`; if the design could not be put back, also because someone else changed it meanwhile, the call is \
-             an error with `restored: false`, the values still applied and their expressions from before in `previous`. An \
+             an error with `restored: false`, the values can still be applied, and `previous` has their expressions from before. An \
              unknown parameter name is an error and nothing changes. Replaces the loop set_parameter, measure, body_topology, \
              set_parameter back. On a large design keep the reply small with `bodies` (only those bodies are measured and \
              their cylinders listed) and `summary: true` (measure as the measure tool's summary).",
@@ -4749,6 +4749,11 @@ fn compact_moved_points(o: &mut Map<String, Value>) {
     }
 }
 
+/// Why `check_parameters` left the design as it is. [`own_steps::REFUSED`] offers undo, which here
+/// would first take back the other change.
+const CHANGED_MEANWHILE: &str = "someone else changed the design while the values were tried (or the app finished rebuilding a design saved by \
+     another version), and going back would have removed that change";
+
 /// `check_parameters`: try parameter values and put the design back (#3380). The checkpoint is
 /// taken before anything changes; whatever happens after it, the design is restored, and a
 /// restore that fails is an error saying the values are still in. It is not restored when someone
@@ -4793,7 +4798,7 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
             } else {
                 "THE DESIGN STILL HOLDS THE TRIED VALUES: the checkpoint could not be restored. Set them back with set_parameter (or undo) before saving"
             });
-            reply["restore_error"] = json!(restore_error);
+            reply["restore_error"] = if restore_error == own_steps::REFUSED { json!(CHANGED_MEANWHILE) } else { json!(restore_error) };
             text_result(&reply, true, opts)
         }
     }
