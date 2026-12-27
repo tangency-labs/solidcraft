@@ -144,16 +144,30 @@ fn table_fingerprint(table: &[u8]) -> u32 {
     u32_at(table, 4).unwrap_or(0)
 }
 
-/// Whether `table` is a structurally valid numbered table built for `expected_fingerprint`.
+/// Whether `table` is a structurally valid numbered table built for `expected_fingerprint`, with
+/// monotonic in-bounds offsets and valid UTF-8 message slices.
 pub(crate) fn table_matches(table: &[u8], expected_fingerprint: u32) -> bool {
     let Some(count) = u32_at(table, 0).map(|n| n as usize) else { return false };
     if table_fingerprint(table) != expected_fingerprint {
         return false;
     }
-    let Some(header) = 8usize.checked_add(count.div_ceil(8)) else { return false };
-    let Some(offsets_bytes) = (count + 1).checked_mul(4) else { return false };
-    let Some(texts_start) = header.checked_add(offsets_bytes) else { return false };
-    table.len() >= texts_start
+    let Some(offsets_start) = 8usize.checked_add(count.div_ceil(8)) else { return false };
+    let Some(offsets_bytes) = count.checked_add(1).and_then(|n| n.checked_mul(4)) else { return false };
+    let Some(texts_start) = offsets_start.checked_add(offsets_bytes) else { return false };
+    let Some(texts_bytes) = table.get(texts_start..) else { return false };
+    let Ok(texts) = std::str::from_utf8(texts_bytes) else { return false };
+    let Some(mut prev) = u32_at(table, offsets_start).map(|n| n as usize) else { return false };
+    if prev != 0 || !texts.is_char_boundary(prev) {
+        return false;
+    }
+    for i in 1..=count {
+        let Some(next) = u32_at(table, offsets_start + i * 4).map(|n| n as usize) else { return false };
+        if next < prev || next > texts.len() || !texts.is_char_boundary(next) {
+            return false;
+        }
+        prev = next;
+    }
+    true
 }
 
 /// The text of `msg` in `table`, or `None` when the catalog lacks it, the table was made for
@@ -242,5 +256,29 @@ mod tests {
         for hostile in [&[][..], &[0xff; 3], &[0xff; 64]] {
             assert_eq!(lookup(leak(hostile.to_vec()), Msg::checked(7, 0xffff_ffff, "")), None);
         }
+    }
+
+    #[test]
+    fn table_matches_rejects_truncated_out_of_bounds_and_non_utf8_payloads() {
+        let fp = fingerprint(IDS);
+        let whole = encode(&IDS, |id| match id {
+            "ui.cancel" => Some("キャンセル"),
+            "ui.file" => Some("ファイル"),
+            _ => None,
+        })
+        .unwrap();
+        assert!(table_matches(&whole, fp));
+        // Truncating the UTF-8 text payload while keeping header, bitmap, and offsets intact.
+        let texts_start = 8 + IDS.len().div_ceil(8) + (IDS.len() + 1) * 4;
+        assert!(!table_matches(&whole[..texts_start], fp));
+        assert!(!table_matches(&whole[..whole.len() - 1], fp));
+        // Mid-character UTF-8 boundary offset.
+        let mut mid_char = whole.clone();
+        mid_char[texts_start - 16..texts_start - 12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!table_matches(&mid_char, fp));
+        // Invalid UTF-8 byte in the text payload.
+        let mut bad_utf8 = whole.clone();
+        bad_utf8[texts_start] = 0xff;
+        assert!(!table_matches(&bad_utf8, fp));
     }
 }

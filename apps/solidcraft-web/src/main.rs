@@ -662,7 +662,8 @@ mod web {
         drawing_fonts_asked: std::collections::HashSet<solidcraft_engine::sketch::fallback::WebFont>,
         drawing_fonts_done: DrawingFontsDone,
         /// Non-English message catalogs whose fetch has already been started this session.
-        locales_asked: std::collections::HashSet<&'static str>,
+        locales_in_flight: std::collections::HashSet<&'static str>,
+        locale_last_failed: Option<&'static str>,
         locales_done: LocalesDone,
         space_mouse: SpaceMouse,
         wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
@@ -1556,31 +1557,51 @@ mod web {
         }
 
         /// Fetch and install the active non-English message catalog on demand. English is embedded,
-        /// so an English session fetches nothing and an offline or failed fetch stays on English.
+        /// so an English session fetches nothing and an offline or failed fetch stays on English
+        /// until the user switches languages or reselects it.
         fn tick_locale(&mut self, ctx: &egui::Context) {
             for (id, res) in self.locales_done.borrow_mut().drain(..) {
+                self.locales_in_flight.remove(id);
+                let mut ok = false;
                 match res {
                     Ok((table, reading)) => {
                         if let Some(catalog) = solidcraft_ui_text::catalog(id) {
+                            let mut loaded = true;
                             if let Err(err) = catalog.load_packed_table(&table) {
                                 log::warn!("{err}");
+                                loaded = false;
                             }
                             if let Some(reading) = reading
                                 && let Err(err) = catalog.load_packed_reading(&reading)
                             {
                                 log::warn!("{err}");
+                                loaded = false;
                             }
-                            log::info!("loaded web locale catalog {id}");
-                            ctx.request_repaint();
+                            if loaded && catalog.is_loaded() {
+                                ok = true;
+                                log::info!("loaded web locale catalog {id}");
+                                ctx.request_repaint();
+                            }
                         }
                     }
                     Err(err) => log::warn!("failed to fetch locale catalog {id}: {err}"),
                 }
+                if ok {
+                    if self.locale_last_failed == Some(id) {
+                        self.locale_last_failed = None;
+                    }
+                } else {
+                    self.locale_last_failed = Some(id);
+                }
             }
             let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+            if self.locale_last_failed.is_some_and(|failed| failed != effective) {
+                self.locale_last_failed = None;
+            }
             if let Some(catalog) = solidcraft_ui_text::catalog(effective)
                 && !catalog.is_loaded()
-                && self.locales_asked.insert(catalog.id)
+                && self.locale_last_failed != Some(catalog.id)
+                && self.locales_in_flight.insert(catalog.id)
             {
                 let id = catalog.id;
                 let needs_reading = catalog.needs_reading_table();
@@ -2129,7 +2150,8 @@ mod web {
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
-                            locales_asked: Default::default(),
+                            locales_in_flight: Default::default(),
+                            locale_last_failed: None,
                             locales_done: Default::default(),
                             space_mouse: SpaceMouse::default(),
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),
