@@ -1704,3 +1704,30 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
     assert_eq!(run(false, &[1, 2], true, true), (1, 1));
     assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
 }
+
+/// (solidcraft#38863) A straight try that is said not to help is not made again along that edge
+/// during one feature: along another edge it is, in the next feature and in one inside it too, and
+/// outside any feature nothing is remembered.
+#[test]
+fn a_straight_try_is_given_up_along_its_edge_for_one_feature_only() {
+    let (one, other) = ([1.0, 2.0, 3.0], [1.0, 2.0, 3.5]);
+    no_more_straight_tries(&[one]);
+    assert!(straight_try_may_help(&[one]), "outside a feature");
+    for _ in 0..2 {
+        let _feature = StraightTries::of_one_feature();
+        assert!(straight_try_may_help(&[one, other]));
+        no_more_straight_tries(&[one]);
+        assert!(!straight_try_may_help(&[one]));
+        assert!(
+            !straight_try_may_help(&[other, one]),
+            "a chain with that edge"
+        );
+        assert!(straight_try_may_help(&[other]) && straight_try_may_help(&[]));
+        {
+            let _inside = StraightTries::of_one_feature();
+            assert!(straight_try_may_help(&[one]), "a feature of its own");
+        }
+        assert!(!straight_try_may_help(&[one]), "put back after it");
+    }
+    assert!(straight_try_may_help(&[one]));
+}

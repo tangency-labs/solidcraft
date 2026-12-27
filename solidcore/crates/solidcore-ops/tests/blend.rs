@@ -39221,15 +39221,27 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     );
 }
 
-/// #32976: a variable round on a knife edge that cannot be proved within its tolerance (between
-/// crossing R = 13.5 and R = 18.9 cylinders, 0.211 to 0.154 mm) is refused before minutes of
-/// proofs, and the body is left as it was. Its proof leaves no fewer spans unproved however often
-/// they are halved, and is given up on that, its spans cut no finer than a short proof's. The work is
-/// counted in the cancel token's polls: 30,314 before the refusal, 74,623 with spans cut to the
-/// certificate's own finest level, and 1,448,555 when the proof ran to its end, so a token
-/// cancelled after 50,000 lets only the first through.
+/// #32976: a variable round on a knife edge between crossing R = 13.5 and R = 18.9 cylinders, 0.211 to
+/// 0.154 mm. With its radius law fitted it cannot be proved within its tolerance, and that proof is
+/// given up early: it leaves no fewer spans unproved however often they are halved, and its spans are
+/// cut no finer than a short proof's. With the radius straight along the edge (#38863) it is proved
+/// and builds. The work is counted in the cancel token's polls: 85,026 for both, of which 30,314 are
+/// the proof given up. That one takes 74,623 with spans cut to the certificate's own finest level,
+/// and 1,448,555 when it runs to its end, so a token cancelled after 100,000 lets only the first
+/// through.
+///
+/// The edge runs over x = 4..9 at y^2 = 13.5^2 - x^2, z^2 = 18.9^2 - y^2, where the outward normals
+/// (x, y, 0) / 13.5 and -(0, y, z) / 18.9 are `turn` apart, cos turn = -y^2 / (13.5 * 18.9). A round of
+/// radius r takes r^2 (tan(turn / 2) - turn / 2) off each section, 0.15404 in all, were the walls flat
+/// across it. They curve towards the round, the post's by r / 13.5 and the bar's by r / 18.9, and it
+/// takes 1.15 % less: 0.152270. That is the volume between the walls and the balls, summed over
+/// slices across x. In each, along rays from the edge at angles f in the plane of the depths (u, v)
+/// under the two walls, y^2 = (13.5 - u)^2 - x^2 and z^2 = (18.9 + v)^2 - y^2, up to the first of the
+/// balls whose centres lie u = v = r deep in the plane square to the edge at each of its points. 6
+/// slices and 32 rays, half as many rays, twice as many slices and balls read twice as far apart
+/// differ by 0.0035 % at most, so the limit is 0.01 %.
 #[test]
-fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
+fn issue_32976_a_knife_edge_round_is_proved_with_its_radius_straight() {
     use solidcore_ops::cancel::{within, CancelToken};
     use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
     use solidcore_ops::BooleanOp;
@@ -39263,9 +39275,9 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
     let edge = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
         .unwrap()
         .unwrap()[0];
-    let before = part.to_record().unwrap().0;
-    let token = CancelToken::after_polls(50_000);
-    let refused = within(&token, || {
+    let before = part.volume(1.0e-9).unwrap();
+    let token = CancelToken::after_polls(100_000);
+    within(&token, || {
         fillet_variable_from(
             &part,
             edge,
@@ -39274,10 +39286,13 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
             &[0.0, 0.0, 1.0, 1.0],
             &[0.211, 0.154],
         )
-    });
-    let e = refused.unwrap_err();
-    assert!(!matches!(e, Error::Cancelled), "{e:?}");
-    assert_eq!(part.to_record().unwrap().0, before);
+    })
+    .unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+
+    let taken = before - part.volume(1.0e-9).unwrap();
+    let want = 0.152_270;
+    assert!((taken - want).abs() < 1.0e-4 * want, "{taken} vs {want}");
 }
 
 /// #32976: a chain on a knife edge that was refused before its rounds could be tried (its edges'

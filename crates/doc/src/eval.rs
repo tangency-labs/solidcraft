@@ -14182,6 +14182,8 @@ impl Model {
                         // is the result, whether the check ran in line or beside the features after.
                         let mut check_refusal = refused.clone().filter(|_| retry_refused);
                         let mut at = start_at;
+                        // What failed for good in the fast run is not tried again in the certified.
+                        let _feature = kernel::rigor::OneFeature::begins();
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).

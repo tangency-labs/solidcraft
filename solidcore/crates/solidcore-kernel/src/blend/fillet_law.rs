@@ -92,6 +92,12 @@ pub enum RunOn {
     PerEnd,
 }
 
+/// The pieces ([`GN_SHORT_PIECES`]) the proofs of a fillet whose laws go on straight past their fit
+/// ([`PastFit::straight`]) enclose before they are given up. Of 205 rounds that build so in a set of
+/// 500 on notched rims (2026-12-26), the hardest needs 914; those that do not build ran on to any
+/// limit, about 12 ms a piece.
+const GN_STRAIGHT_PIECES: usize = 1200;
+
 /// The pieces the short proofs of one fillet have enclosed (not upstream, #32976), counted across
 /// its laws, its edges and its tries: every law of the fillet carries a clone of one counter. Its
 /// rounds are solved one after another, so what is left at each proof is the same on every machine.
@@ -99,9 +105,9 @@ pub enum RunOn {
 pub struct ProofWork(Arc<AtomicUsize>);
 
 impl ProofWork {
-    /// The pieces left of [`GN_SHORT_PIECES`].
-    fn left(&self) -> usize {
-        GN_SHORT_PIECES.saturating_sub(self.0.load(Ordering::Relaxed))
+    /// The pieces left of `most`.
+    fn left(&self, most: usize) -> usize {
+        most.saturating_sub(self.0.load(Ordering::Relaxed))
     }
 
     /// Counts `pieces` more.
@@ -121,6 +127,40 @@ impl RoundingLetBy {
     #[must_use]
     pub fn any(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// How a law fitted along its edge's length ([`FilletLaw::along_arc_length`]) goes on past the end
+/// of its fit (not upstream, solidcraft#38863), and whether one of a fillet's laws ran away there:
+/// every law of the fillet carries a clone.
+#[derive(Debug, Clone, Default)]
+pub struct PastFit {
+    straight: bool,
+    ran_away: Arc<AtomicBool>,
+    unproved: Arc<AtomicBool>,
+}
+
+impl PastFit {
+    /// Straight on from the fit's end, in place of its last piece's polynomial.
+    #[must_use]
+    pub fn straight() -> Self {
+        Self {
+            straight: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the last piece's polynomial left the straight line for one of the laws.
+    #[must_use]
+    pub fn ran_away(&self) -> bool {
+        self.ran_away.load(Ordering::Relaxed)
+    }
+
+    /// Whether a surface built by one of the laws was left unproved, so that a finer build of the
+    /// round may still come out.
+    #[must_use]
+    pub fn unproved(&self) -> bool {
+        self.unproved.load(Ordering::Relaxed)
     }
 }
 
@@ -168,6 +208,8 @@ pub struct FilletLaw {
     pub divides_at_rounding: bool,
     /// Not upstream: what tells the fillet that a jump was let by as rounding.
     pub rounding_let_by: RoundingLetBy,
+    /// Not upstream: how the law goes on past its fit along the edge's length.
+    pub past_fit: PastFit,
 }
 
 impl FilletLaw {
@@ -188,6 +230,7 @@ impl FilletLaw {
             proof_work: None,
             divides_at_rounding: false,
             rounding_let_by: RoundingLetBy::default(),
+            past_fit: PastFit::default(),
         }
     }
 
@@ -214,9 +257,20 @@ impl FilletLaw {
         self
     }
 
+    /// This law going on past its fit as `past_fit` says, the whole fillet's. A round that goes on
+    /// straight is only tried once the fillet was refused, so its surface is proved the short way
+    /// ([`Self::proves_shortly`]): proved as the first try's is, a refusal of 9 s took 5 minutes.
+    #[must_use]
+    pub fn with_past_fit(mut self, past_fit: &PastFit) -> Self {
+        self.past_fit = past_fit.clone();
+        self.short_proof |= past_fit.straight;
+        self
+    }
+
     /// Whether the round's surface is proved with coarser pieces and a limit on the work
     /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
-    /// round that runs on per end, or along a chain that was refused before. A round tried
+    /// round that runs on per end, along a chain that was refused before, or straight on past its
+    /// law's fit. A round tried
     /// before is proved as it was.
     #[must_use]
     pub fn proves_shortly(&self) -> bool {
@@ -233,9 +287,19 @@ impl FilletLaw {
     /// The pieces a short proof of this law's round may still enclose.
     #[must_use]
     pub fn proof_pieces_left(&self) -> usize {
+        let most = if self.past_fit.straight {
+            GN_STRAIGHT_PIECES
+        } else {
+            GN_SHORT_PIECES
+        };
         self.proof_work
             .as_ref()
-            .map_or(GN_SHORT_PIECES, ProofWork::left)
+            .map_or(most, |work| work.left(most))
+    }
+
+    /// Notes that a short proof of this law's round did not hold ([`PastFit::unproved`]).
+    pub fn note_unproved(&self) {
+        self.past_fit.unproved.store(true, Ordering::Relaxed);
     }
 
     /// Counts the pieces a short proof of this law's round enclosed.

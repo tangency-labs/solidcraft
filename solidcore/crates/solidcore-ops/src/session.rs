@@ -629,6 +629,51 @@ fn settling<T>(
     (first, Some(false))
 }
 
+/// The edges whose variable round did not build with its law going on straight past its fit
+/// (`fitted_or_straight_past` in `blend`, tangency-labs/solidcraft#38863), remembered while it
+/// lives: one feature asks for the same round up to four times, along the edge's tangent chain and
+/// along the edge alone, first without proofs and then with them. An edge is known by the middle of
+/// its curve. Holds the thread's earlier state and puts it back.
+#[must_use = "the edges are forgotten when the value is dropped"]
+pub struct StraightTries(Option<Vec<[f64; 3]>>);
+
+thread_local! {
+    /// The edges [`StraightTries`] remembers; `None` outside one.
+    static STRAIGHT_TRIES: std::cell::RefCell<Option<Vec<[f64; 3]>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl StraightTries {
+    /// Remembers them for the feature this thread works on until it is dropped.
+    pub fn of_one_feature() -> Self {
+        Self(STRAIGHT_TRIES.with(|c| c.replace(Some(Vec::new()))))
+    }
+}
+
+impl Drop for StraightTries {
+    fn drop(&mut self) {
+        STRAIGHT_TRIES.with(|c| c.replace(self.0.take()));
+    }
+}
+
+/// Whether a straight try is worth making for a round along the edges with the middles `edges`:
+/// not where [`no_more_straight_tries`] was said of one of them ([`StraightTries`]).
+pub(crate) fn straight_try_may_help(edges: &[[f64; 3]]) -> bool {
+    STRAIGHT_TRIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_none_or(|given_up| !given_up.iter().any(|e| edges.contains(e)))
+    })
+}
+
+/// No further straight try along the edges with the middles `edges` ([`StraightTries`]).
+pub(crate) fn no_more_straight_tries(edges: &[[f64; 3]]) {
+    STRAIGHT_TRIES.with(|c| {
+        if let Some(given_up) = c.borrow_mut().as_mut() {
+            given_up.extend_from_slice(edges);
+        }
+    });
+}
+
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
 /// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862) where it was refused after some were added; what it answers then

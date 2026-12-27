@@ -2797,6 +2797,7 @@ mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
 mod fillet_rim_touching_a_foot_saved;
 mod fillet_thin_round_end_saved;
+mod fillet_variable_notched_rim;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;

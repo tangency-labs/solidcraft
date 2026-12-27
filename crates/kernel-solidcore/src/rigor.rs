@@ -52,6 +52,10 @@ pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// What the kernel remembers of its tries at one feature's variable rounds, so that one that cannot
+/// come out is not made again when the round is asked for along another chain or with its proofs.
+pub use solidcore_ops::session::StraightTries;
+
 /// Whether this thread's kernel work is a second try ([`second_try`]), for the work it hands to
 /// other threads.
 pub(crate) fn is_second_try() -> bool {
