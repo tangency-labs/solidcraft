@@ -33,9 +33,9 @@ fn free_at(folder: &Path) -> Option<u64> {
 fn free_at(folder: &Path) -> Option<u64> {
     let disks = sysinfo::Disks::new_with_refreshed_list_specifics(sysinfo::DiskRefreshKind::nothing().with_storage()).ok()?;
     disks
-        .list()
         .iter()
-        .filter(|disk| folder.starts_with(disk.mount_point()))
+        // A size the system did not give reads as 0.
+        .filter(|disk| disk.total_space() > 0 && folder.starts_with(disk.mount_point()))
         .max_by_key(|disk| disk.mount_point().as_os_str().len())
         .map(sysinfo::Disk::available_space)
 }
