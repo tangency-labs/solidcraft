@@ -9641,7 +9641,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 && beste.v.iter().any(|(_, edge)| {
                     matches!(edge, Hit::Edge { body: owner, index, mid, .. }
                         if owner == body && mid.dist(*point) <= 1e-6 * (1.0 + point.len())
-                            && st.body(body).is_some_and(|b| b.body.edge_is_line(*index)))
+                            && st.body(body).is_some_and(|b| b.body.edge_line(*index).is_some()))
                 });
             if direct_middle || *dd >= crate::snap_wake::REACH || *dd >= other_vertex || (*dd >= crate::snap_wake::ON && *dd >= edge_near) {
                 return false;

@@ -2004,7 +2004,7 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
         return placement_of_body(&app.session, &slot.point.body).and_then(|path| slot.sketch_point(&app.session, &path)).unwrap_or(sel);
     }
     if let Sel::Edge { body, index, .. } = &sel
-        && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.edge_is_line(*index))
+        && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.edge_line(*index).is_some())
     {
         return sel;
     }
