@@ -1464,6 +1464,59 @@ pub(crate) fn point_classify_by_index(
     )
 }
 
+/// Whether some of a face's loops alone, `loops`, show that [`point_classify`] of `uv` with the
+/// face's every loop does not end inside the face: the point is on an edge or a vertex of theirs,
+/// outside the outer loop or in a hole. `false` when they do not show it. Not upstream.
+///
+/// With every loop, the same vertices are tested among the others, and the same walks are made
+/// among the others. One of them ends the classification on the boundary or outside the face,
+/// unless another loop's does so first, and none can end it inside: that takes every loop. Only
+/// the surface's trimmed cache answers before the loops, so a face where it applies is never
+/// told here.
+///
+/// # Errors
+///
+/// Those of [`point_classify`] that are not a failure to classify the point.
+pub(crate) fn is_off_face_by_loops(
+    k: &Kernel,
+    b: crate::topology::BrepEdit<'_>,
+    f: FaceId,
+    uv: Point2,
+    source_tolerance: f64,
+    loops: &[LoopId],
+) -> Result<bool> {
+    let mut b = QueryTopology::Mutable(b);
+    let Some(surface) = b.face(f)?.surface.as_ref().filter(|_| !loops.is_empty()) else {
+        return Ok(false);
+    };
+    let face_owned = surface.face()?.is_some();
+    match surface.take_trim_cache() {
+        TrimCacheSlot::Stored(cache) => {
+            let applies = trim_cache_applies(&cache, face_owned);
+            Surface::store_trim_cache(*cache);
+            if applies {
+                return Ok(false);
+            }
+        }
+        TrimCacheSlot::Empty => {}
+        TrimCacheSlot::CheckedOut => return Ok(false),
+    }
+    let mut pc = PointClassification::new(source_tolerance);
+    let opts = PointClassifyOptions {
+        src_zone_tol_3d: source_tolerance,
+        do_boundary_intersections: true,
+        use_uv_classification: true,
+        tgt_loops_only: true,
+        tgt_loops: Some(loops),
+        ..PointClassifyOptions::default()
+    };
+    match point_classify_with_topology(k, &mut b, f, uv, &mut pc, opts, None, None, None, None) {
+        Ok(()) => Ok(pc.point_class() != PointClassType::Face),
+        Err(error) if error.is_unported_or_cancelled() => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 fn cache_is_current<O: Copy + PartialEq>(cache: &SurfaceCache<O>) -> bool {
     cache.have_t_surface_cache
         && cache.face_containment_done == FaceContainment::Done
@@ -5942,6 +5995,69 @@ pub(crate) mod tests {
         let v0 = b.vertex_list()[0];
         b.vertex_mut(v0).unwrap().tolerance = 1e-3;
         assert!(!idx.is_fresh(&b));
+    }
+
+    /// What some of a plate's loops say of a point is so with all of them: a point on, in or a
+    /// hair off one hole of nine, on the outline or outside it is not inside the face, and one
+    /// that the loops asked leave open is asked again.
+    #[test]
+    fn a_point_told_by_some_loops_is_told_the_same_by_all() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 3.0).unwrap();
+        for i in 0..9 {
+            let (x, y) = (5.0 + 12.0 * f64::from(i % 3), 5.0 + 12.0 * f64::from(i / 3));
+            let tool = if i % 2 == 0 {
+                create_box(&mut k, Point3::new(x, y, -1.0), 5.0, 5.0, 5.0)
+            } else {
+                create_cylinder(&mut k, Point3::new(x + 2.5, y + 2.5, -1.0), 2.5, 5.0)
+            };
+            b = boolean_difference(&mut k, b, tool.unwrap()).unwrap();
+        }
+        let holed: Vec<FaceId> = faces_with_loops(&b, 10);
+        assert_eq!(holed.len(), 2, "top and underside");
+        let (mut told, mut open) = (0, 0);
+        for f in holed {
+            let loops = fp2::loops(&b, f, false, None).unwrap();
+            let domain = b.face(f).unwrap().uv_domain;
+            let size = domain.size();
+            for some in loops.iter().map(|&l| vec![l]).chain([loops[..3].to_vec()]) {
+                for i in 0..=80 {
+                    for j in 0..=80 {
+                        // half a millimetre apart, on the holes' sides too, and a hair off them
+                        let off = f64::from((i + j) % 3) * 2e-7;
+                        let uv = Point2::new(
+                            domain.min.x + size.x * (f64::from(i) / 80.0) + off,
+                            domain.min.y + size.y * (f64::from(j) / 80.0) - off,
+                        );
+                        if !is_off_face_by_loops(&k, (&mut b).into(), f, uv, 1e-6, &some).unwrap() {
+                            open += 1;
+                            continue;
+                        }
+                        told += 1;
+                        let mut pc = PointClassification::new(1e-6);
+                        let _ = point_classify(
+                            &k,
+                            &mut b,
+                            f,
+                            uv,
+                            &mut pc,
+                            PointClassifyOptions::default(),
+                        );
+                        assert_ne!(pc.point_class(), PointClassType::Face, "{uv:?} by {some:?}");
+                    }
+                }
+            }
+        }
+        assert!(told > 2000 && open > 20000, "{told} told, {open} open");
+    }
+
+    fn faces_with_loops(b: &Brep, count: usize) -> Vec<FaceId> {
+        let faces = crate::topology::brep::p1::faces(b, None).unwrap();
+        let has = |&f: &FaceId| fp2::loops(b, f, false, None).unwrap().len() == count;
+        faces.into_iter().filter(has).collect()
     }
 
     #[test]

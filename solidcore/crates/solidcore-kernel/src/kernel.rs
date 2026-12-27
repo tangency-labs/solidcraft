@@ -1303,6 +1303,7 @@ pub struct WorkCounters {
     moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    split_child_classifications: Cell<u64>,
     split_face_definitions: Cell<u64>,
     strip_face_pairs: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
@@ -1827,6 +1828,14 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Those of [`Self::split_face_classifications`] made against every loop of one of the two
+    /// faces: a point on the edge between them needs that on the small one alone, not on a plate
+    /// with a thousand holes the small one was split off. Not the fork's.
+    #[must_use]
+    pub fn split_child_classifications(&self) -> u64 {
+        self.split_child_classifications.get()
+    }
+
     /// Definitions still to be imprinted, or imprinted already, that a boolean's imprint
     /// looks at to tell which of the two faces a face was just split into they lie on
     /// (`ProtoTopologyManager::update_faces`): the ones that split can move, not every one of
@@ -2283,6 +2292,7 @@ impl WorkCounters {
         self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.split_child_classifications.set(0);
         self.split_face_definitions.set(0);
         self.strip_face_pairs.set(0);
         self.fillet_split_face_classifications.set(0);
@@ -2532,6 +2542,12 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one point classified by every loop of one of the faces a face was split into.
+    pub(crate) fn add_split_child_classification(&self) {
+        self.split_child_classifications
+            .set(self.split_child_classifications.get().saturating_add(1));
     }
 
     /// Counts one definition looked at after a face was split into two.
@@ -2855,6 +2871,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_child_classifications,
             split_face_definitions,
             strip_face_pairs,
             fillet_split_face_classifications,
@@ -2963,6 +2980,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_child_classifications,
             split_face_definitions,
             strip_face_pairs,
             fillet_split_face_classifications,

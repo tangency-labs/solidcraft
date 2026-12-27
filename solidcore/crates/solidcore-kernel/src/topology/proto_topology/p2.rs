@@ -187,7 +187,7 @@ use crate::query::face::p2::FaceClassifyIndex;
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
-use crate::topology::VertexId;
+use crate::topology::{LoopId, VertexId};
 
 mod imprint_ends;
 
@@ -326,6 +326,31 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _index: Option<&FaceClassifyIndex>,
     ) -> Result<PointClassType> {
         self.face_point_classify_uv(k, face, uv, source_tolerance)
+    }
+    /// Not upstream: the few loops of `face` along the face `child` that was split off it, when
+    /// a point can be told faster by them than by the face's every loop; else none.
+    ///
+    /// # Errors
+    ///
+    /// Those of the implementation's topology walk.
+    fn face_loops_beside(&self, _face: O, _child: O) -> Result<Vec<LoopId>> {
+        Ok(Vec::new())
+    }
+    /// Not upstream: whether `loops` of `face` alone show that
+    /// [`ProtoBrep::face_point_classify_uv`] does not find `uv` inside the face.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ProtoBrep::face_point_classify_uv`].
+    fn face_is_missed_by_loops(
+        &mut self,
+        _k: &Kernel,
+        _face: O,
+        _uv: Point2,
+        _source_tolerance: f64,
+        _loops: &[LoopId],
+    ) -> Result<bool> {
+        Ok(false)
     }
     /// `SmFace::SetUVDomain`.
     fn set_face_uv_domain(&mut self, face: O, domain: Extent2d) -> Option<()>;
@@ -1009,6 +1034,40 @@ impl Default for ChildIndex {
     }
 }
 
+/// Not upstream: what the classifications of [`ProtoTopologyManager::update_faces`] keep of one
+/// child of a split face.
+#[derive(Default)]
+struct SplitChild {
+    /// Its loops along the other child, once asked for ([`ProtoBrep::face_loops_beside`]).
+    beside: Option<Vec<LoopId>>,
+    index: ChildIndex,
+}
+
+impl SplitChild {
+    /// Whether `uv` is inside `face`, this child. A point beside the small face split off a face
+    /// with many holes (a corner of the pocket that made it) is on an edge the two share, so the
+    /// large face's one loop there tells that it is not inside it, and the other holes are not
+    /// gone over for it.
+    fn holds<O: ClassObject>(
+        &mut self,
+        k: &Kernel,
+        brep: &mut impl ProtoBrep<O>,
+        (face, other): (O, O),
+        uv: Point2,
+        tolerance: f64,
+    ) -> Result<bool> {
+        let beside = match &mut self.beside {
+            Some(beside) => beside,
+            none => none.insert(brep.face_loops_beside(face, other)?),
+        };
+        if !beside.is_empty() && brep.face_is_missed_by_loops(k, face, uv, tolerance, beside)? {
+            return Ok(false);
+        }
+        k.work_counters.add_split_child_classification();
+        Ok(self.index.classify(k, brep, face, uv, tolerance)? == PointClassType::Face)
+    }
+}
+
 impl ChildIndex {
     fn classify<O: ClassObject>(
         &mut self,
@@ -1037,8 +1096,8 @@ impl ChildIndex {
     }
 }
 
-/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero. `indices` are the two
-/// faces' (not upstream): the B-rep stays as it is between the calls that share them.
+/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero. `children` keep what is
+/// known of the two faces (not upstream): the B-rep stays as it is between the calls that share them.
 fn classify_param_on_faces<O: ClassObject>(
     k: &Kernel,
     brep: &mut impl ProtoBrep<O>,
@@ -1048,7 +1107,7 @@ fn classify_param_on_faces<O: ClassObject>(
     domain1: &Extent2d,
     face2: O,
     domain2: &Extent2d,
-    indices: &mut [ChildIndex; 2],
+    children: &mut [SplitChild; 2],
 ) -> Result<i32> {
     let in_face1 = domain1.contains_point(uv, EFF_ZERO);
     let in_face2 = domain2.contains_point(uv, EFF_ZERO);
@@ -1064,11 +1123,11 @@ fn classify_param_on_faces<O: ClassObject>(
         zone_tol_for_xsect_result(k, brep, face1, face2)?
     };
     k.work_counters.add_split_face_classification();
-    let [index1, index2] = indices;
-    if index1.classify(k, brep, face1, uv, tolerance)? == PointClassType::Face {
+    let [child1, child2] = children;
+    if child1.holds(k, brep, (face1, face2), uv, tolerance)? {
         return Ok(1);
     }
-    if index2.classify(k, brep, face2, uv, tolerance)? == PointClassType::Face {
+    if child2.holds(k, brep, (face2, face1), uv, tolerance)? {
         return Ok(2);
     }
     Ok(0)
@@ -4995,7 +5054,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // definition left on a face cut to a detailed outline is classified at each split of
         // it, so going over the face's loops for each made the cost of one split the number
         // of definitions times that of the face's edges. Nothing below edits the B-rep.
-        let mut indices = [ChildIndex::default(), ChildIndex::default()];
+        let mut children = [SplitChild::default(), SplitChild::default()];
 
         // move VertexDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
         let mut moved_any_vd = false;
@@ -5021,7 +5080,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
-                &mut indices,
+                &mut children,
             )?;
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // its imprinted vertex is on (`final_vertices_child`).
@@ -5073,7 +5132,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
-                &mut indices,
+                &mut children,
             )?;
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // the imprinted vertices at its ends are on (`final_vertices_child`).
