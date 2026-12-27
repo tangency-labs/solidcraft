@@ -3211,6 +3211,7 @@ mod tests {
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
@@ -3247,6 +3248,7 @@ mod tests {
     /// `doc.open` can take that evaluation without changing the source file (#29965).
     #[test]
     fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
@@ -3365,6 +3367,7 @@ mod tests {
     /// the design they save does not rebuild in full every time it opens.
     #[test]
     fn a_design_saved_after_a_step_insert_waits_for_its_check_and_keeps_its_model() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         let step = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.step", std::process::id())));
         let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
         // A cached import would come back checked: this insert must make its own check.
