@@ -1040,6 +1040,52 @@ fn a_turned_step_shelled_outward_keeps_the_wall_beside_its_opening() {
     }
 }
 
+/// #42230, bherbruck's measurements: the hollow pushed out through an opening went on into the wall of
+/// what stands across a gap. Two blocks a gap apart in one body, the four parts of the issue with their
+/// volumes by hand; and a U with the inner face of one arm open, at three sizes and slots from 1.25 to 4
+/// walls wide, all too small before.
+///
+/// The U by hand, in its section: the outer body is the rectangle grown by `o` on each side, less the
+/// slot with the wall `o` on its floor and on the other arm. The hollow is the rectangle shrunk by `i`,
+/// less the slot, `i` deeper and wider on the other arm's side; the open face stays in both.
+#[test]
+fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
+    let blocks = [
+        ([100.0, 80.0, 60.0], [110.0, 10.0, 0.0, 70.0, 60.0, 50.0], [100.0, 40.0, 30.0], 5.0, "outside", 307_500.0),
+        ([38.17, 36.4, 33.49], [39.17, 0.0, 0.0, 47.66, 31.05, 29.44], [38.17, 15.525, 14.72], 1.0, "both", 14_151.57),
+        ([31.17, 31.4, 37.2], [32.17, 0.0, 0.0, 38.92, 37.51, 31.26], [32.17, 15.7, 15.63], 1.0, "outside", 13_842.60),
+        ([171.57, 155.27, 102.53], [179.57, 0.0, 0.0, 125.99, 155.17, 115.52], [179.57, 77.585, 51.265], 8.0, "outside", 1_834_443.38),
+    ];
+    for ([l, w, h], [x, y, z, l2, w2, h2], pick, t, direction, want) in blocks {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
+        run(&mut s, "solid.box", json!({"corner": [x, y, z], "length": l2, "width": w2, "height": h2, "operation": "new"}));
+        run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [pick], "thickness": t, "direction": direction}));
+        let got = volume(&s);
+        assert!((got - want).abs() < 0.01, "{l} x {w} x {h}, {direction} {t}: volume {got}, want {want}");
+    }
+    for size in [40.0, 100.0, 400.0] {
+        let (arm, h, floor, w, t) = (0.3 * size, 0.5 * size, 0.15 * size, 0.4 * size, 0.04 * size);
+        for walls in [1.25, 1.5, 2.0, 2.5, 4.0] {
+            let slot = walls * t;
+            let l = 2.0 * arm + slot;
+            for (direction, o, i) in [("outside", t, 0.0), ("both", t / 2.0, t / 2.0)] {
+                let mut s = crate::session();
+                run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
+                run(&mut s, "solid.box", json!({"corner": [arm, 0, floor], "length": slot, "width": w, "height": h - floor, "operation": "cut"}));
+                run(&mut s, "solid.shell", json!({"faces": [[arm, w / 2.0, (h + floor) / 2.0]], "thickness": t, "direction": direction}));
+                sound(&s);
+                let deep = h - floor;
+                let outer = ((l + 2.0 * o) * (h + 2.0 * o) - (slot - o) * deep) * (w + 2.0 * o);
+                let hollow = ((l - 2.0 * i) * (h - 2.0 * i) - (slot + i) * deep) * (w - 2.0 * i);
+                let (got, want) = (volume(&s), outer - hollow);
+                assert!((got - want).abs() < 1e-6 * want, "{size} mm {direction}, slot of {walls} walls: volume {got}, want {want}");
+            }
+        }
+    }
+}
+
 /// #42475: a picked face that runs smoothly into its neighbours moves out with them, so a hollow
 /// cut flush ends a wall short of it and the shell would come out closed, with nothing said. It has
 /// to be open. A block with one rounded end (a half cylinder of radius `r`, the block's sides its
