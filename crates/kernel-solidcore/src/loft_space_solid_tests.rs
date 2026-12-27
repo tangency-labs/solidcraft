@@ -174,19 +174,20 @@ fn a_loft_that_would_pass_through_itself_is_refused() {
 
 /// An end that passes through the walls outside the sections' planes: from a 40 × 40 square of
 /// arcs, 8 up over two sides and 8 down over the others, to a flat 8 × 8 square 1 above its corners
-/// (sewn by hand a closed body of 661 mm³), and to one 1.5 above. Under a side that dips, the wall
-/// to the small square rises 9 over its 16 in, 0.56 to 1, and the end over the loop starts out
-/// steeper, at 0.65 to 1 over the middle of the side. So the wall is under the end there for more
-/// than half its way up, by up to 0.4, all of it below the first section's plane, where cuts
-/// between the two sections see nothing.
+/// (sewn by hand a closed body of 661 mm³), and to ones 1.5 and 2 above. Under a side that dips,
+/// the wall to the small square rises 9 over its 16 in, 0.56 to 1, and the end over the loop starts
+/// out steeper, at 0.67 to 1 over the middle of the side. So the wall is under the end there for
+/// more than half its way up, by up to 0.4 (0.07 with the square 2 above), all of it below the
+/// first section's plane, where cuts between the two sections see nothing.
 ///
-/// To one 4 above, the wall rises 12 over the 16, stays above the end, and the loft is made. Over
-/// the plan of the walls the arcs raise two sides as much as they lower the other two, so the
-/// volume is the one between flat squares: 4/3 · (40² + 40 · 8 + 8²) = 7936/3.
+/// To one 3 above, the wall rises 11 over the 16, 0.69 to 1, stays above the end, and the loft is
+/// made; so it is to one 4 above. Over the plan of the walls the arcs raise two sides as much as
+/// they lower the other two, so the volume is the one between flat squares, z above each other:
+/// z/3 · (40² + 40 · 8 + 8²), 1984 and 7936/3.
 #[test]
 fn an_end_that_passes_through_the_walls_below_the_first_section_is_refused() {
     let both = |z: f64| [vec![arched(20.0, 0.0, 8.0), square(4.0, z)], vec![square(4.0, -z), arched(20.0, 0.0, 8.0)]];
-    for z in [1.0, 1.5] {
+    for z in [1.0, 1.5, 2.0] {
         // The second the other way up, past the last section's plane.
         for (sections, way) in both(z).into_iter().zip(["above", "below"]) {
             let crossed = loft(&sections).map(|(b, _)| measure(&b).unwrap().volume);
@@ -194,10 +195,12 @@ fn an_end_that_passes_through_the_walls_below_the_first_section_is_refused() {
             assert!(matches!(&crossed, KernelError::Failed(m) if m.contains("would pass through itself")), "{z} {way}: {crossed:?}");
         }
     }
-    for (sections, way) in both(4.0).into_iter().zip(["above", "below"]) {
-        let (b, _) = loft(&sections).unwrap_or_else(|e| panic!("4 {way}: {e}"));
-        let v = solid(&b, 6, 12, way);
-        assert!(close(v, 7936.0 / 3.0, 1e-6), "4 {way}: {v}");
+    for z in [3.0, 4.0] {
+        for (sections, way) in both(z).into_iter().zip(["above", "below"]) {
+            let (b, _) = loft(&sections).unwrap_or_else(|e| panic!("{z} {way}: {e}"));
+            let v = solid(&b, 6, 12, way);
+            assert!(close(v, z / 3.0 * 1984.0, 1e-6), "{z} {way}: {v}");
+        }
     }
 }
 
