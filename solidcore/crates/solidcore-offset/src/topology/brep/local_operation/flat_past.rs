@@ -2007,8 +2007,8 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether something leans over the `floor`: whether a wall that stands on it ends at the top at
-/// a face that looks down, and is not one of the deck's.
+/// Whether something leans over the `floor`: whether the walls that stand on it, and on the steps
+/// they end at, come at the top to a face that looks down and is not one of the deck's.
 fn is_closed_over(
     k: &Kernel,
     b: &mut Brep,
@@ -2017,20 +2017,27 @@ fn is_closed_over(
     floor: FaceId,
 ) -> Result<bool> {
     let known = |g: &FaceId| deck.faces.contains(g) || m.picked.contains(g);
-    for e in face4::edges(b, floor, None, false, None)? {
-        for wall in edge::faces(b, e, None)? {
-            if wall == floor || known(&wall) || edge_inward(k, b, e, wall)?.dot(m.n) <= 1e-9 {
+    // each face with whether it is level
+    let (mut seen, mut next) = (vec![floor], vec![(floor, true)]);
+    while let Some((f, level)) = next.pop() {
+        for e in face4::edges(b, f, None, false, None)? {
+            // (a wall is left at its top)
+            if !level && edge_inward(k, b, e, f)?.dot(m.n) >= -1e-9 {
                 continue;
             }
-            for top in face4::edges(b, wall, None, false, None)? {
-                for roof in edge::faces(b, top, None)? {
-                    if roof != wall
-                        && !known(&roof)
-                        && outward(k, b, roof)?.is_some_and(|(_, n)| n.dot(m.n) < -1e-9)
-                        && edge_inward(k, b, top, wall)?.dot(m.n) < -1e-9
-                    {
-                        return Ok(true);
-                    }
+            for g in edge::faces(b, e, None)? {
+                if g == f || known(&g) {
+                    continue;
+                }
+                let up = outward(k, b, g)?.map(|(_, n)| n.dot(m.n));
+                if !level && up.is_some_and(|up| up < -1e-9) {
+                    return Ok(true);
+                }
+                let step = up.is_some_and(|up| up >= 1.0 - 1e-9);
+                let goes_on = !level && step || edge_inward(k, b, e, g)?.dot(m.n) > 1e-9;
+                if goes_on && !seen.contains(&g) {
+                    seen.push(g);
+                    next.push((g, step));
                 }
             }
         }

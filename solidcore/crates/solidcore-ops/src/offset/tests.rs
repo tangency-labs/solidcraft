@@ -27060,7 +27060,7 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// the wall ends, and a step that ends inside the hole ends the wall no further than itself, also
 /// where its end wall is seen over the hole alone or its floor is drilled in two: those moves are
 /// refused, or right. So are those of a pocket's wall that ends at the floor of a closed groove
-/// under the hole: over the groove it goes on.
+/// under the hole, also of one with a step in it: over the groove it goes on.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -27176,7 +27176,15 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
     };
     let groove_hidden = |plate: Body| closed_groove(plate, 9.5);
     let groove_seen = |plate: Body| closed_groove(plate, 10.5);
-    let cases: [(&str, Cuts<'_>, f64, f64); 11] = [
+    // the same wall, and a groove that is wider and longer over a step at z 8.2, where it is closed
+    let stepped_groove = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0));
+        let b = cut(b, make_box([9.6, 5.0, 7.5], [1.0, 10.0, 0.7]).unwrap());
+        cut(b, make_box([9.4, 3.0, 8.2], [3.6, 14.0, 1.5]).unwrap())
+    };
+    let cases: [(&str, Cuts<'_>, f64, f64); 12] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -27197,6 +27205,12 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
             &groove_seen,
             30.0,
             0.79,
+        ),
+        (
+            "a wall that a closed groove with a step ends",
+            &stepped_groove,
+            30.0,
+            0.75,
         ),
     ];
     let mut wrong = Vec::new();
