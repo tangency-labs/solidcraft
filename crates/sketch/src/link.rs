@@ -8,7 +8,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::edge_ends::same_place;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -441,6 +441,27 @@ pub struct SketchPlacement {
     pub placement: [[f64; 4]; 4],
 }
 
+/// How the curves of a section link (an `Intersect` of a body or a face) are read from the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionReading {
+    /// From the exact faces, as every link made since 0.69.0.
+    #[default]
+    Exact,
+    /// As up to 0.68.0: lines, arcs and circles fitted to the cut display mesh, where a face has no
+    /// section by its axis. The link keeps the curves later features name (#40999).
+    Sampled,
+    /// Saved by a release that did not say which: its next reading tells, and the session stores the
+    /// answer before the design's first edit.
+    Unsettled,
+}
+
+impl SectionReading {
+    fn is_exact(&self) -> bool {
+        *self == Self::Exact
+    }
+}
+
 /// One link and its state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Link {
@@ -515,6 +536,9 @@ pub struct Link {
     /// follow edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scan_fit: bool,
+    /// How the link's section is read.
+    #[serde(default, skip_serializing_if = "SectionReading::is_exact")]
+    pub section: SectionReading,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -594,6 +618,7 @@ impl Link {
             hidden: false,
             omit_edges: Vec::new(),
             scan_fit: false,
+            section: SectionReading::Exact,
             read_planes: None,
             numbered_piece: false,
         }
@@ -1699,6 +1724,13 @@ impl Sketch {
                 (LCurve::Spline(0, 0, 0, 0, *control, *degree, *periodic, nurbs.clone()), pts.iter().map(p).collect::<Option<Vec<_>>>()?)
             }
         })
+    }
+
+    /// The ids of the curves the sketch's offsets are made from.
+    pub fn offset_sources(&self) -> BTreeSet<String> {
+        let analytic = self.offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        let chains = self.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        analytic.chain(chains).chain(self.freeform_offsets.iter().map(|o| &o.source)).cloned().collect()
     }
 
     /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read
