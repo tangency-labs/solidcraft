@@ -5731,6 +5731,20 @@ impl Body {
         body.faces_flush_with(order, face, among).map_err(|e| ops_failure("flush faces", e))
     }
 
+    /// Each face against the faces of the body's other solids, in face order
+    /// ([`solidcore_ops::Body::touching_faces`]). `None` where a face lies between two solids or
+    /// bounds none.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn touching_faces(&self) -> Result<Option<Vec<solidcraft_kernel_api::TouchingFace>>> {
+        let form = self.exact_form("faces of touching solids")?;
+        let (body, order) = &*form;
+        let found = body.touching_faces(order).map_err(|e| ops_failure("faces of touching solids", e))?;
+        let face = |t: solidcore_ops::TouchingFace| solidcraft_kernel_api::TouchingFace { free: t.free, point: t.point, touched: t.touched };
+        Ok(found.map(|faces| faces.into_iter().map(face).collect()))
+    }
+
     /// The outward unit normal of face `face` when it is flat, with its proved bound
     /// ([`solidcore_ops::Body::face_plane_normal`]); `None` for a face that is not flat.
     ///
