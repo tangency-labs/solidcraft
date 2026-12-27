@@ -2220,6 +2220,12 @@ fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usi
     }
 }
 
+/// What `build` makes with every sheet it extends on this thread extended as 0.75.0 did it, or refused
+/// where that release refused it ([`solidcore_ops::extend::only_as_first_built`]).
+pub fn extended_only_as_first_built<T>(build: impl FnOnce() -> T) -> T {
+    solidcore_ops::extend::only_as_first_built(build)
+}
+
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
 /// inside, or the work on this thread was stopped (cancelled, or its allowance spent).
 pub(crate) fn halts(e: &KernelError) -> bool {

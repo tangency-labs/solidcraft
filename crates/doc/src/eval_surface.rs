@@ -117,7 +117,33 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
+/// One surface feature. One that extends a sheet is built as 0.75.0 did it where that release built it:
+/// where a step in it was refused, it went on with a shorter length or without that side, so a step
+/// built after all would change what it made. Only one refused as a whole is built with the
+/// extensions that release could not make.
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let extends = matches!(
+        f.kind,
+        FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::SurfaceTrim { .. }
+            | FeatureKind::SurfaceFillet { .. }
+            | FeatureKind::SurfaceChamfer { .. }
+            | FeatureKind::SurfaceMidsurface { .. }
+    );
+    if !extends {
+        return eval_once(doc, vals, f, st, warning);
+    }
+    let (before, said) = (st.clone(), warning.clone());
+    match kernel::extended_only_as_first_built(|| eval_once(doc, vals, f, st, warning)) {
+        Err(e) if !stopped(&e) && !matches!(e, DocError::Kernel(kernel::KernelError::Internal(_))) => {}
+        done => return done,
+    }
+    (*st, *warning) = (before, said);
+    eval_once(doc, vals, f, st, warning)
+}
+
+/// [`eval`] in one of its two tries.
+fn eval_once(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();

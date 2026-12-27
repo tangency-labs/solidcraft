@@ -69,6 +69,8 @@ use solidcore::topology::brep::sheet::{
 };
 use solidcore::topology::brep::side_extend::{extended_side, faces_of};
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
+/// Extensions of trimmed curved faces only as 0.75.0 built them, within a call.
+pub use solidcore::topology::brep::trim_extend::curved::only_as_first_built;
 use solidcore::topology::brep::trim_extend::curved::{
     extend_trim_carried_on_surface, extend_trim_on_surface,
 };

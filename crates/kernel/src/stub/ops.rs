@@ -1929,6 +1929,11 @@ pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Resu
     refused("extend surface")
 }
 
+/// What `build` makes: the stub build extends nothing.
+pub fn extended_only_as_first_built<T>(build: impl FnOnce() -> T) -> T {
+    build()
+}
+
 /// [`extend_surface`], with what the caller may want to say about the extension.
 ///
 /// # Errors

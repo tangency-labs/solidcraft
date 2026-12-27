@@ -48,6 +48,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use std::cell::Cell;
+
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
@@ -231,7 +233,8 @@ fn overran(e: GeodesicError) -> SolidError {
 ///
 /// What 0.75.0 built is built the same: first as it did, only where both neighbours, carried on, meet
 /// the moved edge, and only where that is refused by each corner, whose refusal is then the answer. A
-/// stop, or a defect of the port, is passed on from either ([`native_failure`]).
+/// stop, or a defect of the port, is passed on from either ([`native_failure`]). Within
+/// [`only_as_first_built`] the first is the answer.
 pub fn extend_trim_on_surface(
     k: &mut Kernel,
     b: &Brep,
@@ -241,6 +244,9 @@ pub fn extend_trim_on_surface(
     how: Continuity,
 ) -> Result<TrimExtension> {
     let carried = extended(k, b, f, e, distance, how, Ends::Carried);
+    if ONLY_AS_FIRST_BUILT.with(Cell::get) {
+        return carried;
+    }
     match native_failure(carried)? {
         Some(made) => Ok(made),
         None => extended(k, b, f, e, distance, how, Ends::Any),
@@ -267,6 +273,26 @@ pub fn extend_trim_carried_on_surface(
     how: Continuity,
 ) -> Result<TrimExtension> {
     extended(k, b, f, e, distance, how, Ends::CarriedWithinTold)
+}
+
+std::thread_local! {
+    /// Whether this thread is within [`only_as_first_built`].
+    static ONLY_AS_FIRST_BUILT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `build` makes with every trim [`extend_trim_on_surface`] grows on this thread grown as 0.75.0
+/// grew it or refused. A caller that goes on after a refusal, with a shorter distance or without that
+/// side, made its result so: with the side built after all it would be another.
+pub fn only_as_first_built<T>(build: impl FnOnce() -> T) -> T {
+    /// Sets it back, also when `build` unwinds.
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ONLY_AS_FIRST_BUILT.with(|only| only.set(self.0));
+        }
+    }
+    let _back = Back(ONLY_AS_FIRST_BUILT.with(|only| only.replace(true)));
+    build()
 }
 
 /// Where a grown trim's moved edge may end, and how far the trim may reach.
