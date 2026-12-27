@@ -896,9 +896,9 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
 
 /// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
 /// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
-/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
-/// holds only by its edges and so can miss where such a face bulges between interior knots. For
-/// culling rays, where a box that misses part of a face drops its hits (#30729).
+/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]). For culling rays, where a
+/// box that misses part of a face drops its hits (#30729): the loose box missed such a face where
+/// it bulges between interior knots until it took that in itself (#40382).
 ///
 /// # Errors
 ///
@@ -1900,10 +1900,9 @@ const MIRROR_REACH_TOLERANCES: f64 = 10.0;
 const MIRROR_REACH_FLOOR: f64 = 0.05;
 
 /// For [`mirrored_vertex_off_boundary`], a box the whole of `face` lies in, and the face's loose
-/// box ([`face_bounding_box`]) where that one can miss part of the face, `None` elsewhere. The
-/// loose box of a face linear in one direction holds only its edges and vertices, and such a face
-/// can bulge past them between interior knots, so its surface box
-/// ([`crate::query::face::p1::linear_face_surface_box`]) is added. A plane has nothing to bulge.
+/// box ([`face_bounding_box`]) for a face linear in one direction, `None` elsewhere. Such a face is
+/// boxed by its surface too ([`crate::query::face::p1::linear_face_surface_box`]): its loose box
+/// missed it where it bulges between interior knots until #40382. A plane has nothing to bulge.
 pub(crate) fn mirror_face_boxes(
     k: &Kernel,
     brep: &Brep,
@@ -3088,6 +3087,35 @@ pub fn face_normal_at_point(
         return Ok(None);
     };
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
+}
+
+/// The line face `f`'s normal lies on at `point`, as a unit vector along it in either sense, or
+/// `None` when `point` is not on the trimmed face within `tolerance`: for a caller that steps off
+/// the face both ways. It is the evaluator's normal without [`face_normal_at_point`]'s proof, so
+/// it is there on the surfaces that proof refuses: a blend whose definition is not enclosed, and
+/// an offset surface. The latter's evaluator returns its base's normal `n`, and `S + d n` moves
+/// by `S_u + d n_u`, square to `n`, so a fold of the offset turns the sense and not the line.
+///
+/// # Errors
+///
+/// Those of [`face_parameters_at_point`] and of the surface evaluation;
+/// [`SolidError::InvalidInput`] for a zero normal.
+pub fn face_normal_line_at_point(
+    k: &Kernel,
+    brep: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Vec3>> {
+    let Some(uv) = face_parameters_at_point(k, brep, f, point, tolerance)? else {
+        return Ok(None);
+    };
+    let n = qbrep::evaluate_surface_normal(k, face::surface(brep, f)?, uv)?;
+    let len = n.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "zero normal"));
+    }
+    Ok(Some(n * (1.0 / len)))
 }
 
 /// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
