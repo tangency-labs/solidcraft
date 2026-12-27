@@ -2186,7 +2186,7 @@ mod tests {
             let script = (sample.script)();
             let mut session = solidcraft_engine_app::session();
             session.run_script(&script).unwrap();
-            let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
+            let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap().unwrap()).unwrap();
             std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
             std::fs::write(embedded.join(format!("{i}.png")), &png).unwrap();
             hashes.push(format!("{:x}", Sha256::digest(serde_json::to_vec(&script).unwrap())));
