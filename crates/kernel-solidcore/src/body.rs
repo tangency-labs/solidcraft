@@ -1568,7 +1568,13 @@ impl Body {
         let RecordCell::Held(cell) = &self.record else { return None };
         let numbering = cell.numbering()?;
         let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
-        crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)).transpose()
+        crate::guard(what, || {
+            ask(&*cell.body, id).transpose().map_err(|e| match e {
+                solidcraft_kernel_api::BackendError::Cancelled(message) => KernelError::Stopped(message),
+                e => KernelError::from(e),
+            })
+        })
+        .transpose()
     }
 
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
@@ -5473,7 +5479,11 @@ impl Body {
             }
             return Ok(out);
         }
-        let Some(form) = self.ops_body() else { return Ok(vec![None; queries.len()]) };
+        let form = match self.ops_body_result("face normals", || KernelError::Invalid("face normals need an exact body".into())) {
+            Ok(form) => form,
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Err(_) => return Ok(vec![None; queries.len()]),
+        };
         let (body, order) = &*form;
         let face_count = self.face_count();
         let mut valid_indices = Vec::with_capacity(queries.len());

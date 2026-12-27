@@ -608,10 +608,10 @@ impl PartNames {
 /// the face's outline where the view sees the face side on there (its normal square to the cut face's,
 /// as on a cylinder cut through its axis), so the bore's two walls read as the bore does in any other
 /// view. Anything else names nothing.
-pub(super) fn part_names(section: &Body) -> PartNames {
+pub(super) fn part_names(section: &Body) -> std::result::Result<PartNames, solidcraft_kernel::KernelError> {
     #[cfg(test)]
     part_names_made::count();
-    let Some(history) = traced(section) else { return PartNames::default() };
+    let Some(history) = traced(section) else { return Ok(PartNames::default()) };
     let part_face = |cut: usize| {
         let mut faces = history.faces.get(cut)?.origins.iter().map(|origin| match origin {
             FaceOrigin::Face { operand: 0, face } => Some(*face),
@@ -674,19 +674,23 @@ pub(super) fn part_names(section: &Body) -> PartNames {
     }
     if !curved.is_empty() {
         let queries: Vec<(usize, Vec3)> = curved.iter().map(|&(_, wall, _, mid, _)| (wall, mid)).collect();
-        if let Ok(normals) = section.face_normals_at(&queries) {
-            for (&(edge, _, part, _, across), normal) in curved.iter().zip(normals) {
-                if let Some(normal) = normal
-                    && side_on(normal, across, SIDE_ON)
-                    && let Some(slot) = edges.get_mut(edge)
-                {
-                    *slot = Some(PartLine::Outline(part));
+        match section.face_normals_at(&queries) {
+            Ok(normals) => {
+                for (&(edge, _, part, _, across), normal) in curved.iter().zip(normals) {
+                    if let Some(normal) = normal
+                        && side_on(normal, across, SIDE_ON)
+                        && let Some(slot) = edges.get_mut(edge)
+                    {
+                        *slot = Some(PartLine::Outline(part));
+                    }
                 }
             }
+            Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => return Err(e),
+            Err(_) => {}
         }
     }
     let faces = (0..history.faces.len()).map(part_face).collect();
-    PartNames { edges, faces }
+    Ok(PartNames { edges, faces })
 }
 
 /// How far from square to the cut face a wall's normal may be where the cut crosses it, for the line
@@ -1188,21 +1192,52 @@ mod tests {
         let (kept, _) = half_space(&plate, &plane, true).unwrap();
         let section = kept.unwrap();
 
-        let names = part_names(&section);
+        let names = part_names(&section).unwrap();
         let history = traced(&section).unwrap();
         let mut silhouettes = 0usize;
+        let mut silhouette_faces = std::collections::BTreeSet::new();
         let mut flat_cut_edges = 0usize;
+        let mut flat_part_edges = std::collections::BTreeSet::new();
         for (edge, prov) in history.edges.iter().enumerate() {
             if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { operand: 0, .. })) {
                 continue;
             }
+            let &[a, b] = prov.faces.as_slice() else { continue };
+            let wall = match (made_by_cut(history, a), made_by_cut(history, b)) {
+                (false, true) => a,
+                (true, false) => b,
+                _ => continue,
+            };
+            let expected_wall_face = history.faces[wall].origins.iter().find_map(|o| match o {
+                FaceOrigin::Face { operand: 0, face } => Some(*face),
+                _ => None,
+            });
             match names.of(Source::Edge { edge, tangent: false }) {
-                Some(Source::Silhouette { .. }) => silhouettes += 1,
-                Some(Source::Edge { .. }) => flat_cut_edges += 1,
+                Some(Source::Silhouette { face }) => {
+                    assert_eq!(Some(face), expected_wall_face, "cut edge {edge} mapped to wrong curved wall face");
+                    assert!(plate.planar_face(face).is_none(), "expected cylindrical wall face {face}");
+                    silhouette_faces.insert(face);
+                    silhouettes += 1;
+                }
+                Some(Source::Edge { edge: part_edge, .. }) => {
+                    let wall_face = expected_wall_face.expect("flat cut wall has an operand-0 face");
+                    assert!(plate.planar_face(wall_face).is_some(), "expected planar outer wall face {wall_face}");
+                    assert!(
+                        plate
+                            .topology()
+                            .face_edge_loops(wall_face)
+                            .is_some_and(|loops| loops.iter().flatten().any(|&(e, _)| e as usize == part_edge)),
+                        "cut edge {edge} mapped to edge {part_edge} not on wall face {wall_face}"
+                    );
+                    flat_part_edges.insert(part_edge);
+                    flat_cut_edges += 1;
+                }
                 None => {}
             }
         }
         assert!(silhouettes >= 12, "expected at least 12 cylindrical hole cut outlines, got {silhouettes}");
+        assert_eq!(silhouette_faces.len(), 12, "expected all 12 distinct cylindrical hole faces");
         assert_eq!(flat_cut_edges, 4, "expected 4 outer side-wall cut edges, got {flat_cut_edges}");
+        assert_eq!(flat_part_edges.len(), 4, "expected 4 distinct outer wall part edges");
     }
 }

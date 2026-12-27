@@ -1207,7 +1207,11 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
                 if telling.is_some() {
                     edges.wall_edges = hatch::shared_wall_edges(&section.body, planes);
                 }
-                let names = Arc::new(hatch::part_names(&section.body));
+                let names = match hatch::part_names(&section.body) {
+                    Ok(names) => Arc::new(names),
+                    Err(solidcraft_kernel::KernelError::Stopped(_)) => return SectionCut::Failed("cancelled".into()),
+                    Err(e) => return SectionCut::Failed(e.to_string()),
+                };
                 SectionCut::Kept(Box::new(section), telling, edges, names)
             }
             Ok(None) => SectionCut::Away,

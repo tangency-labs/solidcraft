@@ -383,6 +383,17 @@ fn face_normals_at_matches_single_queries_including_invalid_entries() {
         }
     }
     assert_eq!(batched.iter().flatten().count(), 1, "{batched:?}");
+
+    // Cancellation propagates as Stopped consistently whether or not the ops form is cached.
+    let stop = crate::Stop::new();
+    stop.stop();
+    let uncached = cube(10.0);
+    let (stopped_uncached, stopped_cached) = stop.within(|| {
+        let token = solidcraft_smlib::stop::token().unwrap();
+        solidcore_ops::cancel::within(&token, || (uncached.face_normals_at(&[(0, on)]), body.face_normals_at(&[(0, on)])))
+    });
+    assert!(matches!(stopped_uncached, Err(crate::KernelError::Stopped(_))), "{stopped_uncached:?}");
+    assert!(matches!(stopped_cached, Err(crate::KernelError::Stopped(_))), "{stopped_cached:?}");
 }
 
 /// Principal curvatures signed by the outward normal, positive round the material: a cylinder
