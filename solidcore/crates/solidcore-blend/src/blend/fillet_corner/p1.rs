@@ -3195,6 +3195,8 @@ impl FilletCorner {
         };
         // the side edge through W, and W's parameter on it
         let mut cut = None;
+        // the same where W is at an end of that edge, which only rounding puts inside it
+        let mut cut_by_rounding = None;
         for (i, &e) in loop_edges.iter().enumerate() {
             if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
                 continue;
@@ -3215,7 +3217,16 @@ impl FilletCorner {
                 && d.parameter > ivl.min()
                 && d.parameter < ivl.max();
             if inside {
-                cut = Some((i, c, d.parameter));
+                let mut at_an_end = false;
+                for t in [ivl.min(), ivl.max()] {
+                    at_an_end |= c.evaluate_point(env.k, t)?.distance(cap.seam_point) <= tol;
+                }
+                let found = (i, c, d.parameter);
+                if at_an_end {
+                    cut_by_rounding.get_or_insert(found);
+                    continue;
+                }
+                cut = Some(found);
                 break;
             }
         }
@@ -3239,7 +3250,7 @@ impl FilletCorner {
         }
         // the seam does not meet the cap's side edges
         let (cut_at, cut_curve, t_w) =
-            cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
+            cut.or(cut_by_rounding).ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
         let ivl = cut_curve.natural_interval();
         let at_end = t_w >= ivl.max();
         let mut head = cut_curve.copy(env.k)?;

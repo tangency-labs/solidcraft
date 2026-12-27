@@ -52,15 +52,18 @@ use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
+use crate::primitive::api_curves::create_line_segment;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::procedural_blend::exact::revolved_circle_torus;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled_in_place;
 use crate::topology::brep::p7::LOOP_GAP_ZONES;
+use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -1712,6 +1715,10 @@ fn split_rolled_cap(
     Ok([first, second])
 }
 
+/// The largest cosine between a notch's line and the filleted edge at which [`notch_split`]
+/// takes the two as square: well over the rounding of the edges' directions.
+const SQUARE_NOTCH: f64 = 1e-9;
+
 /// Not upstream (#34108): an End whose two side edges lie on two end faces F0 and F1 (the faces
 /// across them from the blend) that meet at the vertex along a third edge N, a straight notch
 /// edge leaving the vertex away from the blend: a step's wall that turns from a plane into a
@@ -1727,6 +1734,12 @@ fn split_rolled_cap(
 /// end faces run on under the material it adds. Where N leaves in the vertex's normal section
 /// or away from the edge, its End keeps its one face (#3330).
 ///
+/// `second_try` (a concave round's second try, once the End on one face was refused): N may
+/// also leave in the vertex's normal section, as where a loft's twisted bottom meets the flat
+/// bottom of the part it joins. The section through S then stands at the vertex, on either
+/// side of the edge's end as the faces turn, so it is solved on the faces run on as the trace
+/// runs them on.
+///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
 #[allow(clippy::too_many_lines)] // one solve: topology, then a two-unknown Newton step
@@ -1737,6 +1750,7 @@ fn notch_split(
     filleted: EdgeuseId,
     vertex: VertexId,
     sides: [EdgeuseId; 2],
+    second_try: bool,
     tol: f64,
 ) -> Result<Option<(SeamEnd, FaceId, EdgeId)>> {
     let SolverObject::ConstantRadius(cr) = solver else {
@@ -1785,10 +1799,11 @@ fn notch_split(
     let Some(notch) = notch else {
         return Ok(None);
     };
-    let straight = matches!(
-        edge::curve(target, notch)?.map(Curve::kind),
-        Some(CurveKind::Line(_))
-    );
+    // (a loft's rail is a spline, straight where the loft is ruled)
+    let straight = match edge::curve(target, notch)? {
+        Some(curve) if second_try => is_straight(curve, EFF_ZERO)?,
+        curve => matches!(curve.map(Curve::kind), Some(CurveKind::Line(_))),
+    };
     if !straight {
         return Ok(None);
     }
@@ -1813,30 +1828,52 @@ fn notch_split(
         else {
             return Ok(None);
         };
-        if out.dot(into) <= 0.0 {
+        let along = out.dot(into);
+        if second_try && along.abs() <= SQUARE_NOTCH {
+            None
+        } else if along <= 0.0 {
             return Ok(None);
+        } else {
+            Some(into)
         }
-        Some(into)
     } else {
         None
     };
+    let square = concave && into.is_none();
     // the filleted edge's parameter at the vertex
-    let interval = edge::interval(target, ef)?;
-    let t_v = if edge::start_vertex(target, ef)? == Some(vertex) {
+    let mut interval = edge::interval(target, ef)?;
+    let mut t_v = if edge::start_vertex(target, ef)? == Some(vertex) {
         interval.min()
     } else if edge::end_vertex(target, ef)? == Some(vertex) {
         interval.max()
     } else {
         return Ok(None);
     };
-    let Some(curve) = edge::curve(target, ef)?.cloned() else {
+    let Some(mut curve) = edge::curve(target, ef)?.cloned() else {
         return Ok(None);
     };
+    // the section may stand past the edge's end, where a spline stops and its line runs on
+    if square && is_straight(&curve, EFF_ZERO)? {
+        let [Some(start), Some(end)] = [
+            edge::start_vertex(target, ef)?,
+            edge::end_vertex(target, ef)?,
+        ] else {
+            return Ok(None);
+        };
+        let line = create_line_segment(target.vertex(start)?.point, target.vertex(end)?.point)?;
+        curve = Curve::from(line);
+        interval = curve.natural_interval();
+        t_v = if start == vertex {
+            interval.min()
+        } else {
+            interval.max()
+        };
+    }
     let ops: &mut dyn FilletSolverOps = cr.as_mut();
     let (Some(first), Some(second)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
         return Ok(None);
     };
-    let domains = [
+    let mut domains = [
         first
             .surface
             .base_surface()
@@ -1846,6 +1883,23 @@ fn notch_split(
             .base_surface()
             .natural_uv_domain_with_nurb(k)?,
     ];
+    if square {
+        let bases = [
+            first.surface.base_surface().clone(),
+            second.surface.base_surface().clone(),
+        ];
+        for (base, domain) in bases.iter().zip(domains.iter_mut()) {
+            ops.setup_offset_extension(k, base, domain)?;
+        }
+    }
+    // a contact on a face, past the face's own end where its section is run on
+    let contact = |base: &Surface, uv: Point2| {
+        if square {
+            with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
+        } else {
+            base.evaluate_point(k, uv)
+        }
+    };
     // the ball's section at the edge's parameter t: its centre and its two contacts
     let mut section_at = |t: f64| -> Result<Option<[Point3; 3]>> {
         let Some(section) = edge_section(&mut *ops, k, target, &curve, t, &domains)? else {
@@ -1859,8 +1913,8 @@ fn notch_split(
             section.uv_pos(SrfIndex::Second),
         );
         let c = s0.surface.surface.evaluate_point(k, uv0)?;
-        let p0 = s0.surface.base_surface().evaluate_point(k, uv0)?;
-        let p1 = s1.surface.base_surface().evaluate_point(k, uv1)?;
+        let p0 = contact(s0.surface.base_surface(), uv0)?;
+        let p1 = contact(s1.surface.base_surface(), uv1)?;
         let ball = (c.distance(p0) - a).abs() <= tol && (c.distance(p1) - b).abs() <= tol;
         Ok(ball.then_some([c, p0, p1]))
     };
@@ -1972,6 +2026,19 @@ fn notch_split(
     };
     if !(converged && u > tol && u < reach && on_section) {
         return Ok(None);
+    }
+    if square {
+        // the crossing's section stands at the vertex, within the ball's reach of it, and does
+        // not pass the edge's other end
+        let station = curve.evaluate_point(k, t)?;
+        let past_the_other_end = if t_v <= interval.min() {
+            t >= interval.max()
+        } else {
+            t <= interval.min()
+        };
+        if station.distance(at) > r || past_the_other_end {
+            return Ok(None);
+        }
     }
     if let Some(into) = into {
         // the crossing's section stands inside the edge's run
@@ -2340,7 +2407,7 @@ impl FilletCorner {
         let SurfaceKind::Plane(plane) = surface.kind() else {
             return Err(run_into(CornerStep::EndFaceRunIntoNotPlane));
         };
-        let origin = plane.evaluate_point(crate::math::Point2::new(0.0, 0.0));
+        let origin = plane.evaluate_point(Point2::new(0.0, 0.0));
         let normal = plane.evaluate_normal();
         let along = normal.dot(run.outward);
         if along.abs() <= EFF_ZERO {
@@ -2541,6 +2608,7 @@ impl FilletCorner {
                     filleted,
                     vertex,
                     sides,
+                    self.split_at_notch,
                     self.approx_tol_3d,
                 )? {
                     Some((se, face, edge)) => {
