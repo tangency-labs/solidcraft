@@ -631,16 +631,8 @@ fn placement_with(
             if seams.is_empty() {
                 // an inner loop: the angles it covers, edge by edge where they span half a
                 // turn or more (a ball through more than half a pin's side)
-                match covered(k, b, &position, &edges)? {
-                    Ok(w) => windows.push(w),
-                    Err(Leave::LoopSpansHalfTurn) if clearance == Clearance::Features => {
-                        for &e in &edges {
-                            match covered_in_pieces(k, b, &position, e)? {
-                                Ok(w) => windows.extend(w),
-                                Err(why) => return leave(why),
-                            }
-                        }
-                    }
+                match cover_rim(k, b, &position, &edges, clearance == Clearance::Features)? {
+                    Ok(w) => windows.extend(w),
                     Err(why) => return leave(why),
                 }
                 continue;
@@ -712,8 +704,8 @@ fn placement_with(
                 }
             }
             if !hole.is_empty() {
-                match touching_holes(k, b, &position, &hole, &ends)? {
-                    Ok(w) => windows.push(w),
+                match touching_holes(k, b, f, &position, &hole, &ends)? {
+                    Ok(w) => windows.extend(w),
                     Err(why) => return leave(why),
                 }
             }
@@ -1198,6 +1190,75 @@ fn covered(
     Ok(Ok(w))
 }
 
+/// A single hull only encloses angles within a half turn. For a wider
+/// feature, enclose each edge separately, subdividing wide edges as needed.
+fn cover_rim(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    edges: &[EdgeId],
+    allow_pieces: bool,
+) -> Result<std::result::Result<Vec<(f64, f64)>, Leave>> {
+    match covered(k, b, position, edges)? {
+        Ok(w) => return Ok(Ok(vec![w])),
+        Err(Leave::LoopSpansHalfTurn) if allow_pieces => {}
+        Err(why) => return Ok(Err(why)),
+    }
+    let mut windows = Vec::new();
+    for &e in edges {
+        match covered_in_pieces(k, b, position, e)? {
+            Ok(w) => windows.extend(w),
+            Err(why) => return Ok(Err(why)),
+        }
+    }
+    Ok(Ok(windows))
+}
+
+/// A closed rim shared with two planar faces. At a seam crossing the
+/// two pieces terminate at the same vertex, just like any other split.
+/// Exclude closed cap edges and rims running out to an end of the wall.
+pub(super) fn rim_planes(
+    b: &Brep,
+    wall: FaceId,
+    rim: impl IntoIterator<Item = EdgeId>,
+) -> Result<Option<[FaceId; 2]>> {
+    let mut planes = std::collections::BTreeSet::new();
+    let mut degree = BTreeMap::new();
+    for e in rim {
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        if s == t {
+            return Ok(None);
+        }
+        for v in [s, t] {
+            *degree.entry(v).or_insert(0_usize) += 1;
+        }
+        let faces = edge::faces(b, e, None)?;
+        let [a, z] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let other = if *a == wall {
+            *z
+        } else if *z == wall {
+            *a
+        } else {
+            return Ok(None);
+        };
+        if !matches!(
+            face2::surface(b, other)?.map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            return Ok(None);
+        }
+        planes.insert(other);
+    }
+    if planes.len() != 2 || degree.values().any(|&d| d != 2) {
+        return Ok(None);
+    }
+    Ok(planes.first().zip(planes.last()).map(|(&a, &b)| [a, b]))
+}
+
 /// The angles [`Clearance::Holes`] keeps the seam clear of for the edges of a seam's loop
 /// that are neither seams nor closed (`edges`, each with its two ends; `seam_ends`: the ends
 /// of the loop's seam edges, one entry per seam edge's end): a hole the loop touches at one
@@ -1206,9 +1267,10 @@ fn covered(
 /// themselves (each of their ends ends an even number of them), none runs along a parallel,
 /// and they meet the seam at one vertex only, which ends two seam edges (the seam runs on
 /// through it): they are the hole's rim, an inner loop joined to the loop at that vertex,
-/// enclosed as one ([`covered`]). Anything else is left as before ([`Leave::NotABand`]): a
-/// rim a feature breaks (a notch's edges run from one piece of the rim to another), a hole
-/// the seam crosses, and holes touching the seam at two vertices.
+/// enclosed as one ([`covered`]). Also enclose an attachment between two planes
+/// that interrupts the seam: the seam ends at one vertex and resumes at another.
+/// A notch's edges do not close among themselves and a pair of touching holes
+/// has two seam ends at each contact.
 ///
 /// # Errors
 ///
@@ -1216,10 +1278,11 @@ fn covered(
 fn touching_holes(
     k: &Kernel,
     b: &Brep,
+    wall: FaceId,
     position: &Axis2Placement,
     edges: &[(EdgeId, VertexId, VertexId)],
     seam_ends: &[VertexId],
-) -> Result<std::result::Result<(f64, f64), Leave>> {
+) -> Result<std::result::Result<Vec<(f64, f64)>, Leave>> {
     let mut ends: Vec<VertexId> = edges.iter().flat_map(|&(_, s, z)| [s, z]).collect();
     ends.sort_unstable();
     if ends.chunk_by(|a, z| a == z).any(|run| run.len() % 2 != 0) {
@@ -1231,11 +1294,20 @@ fn touching_holes(
         .copied()
         .filter(|v| seam_ends.contains(v))
         .collect();
-    let [touch] = on_seam.as_slice() else {
-        return Ok(Err(Leave::NotABand));
-    };
-    if seam_ends.iter().filter(|&v| v == touch).count() < 2 {
-        return Ok(Err(Leave::NotABand));
+    let rim: Vec<EdgeId> = edges.iter().map(|&(e, ..)| e).collect();
+    let incident = |v: &VertexId| seam_ends.iter().filter(|&end| end == v).count();
+    match on_seam.as_slice() {
+        [touch] if incident(touch) >= 2 => {}
+        [a, z] if incident(a) == 1 && incident(z) == 1 => {
+            // The closed two-plane rim identifies the attachment even
+            // when the seam cuts a tiny piece off near a height extremum.
+            // That piece alone can lie within tolerance of a parallel.
+            if rim_planes(b, wall, rim.iter().copied())?.is_none() {
+                return Ok(Err(Leave::NotABand));
+            }
+            return cover_rim(k, b, position, &rim, true);
+        }
+        _ => return Ok(Err(Leave::NotABand)),
     }
     for &(e, ..) in edges {
         match on_a_parallel(k, b, position, e)? {
@@ -1244,8 +1316,7 @@ fn touching_holes(
             None => return Ok(Err(Leave::LoopNotEnclosed)),
         }
     }
-    let rim: Vec<EdgeId> = edges.iter().map(|&(e, ..)| e).collect();
-    covered(k, b, position, &rim)
+    cover_rim(k, b, position, &rim, false)
 }
 
 /// Whether edge `e` of a surface of revolution placed by `position` lies on one of
