@@ -286,10 +286,13 @@ mod tests {
         const NEAR: f64 = 1e-4;
         let history = made.history().unwrap_or_else(|| panic!("{degrees} degrees: no history"));
         assert_eq!((history.operands, history.faces.len()), (1, made.face_count()), "{degrees} degrees");
-        let middle = measure(made).unwrap().centroid;
+        // The point `over_the_part` chooses a source from: a wall inside two halves of a side is named after
+        // the half nearest to it.
+        let bounds = made.exact_bounds().unwrap();
+        let middle = point_bounds_center([bounds.min, bounds.max].map(Into::into)).unwrap();
         let mut inside = BTreeSet::new();
         for (f, told) in history.faces.iter().enumerate() {
-            let at = made.closest_on_faces(&[(f, middle.into())]).unwrap()[0].unwrap().to;
+            let at = made.closest_on_faces(&[(f, middle)]).unwrap()[0].unwrap().to;
             let out = made.face_normal_at(f, at.into()).unwrap().unwrap();
             // How far face `g` of `b` is, and the cosine between its way out there and this face's.
             let from = |g: usize| {
