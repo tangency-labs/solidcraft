@@ -6880,6 +6880,13 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
+        // (not upstream, solidcraft#40880) an open rim that the wall covers: its two outlines pass
+        // each other as they move
+        if let Some(cavity) =
+            super::covered_opening::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
         // cavity is its core's
         let clipped =
