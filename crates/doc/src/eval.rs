@@ -28966,14 +28966,26 @@ const NEAR_PART: f64 = 10.0;
 /// tool with such an edge or cone is grown whole.
 ///
 /// Only a tool with a face that is no plane, cylinder, cone, sphere or torus is asked: the offset
-/// of the others is cheap, and stays as it was.
-fn near_part(tool: &Traced, part: &kernel::Body, offset: f64) -> Option<Traced> {
+/// of the others is cheap, and stays as it was. Edges rounded with a radius `round` larger than the
+/// offset are asked for on the whole tool too: rounded so, the piece's own ends would reach back
+/// past the margin into the part.
+///
+/// # Errors
+/// Only a stop or an internal failure of the kernel ([`ends_the_offset`]); a refusal is `None`.
+fn near_part(tool: &Traced, part: &kernel::Body, offset: f64, round: Option<f64>) -> Result<Option<Traced>> {
     use kernel::{FaceSurface, FaceSurfaceKind};
-    if offset <= 0.0 || tool.body.is_mesh() || part.is_mesh() {
-        return None;
+    if offset <= 0.0 || round.is_some_and(|r| r > offset) || tool.body.is_mesh() || part.is_mesh() {
+        return Ok(None);
     }
-    let near = part.exact_bounds().ok()?.inflated(NEAR_PART * offset);
-    let all = tool.body.exact_bounds().ok()?;
+    let answer = |e: kernel::KernelError| if ends_the_offset(&e) { Err(DocError::Kernel(e)) } else { Ok(None) };
+    let near = match part.exact_bounds() {
+        Ok(bounds) => bounds.inflated(NEAR_PART * offset),
+        Err(e) => return answer(e),
+    };
+    let all = match tool.body.exact_bounds() {
+        Ok(bounds) => bounds,
+        Err(e) => return answer(e),
+    };
     let within = near.min.x <= all.min.x
         && near.min.y <= all.min.y
         && near.min.z <= all.min.z
@@ -28981,25 +28993,36 @@ fn near_part(tool: &Traced, part: &kernel::Body, offset: f64) -> Option<Traced> 
         && near.max.y >= all.max.y
         && near.max.z >= all.max.z;
     if within || !near.meets(&all) {
-        return None;
+        return Ok(None);
     }
     // the half angle whose corner, grown by the offset, runs on for half the margin
     let sharp = (2.0 / NEAR_PART).det_asin();
     let mut swept = false;
     for face in 0..tool.body.face_count() {
         match kernel::face_surface_kind(&tool.body, face) {
-            FaceSurfaceKind::Analytic(FaceSurface::Cone { half_angle, .. }) if half_angle < sharp => return None,
+            FaceSurfaceKind::Analytic(FaceSurface::Cone { half_angle, .. }) if half_angle < sharp => return Ok(None),
             FaceSurfaceKind::Analytic(_) => {}
             FaceSurfaceKind::Spline | FaceSurfaceKind::Other => swept = true,
         }
     }
     let turn = std::f64::consts::PI - 2.0 * sharp;
     if !swept || !kernel::query::Query::of(&tool.body).sharp_convex_edges(turn, tool.body.tolerance()).is_empty() {
-        return None;
+        return Ok(None);
     }
-    let around = Traced::unnamed(kernel::box_solid(near.min, near.max).ok()?);
-    let piece = kernel::boolean(&tool.body, &around.body, BoolOp::Intersect).ok()??;
-    Some(Traced::step(piece, &[tool, &around]))
+    let around = match kernel::box_solid(near.min, near.max) {
+        Ok(body) => Traced::unnamed(body),
+        Err(e) => return answer(e),
+    };
+    match kernel::boolean(&tool.body, &around.body, BoolOp::Intersect) {
+        Ok(piece) => Ok(piece.map(|piece| Traced::step(piece, &[tool, &around]))),
+        Err(e) => answer(e),
+    }
+}
+
+/// Whether `e` is no refusal of the shape: the work was stopped, or the kernel failed inside. The
+/// whole tool is not tried after it, as it would hide the one and spend a stopped budget again.
+fn ends_the_offset(e: &kernel::KernelError) -> bool {
+    matches!(e, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))
 }
 
 /// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
@@ -29087,9 +29110,13 @@ fn grown_cut_tools(
                     }
                     Ok(Traced::step(grown, &[t]))
                 };
-                match part.filter(|_| all).and_then(|part| near_part(&t, part, offset)).map(|piece| grow(&piece)) {
+                let piece = match part.filter(|_| all) {
+                    Some(part) => near_part(&t, part, offset, round)?,
+                    None => None,
+                };
+                match piece.map(|piece| grow(&piece)) {
                     Some(Ok(grown)) => Ok(grown),
-                    Some(Err(DocError::Kernel(e))) => Err(DocError::Kernel(e)),
+                    Some(Err(DocError::Kernel(e))) if ends_the_offset(&e) => Err(DocError::Kernel(e)),
                     // refused for the piece, or no piece: the whole tool, whose refusal is the answer
                     _ => grow(&t),
                 }

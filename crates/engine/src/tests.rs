@@ -14663,6 +14663,29 @@ fn combine_cut_offset_of_a_threaded_rod_does_not_depend_on_where_the_rod_ends() 
     assert!((left - 1665.01928).abs() < 1e-4, "{left}");
 }
 
+/// A clearance with edges rounded wider than itself is asked of the whole tool (#42436 review). The
+/// 20 × 20 × 100 tool, with a spline boss on its end, goes through a plate from 49 to 51 with 0.1 mm of
+/// clearance and edges rounded 1.5 mm: 2 × (20.2² − (4 − π) × 1.5²) are taken off the plate's 1800 mm³.
+/// The ends of a piece cut off 1 mm past the plate, rounded as wide, would reach 0.4 mm into it.
+#[test]
+fn combine_cut_offset_rounded_wider_than_itself_grows_the_whole_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 100, "body_name": "Tool"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 100]}, "name": "S"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[6, 0], [0, 4], [-6, 0], [0, -4]], "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "join", "targets": ["Tool"]}));
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 49], "length": 30, "width": 30, "height": 2, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "offset": 0.1, "offset_edges": "round", "offset_radius": 1.5}),
+    );
+    let left = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let want = 1800.0 - 2.0 * (20.2 * 20.2 - (4.0 - PI) * 1.5 * 1.5);
+    assert!(rel(left, want) < 1e-9, "{left} vs {want}");
+}
+
 /// Of a tool grown for a cut only the piece near the part is grown (#23706), but not where its
 /// grown corner reaches the part from farther away. The knife's tip lies 6 mm from the part, more
 /// than ten offsets of 0.5 mm, and its two sides meet there at a slope of 0.15: grown, they meet
