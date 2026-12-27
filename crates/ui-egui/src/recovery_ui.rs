@@ -383,7 +383,7 @@ impl Startup {
                     kept: Vec::new(),
                 });
             }
-            Err(e) => app.set_status(format!("autosave is off: {e}"), true),
+            Err(e) => app.set_localized_status(tr!(app, "recovery.autosave_off", error = &crate::i18n::tr_diagnostic(&e.to_string())), true),
         }
     }
 }
@@ -793,7 +793,7 @@ pub(crate) fn apply(app: &mut SolveApp, entry: Entry, recover: bool) {
     app.recoverable.retain(|x| x.id != entry.id);
     if recover {
         if app.session.is_dirty() {
-            app.set_status("save or discard the open design's changes before recovering another", true);
+            app.set_status(tr!(app, "recovery.save_first"), true);
             app.recoverable.insert(0, entry);
             return;
         }

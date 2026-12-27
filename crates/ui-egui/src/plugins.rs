@@ -1044,7 +1044,7 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
                 crate::scenario::publish_target("prefs:plugins:folder", button.rect);
                 if button.clicked() {
                     if let Err(e) = std::fs::create_dir_all(dir) {
-                        app.set_status(format!("Could not create the plugins folder: {e}"), true);
+                        app.set_localized_status(tr!(app, "prefs.plugins_folder_failed", error = &e.to_string()), true);
                     } else if let Some(show) = &app.services.show_in_folder {
                         // The service opens the parent of the supplied file, even if it is absent.
                         show(&dir.join("plugin.json").display().to_string());
