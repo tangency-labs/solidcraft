@@ -7,7 +7,7 @@
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
-    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
+    Boundary, ClosedLoftSection, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -875,6 +875,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// [`path_polyline`] with exact interior crossings on `planes`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_polyline_at_planes(_path: &[PathSeg], _planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
+    refused("path polyline")
+}
+
 /// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
 /// loops (`solidcore_ops::prism::plane_gap`).
 ///
@@ -1061,11 +1069,12 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// change of that curvature vector along the direction the match leaves in. The boundary
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow. Its history is over
-/// `[body, target]`: the face is the body's face, modified; its edges are new.
+/// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
+/// warning naming a trim at the kept side it could not keep.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<Body> {
+pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
 
@@ -1580,6 +1589,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// [`mutual_trim`], saying which surface had a side left short.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1706,6 +1723,14 @@ pub fn flat_space_region(_outer: &PointPath, _holes: &[PointPath]) -> Result<(Pl
 #[must_use]
 pub fn space_loft_section_closed(_section: &SpaceLoftSection) -> bool {
     unanswered("space_loft_section_closed", false)
+}
+
+/// Whether a section's ends meet as its curves meet each other.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn space_loft_section_meets(_section: &SpaceLoftSection) -> bool {
+    unanswered("space_loft_section_meets", false)
 }
 
 /// Whether a planar sketch chain spans a plane of its own (solidcore's
@@ -1904,6 +1929,14 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
     refused("extend surface")
 }
 
+/// Where an extended surface has come away from a sheet a side of it lay on.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn side_parted(_before: &Body, _at: &[Vec3], _after: &Body, _beside: &Body) -> Result<Option<crate::SidePart>> {
+    refused("measuring beside an extended surface")
+}
+
 /// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
 ///
 /// # Errors
@@ -2002,7 +2035,7 @@ pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _sha
 
 /// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 ///
@@ -2090,6 +2123,14 @@ pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails
     refused("loft shown")
 }
 
+/// Whether each of `rails` meets each of `sections` (`crate::loft_rails_meet`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rails_meet(_sections: &[(Plane, Vec<Seg2>)], _rails: &[Vec<Vec3>]) -> Result<()> {
+    refused("loft rails meet")
+}
+
 /// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
 /// fit instead, with the taper each edge took (`None`: the constant round).
 ///
@@ -2153,6 +2194,14 @@ pub fn crown_loop_sheet(_sheet: &Body, _crown: f64, _orders: &[Continuity]) -> R
 /// Always, in the stub build.
 pub fn loft_blend(_sections: &[Vec<Frame>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
     refused("loft blend")
+}
+
+/// A sheet of one face through closed sections, in order, and whether one of them has a corner.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn closed_loft(_sections: &[ClosedLoftSection<'_, Body>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<(Body, bool)> {
+    refused("closed loft")
 }
 
 /// `loft_blend` in strips side by side along the sections, sewn into one surface.
@@ -2285,6 +2334,14 @@ pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
 }
 
+/// [`point_path_points`] with exact interior crossings on `planes`.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn point_path_points_at_planes(_path: &PointPath, _planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    unanswered("point_path_points_at_planes", Vec::new())
+}
+
 /// The path as segments, each spline span exactly.
 ///
 /// # Errors
@@ -2401,6 +2458,14 @@ pub mod loft_blend {
     /// Always, in the stub build.
     pub fn section_positions(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize) -> Result<Vec<Frame>> {
         refused("loft blend section positions")
+    }
+
+    /// Whether the edges of `body` picked at `edges` make a chain that closes on itself.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_closes(_body: &Body, _edges: &[Vec3]) -> Result<bool> {
+        refused("loft blend section closes")
     }
 
     /// The shares of an edge chain's length at which it passes from one face to the next.

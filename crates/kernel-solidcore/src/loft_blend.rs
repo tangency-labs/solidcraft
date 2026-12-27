@@ -48,6 +48,9 @@
 use solidcore_ops::sweep::railed::{self, STRIPS_BEND_APART, STRIPS_BEND_CHANGE_APART, STRIPS_LEAVE_APART};
 use solidcore_record::Vec3;
 
+use solidcraft_kernel_api::PointPiece;
+use solidcraft_kernel_api::op_values::{ClosedLoftSection, SpaceLoftSection};
+
 use crate::body::Body;
 use crate::bridge::{Continuity, Frame};
 use crate::{KernelError, Result};
@@ -80,7 +83,7 @@ const MIN_IN_PLANE: f64 = 0.2;
 /// [`MAX_BLEND_STATIONS`], a frame that is not finite or a `leave` with no direction, a crown
 /// outside its range, and two neighbouring sections that meet at a station (no room for a blend).
 pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
-    let ends = blend_ends(orders)?;
+    let ends = end_orders(orders)?;
     let frames = blend_sections(sections, samples)?;
     let sheet = railed::loft_blend(&frames, ends, crown).map_err(|e| crate::body::ops_failure("loft blend", e))?;
     sheet_body(&sheet)
@@ -90,7 +93,7 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
 /// of strip `j`), sewn into one surface: for an end whose edge chain runs along several faces,
 /// one strip for each. Refused where two strips do not carry on from one another.
 pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
-    let ends = blend_ends(orders)?;
+    let ends = end_orders(orders)?;
     let frames = strips.iter().map(|s| blend_sections(s, samples)).collect::<Result<Vec<_>>>()?;
     let sheets = railed::loft_blend_strips(&frames, ends, crown).map_err(|e| match e {
         solidcore_ops::Error::Refused { reason, .. } if reason.contains(STRIPS_LEAVE_APART) => {
@@ -108,22 +111,6 @@ pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], cr
     let bodies = sheets.iter().map(sheet_body).collect::<Result<Vec<_>>>()?;
     let refs: Vec<&Body> = bodies.iter().collect();
     crate::surfaces::stitch(&refs, 0.0)
-}
-
-/// The orders a blend holds at its ends.
-fn blend_ends(orders: [Continuity; 2]) -> Result<[railed::Continuity; 2]> {
-    let mut ends = [railed::Continuity::G0; 2];
-    for (g, end) in orders.into_iter().zip(ends.iter_mut()) {
-        crate::continuity_order::built_by(g, crate::continuity_order::Construction::Bridge)?;
-        *end = match g {
-            Continuity::G0 => railed::Continuity::G0,
-            Continuity::G1 => railed::Continuity::G1,
-            Continuity::G2 => railed::Continuity::G2,
-            Continuity::G3 => railed::Continuity::G3,
-            Continuity::G4 => return Err(KernelError::Invalid("a blend holds at most G3 at its ends".into())),
-        };
-    }
-    Ok(ends)
 }
 
 /// A blend's cross-sections as solidcore's, each checked to have `samples` stations.
@@ -149,6 +136,92 @@ fn blend_sections(sections: &[Vec<Frame>], samples: usize) -> Result<Vec<Vec<rai
 fn sheet_body(sheet: &solidcore_ops::Body) -> Result<Body> {
     let (record, _) = sheet.to_record().map_err(|e| crate::body::ops_failure("loft blend", e))?;
     Body::from_record(record)
+}
+
+/// The continuity of a blend's two ends as solidcore's, refused past what a blend builds.
+fn end_orders(orders: [Continuity; 2]) -> Result<[railed::Continuity; 2]> {
+    let mut ends = [railed::Continuity::G0; 2];
+    for (g, end) in orders.into_iter().zip(ends.iter_mut()) {
+        crate::continuity_order::built_by(g, crate::continuity_order::Construction::Bridge)?;
+        *end = match g {
+            Continuity::G0 => railed::Continuity::G0,
+            Continuity::G1 => railed::Continuity::G1,
+            Continuity::G2 => railed::Continuity::G2,
+            Continuity::G3 => railed::Continuity::G3,
+            Continuity::G4 => return Err(KernelError::Invalid("a blend holds at most G3 at its ends".into())),
+        };
+    }
+    Ok(ends)
+}
+
+/// Whether the edges of `body` picked at `edges` make a chain that closes on itself.
+pub fn section_closes(body: &Body, edges: &[Vec3]) -> Result<bool> {
+    let chain = crate::bridge::chain(body, edges)?;
+    Ok(crate::bridge::chain_closes(body, &chain))
+}
+
+/// A sheet of one face through closed sections, in order, and whether one of them has a corner.
+///
+/// solidcore reads and pairs the sections ([`solidcore_ops::sweep::railed::closed_loft`]): the way
+/// a section is drawn round and where it starts make no difference. A corner is rounded by the
+/// curve through the `samples` stations of its section, except at the sheet's own seam. A body's
+/// edges without corners at either end get more stations where the sheet would otherwise lie too far
+/// from them for a stitch to sew the two.
+pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
+    let ends = end_orders(orders)?;
+    // Each body's form first: the sections below borrow them.
+    let mut read = Vec::with_capacity(sections.len());
+    for section in sections {
+        read.push(match section {
+            ClosedLoftSection::Edges { body, edges } => {
+                let chain = crate::bridge::chain(body, edges)?;
+                let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
+                (Some(form), chain.iter().map(|&(e, _)| e).collect::<Vec<usize>>(), (Vec::new(), Vec::new()))
+            }
+            ClosedLoftSection::Curves { section, chords } => (None, Vec::new(), section_curves(section, chords)?),
+        });
+    }
+    let closed: Vec<railed::ClosedSection<'_>> = read
+        .iter()
+        .map(|(form, edges, (curves, chords))| match form.as_deref() {
+            Some((body, order)) => railed::ClosedSection::Edges { body, order: Some(order), edges: edges.clone() },
+            None => railed::ClosedSection::Curves { curves: curves.clone(), chords: chords.clone() },
+        })
+        .collect();
+    let reach = sections
+        .iter()
+        .filter_map(|section| match section {
+            ClosedLoftSection::Edges { body, .. } => Some(crate::surfaces::stitch_reach(body.size())),
+            ClosedLoftSection::Curves { .. } => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    // Well inside what Stitch bridges: a gap as wide as its tolerance is sewn, and then refused by
+    // the check of the result. Half of it still sews, where no sheet comes nearer.
+    let follow = [0.1 * reach, 0.5 * reach];
+    let made = railed::closed_loft(&closed, ends, crown, samples, follow).map_err(|e| match e {
+        // solidcore says what to change; its routine's name is not the user's.
+        solidcore_ops::Error::Refused { reason, .. } => KernelError::Invalid(reason.into()),
+        e => crate::body::ops_failure("loft blend", e),
+    })?;
+    let (record, _) = made.body.to_record().map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    Ok((Body::from_record(record)?, made.corners))
+}
+
+/// The curves of a closed sketch section, exactly, with the small gaps its curves may meet with
+/// closed, and which of them are the chord after the one before on one curve held by points.
+fn section_curves(section: &SpaceLoftSection, chords: &[bool]) -> Result<(Vec<solidcore_ops::sweep::Curve>, Vec<bool>)> {
+    let (mut spans, _) = crate::surfaces::space_section_spans(0, section, &[])?;
+    crate::surfaces::close_round(&mut spans);
+    let chords = match section {
+        SpaceLoftSection::Planar { .. } => chords.to_vec(),
+        SpaceLoftSection::Space(path) => {
+            let pieces: Vec<usize> = crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, piece)| piece).collect();
+            let by_points = |piece: &usize| matches!(path.pieces.get(*piece), Some(PointPiece::Polyline(_)));
+            // (a path's first segment starts its first curve)
+            std::iter::once(false).chain(pieces.windows(2).map(|w| w[0] == w[1] && by_points(&w[0]))).collect()
+        }
+    };
+    Ok((spans.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<_>>()?, chords))
 }
 
 /// The frames of one cross-section picked as an edge chain of a body, sampled at `stations`

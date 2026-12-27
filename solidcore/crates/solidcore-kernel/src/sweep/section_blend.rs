@@ -17,6 +17,8 @@
 //! | [`section_frames_outward`] | (none; the frames leaving each edge outward, for a blend between edges) |
 //! | [`point_frames`]   | (none; SolidCraft's `chain_frames`, a section with no face behind it) |
 //! | [`open_section_turns`] | (none; SolidCraft's `open_sections`, the turn of each open section) |
+//! | [`closed_section_blend`], [`closed_section_blend_surface`] | (none; sections that close smoothly on themselves) |
+//! | [`Leg`], [`Stop`], [`leg_lengths`], [`stop_at`], [`stop_frame`] | (none; stations at any arc length of a run of curves) |
 //!
 //! **The surface.** The sections run along u, each sampled at the same stations along v. Section
 //! `i` sits at `u = i / (n - 1)` and the surface passes through every station of it: each
@@ -29,6 +31,13 @@
 //! `c + c' - 1` over the spans (`c`, `c'` the conditions at its two ends); a span with fewer is
 //! degree-elevated exactly (by its own row elevation: the rows are vectors of points before any
 //! surface exists, so the kernel's surface and single-curve elevations do not fit them).
+//!
+//! **Closed sections** ([`closed_section_blend`]). Sections that close smoothly on themselves run
+//! once round, the last station the first again. Each row along v is then the periodic cubic
+//! through its stations ([`solidcore_nurbs::interpolation::closed_curve`]): the surface runs over
+//! its seam as over any other station, tangent and curvature along v included. The open fit leaves
+//! each end free, so the same stations give a crease at the seam. Sections with a corner at the
+//! seam take the open fit, which keeps the corner.
 //!
 //! **What each section holds (the definition, SolidCraft's).**
 //! - The first and the last section hold what their [`EndOrder`] asks (G0 to G3) from the
@@ -276,11 +285,35 @@ fn elevate(rows: &[Vec<Point3>]) -> Vec<Vec<Point3>> {
 /// # Errors
 /// `InvalidInput` for the refusals the module names; those of the interpolation and the surface's
 /// construction.
-#[allow(clippy::too_many_lines)] // one construction, step by step
 pub fn section_blend(
     sections: &[Vec<SectionFrame>],
     orders: [EndOrder; 2],
     crown: [f64; 2],
+) -> Result<BSplineSurface> {
+    blend(sections, orders, crown, false)
+}
+
+/// [`section_blend`] through sections that close smoothly on themselves: the last station of each
+/// is its first again, and the surface runs on over that seam with its tangent and curvature along
+/// v (the module's notes).
+///
+/// # Errors
+/// As [`section_blend`]; `InvalidInput` for fewer than four stations or a section whose last
+/// frame is not its first.
+pub fn closed_section_blend(
+    sections: &[Vec<SectionFrame>],
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+) -> Result<BSplineSurface> {
+    blend(sections, orders, crown, true)
+}
+
+#[allow(clippy::too_many_lines)] // one construction, step by step
+fn blend(
+    sections: &[Vec<SectionFrame>],
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+    closed: bool,
 ) -> Result<BSplineSurface> {
     let run = sections.len();
     if !(2..=MAX_SECTIONS).contains(&run) {
@@ -307,6 +340,11 @@ pub fn section_blend(
             .any(|f| !(finite(f.p) && finite(f.leave) && finite(f.bend) && finite(f.bend_change)))
         {
             return Err(invalid("a blend's frame is not finite"));
+        }
+        if closed && (samples < 4 || section.first() != section.last()) {
+            return Err(invalid(
+                "a closed cross-section takes at least four stations, the last its first again",
+            ));
         }
     }
     let point = |i: usize, s: usize| -> Result<Point3> {
@@ -503,26 +541,31 @@ pub fn section_blend(
         .map(|s| s as f64 / (samples - 1) as f64)
         .collect();
     let degree_v = 3.min(samples - 1);
-    let knots_v = interp_knot_vector(&params, degree_v)?;
-    let kv = KnotVector::from_slice(&knots_v)?;
-    let count_u = rows.len();
-    let mut net = vec![Point3::ZERO; count_u * samples];
-    for (i, row) in rows.iter().enumerate() {
-        let curve = interp_given_params(row, &params, &kv, degree_v)?;
-        for (s, c) in curve.cpts().iter().take(samples).enumerate() {
-            // (exact tests: NOW is the stored "no weight" mark of a polynomial row, assigned,
-            // never computed, and 1.0 an assigned unit weight; any other weight is a weighted
-            // point)
-            let q = if c.w == NOW || c.w == 1.0 {
-                Point3::new(c.x, c.y, c.z)
-            } else {
-                Point3::new(c.x / c.w, c.y / c.w, c.z / c.w)
-            };
-            if let Some(slot) = net.get_mut(i * samples + s) {
-                *slot = q;
+    let (knots_v, net) = if closed {
+        closed_rows(&rows, &params, degree_v)?
+    } else {
+        let knots_v = interp_knot_vector(&params, degree_v)?;
+        let kv = KnotVector::from_slice(&knots_v)?;
+        let count_u = rows.len();
+        let mut net = vec![Point3::ZERO; count_u * samples];
+        for (i, row) in rows.iter().enumerate() {
+            let curve = interp_given_params(row, &params, &kv, degree_v)?;
+            for (s, c) in curve.cpts().iter().take(samples).enumerate() {
+                // (exact tests: NOW is the stored "no weight" mark of a polynomial row, assigned,
+                // never computed, and 1.0 an assigned unit weight; any other weight is a weighted
+                // point)
+                let q = if c.w == NOW || c.w == 1.0 {
+                    Point3::new(c.x, c.y, c.z)
+                } else {
+                    Point3::new(c.x / c.w, c.y / c.w, c.z / c.w)
+                };
+                if let Some(slot) = net.get_mut(i * samples + s) {
+                    *slot = q;
+                }
             }
         }
-    }
+        (knots_v, net)
+    };
 
     // the run's knots: clamped, every interior section `degree` times
     let mut u_knots = vec![0.0];
@@ -548,6 +591,29 @@ pub fn section_blend(
         weights: None,
         uv_domain: None,
     })
+}
+
+/// The knots along v and the net of control rows that run once round: each row the periodic curve
+/// through its stations, whose last is its first again.
+fn closed_rows(
+    rows: &[Vec<Point3>],
+    params: &[f64],
+    degree_v: usize,
+) -> Result<(Vec<f64>, Vec<Point3>)> {
+    let mut knots = Vec::new();
+    let mut net = Vec::new();
+    for row in rows {
+        let round: Vec<[f64; 3]> = row
+            .iter()
+            .take(params.len().saturating_sub(1))
+            .map(|p| p.to_array())
+            .collect();
+        let fit = solidcore_nurbs::interpolation::closed_curve(params, &round, degree_v)
+            .map_err(|_| invalid("no closed curve runs through a cross-section's stations"))?;
+        net.extend(fit.controls.into_iter().map(Point3::from_array));
+        knots = fit.knots;
+    }
+    Ok((knots, net))
 }
 
 /// The reason [`share_corners`] refuses strips that leave in different directions where they meet.
@@ -771,6 +837,23 @@ pub fn section_blend_surface(
     Ok(surface)
 }
 
+/// [`section_blend_surface`] through sections that close smoothly on themselves
+/// ([`closed_section_blend`]).
+///
+/// # Errors
+///
+/// Those of [`closed_section_blend`].
+pub fn closed_section_blend_surface(
+    sections: Vec<Vec<SectionFrame>>,
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+) -> Result<Surface> {
+    let (definition, net) = SectionBlendDefinition::create_closed(sections, orders, crown)?;
+    let mut surface = Surface::from(net);
+    surface.set_section_blend_definition(definition);
+    Ok(surface)
+}
+
 /// One motion a blend's net took after it was made: the arguments of the
 /// [`BSplineSurface::transform`] it took.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -792,6 +875,7 @@ pub struct SectionBlendDefinition {
     orders: [EndOrder; 2],
     crown: [f64; 2],
     motions: Vec<Motion>,
+    closed: bool,
 }
 
 impl SectionBlendDefinition {
@@ -806,15 +890,23 @@ impl SectionBlendDefinition {
         crown: [f64; 2],
     ) -> Result<(Self, BSplineSurface)> {
         let net = section_blend(&sections, orders, crown)?;
-        Ok((
-            Self {
-                sections,
-                orders,
-                crown,
-                motions: Vec::new(),
-            },
-            net,
-        ))
+        Ok((Self::from_parts(sections, orders, crown, Vec::new()), net))
+    }
+
+    /// [`SectionBlendDefinition::create`] through sections that close smoothly on themselves
+    /// ([`closed_section_blend`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`closed_section_blend`].
+    pub fn create_closed(
+        sections: Vec<Vec<SectionFrame>>,
+        orders: [EndOrder; 2],
+        crown: [f64; 2],
+    ) -> Result<(Self, BSplineSurface)> {
+        let net = closed_section_blend(&sections, orders, crown)?;
+        let definition = Self::from_parts(sections, orders, crown, Vec::new()).closing(true);
+        Ok((definition, net))
     }
 
     /// A definition from its parts, as a record holds them; not checked here: the rebuild
@@ -832,7 +924,21 @@ impl SectionBlendDefinition {
             orders,
             crown,
             motions,
+            closed: false,
         }
+    }
+
+    /// The same definition, its sections closing smoothly on themselves
+    /// ([`closed_section_blend`]) or not.
+    #[must_use]
+    pub fn closing(self, closed: bool) -> Self {
+        Self { closed, ..self }
+    }
+
+    /// Whether the sections close smoothly on themselves ([`closed_section_blend`]).
+    #[must_use]
+    pub const fn closed(&self) -> bool {
+        self.closed
     }
 
     /// The cross-sections, as the blend was made through them (before any motion).
@@ -865,13 +971,14 @@ impl SectionBlendDefinition {
         0.0
     }
 
-    /// The net the definition gives: [`section_blend`] of the sections, then each motion.
+    /// The net the definition gives: [`section_blend`] of the sections (or
+    /// [`closed_section_blend`]), then each motion.
     ///
     /// # Errors
     ///
     /// Those of [`section_blend`] and of the transforms.
     pub fn rebuild(&self) -> Result<BSplineSurface> {
-        let mut net = section_blend(&self.sections, self.orders, self.crown)?;
+        let mut net = blend(&self.sections, self.orders, self.crown, self.closed)?;
         for m in &self.motions {
             net.transform(&m.rotate_n_move, m.scale)?;
         }
@@ -1040,7 +1147,7 @@ pub fn section_frames_in_parts(
     let walk = walk_chain(k, b, chain)?;
     // one face bounding the whole chain needs no lengths before it is picked
     let lengths = if walk.faces.is_empty() {
-        Some(walk.lengths(k)?)
+        Some(leg_lengths(k, &walk.legs)?)
     } else {
         None
     };
@@ -1056,7 +1163,7 @@ pub fn section_frames_in_parts(
     }
     let lengths = match lengths {
         Some(lengths) => lengths,
-        None => walk.lengths(k)?,
+        None => leg_lengths(k, &walk.legs)?,
     };
     let mut out = Vec::new();
     for (&part, face) in parts.iter().zip(supports) {
@@ -1142,7 +1249,7 @@ pub fn face_breaks(
     if !walk.faces.is_empty() {
         return Ok(Vec::new());
     }
-    let lengths = walk.lengths(k)?;
+    let lengths = leg_lengths(k, &walk.legs)?;
     let runs = walk.face_runs(&lengths);
     Ok(runs.iter().skip(1).map(|run| run.from).collect())
 }
@@ -1185,7 +1292,7 @@ pub fn section_frames_outward(
         .unitize()
         .map_err(|_| frames_invalid("a direction towards the blend of no length"))?;
     let walk = walk_chain(k, b, chain)?;
-    let at = walk.stations(k, &walk.lengths(k)?, stations, WHOLE)?;
+    let at = walk.stations(k, &leg_lengths(k, &walk.legs)?, stations, WHOLE)?;
     let (first, middle) = walk.first_middle;
     let faces = walk.faces;
     // the support face: the one leaving furthest along `toward` where several bound the chain
@@ -1377,15 +1484,29 @@ struct Station {
     along_in_edge: Option<Vec3>,
 }
 
-/// One edge of a walked chain: the edge, its curve and interval, and whether it runs backwards
-/// in the chain.
-struct Run {
-    edge: crate::topology::EdgeId,
-    curve: crate::curve::curve::Curve,
-    ivl: crate::geom::extent1d::Extent1d,
-    backwards: bool,
-    /// The faces it bounds.
-    faces: Vec<crate::topology::FaceId>,
+/// One curve of a run of curves joined end to end: the curve, its interval, and whether the run
+/// goes backwards along it.
+#[derive(Clone, Debug)]
+pub struct Leg {
+    /// The curve.
+    pub curve: crate::curve::curve::Curve,
+    /// The part of it the run takes.
+    pub ivl: crate::geom::extent1d::Extent1d,
+    /// Whether the run goes from the interval's end to its start.
+    pub backwards: bool,
+}
+
+/// A place on a run of curves ([`stop_at`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    /// The leg it is on, by its place in the run.
+    pub leg: usize,
+    /// The leg's curve parameter there.
+    pub t: f64,
+    /// Its point.
+    pub p: Point3,
+    /// At an end of the leg's curve, the unit direction along the curve into its interval.
+    pub along_in_edge: Option<Vec3>,
 }
 
 /// Edges in a row along a chain that one face bounds.
@@ -1394,14 +1515,19 @@ struct FaceRun {
     from: f64,
     /// The faces bounding each of its edges.
     faces: Vec<crate::topology::FaceId>,
-    /// Its first edge, as an index into [`Walk::runs`].
+    /// Its first edge, as an index into [`Walk::legs`].
     first: usize,
 }
 
 /// An edge chain walked for its frames: what [`walk_chain`] returns, and what
 /// [`Walk::station_points`] reads.
 pub struct Walk {
-    runs: Vec<Run>,
+    /// The chain's edges, in order.
+    edges: Vec<crate::topology::EdgeId>,
+    /// Each edge's curve, as the chain runs along it.
+    legs: Vec<Leg>,
+    /// The faces each edge bounds.
+    edge_faces: Vec<Vec<crate::topology::FaceId>>,
     /// The faces bounding every edge of the chain.
     faces: Vec<crate::topology::FaceId>,
     /// The first edge and the parameter of its middle.
@@ -1441,7 +1567,8 @@ pub fn walk_chain(
         }
         Ok(out)
     };
-    let mut runs = Vec::new();
+    let mut legs = Vec::new();
+    let mut edge_faces = Vec::new();
     let mut at: Option<crate::topology::VertexId> = None;
     for (i, &e) in chain.iter().enumerate() {
         let (s, t) = ends(e)?;
@@ -1466,76 +1593,169 @@ pub fn walk_chain(
         let curve = edge::evaluation_curve(b, e)?
             .ok_or_else(|| frames_invalid("a chain edge without a curve"))?;
         let ivl = edge::interval(b, e)?;
-        runs.push(Run {
-            edge: e,
+        legs.push(Leg {
             curve,
             ivl,
             backwards,
-            faces: faces_of(e)?,
         });
+        edge_faces.push(faces_of(e)?);
     }
-    let first = runs
-        .first()
-        .ok_or_else(|| frames_invalid("an empty chain"))?;
+    let (Some(first), Some(&first_edge)) = (legs.first(), chain.first()) else {
+        return Err(frames_invalid("an empty chain"));
+    };
     let middle_t = first.ivl.evaluate(0.5);
     let middle = first.curve.evaluate_point(k, middle_t)?;
     // the faces every chain edge bounds
-    let mut faces = first.faces.clone();
-    for run in runs.iter().skip(1) {
-        faces.retain(|f| run.faces.contains(f));
+    let mut faces = edge_faces.first().cloned().unwrap_or_default();
+    for theirs in edge_faces.iter().skip(1) {
+        faces.retain(|f| theirs.contains(f));
     }
-    let first_middle = (first.edge, middle_t);
+    let first_middle = (first_edge, middle_t);
     Ok(Walk {
-        runs,
+        edges: chain.to_vec(),
+        legs,
+        edge_faces,
         faces,
         first_middle,
         middle,
     })
 }
 
+/// The length of each leg of a run of curves, and of the whole run.
+///
+/// # Errors
+/// `InvalidInput` for a leg whose length is not finite or a run of no length; those of the
+/// lengths and evaluations.
+pub fn leg_lengths(k: &crate::kernel::Kernel, legs: &[Leg]) -> Result<(Vec<f64>, f64)> {
+    let mut lengths = Vec::new();
+    for run in legs {
+        let chord = run
+            .curve
+            .evaluate_point(k, run.ivl.min())?
+            .distance(run.curve.evaluate_point(k, run.ivl.max())?);
+        let len = run.curve.length(k, &run.ivl, 1e-9 * (1.0 + chord))?;
+        if !(len.is_finite() && len >= 0.0) {
+            return Err(frames_invalid("a chain edge whose length is not finite"));
+        }
+        lengths.push(len);
+    }
+    let total: f64 = lengths.iter().sum();
+    if !(total.is_finite() && total > 0.0) {
+        return Err(frames_invalid("a chain of no length"));
+    }
+    Ok((lengths, total))
+}
+
+/// The place at the arc length `s` along a run of curves whose legs have `lengths`
+/// ([`leg_lengths`]). One nearer than `snap` to an end of its leg is that end, exactly.
+///
+/// # Errors
+/// `InvalidInput` for a run without legs; those of the arc lengths and evaluations.
+pub fn stop_at(
+    k: &crate::kernel::Kernel,
+    legs: &[Leg],
+    lengths: &[f64],
+    s: f64,
+    snap: f64,
+) -> Result<Stop> {
+    // the leg the station is on, and how far along it
+    let mut left = s;
+    let mut pick = 0;
+    for (j, &l) in lengths.iter().enumerate() {
+        pick = j;
+        if left <= l || j + 1 == lengths.len() {
+            break;
+        }
+        left -= l;
+    }
+    let (run, &len) = (
+        legs.get(pick)
+            .ok_or_else(|| frames_invalid("a chain's run"))?,
+        lengths
+            .get(pick)
+            .ok_or_else(|| frames_invalid("a chain's run"))?,
+    );
+    let (curve, ivl) = (&run.curve, &run.ivl);
+    // `clamp(0.0, len)` without its panic
+    let left = if left < 0.0 {
+        0.0
+    } else if left > len {
+        len
+    } else {
+        left
+    };
+    let (start, end) = if run.backwards {
+        (ivl.max(), ivl.min())
+    } else {
+        (ivl.min(), ivl.max())
+    };
+    let t = if left >= len || len - left < snap {
+        end
+    } else if left < snap {
+        start
+    } else {
+        let along = if run.backwards { -left } else { left };
+        curve
+            .find_parameter_at_arc_length(k, start, along)?
+            .end_param
+    };
+    // `clamp(ivl.min(), ivl.max())` without its panic on a reversed or NaN interval
+    let t = if t < ivl.min() {
+        ivl.min()
+    } else if t > ivl.max() {
+        ivl.max()
+    } else {
+        t
+    };
+    let span = (ivl.max() - ivl.min()).abs();
+    let end_tol = 1e-12 * span.max(1.0);
+    let along_in_edge = if t <= ivl.min() + end_tol {
+        curve
+            .evaluate(k, ivl.min(), 1, true, true)
+            .ok()
+            .and_then(|d| d.get(1).copied())
+            .and_then(|v| v.unitize().ok())
+    } else if t >= ivl.max() - end_tol {
+        curve
+            .evaluate(k, ivl.max(), 1, false, true)
+            .ok()
+            .and_then(|d| d.get(1).copied())
+            .and_then(|v| (-v).unitize().ok())
+    } else {
+        None
+    };
+    Ok(Stop {
+        leg: pick,
+        t,
+        p: curve.evaluate_point(k, t)?,
+        along_in_edge,
+    })
+}
+
 impl Walk {
-    /// Each edge's arc length, and the chain's.
-    ///
-    /// # Errors
-    /// `InvalidInput` for an edge whose length is not finite or a chain of no length; those of
-    /// the lengths and evaluations.
-    fn lengths(&self, k: &crate::kernel::Kernel) -> Result<(Vec<f64>, f64)> {
-        let mut lengths = Vec::new();
-        for run in &self.runs {
-            let chord = run
-                .curve
-                .evaluate_point(k, run.ivl.min())?
-                .distance(run.curve.evaluate_point(k, run.ivl.max())?);
-            let len = run.curve.length(k, &run.ivl, 1e-9 * (1.0 + chord))?;
-            if !(len.is_finite() && len >= 0.0) {
-                return Err(frames_invalid("a chain edge whose length is not finite"));
-            }
-            lengths.push(len);
-        }
-        let total: f64 = lengths.iter().sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err(frames_invalid("a chain of no length"));
-        }
-        Ok((lengths, total))
+    /// Each edge's curve, as the chain runs along it.
+    #[must_use]
+    pub fn legs(&self) -> &[Leg] {
+        &self.legs
     }
 
     /// The chain in the fewest runs of edges that one face bounds, each taking as many edges as
-    /// share a face, from the chain's start on. `lengths` are the chain's ([`Walk::lengths`]).
+    /// share a face, from the chain's start on. `lengths` are the chain's ([`leg_lengths`]).
     fn face_runs(&self, (lengths, total): &(Vec<f64>, f64)) -> Vec<FaceRun> {
         let mut out: Vec<FaceRun> = Vec::new();
         let mut before = 0.0;
-        for (first, (run, len)) in self.runs.iter().zip(lengths).enumerate() {
+        for (first, (faces, len)) in self.edge_faces.iter().zip(lengths).enumerate() {
             // an edge of no length parts nothing
             if *len > 0.0 {
                 let shared: Vec<_> = out.last().map_or_else(Vec::new, |r| {
-                    let both = r.faces.iter().filter(|f| run.faces.contains(f));
+                    let both = r.faces.iter().filter(|f| faces.contains(f));
                     both.copied().collect()
                 });
                 match out.last_mut() {
                     Some(r) if !shared.is_empty() => r.faces = shared,
                     _ => out.push(FaceRun {
                         from: before / total,
-                        faces: run.faces.clone(),
+                        faces: faces.clone(),
                         first,
                     }),
                 }
@@ -1562,7 +1782,7 @@ impl Walk {
         let run = run.ok_or_else(|| frames_invalid("a chain of no length"))?;
         let end = runs.get(next).map_or(1.0, |r| r.from);
         let within = from >= run.from - SHARE_ROUNDING && to <= end + SHARE_ROUNDING;
-        let first = self.runs.get(run.first);
+        let first = self.legs.get(run.first);
         let first = first.ok_or_else(|| frames_invalid("a chain's run"))?;
         let middle = first.curve.evaluate_point(k, first.ivl.evaluate(0.5))?;
         let faces = if within {
@@ -1574,7 +1794,7 @@ impl Walk {
     }
 
     /// `count` stations at even arc length along the part `between` two shares of the chain's
-    /// length, its ends included. `lengths` are the chain's ([`Walk::lengths`]).
+    /// length, its ends included. `lengths` are the chain's ([`leg_lengths`]).
     ///
     /// # Errors
     /// Those of the evaluations.
@@ -1588,78 +1808,15 @@ impl Walk {
         let mut out = Vec::new();
         for i in 0..count {
             let s = station_length(*total, between, i, count - 1);
-            // the run the station is on, and how far along it
-            let mut left = s;
-            let mut pick = 0;
-            for (j, &l) in lengths.iter().enumerate() {
-                pick = j;
-                if left <= l || j + 1 == lengths.len() {
-                    break;
-                }
-                left -= l;
-            }
-            let (run, &len) = (
-                self.runs
-                    .get(pick)
-                    .ok_or_else(|| frames_invalid("a chain's run"))?,
-                lengths
-                    .get(pick)
-                    .ok_or_else(|| frames_invalid("a chain's run"))?,
-            );
-            let (curve, ivl) = (&run.curve, &run.ivl);
-            // `clamp(0.0, len)` without its panic
-            let left = if left < 0.0 {
-                0.0
-            } else if left > len {
-                len
-            } else {
-                left
-            };
-            let t = if run.backwards {
-                if left >= len {
-                    ivl.min()
-                } else {
-                    curve
-                        .find_parameter_at_arc_length(k, ivl.max(), -left)?
-                        .end_param
-                }
-            } else if left >= len {
-                ivl.max()
-            } else {
-                curve
-                    .find_parameter_at_arc_length(k, ivl.min(), left)?
-                    .end_param
-            };
-            // `clamp(ivl.min(), ivl.max())` without its panic on a reversed or NaN interval
-            let t = if t < ivl.min() {
-                ivl.min()
-            } else if t > ivl.max() {
-                ivl.max()
-            } else {
-                t
-            };
-            let span = (ivl.max() - ivl.min()).abs();
-            let end_tol = 1e-12 * span.max(1.0);
-            let along_in_edge = if t <= ivl.min() + end_tol {
-                curve
-                    .evaluate(k, ivl.min(), 1, true, true)
-                    .ok()
-                    .and_then(|d| d.get(1).copied())
-                    .and_then(|v| v.unitize().ok())
-            } else if t >= ivl.max() - end_tol {
-                curve
-                    .evaluate(k, ivl.max(), 1, false, true)
-                    .ok()
-                    .and_then(|d| d.get(1).copied())
-                    .and_then(|v| (-v).unitize().ok())
-            } else {
-                None
-            };
+            let at = stop_at(k, &self.legs, lengths, s, 0.0)?;
             out.push(Station {
-                edge: run.edge,
-                t,
-                p: curve.evaluate_point(k, t)?,
-                along_in_edge,
+                edge: *self
+                    .edges
+                    .get(at.leg)
+                    .ok_or_else(|| frames_invalid("a chain's run"))?,
+                t: at.t,
+                p: at.p,
+                along_in_edge: at.along_in_edge,
             });
         }
         Ok(out)
@@ -1680,7 +1837,7 @@ impl Walk {
         if !(MIN_STATIONS..=MAX_STATIONS).contains(&count) {
             return Err(frames_invalid("a section's frames take 2 to 257 stations"));
         }
-        let lengths = self.lengths(k)?;
+        let lengths = leg_lengths(k, &self.legs)?;
         let mut out = Vec::new();
         for &part in parts {
             check_part(part)?;
@@ -1700,6 +1857,23 @@ enum SpanSide {
     /// lexicographically by `along_in_edge` first so a sheared corner does not cross
     /// the adjacent trim boundary into a discarded span.
     Material { along_in_edge: Option<Vec3> },
+}
+
+/// The frame at the place `at` of an edge of a face with the surface `surf`, leaving the face
+/// outward along `leave`'s part in the tangent plane, with the shape of the face's own side of
+/// the edge.
+///
+/// # Errors
+/// `InvalidInput` for a `leave` square to the face or a surface singular there; those of the
+/// projection and the evaluations.
+pub fn stop_frame(
+    k: &crate::kernel::Kernel,
+    surf: &Surface,
+    at: &Stop,
+    leave: Vec3,
+) -> Result<SectionFrame> {
+    let along_in_edge = at.along_in_edge;
+    frame_at(k, surf, at.p, leave, SpanSide::Material { along_in_edge })
 }
 
 /// The frame at `p` on `surf` leaving along `leave`'s part in the tangent plane
