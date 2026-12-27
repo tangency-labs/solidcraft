@@ -71,22 +71,21 @@ fn an_extension_up_to_a_scaled_wall_that_cuts_the_sheet_saved_by_0_74_0_is_kept_
 /// #41906: `scaled-wall-extend-past-a-leg-0.74.0.sc`, saved by SolidCraft 0.74.0. An L of 92 (a leg −4…0
 /// × −20…2 and the square 0…2 × 0…2) is extended from its side x = 2 up to a wall from (2.85, 0.7) to
 /// (3.15, 1.3), made 500 times as large and scaled by 0.002. The wall's plane, y = 1 + 2 (x − 3), bounds
-/// the 2 added beside the square and meets the leg too, 7 away. The same wall drawn at its size is
-/// refused for that; its short reach missed the leg, so 0.74.0 built 94, which is right.
+/// the 2 added beside the square and meets the leg too, 7 away. As a tool it stopped short of the leg in
+/// 0.74.0, which built 94. It reaches the leg now, but only what the extension adds is cut (#41921).
 ///
-/// The step is refused now, as for the wall drawn there. The design opens with the sheet it was saved
-/// with, which the note says, and Undo shows the step refused and the L as drawn.
+/// It opens and rebuilds as saved, with nothing said.
 #[test]
-fn an_extension_up_to_a_scaled_wall_whose_plane_meets_a_far_leg_saved_by_0_74_0_is_kept_and_said() {
+fn an_extension_up_to_a_scaled_wall_whose_plane_meets_a_far_leg_saved_by_0_74_0_rebuilds_as_saved() {
     let mut s = opened("scaled-wall-extend-past-a-leg-0.74.0.sc");
     is(&s, "P", 94.0, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("as it was saved"), "{said}");
-    is(&s, "P", 94.0, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
-    let said = errors(&s);
-    assert!(matches!(said.as_slice(), [one] if one.contains("cuts the surface itself")), "{said:?}");
-    is(&s, "P", 92.0, "the L as drawn");
+    assert!(said.is_empty(), "{said}");
+    is(&s, "P", 94.0, "rechecked");
+    // Computed again from its own history, not taken from the file.
+    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(errors(&cold).is_empty(), "{:?}", errors(&cold));
+    is(&cold, "P", 94.0, "computed again");
 }
 
 /// The issue's steps (#41906): a wall sheet x = 500, y 400…600, scaled by 0.1 about the origin, trims

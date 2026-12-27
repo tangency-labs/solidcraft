@@ -1354,6 +1354,35 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool
 
 /// [`split_or_none`] with the tool as it is given.
 fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    match meet(body, faces, tool, continued)? {
+        Met::Cut(split, map, made) => Ok(Some((split, map, made))),
+        Met::Missed => Ok(None),
+        Met::StopsShort(refusal) => Err(refusal),
+    }
+}
+
+/// What a tool does to the faces it is to split.
+enum Met {
+    /// It cuts through at least one: the split, the body face each result face came from, and for
+    /// each listed face how many faces it became besides itself.
+    Cut(Body, Vec<usize>, Vec<usize>),
+    /// It misses every one.
+    Missed,
+    /// It ends inside them and cuts none through: the refusal of a split by it.
+    StopsShort(KernelError),
+}
+
+/// [`split_if_crossed`] for a question asked of the faces as they are: `None` where the tool parts
+/// none of them, missing them all or ending inside them ([`Met`]); any failure is an error.
+pub(crate) fn split_if_parted(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
+    match meet(body, faces, tool, true)? {
+        Met::Cut(split, map, _) => Ok(Some((split, map))),
+        Met::Missed | Met::StopsShort(_) => Ok(None),
+    }
+}
+
+/// `body` split where the tool, as it is given, meets the listed faces, or that it doesn't ([`Met`]).
+fn meet(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Met> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -1368,7 +1397,7 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: boo
     let (groups, continued) = cutters_reaching(tool, &reach, against)?;
     let tools = smlib_tools(&groups, &reach)?;
     if tools.is_empty() {
-        return Ok(None);
+        return Ok(Met::Missed);
     }
     guard(NAME, || {
         let (sb, ob) = tagged(NAME, body)?;
@@ -1378,22 +1407,26 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: boo
             .collect::<Option<_>>()
             .ok_or_else(|| failed(NAME, "a listed face is not in SMLib's body"))?;
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
-        let Some((r, made)) = sb
-            .split_faces(&at, &refs)
-            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool, continued.clone()) } else { failed(NAME, e) })?
-        else {
-            return Ok(None);
+        let (r, made) = match sb.split_faces(&at, &refs) {
+            Ok(Some(split)) => split,
+            Ok(None) => return Ok(Met::Missed),
+            Err(solidcraft_smlib::Error::ToolStopsShort) => return Ok(Met::StopsShort(stops_short(tool, continued))),
+            Err(e) => return Err(failed(NAME, e)),
         };
         let (out, h) = brought_back(NAME, body, &ob, &r)?;
-        let map = h
-            .faces
-            .iter()
-            .map(|f| f.origins.iter().find_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
+        let map = face_of_each(NAME, &h)?;
         let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
-        Ok(Some((out, map, made)))
+        Ok(Met::Cut(out, map, made))
     })
+}
+
+/// The face of the one operand of `h` that each face of its result is a piece of.
+pub(crate) fn face_of_each(name: &str, h: &History) -> Result<Vec<usize>> {
+    h.faces
+        .iter()
+        .map(|f| f.origins.iter().find_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| failed(name, "a face of the result comes from no face of the body"))
 }
 
 /// The refusal for a tool that runs into the faces and ends inside them, so it cuts nothing off.
