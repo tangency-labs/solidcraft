@@ -2485,6 +2485,15 @@ pub(crate) fn strip_document_param(method: &str, params: &mut Value) {
     }
 }
 
+/// [`strip_document_param`] of a request about to run on the active design `session`: one that named
+/// it keeps its id, for when it has to wait again and another design comes to the front meanwhile.
+pub(crate) fn keep_named_design(session: &Session, req: &mut crate::control::ControlRequest) {
+    if req.params.get("document").is_some_and(|d| !d.is_null()) {
+        req.design = Some(session.document_id.clone());
+    }
+    strip_document_param(&req.method, &mut req.params);
+}
+
 fn is_global_control_command(req: &crate::control::ControlRequest) -> Option<&'static str> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
@@ -2535,7 +2544,8 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
-    let Some(selector) = req.params.get("document").filter(|v| !v.is_null()) else {
+    let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
+    let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
         return Ok(RequestTab::Active);
     };
     if let Some(cmd) = is_global_control_command(req)
