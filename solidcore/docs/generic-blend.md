@@ -252,7 +252,10 @@ surfaces keep their label, which their records require. Rebuilding is exact, and
 net is certified again (§2.4) before the round is an operand; a net not proved within ε is
 refused, naming its face. Evaluating S is a pure function of the definition: the station memo
 keys a definition by its own identity, never by a kernel's count, so kernels on other threads
-evaluating the same rounds agree with one kernel bit for bit.
+evaluating the same rounds agree with one kernel bit for bit. A second memo, which kernels share,
+keeps the solved stations under what a solve reads (supports, sides, radius or law, leader, seeds,
+and the kernel's tolerances), so a copy of a round, which has an identity of its own, takes them
+bit for bit instead of solving them again.
 
 Rounds of the exact classes (§4) are stored as their analytic or rational surface, with no
 definition.
@@ -580,6 +583,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
 | a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face is clear of the ball sections at the smooth edges. A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
+| a smooth edge that only touches its edge, at a vertex both have (a pipe's foot on a dome touching the circle where the dome meets the tank's wall) | none | no corner, though more edges meet there than any corner kind takes: where the blend is refused with the vertex shared, the edge and the smooth edge get a vertex each at that point, and the round rolls over the smooth edge and back as beside it (`blend/chain_touches.rs`) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
 | the point where its two contacts merge, on the faces' continuations past the edge's ends | closed up | the trace ends there: the continuations only carry the blend to the faces that end it, and past that point there is no blend (the faces are tangent to each other there, and the offsets' intersection branches; `FilletIntersector::closed_up`). Within the edge it is the fading end of §3.1 |
