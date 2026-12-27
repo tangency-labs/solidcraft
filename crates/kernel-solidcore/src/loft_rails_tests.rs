@@ -1569,11 +1569,12 @@ fn a_sheet_loft_between_sections_in_one_plane_that_are_not_nested_is_refused() {
 /// with one connector from the first to points a third of a turn on. Joined so, the walls leave the
 /// first circle inwards: across it they go 20 cos 120° − 5 = −15, and from the second to the third
 /// outwards, 40 − 20. So the sheet turns over in between, which the kernel's look at a loft of one
-/// wall finds (#33818). Of four walls it says nothing: squares 10, 40 and 80 wide, one connector from
-/// a corner to the opposite corners. The sides of each wall then run through the middle of the first
-/// square and cross there, yet the walls measure 4 · 1575 = 6300, the ring's own area: only their
-/// crossed outlines show the fold. With the connector level all round, the same circles make the
-/// ring, 1575π, and the squares theirs, 6400 − 100.
+/// wall finds (#33818). Of more walls it says nothing: squares 10, 40 and 80 wide, one connector from
+/// a corner to the opposite corners. Its line, x = y from (−5, −5) to (40, 40), runs across the first
+/// square, and the walls on either side of it have outlines that cross themselves. Yet the walls
+/// measure 6300 together, the ring's own area: only the crossed outlines show the fold. With the
+/// connector level all round, the same circles make the ring, 1575π, and the squares theirs,
+/// 6400 − 100.
 #[test]
 fn a_sheet_loft_between_nested_sections_that_its_connectors_fold_is_refused() {
     use crate::{LoftPoint, LoftShape, loft_sheet_shaped};
