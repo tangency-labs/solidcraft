@@ -1,0 +1,1 @@
+offset: a round put back by Move or Offset Faces with its ball resting on the sharp edge where the flat before a wall ends goes to that edge at every length (#39873)

@@ -477,9 +477,10 @@ impl FilletSolver {
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses. Not upstream
         // (#39873): not on one whose rail rolled over onto another surface, the face beyond an edge
         // or that edge's pipe: the points' feet lie on that surface, and dropped to the trim curve
-        // of the face it left they come in any order, so that the edge's ends were added again.
+        // of the face it left they come in any order, so that the edge's ends were added again. A
+        // closed edge has no ends to add, and may have a closed trim curve on the other side alone.
         let rolled = ops.solver().rolled_faces.map(|f| f.is_some());
-        let first_surf = usize::from(rolled == [true, false]);
+        let first_surf = usize::from(rolled == [true, false] && !c1_edge_is_closed(ops, &cx)?);
         for which_surf in first_surf..2 {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
@@ -753,6 +754,16 @@ fn binormal_guess_point(
 // P4-CHUNK(C1) BEGIN: setup and point collection, SmFilletSolver.cpp:1495-1752
 // (chunk-local imports go inside the functions: never edit the shared `use` block)
 // =====================================================================================
+
+/// Whether the filleted edge ends where it starts.
+fn c1_edge_is_closed(ops: &dyn FilletSolverOps, cx: &Cx<'_>) -> Result<bool> {
+    let eu0 = ops
+        .solver()
+        .edgeuse(0)?
+        .ok_or_else(|| invalid("no edge use 0"))?;
+    let edge = eu::edge(cx.target, eu0)?.ok_or_else(|| edge_use_without_edge(eu0))?;
+    crate::topology::edge::is_closed(cx.target, edge)
+}
 
 /// :1495-1553: `SetExtensionFlags()`, the filleted edge, its curve (B-spline kinds
 /// only, `NER`), interval and end-point derivatives, the base surfaces, geometry 0 and
@@ -4652,6 +4663,20 @@ fn c6_compute_point_values(
         // tangent point, where the intersection curve ends or branches, takes the forward
         // step alone when it found one (`bFoundForw && bFoundBack && !bTangentPoint`).
         let tangent_point = point.point_type == IntersectionPointType::TangentPoint;
+        // Not upstream (tangency-labs/solidcraft#40741): a neighbour lies in the plane one step
+        // along the seed direction. On a whole rim the step back from the first point can end
+        // elsewhere on the rim, where the edge's curve is read before its start: that point is
+        // no neighbour, and the other side gives the tangent alone. 100 steps away is over
+        // 89 degrees off the seed direction.
+        let near = |pts: &(Point3, Point3)| {
+            ((pts.0 + pts.1) / 2.0 - point.crv_pos()).length() <= 100.0 * step.abs()
+        };
+        // (a tangent point's steps are checked above)
+        let (forw_pts, back_pts) = match (forw_pts.filter(near), back_pts.filter(near)) {
+            (None, None) => (forw_pts, back_pts),
+            found if !tangent_point => found,
+            _ => (forw_pts, back_pts),
+        };
         let (step_pt_forw, step_pt_back) = match (forw_pts, back_pts) {
             (Some((f0, f1)), Some((b0, b1))) if !tangent_point => {
                 let fw = (f0 + f1) / 2.0;
@@ -5545,6 +5570,12 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).
     fn radius_corner_parameters(&mut self) -> Result<Vec<f64>> {
         self.ops.radius_corner_parameters()
+    }
+
+    fn cuts_ends_back(&mut self) -> bool {
+        self.ops
+            .variable_radius_mut()
+            .is_some_and(|v| v.fillet_law().measured)
     }
 
     /// The solver's virtual `IsAtRadiusCorner` (the fork's 6eecf04).

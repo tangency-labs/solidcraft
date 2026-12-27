@@ -1688,6 +1688,16 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
     }
     let approval =
         params.get("approval").and_then(Value::as_str).ok_or_else(|| crate::params::bad(id, "approval from plugin.inspect is required"))?;
+    // A key left beside `params` would be dropped and the entry run without it, so it is refused,
+    // as plugin.run refuses a key it does not have.
+    const CALL_KEYS: [&str; 4] = ["approval", "params", "ui_event", "expected_design"];
+    if let Some(key) = params.as_object().and_then(|call| call.keys().find(|key| !CALL_KEYS.contains(&key.as_str()))) {
+        let shown: String = key.chars().take(64).collect();
+        return Err(crate::params::bad(
+            id,
+            format!("unknown key `{shown}`: the call takes {}; the entry's inputs go in `params`", CALL_KEYS.join(", ")),
+        ));
+    }
     let inputs = params.get("params").cloned().unwrap_or(json!({}));
     // Preserve direct calls' input pass-through; tool callers validate their listed schema.
     // `named`: a refusal comes back in words an agent can act on (`tools::explain`).
