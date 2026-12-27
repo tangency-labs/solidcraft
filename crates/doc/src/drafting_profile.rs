@@ -15,7 +15,7 @@ use crate::{DocError, Result};
 const MAX_ID: usize = 64;
 const MAX_TEXT: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct DraftingProfile {
     /// Lower-case letters, digits and `_`, starting with a letter: a built-in's id, or another
@@ -94,7 +94,7 @@ impl DraftingProfile {
                 }
             }
         }
-        let profile: Self = serde_json::from_value(value).map_err(|e| invalid(&format!("invalid drafting profile: {e}")))?;
+        let profile: Self = crate::json_budget::from_value_bounded(value).map_err(|e| invalid(&format!("invalid drafting profile: {e}")))?;
         profile.validate()?;
         Ok(profile)
     }

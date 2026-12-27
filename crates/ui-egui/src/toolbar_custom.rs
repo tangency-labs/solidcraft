@@ -790,12 +790,12 @@ pub fn import(app: &mut SolveApp, v: &Value) -> Result<(), String> {
         .get("navigation_bar")
         .map(|value| {
             crate::navigation_bar::validate(value)?;
-            serde_json::from_value::<crate::navigation_bar::NavigationBar>(value.clone()).map_err(|e| e.to_string())
+            solidcraft_geom::path_de::from_value::<crate::navigation_bar::NavigationBar>(value.clone()).map_err(|e| e.to_string())
         })
         .transpose()?;
     let preview_modifier = v
         .get("preview_reselect_modifier")
-        .map(|value| serde_json::from_value(value.clone()))
+        .map(|value| solidcraft_geom::path_de::from_value(value.clone()))
         .transpose()
         .map_err(|error| format!("preview modifier: {error}"))?;
     // The keys a file changes are changes from its keyboard profile (#15302); older files have none.

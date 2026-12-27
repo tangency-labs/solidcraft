@@ -119,7 +119,7 @@ impl JsonSchema for CurveId {
 
 /// Draw a curve from formulas: x(t) and y(t) over a range of t, or y = f(x) over a range of x;
 /// with a `z` formula, a 3D curve of x(t), y(t) and z(t).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationCurveParams {
     /// x(t), a formula of t. Leave it out with `explicit: true`. Bare trig arguments read
@@ -161,7 +161,7 @@ pub struct EquationCurveParams {
 }
 
 /// Change an equation curve's formulas, range or tolerance.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationEditParams {
     /// The equation curve. Required.

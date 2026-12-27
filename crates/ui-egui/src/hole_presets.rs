@@ -13,7 +13,7 @@ const MAX_PRESETS: usize = 64;
 const MAX_NAME: usize = 96;
 const MAX_EXPRESSION: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 enum Style {
     Simple,
@@ -22,7 +22,7 @@ enum Style {
     Countersink,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 enum Extent {
     Distance,
@@ -32,7 +32,7 @@ enum Extent {
 
 /// Additive thread options retain their defaults in older presets. Known options map to
 /// the Hole form without design IDs; unknown options survive rename and refuse recall.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 struct ThreadOptions {
     /// `right` or `left`, under the name v0.24.0 saved it with.
@@ -67,7 +67,7 @@ fn named_runout(text: &str) -> bool {
 /// A clearance hole for a bolt (the Clearance tap type): the size and fit the command takes,
 /// the diameter only when it is not the table's for them, and a counterbore's cap screw head
 /// (the command's `head`) when it is sized to one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 struct Clearance {
     size: String,
     fit: String,
@@ -77,7 +77,7 @@ struct Clearance {
     head: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 struct Preset {
     name: String,
     style: Style,
@@ -400,7 +400,7 @@ impl<'de> Deserialize<'de> for Library {
                 let mut library = Library::default();
                 for _ in 0..MAX_PRESETS {
                     let Some(row) = seq.next_element::<serde_json::Value>()? else { return Ok(library) };
-                    if let Ok(preset) = serde_json::from_value::<Preset>(row)
+                    if let Ok(preset) = solidcraft_geom::path_de::from_value::<Preset>(row)
                         && preset.validate().is_ok()
                         && library.find(&preset.name).is_none()
                     {
@@ -486,7 +486,7 @@ pub struct LastHole(Option<Preset>);
 impl<'de> Deserialize<'de> for LastHole {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let row = serde_json::Value::deserialize(deserializer)?;
-        Ok(Self(serde_json::from_value::<Preset>(row).ok().filter(|preset| preset.validate().is_ok())))
+        Ok(Self(solidcraft_geom::path_de::from_value::<Preset>(row).ok().filter(|preset| preset.validate().is_ok())))
     }
 }
 

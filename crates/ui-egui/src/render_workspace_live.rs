@@ -390,7 +390,7 @@ fn capture(app: &SolveApp, identity: &Identity, generation: u64) -> Result<Pendi
                 // This private session only serves the viewport: its previews skip PNG encoding.
                 owner.set_render_live_preview(true);
                 let reply = owner.execute("render.start", &request).map_err(|e| e.to_string())?;
-                let id = serde_json::from_value(reply["job"].clone()).map_err(|e| format!("{e}"))?;
+                let id = solidcraft_geom::path_de::from_value(reply["job"].clone()).map_err(|e| format!("{e}"))?;
                 let handle = owner.render_job_handle(id).map_err(|e| e.to_string())?;
                 if stop.load(Ordering::Acquire) {
                     let _ = handle.cancel();

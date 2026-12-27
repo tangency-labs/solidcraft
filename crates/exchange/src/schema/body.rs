@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::geometry::{Direction, Mm, Point, Radians};
 use super::ids::{BodyName, EdgeIndex, EdgeName, FaceIndex, FaceName, FeatureId, MaterialName, MeshVertex, VertexIndex, VertexName};
 
 /// One body: a watertight, welded triangle mesh whose vertices its faces share.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Body {
@@ -46,7 +46,7 @@ pub struct Body {
 
 /// A body's mass properties, as the kernel measures them (converged tessellations, closer than
 /// the snapshot's own mesh).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Mass {
@@ -61,7 +61,7 @@ pub struct Mass {
 }
 
 /// One B-rep face and its triangles.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Face {
@@ -80,7 +80,7 @@ pub struct Face {
 }
 
 /// One B-rep edge.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct Edge {
     pub index: EdgeIndex,
@@ -100,7 +100,7 @@ pub struct Edge {
 }
 
 /// The faces an edge bounds. JSON: `{"between": [2, 5]}` or `{"seam": 3}`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Bounds {
     /// Where two faces meet.
@@ -125,7 +125,7 @@ impl Bounds {
 }
 
 /// One B-rep corner.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Vertex {
@@ -139,7 +139,7 @@ pub struct Vertex {
 }
 
 /// The surface a face lies on.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Surface {
@@ -187,7 +187,7 @@ pub enum Surface {
 
 /// A NURBS patch's knot vector in one direction: as many knots as control points there plus
 /// the degree plus one, non-decreasing.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct Knots {
     pub degree: u32,
@@ -195,7 +195,7 @@ pub struct Knots {
 }
 
 /// A NURBS control point and its weight (1 for a B-spline).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct ControlPoint {
     pub point: Point,
@@ -215,7 +215,7 @@ impl ControlPoint {
 }
 
 /// The curve an edge lies on.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Curve {

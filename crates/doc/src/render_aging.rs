@@ -63,10 +63,10 @@ impl<'de> Deserialize<'de> for SavedAgingLayer {
         }
         let target = match object.remove("target") {
             None | Some(serde_json::Value::Null) => None,
-            Some(value) => Some(serde_json::from_value(value).map_err(|_| serde::de::Error::custom(
+            Some(value) => Some(crate::json_budget::from_value_bounded(value).map_err(|_| serde::de::Error::custom(
                 "saved aging requires definition/feature/component/occurrence_path; legacy captured body_index/body_name requires explicit rebinding"))?),
         };
-        let parameters = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        let parameters = crate::json_budget::from_value_bounded(value).map_err(serde::de::Error::custom)?;
         let layer = Self { parameters, target };
         layer.validate().map_err(serde::de::Error::custom)?;
         Ok(layer)

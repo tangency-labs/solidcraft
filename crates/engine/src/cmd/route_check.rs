@@ -550,8 +550,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let stopped_at = stop.0;
-    let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
-    let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
+    let stopped_by_loop: Option<LoopStop> = solidcraft_geom::path_de::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
+    let stopped_by_contact: Option<ContactStop> = solidcraft_geom::path_de::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     let measured = measure(&sampled, &radii, cut_length).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
     // A bend tighter than half the cable's outside diameter would fold its inner side on itself
     // (#32658): flagged wherever the diameter is known, the call's or the saved route's. A turn

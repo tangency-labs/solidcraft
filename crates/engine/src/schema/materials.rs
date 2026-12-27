@@ -151,7 +151,7 @@ fn card_schema(generator: &mut SchemaGenerator) -> Schema {
 
 /// Define a physical material in this design: a name, a density and an optional default look
 /// and physical card. Assign it with `material.assign`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialCreateParams {
     /// The new material's name: 1 to 128 bytes (UTF-8, so a non-ASCII letter counts as more than
@@ -180,7 +180,7 @@ pub struct MaterialCreateParams {
 /// Change a physical material this design defines: its name (its bodies and configuration cells
 /// follow), its density, its look or its card. A key left out keeps what the material has; with
 /// no look key at all, the whole look is kept. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialEditParams {
     /// The material, one this design defines; built-in materials can't be changed.
@@ -258,7 +258,7 @@ pub struct MaterialContactResult {
 
 /// Read a material, built-in or this design's: its density, default look, contact properties and physical card,
 /// with the card's check and how its density compares. The design doesn't change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialInspectParams {
     /// A built-in material or one this design defines.
@@ -266,7 +266,7 @@ pub struct MaterialInspectParams {
 }
 
 /// Delete a physical material this design defines. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialDeleteParams {
     /// The material, one this design defines.

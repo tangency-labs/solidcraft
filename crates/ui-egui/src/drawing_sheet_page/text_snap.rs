@@ -45,7 +45,7 @@ impl TextSnap {
 
     /// The snaps in `drawing.dimension.snaps`'s reply `read`, with the pointer at `press` then.
     pub(crate) fn of_reply(read: &Value, press: Vec2) -> Option<TextSnap> {
-        let point = |v: &Value| serde_json::from_value::<[f64; 2]>(v.clone()).ok().map(Vec2::from);
+        let point = |v: &Value| solidcraft_geom::path_de::from_value::<[f64; 2]>(v.clone()).ok().map(Vec2::from);
         let list = |key: &str| read[key].as_array().into_iter().flatten().filter_map(snap_of).collect();
         let lines = |key: &str| read[key].as_array().into_iter().flatten().filter_map(|l| Some([point(&l[0])?, point(&l[1])?])).collect();
         Some(TextSnap {
@@ -125,7 +125,7 @@ fn snap_of(v: &Value) -> Option<Snap> {
         "part_offset" => SnapKind::PartOffset,
         "spacing" => SnapKind::Spacing { steps: u8::try_from(v["steps"].as_u64()?).ok()? },
         "fraction" => {
-            let [num, den]: [u8; 2] = serde_json::from_value(v["fraction"].clone()).ok()?;
+            let [num, den]: [u8; 2] = solidcraft_geom::path_de::from_value(v["fraction"].clone()).ok()?;
             SnapKind::Fraction { num, den }
         }
         "centre" => SnapKind::Centre,

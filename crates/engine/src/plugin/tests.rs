@@ -1102,7 +1102,7 @@ fn panel_outer_cancellation_restores_published_data_and_visibility() {
 fn panel_actions_resolve_only_the_declared_entry_and_binding() {
     let panel_plugin = parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap();
     let event = json!({"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null});
-    let typed_event: ui::UiEvent = serde_json::from_value(event.clone()).unwrap();
+    let typed_event: ui::UiEvent = solidcraft_geom::path_de::from_value(event.clone()).unwrap();
     assert!(panels::event_for(&panel_plugin, "make", Some(&typed_event)).unwrap().is_some());
     assert!(panels::event_for(&panel_plugin, "delete", Some(&typed_event)).is_err());
     for change in [json!({"panel":"other"}), json!({"path":"/tools"}), json!({"event":"press"})] {
@@ -1110,7 +1110,7 @@ fn panel_actions_resolve_only_the_declared_entry_and_binding() {
         for (key, value) in change.as_object().unwrap() {
             bad[key] = value.clone();
         }
-        let bad = serde_json::from_value(bad).unwrap();
+        let bad = solidcraft_geom::path_de::from_value(bad).unwrap();
         assert!(panels::event_for(&panel_plugin, "make", Some(&bad)).is_err(), "{bad:?}");
     }
     assert!(panels::event_for(&panel_plugin, "make", None).unwrap().is_none());
@@ -2790,14 +2790,14 @@ mod native {
         assert_eq!(s.doc.to_json(), before);
         assert_eq!(s.undo.len(), undo);
 
-        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300})).unwrap();
+        s.plugin_limits = solidcraft_geom::path_de::from_value(json!({"max_host_calls":300})).unwrap();
         m["runtime"]["limits"]["deadline_ms"] = json!(80000);
         std::fs::write(&path, m.to_string()).unwrap();
         let requested = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
         let refusal = f.run(&mut s).unwrap_err();
         assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
         assert!(refusal.to_string().contains("max_deadline_ms in the --plugin-limits file"));
-        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300,"max_deadline_ms":80000})).unwrap();
+        s.plugin_limits = solidcraft_geom::path_de::from_value(json!({"max_host_calls":300,"max_deadline_ms":80000})).unwrap();
         let approved = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
         assert_eq!(approved["within_host_limits"], true);
         assert_eq!(approved["approval"], requested["approval"], "the user's ceilings never change the approved package");
@@ -5246,7 +5246,7 @@ mod native {
     fn legacy_stored_grants_require_reapproval_instead_of_trusting_an_inspection() {
         let f = Fixture::new("call $box");
         let mut s = Session::default();
-        let legacy: Grants = serde_json::from_value(json!({"command_groups":["app"],"folders":[]})).unwrap();
+        let legacy: Grants = solidcraft_geom::path_de::from_value(json!({"command_groups":["app"],"folders":[]})).unwrap();
         assert_eq!(legacy.package_hash, None);
         s.plugin_state.grants.insert("sample".into(), legacy.clone());
         let error = f.run(&mut s).unwrap_err();
@@ -5679,8 +5679,8 @@ fn evaluated_mesh_transfer_is_bounded_and_does_not_edit_the_design() {
     let undo = s.undo.len();
     let result = s.execute("model.mesh", &json!({"body":"Box"})).unwrap();
     assert_eq!(result["frame"], "component-local-mm");
-    let positions: Vec<[f64; 3]> = serde_json::from_value(result["positions"].clone()).unwrap();
-    let triangles: Vec<[u32; 3]> = serde_json::from_value(result["triangles"].clone()).unwrap();
+    let positions: Vec<[f64; 3]> = solidcraft_geom::path_de::from_value(result["positions"].clone()).unwrap();
+    let triangles: Vec<[u32; 3]> = solidcraft_geom::path_de::from_value(result["triangles"].clone()).unwrap();
     assert!(!positions.is_empty() && positions.len() <= 8192);
     assert_eq!(triangles.len(), 12);
     assert!(triangles.iter().flatten().all(|i| (*i as usize) < positions.len()));
@@ -5760,8 +5760,8 @@ fn evaluated_mesh_transfer_shares_the_corners_of_an_unshared_mesh_body() {
     let mut s = strip_of_unshared_triangles(3000, 3000);
     let before = s.doc.to_json();
     let result = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap();
-    let positions: Vec<[f64; 3]> = serde_json::from_value(result["positions"].clone()).unwrap();
-    let triangles: Vec<[usize; 3]> = serde_json::from_value(result["triangles"].clone()).unwrap();
+    let positions: Vec<[f64; 3]> = solidcraft_geom::path_de::from_value(result["positions"].clone()).unwrap();
+    let triangles: Vec<[usize; 3]> = solidcraft_geom::path_de::from_value(result["triangles"].clone()).unwrap();
     assert_eq!(triangles.len(), 3000);
     assert_eq!(positions.len(), 3002, "one vertex per distinct point");
     let mut distinct = positions.iter().map(|p| p.map(|c| (c + 0.).to_bits())).collect::<Vec<_>>();
@@ -7088,7 +7088,7 @@ mod importers {
         std::fs::write(path.join("plugin.json"), m.to_string()).unwrap();
         let error = s.execute("file.import", &json!({"path":put(&root,"larger.smp",&design())})).unwrap_err();
         assert_eq!(error.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 800000, allowed: 600000 }));
-        s.plugin_limits = serde_json::from_value(json!({"max_deadline_ms":800000})).unwrap();
+        s.plugin_limits = solidcraft_geom::path_de::from_value(json!({"max_deadline_ms":800000})).unwrap();
         assert_eq!(s.execute("plugin.inspect", &json!({"path":path})).unwrap()["within_host_limits"], true);
         assert!(s.execute("file.import", &json!({"path":put(&root,"approved.smp",&design())})).is_ok());
         std::fs::remove_dir_all(root).unwrap();
@@ -9753,7 +9753,7 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(plane.normal().y < -0.99, "still the front face");
 
     let saved = serde_json::to_value(&s.doc).unwrap();
-    let reopened: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
+    let reopened: solidcraft_doc::Document = solidcraft_geom::path_de::from_value(saved).unwrap();
     assert_eq!(reopened.plugin_screens, s.doc.plugin_screens, "the screen is saved with the design");
 
     s.execute("timeline.delete", &json!({"feature": feature.to_string()})).unwrap();

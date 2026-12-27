@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 /// Matches the existing runtime clear-coat override bound for either executor.
 pub const MAX_COAT_BINDINGS: usize = 64;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoatMaterial {
     pub weight: f64,
@@ -51,7 +51,7 @@ impl CoatMaterial {
 }
 
 /// Saved metallic paint flakes under a clear coat; see docs/render-flakes.md.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlakeMaterial {
     /// Share of the surface the flakes cover, 0..1.
@@ -85,7 +85,7 @@ impl FlakeMaterial {
             .map_err(|e| DocError::Invalid(e.to_string()))
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct SavedCoat {
     pub target: RenderBodyTarget,

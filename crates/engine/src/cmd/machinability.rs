@@ -151,7 +151,7 @@ struct Group {
 fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.machinability";
     let raw = if p.is_null() { serde_json::json!({}) } else { p.clone() };
-    let params: MachinabilityParams = serde_json::from_value(raw).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: MachinabilityParams = solidcraft_geom::path_de::from_value(raw).map_err(|e| bad(cmd, e.to_string()))?;
     let machine = params.machine.unwrap_or_default();
     let min_radius = limit(cmd, "min_internal_radius_mm", params.min_internal_radius_mm, MIN_RADIUS, false)?;
     let max_ld = limit(cmd, "max_ld_ratio", params.max_ld_ratio, MAX_LD, true)?;

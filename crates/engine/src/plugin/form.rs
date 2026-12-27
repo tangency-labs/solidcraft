@@ -114,7 +114,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
             let pick = if names {
                 item.as_str().map(|name| crate::Sel::Body { name: name.into() })
             } else {
-                serde_json::from_value::<crate::Sel>(item.clone()).ok()
+                solidcraft_geom::path_de::from_value::<crate::Sel>(item.clone()).ok()
             };
             let accepted = pick.as_ref().is_some_and(|pick| {
                 let category = match pick {

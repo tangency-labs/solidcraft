@@ -11,7 +11,7 @@ use crate::{
     texture_sampling::TextureView,
 };
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{srgb8_to_linear, unit_direction};
@@ -54,7 +54,7 @@ pub fn normal_direction_variance(mean_rgb: [f64; 3]) -> f64 {
 
 /// `u` and `v` span one full repeat in world-space millimetres. Image v increases
 /// downward; normal-map green points along the caller's positive v direction.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct PlanarFrame {
     pub origin: [f64; 3],
@@ -228,7 +228,7 @@ impl TextureMap {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum BaseColorMode {
     /// Legacy maps modulate the captured body reflectance.

@@ -1,9 +1,9 @@
 //! Opt-in finite-radius density estimation for optical caustics.
 //! Photon count and radius are explicit quality controls, not a convergence certificate.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct CausticOptions {
     pub photons: u32,

@@ -15,7 +15,7 @@ use crate::params;
 const CMD: &str = "surface.blend";
 
 /// A blend surface bridging two picked edge chains of two bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BlendParams {
     /// The edge chain the blend starts from.

@@ -33,14 +33,14 @@ impl JsonSchema for Level {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlendImport {
     pub path: String,
     #[serde(default)]
     pub objects: Vec<String>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlendExport {
     pub path: String,
@@ -73,7 +73,7 @@ pub struct BlendReply {
 }
 
 /// What a Form makes when it is finished: a solid (its cage must be closed) or a surface body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultKind {
     Solid,
@@ -95,7 +95,7 @@ impl From<crate::doc::forms::FormResult> for ResultKind {
         }
     }
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
     /// What Finish makes; omitted, a closed cage makes a solid and an open one a surface.
@@ -125,7 +125,7 @@ fn spans() -> usize {
 fn levels() -> usize {
     3
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
     /// CAD fitting and dimension qualification tolerance, in mm. Defaults to Finish's tolerance.
@@ -135,7 +135,7 @@ pub struct Parameters {
     pub radii: Option<[f64; 2]>,
     pub path: Option<Vec<[f64; 3]>>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pipe {
     pub sketch: Option<u64>,
@@ -181,7 +181,7 @@ impl From<PipeEnd> for solidcraft_feature_forms::pipe_network::EndShape {
 /// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass
 /// within 0.0011 mm of each other may count as touching, a thin tip such as a trailing edge does
 /// not. A 3D sketch curve known only as points (as from a mesh body) is refused.
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Extrude {
     pub sketch: Option<u64>,
@@ -204,14 +204,14 @@ pub struct Extrude {
     #[serde(default)]
     pub regenerate: bool,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
     pub segment: String,
     pub diameter: Option<f64>,
     pub samples: Option<usize>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetVertices {
     pub vertices: Vec<usize>,
@@ -219,7 +219,7 @@ pub struct SetVertices {
     #[serde(default = "yes")]
     pub checkpoint: bool,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Transform {
     pub matrix: [[f64; 4]; 4],
@@ -229,30 +229,30 @@ pub struct Transform {
 fn yes() -> bool {
     true
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Quality {
     pub levels: usize,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Isolate {
     pub isolated: bool,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionTool {
     Flatten,
     Straighten,
 }
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionPoints {
     Control,
     #[default]
     Surface,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub tool: ProjectionTool,
@@ -271,12 +271,12 @@ pub enum PullDirection {
     /// The Form's normal at the point, averaged over the cage faces around it.
     Along(PullAlong),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PullAlong {
     Normal,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pull {
     /// The target body, by name.
@@ -468,7 +468,7 @@ pub struct PullTried {
     /// The largest of them (mm).
     pub largest_raise: f64,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SmoothMode {
     /// Toward the average of the neighbours along the cage edges.
@@ -483,7 +483,7 @@ fn one() -> usize {
 fn control_points() -> ProjectionPoints {
     ProjectionPoints::Control
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Smooth {
     /// The points to move; every point when empty.
@@ -530,14 +530,14 @@ pub struct InterpolateReply {
     /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
     pub deviation: f64,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
 }
 /// Points to freeze or unfreeze: given points, both ends of the given edges and the corners of
 /// the given logical faces, or with `all` every point.
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Freeze {
     #[serde(default)]
@@ -554,7 +554,7 @@ pub struct Freeze {
     pub all: bool,
 }
 /// Which side of the mirror plane keeps its shape.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorKeep {
     /// The side the plane normal points to.
@@ -565,7 +565,7 @@ pub enum MirrorKeep {
     /// Both sides meet halfway.
     Average,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MakeSymmetric {
     /// One of the Form's own mirror planes: 0 (YZ), 1 (XZ), 2 (XY). Give this or `plane`.
@@ -579,7 +579,7 @@ pub struct MakeSymmetric {
     pub tolerance: Option<f64>,
 }
 /// What Make Circular keeps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CircularKeep {
     /// Each group of turned copies meets at its mean.
@@ -588,7 +588,7 @@ pub enum CircularKeep {
     /// The sector centred on `sector_point` keeps its shape and is copied around.
     Sector,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MakeCircular {
     /// One of the Form's own axes through its origin: 0 (X), 1 (Y), 2 (Z). Give this or `line`.
@@ -607,10 +607,10 @@ pub struct MakeCircular {
     /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
     pub tolerance: Option<f64>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Commit {
     pub name: Option<String>,
@@ -624,7 +624,7 @@ pub struct Commit {
     pub targets: Vec<String>,
     pub tolerance: Option<f64>,
 }
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -635,7 +635,7 @@ pub struct FinishOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ResultKind>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     pub feature: u64,
@@ -647,14 +647,14 @@ pub struct RepairReply {
     pub form: serde_json::Value,
 }
 /// An explicit logical chart correspondence, never inferred during repair.
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceMapping {
     pub swap: bool,
     pub reverse_u: bool,
     pub reverse_v: bool,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Topology {
     pub tool: String,
@@ -693,7 +693,7 @@ pub struct Topology {
 fn full_blend() -> f64 {
     1.0
 }
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FillMode {
     #[default]
@@ -709,7 +709,7 @@ pub enum InsertLoop {
     Edge(InsertLoopEdge),
     Face(InsertLoopFace),
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InsertLoopEdge {
     pub edge: [usize; 2],
@@ -717,7 +717,7 @@ pub struct InsertLoopEdge {
     pub fraction: f64,
     pub tolerance: Option<f64>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InsertLoopFace {
     pub face: usize,
@@ -727,7 +727,7 @@ pub struct InsertLoopFace {
 fn half() -> f64 {
     0.5
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
@@ -744,7 +744,7 @@ pub struct ToolPreview {
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Surface {
     /// Required only for retained-source repair; preserves the existing guide counts and sculpt offsets.
@@ -757,7 +757,7 @@ pub struct Surface {
     #[serde(default)]
     pub continuity: Level,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Match {
     #[serde(default)]
@@ -775,7 +775,7 @@ pub struct Match {
     pub curvature_relative: Option<f64>,
     pub tolerance: Option<f64>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Unweld {
     pub edges: Vec<[usize; 2]>,
@@ -783,13 +783,13 @@ pub struct Unweld {
     pub separate: bool,
     pub name: Option<String>,
 }
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FormObject {
     Draft { part: u64 },
     Feature { feature: u64 },
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Weld {
     pub other: FormObject,
@@ -800,14 +800,14 @@ pub struct Weld {
     /// far from a rim point of this one joins it.
     pub within: Option<f64>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RefinedWeld {
     pub features: [u64; 2],
     pub edges: Option<[[usize; 2]; 2]>,
     pub name: Option<String>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveRefinedWeld {
     pub feature: u64,
@@ -816,7 +816,7 @@ pub struct RemoveRefinedWeld {
 pub struct RemovedRefinedWeld {
     pub feature: u64,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Refine {
     pub faces: Vec<usize>,
@@ -826,20 +826,20 @@ pub struct Refine {
 fn two() -> [usize; 2] {
     [2, 2]
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InsertEdge {
     pub face: usize,
     #[serde(default)]
     pub axis: usize,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EdgePoint {
     pub edge: [usize; 2],
     pub fraction: f64,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InsertPoints {
     pub points: Vec<EdgePoint>,
@@ -847,7 +847,7 @@ pub struct InsertPoints {
     #[serde(default)]
     pub tolerance: Option<f64>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExtrudeDrag {
     #[serde(default)]
@@ -964,12 +964,12 @@ pub struct Reply {
     pub revision: Option<u64>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Validate {
     pub tolerance: Option<f64>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Passed,
@@ -977,31 +977,31 @@ pub enum CheckStatus {
     NotSupported,
     NotRun,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct CheckResult {
     pub status: CheckStatus,
     pub message: Option<String>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FitBasis {
     SubdivisionSamples,
     BoundaryAndGuideSamples,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct SampledFit {
     pub sampled_deviation_mm: f64,
     pub basis: FitBasis,
     pub patches: usize,
     pub subdivision_level: Option<usize>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckedShape {
     Solid,
     Surface,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStage {
     Source,
@@ -1010,7 +1010,7 @@ pub enum CheckStage {
 }
 /// Which kind of seam between two fitted patches. A star point is a cage point where other than
 /// four edges meet (more than three on an open boundary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SeamKind {
     /// Neither patch touches a star point.
@@ -1023,7 +1023,7 @@ pub enum SeamKind {
     Crease,
 }
 /// One kind of seam: how many there are and how smoothly the patches meet across them.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct SeamRow {
     pub kind: SeamKind,
     /// Seams of this kind that measured.
@@ -1039,7 +1039,7 @@ pub struct SeamRow {
 }
 /// How smoothly the fitted patches meet, measured by the kernel along every seam between two of
 /// them at `stations` even steps, the ends included.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct SeamContinuity {
     pub stations: usize,
     /// A seam whose normal angle passes this is flagged, degrees.
@@ -1051,7 +1051,7 @@ pub struct SeamContinuity {
     /// Why the seams were not measured; then `kinds` is empty.
     pub message: Option<String>,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct ValidationReply {
     pub tolerance_mm: f64,
     /// The active Form before any Finish boolean; staged Forms are outside this report.

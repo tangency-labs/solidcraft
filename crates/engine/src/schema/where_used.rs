@@ -6,7 +6,7 @@
 //! refuse in Off mode and the check's ("is required") in Strict.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// The most levels of parents `max_depth` may ask for.
 pub const MAX_DEPTH: u32 = 256;
@@ -25,7 +25,7 @@ pub const MAX_UNREADABLE: usize = 50;
 /// List the designs that link a design, directly or through other designs, by reading the link
 /// information of every `.sc` design under a folder (no geometry is opened or evaluated). Nothing
 /// is changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WhereUsedParams {
     /// The design to look for, as a path (`.sc`). A relative path is read from the app's working
@@ -103,7 +103,7 @@ pub struct WhereUsedResult {
 /// design is opened in memory and nothing is written to the designs: it reports what updating its
 /// links would do (what changes, joints that stop solving, features that would fail), each design
 /// read as it is on disk. A design above one that failed or was skipped is not updated.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PropagateParams {
     /// The design that changed, as a path (`.sc`). A relative path is read from the app's working

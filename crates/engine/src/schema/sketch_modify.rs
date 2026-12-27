@@ -1044,7 +1044,7 @@ pub struct MoveParams {
 
 /// Translation and pivot are in world millimetres. The rotation is in degrees, first about
 /// world X, then Y, then Z through `center`, followed by `translate`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SpatialMoveParams {
@@ -1079,7 +1079,7 @@ impl SpatialMoveParams {
         if SPATIAL_LEGACY_FIELDS.iter().any(|key| p.get(key).is_some()) {
             return Err("give world movement in `spatial`, without `translate`, `angle`, `center` or `z` at the top level".into());
         }
-        serde_json::from_value(value.clone()).map(Some).map_err(|e| e.to_string())
+        solidcraft_geom::path_de::from_value(value.clone()).map(Some).map_err(|e| e.to_string())
     }
 }
 

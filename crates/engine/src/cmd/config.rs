@@ -172,7 +172,7 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
         if let Some(target) = value.get("target") {
             solidcraft_doc::config::validate_face_target_json(target).map_err(|error| bad(cmd, error.to_string()))?;
             let target: solidcraft_doc::config::ConfigFaceTarget =
-                serde_json::from_value(target.clone()).map_err(|error| bad(cmd, error.to_string()))?;
+                solidcraft_geom::path_de::from_value(target.clone()).map_err(|error| bad(cmd, error.to_string()))?;
             let state = s.model.state();
             let body = state.body(&target.body).ok_or_else(|| bad(cmd, "no face definition"))?;
             s.doc.configuration_face_indices(body, &target).map_err(|error| bad(cmd, error.to_string()))?;

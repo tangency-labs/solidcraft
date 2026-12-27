@@ -32,7 +32,7 @@
 use std::ops::RangeInclusive;
 
 use cad_values::{Plane, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
@@ -54,7 +54,7 @@ pub const CAP_MM: RangeInclusive<f64> = 0.5..=100.0;
 pub const WRAP_MM: RangeInclusive<f64> = 1.0..=MAX_SIDE_MM;
 
 /// What a note belongs to.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Anchor {
     /// A sheet, by its id.
@@ -147,7 +147,7 @@ impl Anchor {
 }
 
 /// One more leader of a note on a view (#13059).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Branch {
     /// It ends on the edge's middle.
@@ -184,7 +184,7 @@ pub fn leaders_refused(on_view: bool, branches: usize, leaders: usize) -> Option
 }
 
 /// One note of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Note {
     #[serde(with = "crate::ids")]

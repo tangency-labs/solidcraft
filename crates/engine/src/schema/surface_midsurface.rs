@@ -36,7 +36,7 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 /// the rebuild fail). The reply's `warning` lists what is not covered. A new body: with `stitch`
 /// one, a solid where the sewn sheets close up and otherwise a surface body; without it a surface
 /// body per sheet, or per piece of a sheet a joint cut in pieces. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidsurfaceParams {
     /// The solid, by name.
@@ -117,7 +117,7 @@ pub struct MidsurfaceParams {
 /// their sheets are joined there (the T, X and L joint lines between flat walls with their ends,
 /// the circles where flat walls meet round ones) or why not; and what building the confident
 /// pairs would leave out.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidsurfaceAnalyzeParams {
     /// The solid, by name.

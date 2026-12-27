@@ -60,7 +60,10 @@ fn brush_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let color = p
         .get("color")
         .filter(|value| !value.is_null())
-        .map(|value| serde_json::from_value::<[u8; 3]>(value.clone()).map_err(|_| bad(cmd, "`color` must be [r, g, b] with values from 0 to 255")))
+        .map(|value| {
+            solidcraft_geom::path_de::from_value::<[u8; 3]>(value.clone())
+                .map_err(|_| bad(cmd, "`color` must be [r, g, b] with values from 0 to 255"))
+        })
         .transpose()?;
     let diameter = p
         .get("diameter")

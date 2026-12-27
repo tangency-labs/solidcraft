@@ -136,7 +136,7 @@ impl Default for ThemeFile {
 }
 
 /// Saved option values use the same JSON primitives as defaults and comparisons.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum OptionValue {
     Bool(bool),
@@ -149,6 +149,122 @@ pub enum OptionValue {
     },
 }
 
+impl<'de> Deserialize<'de> for OptionValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_json_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl OptionValue {
+    #[inline(never)]
+    pub(crate) fn from_json_value(v: Value) -> Result<Self, String> {
+        match v {
+            Value::Bool(b) => Ok(Self::Bool(b)),
+            Value::String(s) => Ok(Self::Choice(s)),
+            Value::Number(n) => {
+                let f = n.as_f64().ok_or_else(|| "invalid number for option value".to_owned())?;
+                Ok(Self::Num(f as f32))
+            }
+            Value::Object(mut m) => {
+                let hue = take_f32(&mut m, "hue")?;
+                let vividness = take_f32(&mut m, "vividness")?;
+                Ok(Self::Accent { hue, vividness })
+            }
+            _ => Err("data did not match any variant of untagged enum OptionValue".to_owned()),
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn take_str(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
+    match m.remove(key) {
+        Some(Value::String(s)) => Ok(s),
+        Some(_) => Err(format!("expected string for field `{key}`")),
+        None => Err(format!("missing field `{key}`")),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn take_opt_str(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("expected string for field `{key}`")),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn take_f32(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<f32, String> {
+    match m.remove(key) {
+        Some(Value::Number(n)) => n.as_f64().map(|f| f as f32).ok_or_else(|| format!("expected number for field `{key}`")),
+        Some(_) => Err(format!("expected number for field `{key}`")),
+        None => Err(format!("missing field `{key}`")),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn take_opt_f32(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<f32>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().map(|f| Some(f as f32)).ok_or_else(|| format!("expected number for field `{key}`")),
+        Some(_) => Err(format!("expected number for field `{key}`")),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn take_bool(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<bool, String> {
+    match m.remove(key) {
+        Some(Value::Bool(b)) => Ok(b),
+        Some(_) => Err(format!("expected boolean for field `{key}`")),
+        None => Err(format!("missing field `{key}`")),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn take_opt_value_map(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<BTreeMap<String, Value>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(obj)) => Ok(obj.into_iter().collect()),
+        Some(_) => Err(format!("expected map for field `{key}`")),
+    }
+}
+
+#[inline(never)]
+fn take_opt_string_map(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<OptionText, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(obj)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in obj {
+                let Value::String(s) = v else {
+                    return Err(format!("expected string value in `{key}`"));
+                };
+                out.insert(k, s);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("expected map for field `{key}`")),
+    }
+}
+
+#[inline(never)]
+fn take_opt_radii_map(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<BTreeMap<String, u8>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(obj)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in obj {
+                let Some(n) = v.as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                    return Err(format!("expected u8 value in `{key}`"));
+                };
+                out.insert(k, n);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("expected map for field `{key}`")),
+    }
+}
+
 /// Localized text belongs to the theme, with English as the fallback.
 pub type OptionText = BTreeMap<String, String>;
 
@@ -158,7 +274,7 @@ pub struct ChoiceValue {
     pub label: OptionText,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum OptionKind {
     Bool {
@@ -180,6 +296,54 @@ pub enum OptionKind {
     Accent(crate::theme_accent::AccentSpec),
 }
 
+impl<'de> Deserialize<'de> for OptionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut m) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected map for OptionKind"));
+        };
+        Self::from_json_map(&mut m).map_err(serde::de::Error::custom)
+    }
+}
+
+impl OptionKind {
+    #[inline(never)]
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        let tag = take_str(m, "type")?;
+        match tag.as_str() {
+            "bool" => Ok(Self::Bool { default: take_bool(m, "default")? }),
+            "choice" => {
+                let default = take_str(m, "default")?;
+                let values = match m.remove("values") {
+                    Some(Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Value::Object(mut cm) = item else {
+                                return Err("expected object in `values`".to_owned());
+                            };
+                            let id = take_str(&mut cm, "id")?;
+                            let label = take_opt_string_map(&mut cm, "label")?;
+                            out.push(ChoiceValue { id, label });
+                        }
+                        out
+                    }
+                    Some(_) => return Err("expected sequence for `values`".to_owned()),
+                    None => return Err("missing field `values`".to_owned()),
+                };
+                Ok(Self::Choice { default, values })
+            }
+            "range" => Ok(Self::Range {
+                default: take_f32(m, "default")?,
+                min: take_f32(m, "min")?,
+                max: take_f32(m, "max")?,
+                step: take_f32(m, "step")?,
+                unit: take_opt_str(m, "unit")?,
+            }),
+            "accent" => Ok(Self::Accent(crate::theme_accent::AccentSpec::from_json_map(m)?)),
+            other => Err(format!("unknown variant `{other}`, expected one of `bool`, `choice`, `range`, `accent`")),
+        }
+    }
+}
+
 /// Explicit theme-local continuous effects; custom option ids and ordering remain authored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,7 +351,7 @@ pub enum OptionEffect {
     SurfaceBrightness,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OptionDef {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,7 +370,39 @@ pub struct OptionDef {
     pub section: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for OptionDef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut m) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected map for OptionDef"));
+        };
+        Self::from_json_map(&mut m).map_err(serde::de::Error::custom)
+    }
+}
+
+impl OptionDef {
+    #[inline(never)]
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        let id = take_str(m, "id")?;
+        let effect = match m.remove("effect") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s == "surface_brightness" => Some(OptionEffect::SurfaceBrightness),
+            Some(other) => return Err(format!("invalid option effect `{other}`")),
+        };
+        let label = take_opt_string_map(m, "label")?;
+        let help = take_opt_string_map(m, "help")?;
+        let parent = take_opt_str(m, "parent")?;
+        let advanced = match m.remove("advanced") {
+            None => false,
+            Some(Value::Bool(b)) => b,
+            Some(_) => return Err("expected boolean for `advanced`".to_owned()),
+        };
+        let section = take_opt_str(m, "section")?;
+        let kind = OptionKind::from_json_map(m)?;
+        Ok(Self { id, effect, kind, label, help, parent, advanced, section })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Condition {
     Eq {
@@ -222,7 +418,27 @@ pub enum Condition {
     },
 }
 
+impl<'de> Deserialize<'de> for Condition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut m) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected map for Condition"));
+        };
+        Self::from_json_map(&mut m).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Condition {
+    #[inline(never)]
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        let opt = take_str(m, "opt")?;
+        if let Some(eq_val) = m.remove("eq") {
+            return Ok(Self::Eq { opt, eq: OptionValue::from_json_value(eq_val)? });
+        }
+        let gte = take_opt_f32(m, "gte")?;
+        let lte = take_opt_f32(m, "lte")?;
+        Ok(Self::Range { opt, gte, lte })
+    }
+
     fn option(&self) -> &str {
         match self {
             Self::Eq { opt, .. } | Self::Range { opt, .. } => opt,
@@ -243,11 +459,45 @@ pub struct ThemeLayer {
     pub icon_palette: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl ThemeLayer {
+    #[inline(never)]
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        Ok(Self {
+            colors: take_opt_value_map(m, "colors")?,
+            radii: take_opt_radii_map(m, "radii")?,
+            borders: take_opt_value_map(m, "borders")?,
+            icon_palette: take_opt_value_map(m, "icon_palette")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Overlay {
     pub when: Condition,
     #[serde(flatten)]
     pub values: ThemeLayer,
+}
+
+impl<'de> Deserialize<'de> for Overlay {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut m) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected map for Overlay"));
+        };
+        Self::from_json_map(&mut m).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Overlay {
+    #[inline(never)]
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        let when = match m.remove("when") {
+            Some(Value::Object(mut wm)) => Condition::from_json_map(&mut wm)?,
+            Some(_) => return Err("expected object for `when`".to_owned()),
+            None => return Err("missing field `when`".to_owned()),
+        };
+        let values = ThemeLayer::from_json_map(m)?;
+        Ok(Self { when, values })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

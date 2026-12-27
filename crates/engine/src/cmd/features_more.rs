@@ -1342,7 +1342,8 @@ pub(crate) fn sketch_frame_id(v: &Value) -> Option<SketchFrameId> {
 /// An explicit local filter also requests matching the two frames' X directions.
 pub(crate) fn frame_axes_match(p: &Value, cmd: &str) -> Result<Option<[bool; 6]>> {
     let Some(value) = p.get("match_axes") else { return Ok(None) };
-    let axes: [bool; 6] = serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`match_axes` needs six booleans for movement and rotation"))?;
+    let axes: [bool; 6] =
+        solidcraft_geom::path_de::from_value(value.clone()).map_err(|_| bad(cmd, "`match_axes` needs six booleans for movement and rotation"))?;
     if !axes.contains(&true) {
         return Err(bad(cmd, "enable at least one local move or turn"));
     }

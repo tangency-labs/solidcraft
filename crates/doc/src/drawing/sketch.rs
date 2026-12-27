@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cad_values::Vec2;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use solidcraft_sketch::{ConstraintKind, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
@@ -26,7 +26,7 @@ const AUXILIARY: [&str; 7] = ["links", "patterns", "offsets", "freeform_offsets"
 /// lower-left corner. A view's sketch is in model millimetres in the view's plane, in the plane's
 /// own coordinates (from its basis's origin, as the view's section curves are), and is placed on
 /// paper at the view's scale, so it moves and scales with its view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Owner {
     Sheet(#[serde(with = "crate::ids")] u64),
@@ -47,7 +47,7 @@ impl Owner {
 /// display units. A sheet sketch's origin is the sheet's lower-left corner, with x right and
 /// y up, not the border corner. No source path.
 /// Expressions are retained verbatim; interpreting them is the later read-only store's job.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct SheetSketch {
     #[serde(with = "crate::ids")]

@@ -80,7 +80,7 @@ impl JsonSchema for RepairLinkId {
 
 /// List a sketch's references (projected, intersected and included geometry) with their
 /// source, the placement they read and their status. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ReferencesParams {
     /// The sketch. Default: the sketch being edited, else every sketch with references.
@@ -90,7 +90,7 @@ pub struct ReferencesParams {
 
 /// Read each reference where its source is now, solve and store the sketch, and rebuild what
 /// follows it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UpdateReferencesParams {
     /// The sketch. Default: the sketch being edited, else every sketch with references.
@@ -113,7 +113,7 @@ pub struct UpdateReferencesParams {
 
 /// The links a link command works on, in the sketch being edited or the one named. Give
 /// `link`, `links` or `entities` (any of them together).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LinksParams {
     /// One link, by id.
@@ -134,7 +134,7 @@ pub struct LinksParams {
 
 /// Show or hide links. Hidden links aren't drawn or picked; they still bound profiles, keep
 /// their constraints and follow their sources. Give `link`, `links` or `entities`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LinkVisibilityParams {
     /// One link, by id.
@@ -158,7 +158,7 @@ pub struct LinkVisibilityParams {
 
 /// Point a link of the sketch being edited at a new source. Its curves and points keep their
 /// ids, and the constraints on them, where the new geometry has the same shape.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RepairLinkParams {
     /// The link to repair.

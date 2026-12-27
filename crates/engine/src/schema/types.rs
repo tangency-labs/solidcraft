@@ -1394,7 +1394,9 @@ pub struct ConventionParam(pub solidcraft_doc::ExtrudeConvention);
 
 impl<'de> Deserialize<'de> for ConventionParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value(Value::deserialize(d)?).map(ConventionParam).map_err(|_| D::Error::custom("must be total_distance or legacy_per_side"))
+        solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
+            .map(ConventionParam)
+            .map_err(|_| D::Error::custom("must be total_distance or legacy_per_side"))
     }
 }
 
@@ -1416,7 +1418,7 @@ pub struct DraftCornerParam(pub solidcraft_kernel::DraftCorner);
 
 impl<'de> Deserialize<'de> for DraftCornerParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value(Value::deserialize(d)?)
+        solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
             .map(DraftCornerParam)
             .map_err(|_| D::Error::custom("must be preserve_curvature, tangent or round"))
     }
@@ -2249,7 +2251,7 @@ impl<'de> Deserialize<'de> for AxisLine {
             match &v {
                 Value::String(_) => None,
                 Value::Object(o) if o.contains_key("origin") => {
-                    if serde_json::from_value::<PointExpr3>(o.get("origin").cloned().unwrap_or(Value::Null)).is_err() {
+                    if solidcraft_geom::path_de::from_value::<PointExpr3>(o.get("origin").cloned().unwrap_or(Value::Null)).is_err() {
                         Some(whole("`axis.origin` must be a point [x, y, z] of numbers or length expressions"))
                     } else if v.get("dir").and_then(params::direction3).and_then(solidcraft_geom::Vec3Geom::normalized).is_none() {
                         Some(whole("axis needs a non-zero `dir`"))
@@ -2406,7 +2408,7 @@ fn revolve_axis_object_problem(o: &Value) -> Option<String> {
         return None;
     }
     if let Some(origin) = o.get("origin")
-        && serde_json::from_value::<PointExpr3>(origin.clone()).is_err()
+        && solidcraft_geom::path_de::from_value::<PointExpr3>(origin.clone()).is_err()
     {
         return Some(whole("`origin` must be a point [x, y, z] of numbers or length expressions"));
     }
@@ -2518,7 +2520,7 @@ pub struct RevolveConventionParam(pub solidcraft_doc::RevolveConvention);
 
 impl<'de> Deserialize<'de> for RevolveConventionParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value(Value::deserialize(d)?)
+        solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
             .map(RevolveConventionParam)
             .map_err(|_| D::Error::custom("must be sketch_normal or legacy_axis_start"))
     }
@@ -2572,7 +2574,7 @@ impl JsonSchema for PlaneName {
 /// references, flattened into its parameters with [`feature_common`]. Not [`FeatureCommon`]: it
 /// makes no body, so `body_name` and `body_names` would do nothing. `participants` stays because
 /// `timeline.redefine` passes a feature's own back.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ConstructionCommon {
     /// The feature's name in the timeline.
     #[serde(default)]
@@ -2584,7 +2586,7 @@ pub struct ConstructionCommon {
 }
 
 /// [`ConstructionCommon`] for a construction plane, whose name may not name an origin plane.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct PlaneCommon {
     #[serde(default)]
     pub name: Option<PlaneName>,
@@ -2600,7 +2602,7 @@ pub struct PlaneCommon {
 }
 
 /// [`ConstructionCommon`] for a construction axis, which can be reversed.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct AxisCommon {
     /// The feature's name in the timeline.
     #[serde(default)]
@@ -2630,7 +2632,7 @@ pub struct AxisCommon {
 /// feature (a cut where the active component has no bodies takes part in all of them), but only
 /// the commands that combine bodies take one; those declare it with their own type
 /// ([`OperationParam`] or [`ExtrudeOperation`]), and for the rest it is a caller's mistake.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct FeatureCommon {
     /// The feature's name in the timeline.
     #[serde(default)]
@@ -2654,7 +2656,7 @@ pub struct FeatureCommon {
 /// theirs, including a missing key.
 pub fn feature_common<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = Value::deserialize(d)?;
-    serde_path_to_error::deserialize(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
+    super::path_de::deserialize_value(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
 }
 
 /// Deserializes any flattened part of a contract as [`feature_common`] does `FeatureCommon`:

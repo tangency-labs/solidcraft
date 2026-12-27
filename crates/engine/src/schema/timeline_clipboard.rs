@@ -70,7 +70,7 @@ impl JsonSchema for FeatureKeys {
 /// Copy features to the session's clipboard, and a snapshot of them for pasting into another
 /// design. The features stay where they are; the clipboard replaces what was copied before. Not an
 /// undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = features_required)]
 pub struct CopyParams {
     // Optional in the type and required in the schema (`features_required`).
@@ -184,7 +184,7 @@ fn from_design<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error
 /// the copies. Body transfers are left out. One undo step. With `from_design`, only sketch
 /// features are pasted, from the snapshot another design's copy left. Every key reads the same
 /// either way.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PasteParams {
     /// Move the copies' geometry by this much, in mm. Default: not moved.
@@ -321,7 +321,7 @@ fn feature_required(schema: &mut Schema) {
 /// Append one recorded feature to the timeline, as the design file holds it, so every feature
 /// kind replays exactly: the same ids, names, parameter names and stored edge and face names (the
 /// steps `timeline.export_script` writes). It goes at the timeline marker. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = feature_required)]
 pub struct AddParams {
     // Optional in the type and required in the schema (`feature_required`).
@@ -388,7 +388,7 @@ fn script_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 /// cannot be rebuilt from its library entry, or whose rebuilt features would not keep their ids,
 /// a linked design whose import feature is suppressed, missing or changed or would not keep its
 /// id, or a reference to an item the design does not have. The design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportScriptParams {
     /// A file to write the script to, as JSON. Default: none, the script is only returned.

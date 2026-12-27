@@ -34,7 +34,7 @@ impl JsonSchema for Detail {
 }
 
 /// Read what is selected.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionGetParams {
     /// Resolve each item's geometry (default true). Only the first 500 items are resolved; the

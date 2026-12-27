@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_theme::{AccentRecipe, Reach, Tokens};
 
-use crate::theme_files::{OptionDef, OptionKind, OptionValue, keys, parse_color, slot};
+use crate::theme_files::{
+    OptionDef, OptionKind, OptionValue, keys, parse_color, slot, take_f32, take_opt_f32, take_opt_str, take_opt_value_map, take_str,
+};
 
 /// The reserved option id.
 pub const ACCENT: &str = "accent";
@@ -20,7 +22,7 @@ pub const MAX_SWATCHES: usize = 8;
 /// One curated choice. A bare colour is a seed through the recipe and `"own"` keeps the theme as
 /// it is; a hue and vividness are solved on the theme's surfaces; an object adds overlays that win
 /// over the recipe for that swatch.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum AccentSwatch {
     Plain(String),
@@ -37,10 +39,83 @@ pub enum AccentSwatch {
     },
 }
 
+impl<'de> Deserialize<'de> for AccentSwatch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_json_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl AccentSwatch {
+    #[inline(never)]
+    fn from_json_value(v: Value) -> Result<Self, String> {
+        match v {
+            Value::String(s) => Ok(Self::Plain(s)),
+            Value::Object(mut m) => {
+                if m.contains_key("hue") && m.contains_key("vividness") {
+                    Ok(Self::Hue { hue: take_f32(&mut m, "hue")?, vividness: take_f32(&mut m, "vividness")? })
+                } else {
+                    Ok(Self::Full {
+                        colour: take_str(&mut m, "colour")?,
+                        colors: take_opt_value_map(&mut m, "colors")?,
+                        icon_palette: take_opt_value_map(&mut m, "icon_palette")?,
+                    })
+                }
+            }
+            _ => Err("data did not match any variant of untagged enum AccentSwatch".to_owned()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HueVividness {
     pub hue: f32,
     pub vividness: f32,
+}
+
+impl HueVividness {
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        Ok(Self { hue: take_f32(m, "hue")?, vividness: take_f32(m, "vividness")? })
+    }
+}
+
+#[inline(never)]
+fn take_opt_f32_pair(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<[f32; 2]>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) if arr.len() == 2 => {
+            let a = arr[0].as_f64().ok_or_else(|| format!("expected number in `{key}`"))? as f32;
+            let b = arr[1].as_f64().ok_or_else(|| format!("expected number in `{key}`"))? as f32;
+            Ok(Some([a, b]))
+        }
+        Some(_) => Err(format!("expected 2-element number array for `{key}`")),
+    }
+}
+
+#[inline(never)]
+fn take_opt_f64(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().map(Some).ok_or_else(|| format!("expected number for `{key}`")),
+        Some(_) => Err(format!("expected number for `{key}`")),
+    }
+}
+
+#[inline(never)]
+fn take_opt_string_vec(m: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, String> {
+    match m.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Value::String(s) = v else {
+                    return Err(format!("expected string in `{key}`"));
+                };
+                out.push(s);
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("expected array of strings for `{key}`")),
+    }
 }
 
 /// The Custom button's limits: `hue` is a span in degrees that may wrap past 360, `vividness` a
@@ -57,20 +132,74 @@ pub struct AccentCustom {
     pub default: Option<HueVividness>,
 }
 
+impl AccentCustom {
+    #[inline(never)]
+    fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        let hue = take_opt_f32_pair(m, "hue")?;
+        let vividness = take_opt_f32_pair(m, "vividness")?;
+        let lightness = take_opt_f32_pair(m, "lightness")?;
+        let default = match m.remove("default") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(mut dm)) => Some(HueVividness::from_json_map(&mut dm)?),
+            Some(_) => return Err("expected object for `default`".to_owned()),
+        };
+        Ok(Self { hue, vividness, lightness, default })
+    }
+}
+
 /// `true` (the default limits), `false` (no Custom button) or limits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum CustomSetting {
     Offered(bool),
     Limits(AccentCustom),
 }
 
+impl<'de> Deserialize<'de> for CustomSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_json_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl CustomSetting {
+    #[inline(never)]
+    fn from_json_value(v: Value) -> Result<Self, String> {
+        match v {
+            Value::Bool(b) => Ok(Self::Offered(b)),
+            Value::Object(mut m) => Ok(Self::Limits(AccentCustom::from_json_map(&mut m)?)),
+            _ => Err("data did not match any variant of untagged enum CustomSetting".to_owned()),
+        }
+    }
+}
+
 /// The fresh install's choice: a swatch position or `"custom"`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum AccentDefault {
     Swatch(u32),
     Named(String),
+}
+
+impl<'de> Deserialize<'de> for AccentDefault {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_json_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl AccentDefault {
+    #[inline(never)]
+    fn from_json_value(v: Value) -> Result<Self, String> {
+        match v {
+            Value::Number(n) => {
+                let Some(idx) = n.as_u64().and_then(|u| u32::try_from(u).ok()) else {
+                    return Err("expected u32 for AccentDefault::Swatch".to_owned());
+                };
+                Ok(Self::Swatch(idx))
+            }
+            Value::String(s) => Ok(Self::Named(s)),
+            _ => Err("data did not match any variant of untagged enum AccentDefault".to_owned()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -92,7 +221,7 @@ pub struct AccentFloors {
 }
 
 /// An accent declaration; every omitted field takes the app's default.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct AccentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swatches: Option<Vec<AccentSwatch>>,
@@ -108,6 +237,57 @@ pub struct AccentSpec {
     pub pin: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floors: Option<AccentFloors>,
+}
+
+impl<'de> Deserialize<'de> for AccentSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut m) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected map for AccentSpec"));
+        };
+        Self::from_json_map(&mut m).map_err(serde::de::Error::custom)
+    }
+}
+
+impl AccentSpec {
+    #[inline(never)]
+    pub(crate) fn from_json_map(m: &mut serde_json::Map<String, Value>) -> Result<Self, String> {
+        let swatches = match m.remove("swatches") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(AccentSwatch::from_json_value(item)?);
+                }
+                Some(out)
+            }
+            Some(_) => return Err("expected array for `swatches`".to_owned()),
+        };
+        let custom = match m.remove("custom") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(CustomSetting::from_json_value(v)?),
+        };
+        let default = match m.remove("default") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(AccentDefault::from_json_value(v)?),
+        };
+        let reach = take_opt_string_vec(m, "reach")?;
+        let recipe = match m.remove("recipe") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(mut rm)) => Some(AccentRecipeSpec {
+                soft: take_opt_f32(&mut rm, "soft")?,
+                edge_lift: take_opt_f32(&mut rm, "edge_lift")?,
+                on_accent: take_opt_str(&mut rm, "on_accent")?,
+            }),
+            Some(_) => return Err("expected object for `recipe`".to_owned()),
+        };
+        let pin = take_opt_string_vec(m, "pin")?.unwrap_or_default();
+        let floors = match m.remove("floors") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(mut fm)) => Some(AccentFloors { text: take_opt_f64(&mut fm, "text")?, mark: take_opt_f64(&mut fm, "mark")? }),
+            Some(_) => return Err("expected object for `floors`".to_owned()),
+        };
+        Ok(Self { swatches, custom, default, reach, recipe, pin, floors })
+    }
 }
 
 /// The Custom control's limits for one theme.

@@ -4,11 +4,11 @@ use super::end_cap::Direction;
 use super::features::FeatureResult;
 use super::{FeatureCommon, LengthExpr, Point3, feature_common};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// A member end picked in the view (a face pick, as End Cap's), and its number in the plate names
 /// (`EP-1.3`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EndPick {
     pub face: Point3,
@@ -24,7 +24,7 @@ pub struct EndPick {
 }
 
 /// A plate's chamfers (default 0: none).
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChamfersParams {
     /// The four corners, 45°.
@@ -47,7 +47,7 @@ pub struct ChamfersParams {
 
 /// The end plate: its outline from the profile's centre along its x and y, thickness, hole
 /// diameter and chamfers.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlateParams {
     pub x0: LengthExpr,
@@ -67,7 +67,7 @@ pub struct PlateParams {
 }
 
 /// The face plate: the end plate's fields, its own, and its own slot length.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FacePlateParams {
     pub x0: LengthExpr,
@@ -91,7 +91,7 @@ pub struct FacePlateParams {
 
 /// The Mating Surface: holes cut through the member face each end plate bolts to, at the plate's
 /// hole positions.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MatingParams {
     /// The hole diameter; default (or null): the end plate's.
@@ -109,7 +109,7 @@ pub struct MatingParams {
 }
 
 /// A hole's centre on the plates, and whether its slot runs along y.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HoleParams {
     pub x: LengthExpr,
@@ -118,7 +118,7 @@ pub struct HoleParams {
     pub vertical: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EndPlateParams {
     /// The member ends to fit, each a planar end face of a frame member.
@@ -154,7 +154,7 @@ pub struct EndPlateParams {
 }
 
 /// An end the command left out, by its place in `faces`, and why.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct LeftOut {
     pub index: usize,
     pub reason: String,
@@ -168,7 +168,7 @@ pub struct EndPlateResult {
     pub left_out: Vec<LeftOut>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InspectParams {
     pub feature: FeatureRef,
@@ -282,7 +282,7 @@ pub struct InspectMatingHole {
     pub clearance: Option<f64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SplitParams {
     pub feature: FeatureRef,

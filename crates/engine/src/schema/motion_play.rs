@@ -30,7 +30,7 @@ fn study_and_step_required(schema: &mut Schema) {
 /// Play a motion study: set its joints to the study's values at one step (contact sets stop them
 /// where parts would pass through each other), and report where the parts went. One undo step,
 /// or with `preview` none: the step is only shown.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = study_and_step_required)]
 pub struct PlayParams {
     // `study` and `step` are optional in the type and required in the schema: left out, the
@@ -67,7 +67,7 @@ fn play_step_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Export the occurrences' positions at evenly spaced steps of a motion study, as the reply or
 /// written to a file. It plays the study on a copy: the design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = study_required)]
 pub struct ExportParams {
     // Required in the schema (`study_required`), optional in the type, as Play's.
@@ -104,7 +104,7 @@ fn export_samples_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// One value of a joint, as `joint.list` gives it.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct NamedJointValue {
     /// Which value (`angle`, `distance`, …).
     pub name: String,
@@ -116,7 +116,7 @@ pub struct NamedJointValue {
 }
 
 /// A joint's values after it was driven.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct DrivenJoint {
     /// The joint's id.
     pub joint: u64,
@@ -125,7 +125,7 @@ pub struct DrivenJoint {
 }
 
 /// Where contact stopped the joints: two parts touched.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ContactStop {
     /// The two parts, by name.
     pub a: String,
@@ -135,7 +135,7 @@ pub struct ContactStop {
 }
 
 /// Where a closed loop of joints could no longer close.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct LoopStop {
     /// The joint whose loop opens first, by name.
     pub joint: String,
@@ -144,7 +144,7 @@ pub struct LoopStop {
 }
 
 /// What driving the joints did, as `cmd/motion.rs`'s `drive_with_contact` reports it.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct DriveReport {
     /// Each joint driven, with its values.
     pub values: Vec<DrivenJoint>,

@@ -771,7 +771,7 @@ fn native_window_placement_falls_back_to_a_portable_one_without_native_windows()
         &mut service,
         vec![Mutation::Move {
             instance: InstanceId::new("editor").unwrap(),
-            destination: serde_json::from_value(panel_command_native_move()["destination"].clone()).unwrap(),
+            destination: solidcraft_geom::path_de::from_value(panel_command_native_move()["destination"].clone()).unwrap(),
         }],
     );
     assert!(service.layout().sections.iter().any(|section| section.location.zone() == Zone::Window));
@@ -7720,7 +7720,7 @@ fn solve_app_gui_and_command_routes_share_native_owner_and_refuse_adapter_hot_sw
             state.reject_cancel = true;
         })
         .unwrap();
-    let destination: Destination = serde_json::from_value(panel_command_native_move()["destination"].clone()).unwrap();
+    let destination: Destination = solidcraft_geom::path_de::from_value(panel_command_native_move()["destination"].clone()).unwrap();
     prepare_app_commands(&mut app);
     app.dispatch_panel_layout(transaction(vec![Mutation::Move { instance: id("editor"), destination }])).unwrap();
     assert_eq!(native.borrow().hosts.len(), 1);
@@ -13571,7 +13571,7 @@ fn app_atomic_workspace_replacements_accept_distinct_incoming_contexts_and_match
                     &mut service,
                     vec![Mutation::Move {
                         instance: id("editor"),
-                        destination: serde_json::from_value(panel_command_native_move()["destination"].clone()).unwrap(),
+                        destination: solidcraft_geom::path_de::from_value(panel_command_native_move()["destination"].clone()).unwrap(),
                     }],
                 );
                 layout = service.layout().clone();
@@ -14593,7 +14593,7 @@ fn plugin_panel_toolbar_enabled_binding_gates_clicks() {
         (None, None, 1),
     ] {
         let mut panel = plugin_table_snapshot();
-        let spec: ButtonSpec = serde_json::from_value({
+        let spec: ButtonSpec = solidcraft_geom::path_de::from_value({
             let mut value = serde_json::json!({"label": "Edit", "entry": "edit"});
             if let Some(enabled) = enabled {
                 value["enabled"] = enabled;

@@ -320,7 +320,7 @@ fn removing_a_discovered_agent_survives_refresh_and_preferences_roundtrip() {
     assert_eq!(agents::entries(&app).into_iter().map(|e| e.id).collect::<Vec<_>>(), ["other"]);
     assert!(app.preferences.agent_default.is_empty() && app.preferences.agent_last.is_empty());
     let stored = serde_json::to_value(&app.preferences).unwrap();
-    app.preferences = serde_json::from_value(stored).unwrap();
+    app.preferences = solidcraft_geom::path_de::from_value(stored).unwrap();
     // A fresh discovery result must still respect the persisted removal.
     app.agent_chat.detection = app_with_discovered_login().agent_chat.detection.take();
     assert_eq!(agents::current(&app).unwrap().id, "other");
@@ -2224,7 +2224,7 @@ fn the_popped_out_window_and_its_place_are_remembered() {
     let mut old = serde_json::to_value(Prefs::default()).unwrap();
     old.as_object_mut().unwrap().remove("agent_chat_popped");
     old.as_object_mut().unwrap().remove("agent_chat_window");
-    let old: Prefs = serde_json::from_value(old).unwrap();
+    let old: Prefs = solidcraft_geom::path_de::from_value(old).unwrap();
     assert!(!old.agent_chat_popped && old.agent_chat_window.is_none());
     assert_eq!(panel::window_place(Some([10.0, 20.0, 400.0, 600.0])), Some(([10.0, 20.0], [400.0, 600.0])));
     for bad in [[f32::NAN, 0.0, 400.0, 600.0], [0.0, 0.0, 10.0, 600.0], [0.0, 0.0, 400.0, f32::INFINITY], [1e9, 0.0, 400.0, 600.0]] {

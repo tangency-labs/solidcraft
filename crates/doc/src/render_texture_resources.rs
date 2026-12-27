@@ -14,7 +14,7 @@ fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(message.into())
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct TextureProvenance {
     #[serde(deserialize_with = "bounded_text")]

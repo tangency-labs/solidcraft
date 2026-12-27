@@ -10,7 +10,7 @@
 
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 
 use crate::expr::without_formula_marker;
@@ -409,7 +409,7 @@ pub fn rigid(translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Mat {
 }
 
 /// Which coordinate frame an occurrence move reads its translation and rotation in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveSpace {
     #[default]
@@ -424,7 +424,7 @@ impl MoveSpace {
 }
 
 /// A placement of a component inside a parent component.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Occurrence {
     pub id: u64,
     pub component: u64,
@@ -470,7 +470,7 @@ fn identity() -> Mat {
 /// property (the `bom_type` key of the component's [`Metadata`](crate::Metadata)); a component
 /// without one is [`BomType::Normal`]. One occurrence can count as another type
 /// ([`Occurrence::bom_type`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum BomType {
     /// A row of its own; every occurrence adds to its quantity.
@@ -535,7 +535,7 @@ pub const MAX_EXPRESSED_MOVES: usize = 64;
 /// changes, moves on by the difference between what the expressions work out to now and what they
 /// worked out to when last applied: a parameter change moves it as the move would have, and
 /// every other move of it (a drag, another move) stays.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct ExpressedMove {
     /// Per axis, the length expression typed (`None` for a number, which never changes).
     pub translate: [Option<String>; 3],

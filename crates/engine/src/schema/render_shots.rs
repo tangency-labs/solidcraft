@@ -3,12 +3,12 @@
 //! take; like them, it refuses unknown keys.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Duplicate, rename or remove a saved render shot (a named render setup) in one undo step. The
 /// resources it uses, the camera in the view, captured render results and the design's
 /// engineering data stay as they are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShotParams {
     /// The saved shot's exact name.

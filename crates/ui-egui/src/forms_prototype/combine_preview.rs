@@ -8,7 +8,7 @@ const NATIVE_DISPLAY_BUDGET: (usize, usize) = (2_000_000, 8_000_000);
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser {
     use super::*;
-    use serde::{Deserialize, Serialize};
+    use serde::Serialize;
     use solidcraft_engine::{forms_prototype::validation::BrowserCheck, recovery};
 
     #[cfg(target_arch = "wasm32")]
@@ -39,13 +39,13 @@ mod browser {
     pub type BrowserPreviewOutcome = Result<BrowserPreview, String>;
 
     /// Display-only result. The host never adopts the worker's scratch design or CAD state.
-    #[derive(Serialize, Deserialize)]
+    #[derive(Serialize, solidcraft_derive::DeserializePath)]
     pub struct BrowserPreview {
         replaced: BTreeSet<String>,
         entries: Vec<DisplayEntry>,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Serialize, solidcraft_derive::DeserializePath)]
     struct DisplayEntry {
         name: Option<String>,
         mesh: Arc<Mesh>,
@@ -55,10 +55,10 @@ mod browser {
         sharp_edges: Vec<bool>,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Serialize, solidcraft_derive::DeserializePath)]
     #[serde(deny_unknown_fields)]
-    struct Input<D> {
-        document: D,
+    struct Input {
+        document: String,
         params: serde_json::Value,
         validation: doc::kernel::Validation,
         param_check: String,
@@ -110,13 +110,12 @@ mod browser {
                 return Err(SOURCE_LIMIT.into());
             }
             // Bounded streaming on the page. All feature evaluation and meshing happen in the worker.
+            let document = serde_json::to_string(session.doc.as_ref()).map_err(|_| SOURCE_LIMIT.to_owned())?;
+            if document.len() > Self::MAX_REQUEST {
+                return Err(SOURCE_LIMIT.into());
+            }
             let mut wire = BoundedBytes { bytes: vec![0; 4], limit: Self::MAX_REQUEST };
-            let input = Input {
-                document: session.doc.as_ref(),
-                params,
-                validation: session.validation(),
-                param_check: session.param_check.name().to_owned(),
-            };
+            let input = Input { document, params, validation: session.validation(), param_check: session.param_check.name().to_owned() };
             serde_json::to_writer(&mut wire, &input).map_err(|_| SOURCE_LIMIT.to_owned())?;
             let size = u32::try_from(wire.bytes.len() - 4).map_err(|error| error.to_string())?;
             wire.bytes.get_mut(..4).ok_or("missing Form preview header")?.copy_from_slice(&size.to_le_bytes());
@@ -141,7 +140,9 @@ mod browser {
             let size = u32::from_le_bytes(header.try_into().map_err(|_| "invalid Form preview header")?) as usize;
             let (input, draft) = bytes.split_at_checked(size).ok_or("incomplete Form preview document")?;
             let Input { document, params, validation, param_check } =
-                serde_json::from_slice(input).map_err(|error| format!("invalid Form preview document: {error}"))?;
+                solidcraft_geom::path_de::from_json_bytes(input).map_err(|error| format!("invalid Form preview document: {error}"))?;
+            let document: doc::Document = doc::json_budget::from_str_bounded_streaming(&document, doc::json_budget::MAX_VALUE_MEMORY_BYTES)
+                .map_err(|error| format!("invalid Form preview document: {error}"))?;
             if !independent_design(&document) {
                 return Err(SOURCE_LIMIT.into());
             }
@@ -170,7 +171,7 @@ mod browser {
             if bytes.len() > Self::MAX_REPLY {
                 return Err(DISPLAY_LIMIT.into());
             }
-            serde_json::from_slice(bytes).map_err(|error| format!("invalid Form preview result: {error}"))?
+            solidcraft_geom::path_de::from_json_bytes(bytes).map_err(|error| format!("invalid Form preview result: {error}"))?
         }
 
         pub(super) fn into_preview(self) -> Preview {

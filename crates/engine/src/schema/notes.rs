@@ -1,13 +1,13 @@
 //! Typed contracts for the note commands (#1631).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_doc::ids::ObjectId;
 
 use super::types::{Point3, present};
 
 /// Anchor a new note to a point in model space.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteAddParams {
     /// The point the note is anchored to: `[x, y, z]` (mm). Without it the note lands where
@@ -31,7 +31,7 @@ pub struct NoteAddParams {
 }
 
 /// Change a note's text, anchor, or hidden flag.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteUpdateParams {
     /// The note's id.
@@ -48,7 +48,7 @@ pub struct NoteUpdateParams {
 }
 
 /// Delete a note.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteDeleteParams {
     /// The note's id.
@@ -56,7 +56,7 @@ pub struct NoteDeleteParams {
 }
 
 /// List the design's notes (takes nothing).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteListParams {}
 

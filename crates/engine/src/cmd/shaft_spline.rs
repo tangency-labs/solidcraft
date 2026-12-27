@@ -137,7 +137,7 @@ fn face_point(p: &Value, key: &str) -> Result<Option<Vec3>> {
 fn keyword<T: serde::de::DeserializeOwned>(p: &Value, key: &str, allowed: &str) -> Result<Option<T>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| bad(CMD, format!("`{key}` must be {allowed}"))),
+        Some(v) => solidcraft_geom::path_de::from_value(v.clone()).map(Some).map_err(|_| bad(CMD, format!("`{key}` must be {allowed}"))),
     }
 }
 

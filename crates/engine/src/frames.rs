@@ -2873,7 +2873,7 @@ impl ReadVectors {
 
 /// A point or vector as given or saved, each coordinate a number or an expression.
 fn evaluated(s: &Session, v: &Value) -> Option<Vec3> {
-    let expr: solidcraft_doc::PointExpr = serde_json::from_value::<[Value; 3]>(v.clone())
+    let expr: solidcraft_doc::PointExpr = solidcraft_geom::path_de::from_value::<[Value; 3]>(v.clone())
         .ok()?
         .map(|c| solidcraft_doc::Expr::new(c.as_str().map_or_else(|| c.to_string(), str::to_string)));
     s.doc.eval_point(&expr).ok()

@@ -27,7 +27,7 @@ pub struct DisplayOpacity {
 }
 
 /// One placement's percentage, as a design file and a command's reply list it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct PlacementOpacity {
     /// Occurrence ids from the design down.
     pub path: Vec<u64>,

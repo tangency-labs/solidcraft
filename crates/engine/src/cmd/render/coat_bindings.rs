@@ -66,7 +66,8 @@ pub(super) fn apply(s: &Session, scene: &mut ProductScene, bindings: &CoatBindin
 
 pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.coat.bind";
-    let input: crate::schema::render::CoatBindParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: crate::schema::render::CoatBindParams =
+        solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let coat = input.coat.material();
     coat.validate().map_err(|e| bad(command, e.to_string()))?;
     if input.expected_revision != s.revision {
@@ -109,8 +110,9 @@ pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
 
 pub(super) fn unbind(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.coat.unbind";
-    let input: crate::schema::render::CoatUnbindParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let target: RenderBodyTarget = serde_json::from_value(input.target).map_err(|e| bad(command, e.to_string()))?;
+    let input: crate::schema::render::CoatUnbindParams =
+        solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let target: RenderBodyTarget = solidcraft_geom::path_de::from_value(input.target).map_err(|e| bad(command, e.to_string()))?;
     target.validate().map_err(|e| bad(command, e.to_string()))?;
     if input.expected_revision != s.revision {
         return Err(bad(command, "clear-coat removal review is stale"));

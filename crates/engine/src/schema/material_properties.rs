@@ -15,7 +15,7 @@ use super::check::whole;
 /// Check an engineering material card: its numbers' consistency, the isotropic moduli they
 /// imply, and the conditions and sources still to review. Read-only: nothing is assigned or
 /// saved, and there is no analysis solver.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ValidateCardParams {
     #[schemars(schema_with = "card_schema")]
@@ -24,7 +24,7 @@ pub struct ValidateCardParams {
 
 /// The Young modulus of an engineering material card in one direction, in the card's own
 /// material axes. Read-only: no load case or structural solver.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DirectionalModulusParams {
     #[schemars(schema_with = "card_schema")]

@@ -70,7 +70,7 @@ fn library_look(x: &Value) -> Option<Look> {
         .to_string(),
         color: parse_color(x.get("color")?)?,
         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
-        pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
+        pbr: x.get("pbr").and_then(|p| solidcraft_geom::path_de::from_value(p.clone()).ok()),
     })
 }
 

@@ -25,7 +25,7 @@ fn new_session() -> Session {
 }
 
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
-    serde_json::from_value(v).ok()
+    solidcraft_geom::path_de::from_value(v).ok()
 }
 
 fn box_contract() -> TypedContract<BoxParams> {
@@ -56,7 +56,7 @@ fn immutable_read_queries_keep_strict_refusal_and_warning_contracts_without_a_se
     assert_eq!(warned, legacy, "an immutable query must retain the complete existing command warning payload");
     // Validate denies unknown fields: one typo produces both the shared key
     // warning and a typed-deserialization issue. Neither may be dropped.
-    assert!(serde_json::from_value::<super::forms_prototype::Validate>(params.clone()).is_err());
+    assert!(solidcraft_geom::path_de::from_value::<super::forms_prototype::Validate>(params.clone()).is_err());
     let warnings = warned["param_warnings"].as_array().unwrap();
     assert!(warnings.contains(&json!("unknown key `tolernace`; did you mean `tolerance`?")));
     assert!(warnings.iter().any(|warning| warning.as_str().is_some_and(|message| message.contains("unknown field `tolernace`"))));
@@ -601,14 +601,14 @@ fn ui_prefs_browser_scroll_wheel_schema_lists_supported_modes() {
         [("automatic", BrowserScrollWheel::Automatic), ("always_zoom", BrowserScrollWheel::AlwaysZoom), ("always_pan", BrowserScrollWheel::AlwaysPan)]
     {
         let value = json!({"browser_scroll_wheel":id});
-        let parsed = serde_json::from_value::<PrefsParams>(value.clone()).unwrap();
+        let parsed = solidcraft_geom::path_de::from_value::<PrefsParams>(value.clone()).unwrap();
         assert_eq!(parsed.browser_scroll_wheel, Some(expected));
         assert!(conforms(schema, schema, &value), "{value}");
     }
-    assert_eq!(serde_json::from_value::<PrefsParams>(json!({})).unwrap().browser_scroll_wheel, None);
+    assert_eq!(solidcraft_geom::path_de::from_value::<PrefsParams>(json!({})).unwrap().browser_scroll_wheel, None);
     for invalid in [json!("future"), json!(42), json!(true), json!(null)] {
         let value = json!({"browser_scroll_wheel":invalid});
-        assert!(serde_json::from_value::<PrefsParams>(value.clone()).is_err());
+        assert!(solidcraft_geom::path_de::from_value::<PrefsParams>(value.clone()).is_err());
         assert!(!conforms(schema, schema, &value), "{value}");
     }
 }
@@ -625,7 +625,7 @@ fn ui_prefs_theme_options_input_schema_covers_updates_and_resets() {
         json!({"theme_options":{"a":{}}}),
         json!({"theme_options":{"a":{"enabled":true,"amount":3.5,"style":"cool","reset":null}},"theme":"a"}),
     ] {
-        assert!(serde_json::from_value::<PrefsParams>(value.clone()).is_ok(), "{value}");
+        assert!(solidcraft_geom::path_de::from_value::<PrefsParams>(value.clone()).is_ok(), "{value}");
         assert!(conforms(schema, schema, &value), "{value}");
     }
     for value in [
@@ -635,7 +635,7 @@ fn ui_prefs_theme_options_input_schema_covers_updates_and_resets() {
         json!({"theme_options":{"a":{"enabled":{}}}}),
         json!({"theme_options":{"a":{"amount":[]}}}),
     ] {
-        assert!(serde_json::from_value::<PrefsParams>(value.clone()).is_err(), "{value}");
+        assert!(solidcraft_geom::path_de::from_value::<PrefsParams>(value.clone()).is_err(), "{value}");
     }
 }
 
@@ -698,7 +698,7 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
         assert!(schema["properties"][field].is_object(), "{schema}");
     }
     assert!(conforms(schema, schema, &value), "{schema}\n{value}");
-    assert_eq!(serde_json::to_value(serde_json::from_value::<PrefsReply>(value.clone()).unwrap()).unwrap(), value);
+    assert_eq!(serde_json::to_value(solidcraft_geom::path_de::from_value::<PrefsReply>(value.clone()).unwrap()).unwrap(), value);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

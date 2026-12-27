@@ -1,5 +1,4 @@
 //! HDR selection is local until the engine captures its verified bytes into the design.
-use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_resources::HdrId;
 
@@ -12,7 +11,7 @@ pub(super) enum Target {
     Gpu,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath)]
 pub(super) struct Metadata {
     pub sha256: HdrId,
     pub width: u32,
@@ -95,7 +94,7 @@ pub(super) fn inspect(app: &mut SolveApp, target: Target, path: String) -> Resul
         return Err(tr!(app, "render.studio_hdr_required").to_string());
     }
     let reply = app.run("render.hdr.inspect", json!({"path":path}))?;
-    let metadata: Metadata = serde_json::from_value(reply).map_err(|error| error.to_string())?;
+    let metadata: Metadata = solidcraft_geom::path_de::from_value(reply).map_err(|error| error.to_string())?;
     set_input(app, target, Input::FileCaptured { path, metadata });
     Ok(())
 }

@@ -1,9 +1,8 @@
 //! Command contract for attached gussets.
 use super::{FeatureCommon, LengthExpr, Point3, feature_common};
 use schemars::JsonSchema;
-use serde::Deserialize;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FacePick {
     pub face: Point3,
@@ -13,7 +12,7 @@ pub struct FacePick {
     #[schemars(length(max = 64))]
     pub path: Option<Vec<u64>>,
 }
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     #[default]
@@ -21,7 +20,7 @@ pub enum Placement {
     Positive,
     Negative,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GussetParams {
     /// Exactly two ordered, planar support faces in world coordinates.

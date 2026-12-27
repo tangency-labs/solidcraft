@@ -600,7 +600,10 @@ pub mod workspace;
 
 use std::sync::mpsc::Receiver;
 
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_viewport::{Camera, CameraAnim, StandardView};
@@ -613,7 +616,7 @@ pub(crate) use control::ControlRequest;
 pub const ORTHO_FACE_TOLERANCE: f64 = 1.0_f64.to_radians();
 
 /// UI state that automation can read and set (`ui.set`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
     /// Effective shell mode; automation can override the saved preference for this session.

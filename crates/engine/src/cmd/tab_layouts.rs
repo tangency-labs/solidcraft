@@ -55,7 +55,7 @@ fn apply(_s: &mut Session, p: &Value) -> Result<Value> {
 fn list(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "tab.layout.list";
     let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
-    let _: TabViewNoParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let _: TabViewNoParams = solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     reply(cmd, TabLayoutListReply::default())
 }
 
@@ -65,7 +65,7 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rename(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "tab.layout.rename";
-    let request: TabLayoutRenameParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: TabLayoutRenameParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     reply(cmd, TabLayoutRenameParams { name: name(cmd, "name", &request.name)?, new_name: name(cmd, "new_name", &request.new_name)? })
 }
 
@@ -74,7 +74,7 @@ fn save(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn named(cmd: &str, p: &Value) -> Result<Value> {
-    let request: TabLayoutNameParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: TabLayoutNameParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     reply(cmd, TabLayoutNameParams { name: name(cmd, "name", &request.name)? })
 }
 

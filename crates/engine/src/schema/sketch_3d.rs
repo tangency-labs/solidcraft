@@ -29,7 +29,7 @@ use crate::params;
 /// editing, so `sketch.line3d`, `sketch.spline3d`, `sketch.arc3d` and `sketch.point3d` draw in
 /// it at once. The sketch rests on the XY origin plane of the active component, and its curves
 /// may leave that plane. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Create3dParams {
     /// Open Model view to edit in; defaults to the focused or most recent Model view.
@@ -57,7 +57,7 @@ pub struct Create3dResult {
 
 /// Draw 3D lines through world points, one line per segment, joined end to end. Needs 3D Sketch
 /// on for the sketch (`sketch.options` with `sketch_3d: true`). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct Line3dParams {
     // Optional in the type and required in the schema (`points_required`): left out, the handler
@@ -73,7 +73,7 @@ pub struct Line3dParams {
 
 /// Draw a smooth 3D curve through world fit points. Needs 3D Sketch on for the sketch
 /// (`sketch.options` with `sketch_3d: true`). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct Spline3dParams {
     // Optional in the type and required in the schema, as `Line3dParams::points`.
@@ -87,7 +87,7 @@ pub struct Spline3dParams {
 }
 
 /// Add one freehand stroke as a 3D spline, enabling 3D Sketch on the target. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct Brush3dParams {
     /// The sampled world points [x, y, z] in mm, 2 to 500.
@@ -107,7 +107,7 @@ pub struct Brush3dParams {
 }
 
 /// A copied stroke in world coordinates, independent of its source sketch.
-#[derive(Clone, Debug, Deserialize, serde::Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, serde::Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CopiedInk {
     #[schemars(length(min = 2, max = 500))]
@@ -117,7 +117,7 @@ pub struct CopiedInk {
     pub color: Option<[u8; 3]>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PasteInkParams {
     #[schemars(length(min = 1, max = 10000))]
@@ -132,7 +132,7 @@ pub struct PasteInkResult {
 }
 
 /// Move or rotate one or more finished 3D Brush strokes in world coordinates.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MoveInkParams {
     #[schemars(length(min = 1, max = 10000))]
@@ -141,7 +141,7 @@ pub struct MoveInkParams {
     pub matrix: Option<MatrixParam>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InkStroke {
     pub sketch: ExactSketchTarget,
@@ -149,7 +149,7 @@ pub struct InkStroke {
 }
 
 /// Strokes to erase in one undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EraseInkParams {
     #[schemars(length(min = 1, max = 10000))]
@@ -157,7 +157,7 @@ pub struct EraseInkParams {
 }
 
 /// Set the width, sRGB color, or both on the selected strokes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditInkParams {
     #[schemars(length(min = 1, max = 10000))]
@@ -173,7 +173,7 @@ pub struct InkEditResult {
 }
 
 /// Uniform scale about the center of the selected strokes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScaleInkParams {
     #[schemars(length(min = 1, max = 10000))]
@@ -185,7 +185,7 @@ pub struct ScaleInkParams {
 /// Draw a smooth cubic 3D curve shaped by world control points: it starts on the first, ends on
 /// the last and is pulled towards the ones between without passing through them. Needs 3D Sketch
 /// on for the sketch (`sketch.options` with `sketch_3d: true`). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct ControlSpline3dParams {
     // Optional in the type and required in the schema, as `Line3dParams::points`.
@@ -203,7 +203,7 @@ pub struct ControlSpline3dParams {
 /// through `through` and ends at `end`. Needs 3D Sketch on for the sketch
 /// (`sketch.options` with `sketch_3d: true`). One undo step. Three points on one line, or
 /// two that are the same point, stay the handler's to refuse.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = ends_required)]
 pub struct Arc3dParams {
     // Optional in the type and required in the schema, as `Line3dParams::points`: left out,
@@ -227,7 +227,7 @@ pub struct Arc3dParams {
 
 /// Draw a 3D point at a world point. Needs 3D Sketch on for the sketch (`sketch.options` with
 /// `sketch_3d: true`). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = point_required)]
 pub struct Point3dParams {
     // Optional in the type and required in the schema, as `Line3dParams::points`.
@@ -242,7 +242,7 @@ pub struct Point3dParams {
 
 /// Move one fit point of a drawn 3D curve or point, or a point on the sketch plane, to a world
 /// point or by a world offset. The points joined to it move too. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_required)]
 pub struct Move3dParams {
     // Optional in the type and required in the schema, as `Line3dParams::points`.
@@ -284,7 +284,7 @@ pub struct Move3dParams {
 /// spline of 4, 6, 8 or 10 control points (g1 to g4); with `continuity` given it follows the
 /// curves when they move or turn. Needs 3D Sketch on for the sketch (`sketch.options` with `sketch_3d: true`). One undo
 /// step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = blend_ends_required)]
 pub struct BlendCurve3dParams {
     // Optional in the type and required in the schema, as `Line3dParams::points`.
@@ -702,7 +702,7 @@ impl JsonSchema for AxisName {
 }
 
 /// Make drawn 3D lines parallel to an axis.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AlongAxisParams {
     /// A drawn 3D line's id.
@@ -812,7 +812,7 @@ impl JsonSchema for PlaneTarget {
 }
 
 /// Hold 3D points on a plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OnPlaneParams {
     /// A 3D point ref: `<curve>.start`, `.end`, `.through`, `.<n>`, or a 3D point's id.

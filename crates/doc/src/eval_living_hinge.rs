@@ -18,7 +18,7 @@ pub const MAX_CUT_SLOTS: usize = 500;
 pub const SLOW_CUT_SLOTS: usize = 200;
 
 /// What a living hinge made: the counts and the sizes of its plan (design 8.1).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct HingeReport {
     /// Slots cut.
     pub slots: usize,

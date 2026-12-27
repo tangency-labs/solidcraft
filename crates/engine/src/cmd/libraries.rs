@@ -147,14 +147,14 @@ fn nested(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 }
 fn inspect(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.inspect";
-    let request: LibraryInspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: LibraryInspectParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     path(cmd, &request.path)?;
     let catalog = Catalog::read(&request.path).map_err(|e| bad(cmd, e.to_string()))?;
     reply(cmd, LibraryInspected { catalog, param_warnings: Vec::new() })
 }
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.export";
-    let request: LibraryExportParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: LibraryExportParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     path(cmd, &request.path)?;
     if !request.path.to_ascii_lowercase().ends_with(".json") {
         return Err(bad(cmd, "library export path must end in .json"));
@@ -181,7 +181,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.apply";
-    let request: LibraryApplyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: LibraryApplyParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     path(cmd, &request.path)?;
     request.targets.validate()?;
     if request.entry.len() > 129 || request.revision.len() != 64 {
@@ -225,7 +225,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The folder of a new place: a library path ([`path`]) that is a place's folder by io's rule.

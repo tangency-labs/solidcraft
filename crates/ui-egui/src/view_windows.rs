@@ -695,7 +695,7 @@ pub(crate) fn detach(app: &mut SolveApp, view: u64, request: &Value) -> Result<V
     let target = match request.get("window").and_then(Value::as_u64).and_then(|id| WindowId::try_from(id).ok()) {
         Some(window) => {
             if let Some(placement) = request.get("placement") {
-                let placement = serde_json::from_value::<solidcraft_engine::schema::tab_views::TabViewPlacement>(placement.clone())
+                let placement = solidcraft_geom::path_de::from_value::<solidcraft_engine::schema::tab_views::TabViewPlacement>(placement.clone())
                     .map_err(|error| error.to_string())?;
                 WindowTarget::Dock { window, placement: placement.into() }
             } else {

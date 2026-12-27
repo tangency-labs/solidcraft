@@ -184,7 +184,7 @@ impl From<Direction> for [f64; 3] {
 }
 
 /// A plane: the points `p` with `(p − point) · normal = 0`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct Plane {
     pub point: Point,
@@ -199,7 +199,7 @@ impl Plane {
 }
 
 /// A plane with axes: a sketch's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct Frame {
     pub origin: Point,
@@ -221,7 +221,7 @@ impl Default for Transform {
 
 /// A number with what it measures. JSON: `{"length": 3.0}`, `{"angle": 0.5}`, `{"number": 4}`,
 /// `{"mass": 7.85}`, `{"volume": 1000.0}`, `{"area": 100.0}`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Quantity {
@@ -247,7 +247,7 @@ impl From<Radians> for Quantity {
 }
 
 /// The length unit of a snapshot: always millimetres.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum LengthUnit {
     #[default]

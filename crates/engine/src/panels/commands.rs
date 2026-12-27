@@ -355,7 +355,7 @@ pub enum PanelCommand {
     Workspace(wire::WorkspaceSelect),
 }
 fn read<T: DeserializeOwned>(value: &Value) -> PanelResult<T> {
-    serde_json::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid panel command fields or types"))
+    solidcraft_geom::path_de::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid panel command fields or types"))
 }
 pub fn parse_command(id: &str, params: &Value) -> PanelResult<PanelCommand> {
     // Keep the engine/control convention: absent/null params mean an empty form.

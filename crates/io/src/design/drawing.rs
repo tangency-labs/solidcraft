@@ -19,7 +19,6 @@
 use std::io::{Cursor, Read, Seek};
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::drawing::{self, Drawing, MAX_DRAWING_BYTES};
 use solidcraft_doc::format::DRAWING;
@@ -48,7 +47,7 @@ pub fn file_kind(bytes: &[u8]) -> Result<FileKind> {
     if is_design_container(bytes) {
         return container_kind(&mut PackageReader::new(Cursor::new(bytes))?);
     }
-    #[derive(Deserialize)]
+    #[derive(solidcraft_derive::DeserializePath)]
     struct Format {
         format: Option<String>,
     }

@@ -8,7 +8,6 @@
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::motion::require;
@@ -16,7 +15,7 @@ use super::sketch_ends::SketchTarget;
 
 /// Hold a point of the sketch being edited where a curve of an earlier sketch crosses this
 /// sketch's plane (a Pierce constraint). The point follows the curve when that sketch changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = pierce_required)]
 pub struct PierceParams {
     /// The point of this sketch (its id, or `<curve>.start` / `.end` / `.center`).

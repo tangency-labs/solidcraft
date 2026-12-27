@@ -40,14 +40,14 @@ fn metadata(resource: &HdrResource) -> HdrSourceInfo {
 
 pub(super) fn inspect(_s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.hdr.inspect";
-    let input: HdrInspectParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: HdrInspectParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let source = metadata(&capture(&input.path, None, command)?);
     serde_json::to_value(HdrInspected { source, param_warnings: Vec::new() }).map_err(|e| bad(command, e.to_string()))
 }
 
 pub(super) fn capture_settings(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.settings.capture_hdr";
-    let input: HdrCaptureParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: HdrCaptureParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
     // Every numerical and method-dependent rejection happens before touching the source.
     match &setup.job {

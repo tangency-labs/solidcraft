@@ -21,7 +21,7 @@ mod material;
 mod parameter;
 mod validate;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub use body::{Body, Bounds, ControlPoint, Curve, Edge, Face, Knots, Mass, Surface, Vertex};
 pub use edit::{AppliedEdit, Edit};
@@ -35,7 +35,7 @@ pub use parameter::{Parameter, ParameterSource, ParameterValue};
 pub const SCHEMA: u32 = 1;
 
 /// A design evaluated at a set of parameter values, packaged for analysis.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Snapshot {
@@ -60,7 +60,7 @@ pub struct Snapshot {
 }
 
 /// A timeline feature that failed to build.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Failure {

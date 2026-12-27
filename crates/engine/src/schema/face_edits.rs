@@ -19,7 +19,7 @@ fn faces_required(schema: &mut Schema) {
 /// Delete faces from a body. With `heal`, the faces around close the gap, as when a rounded edge,
 /// a hole or a boss is taken off; without, the gap stays open and the faces left are a surface
 /// body. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct DeleteFaceParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -44,7 +44,7 @@ pub struct DeleteFaceParams {
 }
 
 /// Move faces of a body along their normals, the faces around them following. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetFaceParams {
     // Required in the schema (`faces_required`), optional in the type, as Delete Face's.
@@ -66,7 +66,7 @@ fn face_motion(schema: &mut Schema) {
 
 /// Rotate one face, then translate it. Its neighbours extend or trim to meet it. Supply a
 /// translation, an angle, or both; either may be zero. No other body takes part.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = face_motion)]
 pub struct TransformFaceFields {
     /// A point on the selected face or its name from `model.faces`.

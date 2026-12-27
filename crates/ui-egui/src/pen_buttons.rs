@@ -40,7 +40,7 @@ use crate::space_mouse::ButtonJob;
 const DRAG_SLOP: f32 = 4.0;
 
 /// A pen button a job can be set for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum PenButton {
     /// The barrel button: the lower one, or the only one (the platform's right button).
@@ -102,7 +102,7 @@ pub(crate) fn only_side_button(caps: PenCaps) -> Option<PenButton> {
 }
 
 /// What a pen button does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum PenJob {
     /// A right-click where the pen is.
@@ -338,7 +338,9 @@ pub(crate) fn jobs_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Resu
     Ok(saved
         .into_iter()
         .filter_map(|(button, job)| {
-            let read = serde_json::from_value(serde_json::Value::String(button.clone())).ok().zip(serde_json::from_value(job).ok());
+            let read = solidcraft_geom::path_de::from_value(serde_json::Value::String(button.clone()))
+                .ok()
+                .zip(solidcraft_geom::path_de::from_value(job).ok());
             if read.is_none() {
                 log::warn!("preferences: the pen's `{button}` job can't be read; leaving it as the system reports it");
             }

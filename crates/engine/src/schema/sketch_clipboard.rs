@@ -37,7 +37,7 @@ impl JsonSchema for PastePoint {
 
 /// Copy sketch curves and points, with the constraints and dimensions among them, to the sketch
 /// clipboard. The design is unchanged.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CopyParams {
     /// Curve or point ids (default: the selected sketch geometry).
@@ -49,7 +49,7 @@ pub struct CopyParams {
 }
 
 /// Copy sketch curves and points as `sketch.copy` does, then delete them, in one undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CutParams {
     /// Curve or point ids (default: the selected sketch geometry).
@@ -63,7 +63,7 @@ pub struct CutParams {
 /// Paste what was copied into a sketch, with its constraints and dimensions, in one undo step.
 /// The pasted geometry is selected. Without `at` or `translate`, it goes a step away from the
 /// original in its own sketch (further each time), and at the same coordinates in another.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PasteParams {
     /// The sketch point the copy's centre goes to. Takes the place of `translate`.
@@ -120,7 +120,7 @@ pub struct Pasted {
 /// keeps its plane, its place in the timeline and the features built on it. Its new curves and
 /// points get new ids, so a feature that names an old curve or point (such as an extrude side
 /// face `<Extrude>:side:l6`) must be reselected, unless `keep_ids` is true.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ReplaceParams {
     /// The sketch to replace (default: the one being edited).

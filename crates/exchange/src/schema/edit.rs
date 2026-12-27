@@ -1,6 +1,6 @@
 //! Edits: changes made to a copy of the design before it is evaluated.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::geometry::Plane;
 use super::ids::{BodyName, FaceName, FeatureId};
@@ -12,7 +12,7 @@ use super::ids::{BodyName, FaceName, FeatureId};
 ///
 /// JSON: `{"suppress": 4}`, `{"partition": {"name", "plane": {"point", "normal"}, "bodies"?}}`,
 /// `{"split_face": {"name", "body", "face", "plane"}}`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Edit {
@@ -34,7 +34,7 @@ pub enum Edit {
 }
 
 /// An edit a snapshot was taken with and what it became.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct AppliedEdit {
     pub edit: Edit,

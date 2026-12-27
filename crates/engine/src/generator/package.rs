@@ -8,7 +8,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::Value as Json;
 
 use super::GeneratorError;
@@ -27,7 +26,7 @@ const MAX_EXAMPLES: usize = 512;
 /// The format tag this build reads.
 pub const FORMAT: &str = "solidcraft-generator/2";
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format: String,
@@ -57,7 +56,7 @@ struct Manifest {
     example: Vec<ExampleDef>,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct ParamDef {
     #[serde(rename = "type")]
@@ -88,7 +87,7 @@ struct ParamDef {
     escape: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct TemplateDef {
     pattern: String,
@@ -100,7 +99,7 @@ struct TemplateDef {
     fields: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct RowDef {
     #[serde(default)]
@@ -115,7 +114,7 @@ struct RowDef {
     description: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct ExampleDef {
     code: String,

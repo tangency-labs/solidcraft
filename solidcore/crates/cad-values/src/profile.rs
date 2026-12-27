@@ -10,7 +10,7 @@ use crate::vec::Vec2;
 pub mod line_family;
 
 /// One boundary segment in sketch coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Seg2 {
     Line {
@@ -45,6 +45,54 @@ pub enum Seg2 {
         n: u8,
         p: [Vec2; MAX_BEZIER_CTRL],
     },
+}
+
+impl<'de> Deserialize<'de> for Seg2 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Seg2 {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("type")?;
+        match tag.as_str() {
+            "line" => Ok(Self::Line {
+                a: r.req("a")?,
+                b: r.req("b")?,
+            }),
+            "arc" => Ok(Self::Arc {
+                center: r.req("center")?,
+                radius: r.req("radius")?,
+                start: r.req("start")?,
+                sweep: r.req("sweep")?,
+            }),
+            "cubic" => Ok(Self::Cubic {
+                p0: r.req("p0")?,
+                p1: r.req("p1")?,
+                p2: r.req("p2")?,
+                p3: r.req("p3")?,
+            }),
+            "conic" => Ok(Self::Conic {
+                a: r.req("a")?,
+                apex: r.req("apex")?,
+                b: r.req("b")?,
+                w: r.req("w")?,
+            }),
+            "bezier" => Ok(Self::Bezier {
+                n: r.req("n")?,
+                p: r.req("p")?,
+            }),
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["line", "arc", "cubic", "conic", "bezier"],
+            )),
+        }
+    }
 }
 
 /// Highest degree of [`Seg2::Bezier`]: a degree-9 piece is the single Bézier a G4 blend curve

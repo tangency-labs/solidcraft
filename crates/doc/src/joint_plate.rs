@@ -11,7 +11,7 @@ use crate::frame::{MemberProfile, Profile};
 use crate::gusset::{Member, free_name, length};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_feature_frames::frames_api::JointPlateFailure;
 use solidcraft_feature_frames::frames_route::JOINT_PLATE_OFF_SQUARE;
 use solidcraft_feature_frames::joint_plate_data as recipe;
@@ -29,7 +29,7 @@ pub const MAX_HOLES_PER_RUN: u32 = 60;
 const MAX_REACH: f64 = 1500.0;
 
 /// A member at a joint, and its own reach when it isn't the feature's.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct JointMember {
     pub member: Member,
@@ -39,7 +39,7 @@ pub struct JointMember {
 }
 
 /// A joint: the picked face the plate lies on (its outward side) and the members meeting there.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Joint {
     pub plane: PlaneRef,
@@ -47,7 +47,7 @@ pub struct Joint {
 }
 
 /// The outline's edges between the corners the plate covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum Edges {
     Straight,
@@ -55,7 +55,7 @@ pub enum Edges {
 }
 
 /// Which sides of the joint are plated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum Sides {
     One,
@@ -63,7 +63,7 @@ pub enum Sides {
 }
 
 /// The hole lines along each member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum Lines {
     None,
@@ -72,7 +72,7 @@ pub enum Lines {
 }
 
 /// How two hole lines' holes sit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum Pattern {
     Opposite,
@@ -80,7 +80,7 @@ pub enum Pattern {
 }
 
 /// How much a check matters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     Info,
@@ -89,7 +89,7 @@ pub enum Level {
 }
 
 /// What a joint plate's layout says about it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Check {
     pub level: Level,
     pub text: String,

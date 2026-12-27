@@ -244,8 +244,8 @@ pub enum DrawnFor {
 }
 
 /// One mark on the paper.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
     /// A line `width_mm` wide along `path`, each piece starting where the one before ends. A
     /// closed stroke also ends where it starts. With a `pattern` it is dashed; without, solid.
@@ -264,6 +264,38 @@ pub enum Item {
     Picture(Picture),
 }
 
+impl<'de> Deserialize<'de> for Item {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let r = crate::path_de::PathObjReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(r).map_err(crate::path_de::map_json_err)
+    }
+}
+
+impl Item {
+    #[inline(never)]
+    fn deserialize_tagged(mut r: crate::path_de::PathObjReader) -> std::result::Result<Self, crate::path_de::JsonError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "stroke" => {
+                let path = r.vec_req_key("path")?;
+                let closed = r.req_key("closed")?;
+                let width_mm = r.req_key("width_mm")?;
+                let pattern = r.opt_null_key("pattern")?;
+                r.deny_unknown(&["path", "closed", "width_mm", "pattern"])?;
+                Ok(Self::Stroke { path, closed, width_mm, pattern })
+            }
+            "fill" => {
+                let region = r.req_key("region")?;
+                r.deny_unknown(&["region"])?;
+                Ok(Self::Fill { region })
+            }
+            "text" => Ok(Self::Text(r.decode_rest()?)),
+            "picture" => Ok(Self::Picture(r.decode_rest()?)),
+            other => Err(crate::path_de::PathObjReader::unknown_variant(other, &["stroke", "fill", "text", "picture"])),
+        }
+    }
+}
+
 impl Item {
     fn records(&self) -> usize {
         let content = match self {
@@ -278,8 +310,7 @@ impl Item {
 
 /// A picture on the sheet: its pixels, named by `source`, drawn into `rect` over what is already
 /// there, `opacity` times as strongly as their own alpha says.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Picture {
     /// Which pixels, opaque here: a writer asks [`Pictures`] for them.
     pub source: u64,
@@ -290,6 +321,21 @@ pub struct Picture {
     /// What its pixels are cut to in place of its object's clip, as a detail view's window cuts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<Clip>,
+}
+
+impl<'de> Deserialize<'de> for Picture {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut r = crate::path_de::PathObjReader::deserialize_from(deserializer)?;
+        let res = (|| -> std::result::Result<Self, crate::path_de::JsonError> {
+            let source = r.req_key("source")?;
+            let rect = r.req_key("rect")?;
+            let opacity = r.req_key("opacity")?;
+            let clip = r.opt_null_key("clip")?;
+            r.deny_unknown(&["source", "rect", "opacity", "clip"])?;
+            Ok(Self { source, rect, opacity, clip })
+        })();
+        res.map_err(crate::path_de::map_json_err)
+    }
 }
 
 impl Picture {

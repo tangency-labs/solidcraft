@@ -23,7 +23,7 @@ fn solo(_: &mut crate::Session, params: &serde_json::Value) -> crate::Result<ser
     if !params.is_object() {
         return Err(crate::params::bad(command, "expected an object"));
     }
-    let input: SoloParams = serde_json::from_value(params.clone()).map_err(|e| crate::params::bad(command, e.to_string()))?;
+    let input: SoloParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| crate::params::bad(command, e.to_string()))?;
     if input.solo && input.id.is_none() {
         return Err(crate::params::bad(command, "solo requires a light id"));
     }
@@ -38,7 +38,7 @@ fn mute(_: &mut crate::Session, params: &serde_json::Value) -> crate::Result<ser
     if !params.is_object() {
         return Err(crate::params::bad(command, "expected an object"));
     }
-    let input: MuteParams = serde_json::from_value(params.clone()).map_err(|e| crate::params::bad(command, e.to_string()))?;
+    let input: MuteParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| crate::params::bad(command, e.to_string()))?;
     crate::render_lights::parse_id(&input.id).map_err(|e| crate::params::bad(command, e))?;
     serde_json::to_value(input).map_err(|e| crate::params::bad(command, e.to_string()))
 }
@@ -132,7 +132,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn copy_check(_: &mut Session, params: &Value) -> Result<Value> {
-    let report: CheckReport = serde_json::from_value(params.clone()).map_err(|e| bad("render.preflight.copy", e.to_string()))?;
+    let report: CheckReport = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad("render.preflight.copy", e.to_string()))?;
     if report.text.is_empty() || report.text.len() > 65536 {
         return Err(bad("render.preflight.copy", "report must contain 1..65536 bytes"));
     }
@@ -140,7 +140,7 @@ fn copy_check(_: &mut Session, params: &Value) -> Result<Value> {
 }
 
 fn compare(s: &mut Session, params: &Value) -> Result<Value> {
-    let input: CompareParams = serde_json::from_value(params.clone()).map_err(|e| bad("render.compare", e.to_string()))?;
+    let input: CompareParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad("render.compare", e.to_string()))?;
     match input {
         CompareParams::Off(off) if off.off => {
             s.render_jobs.set_comparison(None);
@@ -170,7 +170,7 @@ fn compare(s: &mut Session, params: &Value) -> Result<Value> {
 }
 
 fn divider(_: &mut Session, params: &Value) -> Result<Value> {
-    let input: CompareDivider = serde_json::from_value(params.clone()).map_err(|e| bad("render.compare.divider", e.to_string()))?;
+    let input: CompareDivider = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad("render.compare.divider", e.to_string()))?;
     if !input.position.is_finite() {
         return Err(bad("render.compare.divider", "position must be finite"));
     }
@@ -178,7 +178,7 @@ fn divider(_: &mut Session, params: &Value) -> Result<Value> {
 }
 
 pub(crate) fn batch_request(s: &Session, params: &Value) -> Result<Value> {
-    let input: BatchParams = serde_json::from_value(params.clone()).map_err(|e| bad("render.batch", e.to_string()))?;
+    let input: BatchParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad("render.batch", e.to_string()))?;
     s.render_batch_ready().map_err(|reason| bad("render.batch", reason))?;
     if s.model.is_stale() {
         return Err(bad("render.batch", "finish the modelling gesture before rendering shots"));
@@ -200,7 +200,7 @@ pub(crate) fn batch_request(s: &Session, params: &Value) -> Result<Value> {
         }
         s.doc.render.setups.get(name).cloned().ok_or_else(|| bad("render.batch", "unknown saved setup"))?
     } else if let Some(settings) = request.get("settings") {
-        serde_json::from_value(settings.clone()).map_err(|e| bad("render.batch", e.to_string()))?
+        solidcraft_geom::path_de::from_value(settings.clone()).map_err(|e| bad("render.batch", e.to_string()))?
     } else {
         s.doc.render.setups.values().next().cloned().ok_or_else(|| bad("render.batch", "no saved shots"))?
     };
@@ -231,7 +231,7 @@ fn results_ready(s: &Session) -> std::result::Result<(), String> {
 }
 
 fn indexed_result(s: &mut Session, params: &Value, command: &str, discard: bool) -> Result<Value> {
-    let input: ResultIndex = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: ResultIndex = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if input.index > 7 {
         return Err(bad(command, "index must be in 0..7"));
     }

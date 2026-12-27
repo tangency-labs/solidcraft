@@ -940,7 +940,7 @@ fn write_fitted(
 /// `surface.tspline.move_points`: move the picked control points by one vector, or each to a point.
 fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.move_points";
-    let q: MovePointsParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: MovePointsParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     if q.points.is_empty() || q.points.len() > MAX_POINTS {
         return Err(bad(cmd, format!("`points` must pick 1 to {MAX_POINTS} control points")));
@@ -1043,7 +1043,7 @@ const LOCKED_WEIGHT: &str = "This point follows the attached side, so its weight
 /// value; each keeps its place, and the hidden frame points take their share.
 fn weight(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.weight";
-    let q: WeightParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: WeightParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     if q.points.is_empty() || q.points.len() > MAX_POINTS {
         return Err(bad(cmd, format!("`points` must pick 1 to {MAX_POINTS} control points")));
@@ -1093,7 +1093,7 @@ fn range_of(
 /// `surface.tspline.weight_range`: the factors the picked control points' weights may be scaled by.
 fn read_weight_range(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.weight_range";
-    let q: WeightRangeParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: WeightRangeParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     if q.points.is_empty() || q.points.len() > MAX_POINTS {
         return Err(bad(cmd, format!("`points` must pick 1 to {MAX_POINTS} control points")));
@@ -1134,7 +1134,7 @@ fn squares(s: &Session, p: &Value, picks: Vec<SquarePick>, cmd: &str) -> Result<
 /// refined again where the side needs it.
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.split";
-    let q: SplitParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: SplitParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let (f, picked) = squares(s, p, q.squares, cmd)?;
     // The split's own ring splits and closure, then the attachment rule's on its result. At most
     // one of the two reports anything: a split that splits a ring closes the cage after it, so the
@@ -1163,7 +1163,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
 /// would undo is refused with a tip (`Definition::merge_ruled`).
 fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.merge";
-    let q: SquaresParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: SquaresParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let (f, picked) = squares(s, p, q.squares, cmd)?;
     let ruled = current_cage(s, cmd, &f)?.merge_ruled(&picked, &f.attached).map_err(|e| bad(cmd, e.to_string()))?;
     let besides = Besides::of(&[&ruled]);
@@ -1179,7 +1179,7 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
 /// to sketch curves.
 fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.attach";
-    let q: AttachParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: AttachParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     not_for_fill(&f, cmd, FILL_SIDES)?;
     let (chart, side) = chart_param(&f, q.chart, side_param(&q.side, cmd)?, cmd)?;
@@ -1371,7 +1371,7 @@ pub fn feature_after(s: &Session, feature: u64, other: u64) -> Option<String> {
 /// fitted again and nothing else. A thin band with no room on the grid is refused.
 fn band(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.band";
-    let q: BandParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: BandParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     not_for_fill(&f, cmd, FILL_SIDES)?;
     let (chart, side) = chart_param(&f, q.chart, side_param(&q.side, cmd)?, cmd)?;
@@ -1421,7 +1421,7 @@ fn band(s: &mut Session, p: &Value) -> Result<Value> {
 /// shape is kept exactly).
 fn detach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.detach";
-    let q: DetachParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: DetachParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     not_for_fill(&f, cmd, FILL_SIDES)?;
     let (chart, side) = chart_param(&f, q.chart, side_param(&q.side, cmd)?, cmd)?;
@@ -1469,7 +1469,7 @@ fn detach(s: &mut Session, p: &Value) -> Result<Value> {
 /// `surface.tspline.continue`: pin (or unpin) the face an attached edge with two faces continues.
 fn continue_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.continue";
-    let q: ContinueParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: ContinueParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     not_for_fill(&f, cmd, FILL_SIDES)?;
     let (chart, side) = chart_param(&f, q.chart, side_param(&q.side, cmd)?, cmd)?;
@@ -1497,7 +1497,7 @@ fn continue_face(s: &mut Session, p: &Value) -> Result<Value> {
 /// is [`write_reordered`]'s.
 fn edge_order(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.edge_order";
-    let q: EdgeOrderParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: EdgeOrderParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     if let Some(fill) = f.fill.clone() {
         return write_reordered(s, cmd, &f, &fill, &q, p);
@@ -1577,7 +1577,7 @@ fn family_word(f: TFillFamily) -> &'static str {
 /// before the feature is added: a refusal leaves the design as it was.
 fn fill(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.fill";
-    let q: FillParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: FillParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if q.edges.is_empty() || q.edges.len() > MAX_CHAIN_PICKS {
         return Err(bad(cmd, format!("`edges` must list 1 to {MAX_CHAIN_PICKS} points on the edges round the opening")));
     }
@@ -1716,7 +1716,7 @@ fn face_body(shown: &solidcraft_doc::ModelState, at: Vec3, cmd: &str) -> Result<
 /// the design as it was.
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.replace";
-    let q: ReplaceParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: ReplaceParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let spans = q.spans.unwrap_or(4);
     if !FILL_SPANS.contains(&spans) {
         return Err(bad(cmd, format!("`spans` must be a whole number from {} to {}", FILL_SPANS.start(), FILL_SPANS.end())));
@@ -1791,7 +1791,7 @@ const SAME_MARK: f64 = 1e-4;
 /// cage the new start: shaping it had is lost, as filling the opening again loses it.
 fn mark(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.mark";
-    let q: MarkParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: MarkParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     let Some(fill) = f.fill.clone().filter(|x| x.start.kind == StartKind::Fill) else {
         return Err(bad(cmd, format!("{} is not a fill: only a fill's rim takes marks. Tip: make one with surface.tspline.fill.", f.name)));
@@ -1858,7 +1858,7 @@ fn mark(s: &mut Session, p: &Value) -> Result<Value> {
 /// Asking for what the fill already is changes nothing.
 fn join(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.join";
-    let q: JoinParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let q: JoinParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let f = tspline_feature(s, p, cmd)?;
     let Some(fill) = f.fill.clone().filter(|x| x.start.kind == StartKind::Fill) else {
         return Err(bad(

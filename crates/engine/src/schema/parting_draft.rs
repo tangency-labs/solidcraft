@@ -2,14 +2,14 @@
 //! reply, [`super::features::FeatureResult`], and what it did with each face
 //! ([`PartingDraftResult`]).
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::features::FeatureResult;
 
 use super::types::{AngleExpr, FaceRef, FeatureCommon, PlaneParam, feature_common};
 
 /// How the walls are drafted.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PartingDraftMethod {
     /// Both sides grow to one outline at the parting line. The side that needs more growth
@@ -22,7 +22,7 @@ pub enum PartingDraftMethod {
 
 /// Draft every wall of a body away from a parting plane, on both sides, with no face picking.
 /// `body_names` (with `split`) names the side on the plane's normal first, then the other.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartingDraftParams {
     /// The parting plane. Each side is drafted away from it. A plane that misses the body is

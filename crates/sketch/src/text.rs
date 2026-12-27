@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use cad_values::{Seg2, Vec2};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
@@ -191,7 +191,7 @@ impl ttf_parser::OutlineBuilder for Outline {
 }
 
 /// Where each line of a text sits against its anchor (`at`, or a point of its path).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
     /// The line starts at the anchor.
@@ -219,7 +219,7 @@ impl TextAlign {
 }
 
 /// Where a text's block of lines sits up and down against its anchor (`at`, or its path).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum TextVerticalAlign {
     /// The first line's baseline runs through the anchor.
@@ -254,7 +254,7 @@ impl TextVerticalAlign {
 
 /// How a text is set: the style of its font, where its lines sit, the space between its letters
 /// and lines, and the sketch curve its baseline follows (instead of the straight line from `at`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct TextStyle {
     #[serde(default, skip_serializing_if = "is_false")]
     pub bold: bool,

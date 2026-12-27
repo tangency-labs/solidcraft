@@ -50,7 +50,7 @@ struct Anchored {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: StabilityParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: StabilityParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     if params.contacts.len() < 2 || params.contacts.len() > MAX_CONTACTS {
         return Err(bad(CMD, format!("`contacts` must list 2 to {MAX_CONTACTS} of them")));
     }

@@ -46,7 +46,7 @@ mod browser_gear;
 pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
 
 /// Colours a preview is drawn with (straight sRGBA).
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, solidcraft_derive::DeserializePath)]
 pub struct Colors {
     pub body: [u8; 4],
     /// The tool a join, cut or intersect adds, a datum plane a preview creates, and, where the

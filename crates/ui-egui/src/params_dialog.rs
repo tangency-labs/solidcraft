@@ -263,7 +263,7 @@ pub(crate) fn parameter_origins(doc: &solidcraft_engine::doc::Document) -> BTree
 
 fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
     let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
-    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
+    let groups = list.get_mut("user_groups").and_then(|value| solidcraft_geom::path_de::from_value(value.take()).ok()).unwrap_or_default();
     let (owner, mut measures) = sketch_origins(&app.session.doc);
     // The component each sketch or feature belongs to, as the design records it.
     let doc = &app.session.doc;

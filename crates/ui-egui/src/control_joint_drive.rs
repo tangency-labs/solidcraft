@@ -4,7 +4,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::io::vfs;
@@ -16,7 +15,7 @@ use crate::{SolveApp, control_job};
 
 pub(crate) const METHOD: &str = "control.joint_drive";
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Begin {

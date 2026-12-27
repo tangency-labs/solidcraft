@@ -61,7 +61,8 @@ pub struct SilhouetteCamera(pub NamedView);
 
 impl<'de> Deserialize<'de> for SilhouetteCamera {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let named: NamedView = serde_json::from_value(Value::deserialize(d)?).map_err(|e| D::Error::custom(whole(format!("bad camera: {e}"))))?;
+        let named: NamedView =
+            solidcraft_geom::path_de::from_value(Value::deserialize(d)?).map_err(|e| D::Error::custom(whole(format!("bad camera: {e}"))))?;
         let camera =
             Camera { target: named.target, yaw: named.yaw, pitch: named.pitch, distance: named.distance, fov: named.fov, ..Default::default() };
         if !camera.is_valid() || !camera.fov.is_finite() || camera.fov < 0.0 {
@@ -158,7 +159,7 @@ fn rows_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// The keys `inspect.silhouette` reads, once `view` and `camera` are known not to come together.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SilhouetteKeys {
     /// A standard view to look from. Not with `camera`. Default: front.
@@ -195,7 +196,7 @@ impl<'de> Deserialize<'de> for SilhouetteParams {
         if value.get("view").is_some() && value.get("camera").is_some() {
             return Err(D::Error::custom(whole("give `view` or `camera`, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(SilhouetteParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(SilhouetteParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -264,7 +265,7 @@ fn dxf_camera<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CameraParam>, D:
 }
 
 /// Whether hidden lines are drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub enum HiddenLines {
     /// Leave them out.
@@ -286,7 +287,7 @@ fn hidden<'de, D: Deserializer<'de>>(d: D) -> Result<Option<HiddenLines>, D::Err
 }
 
 /// How the drawing's curved edges are written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub enum DxfCurves {
     /// As short straight lines, as the view is tessellated.
@@ -308,7 +309,7 @@ fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DxfCurves>, D::Error
 }
 
 /// Where the drawing's zero point is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub enum DxfZero {
     /// The point the camera looks at.
@@ -364,7 +365,7 @@ fn path_schema(_: &mut SchemaGenerator) -> Schema {
 /// sketches are hidden behind bodies and the active sketch is drawn on top; a perspective
 /// camera is projected onto the target plane; there is no viewport crop and no overlay. Writes
 /// the file when `path` is given, else returns the text.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct ExportViewDxfParams {
     // Optional in the type and required in the schema (`camera_required`).
@@ -408,7 +409,7 @@ pub struct ExportViewDxfParams {
 }
 
 /// One plane a view DXF is cut with ([`ExportViewDxfParams::section`]).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DxfSectionPlane {
     /// A point on the plane, in mm.

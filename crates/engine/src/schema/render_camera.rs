@@ -128,7 +128,7 @@ fn name_required(schema: &mut Schema) {
 
 /// Set the camera in the view from a complete camera snapshot. Nothing in the design changes,
 /// and there is no undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct SetParams {
     /// The camera: `target`, `yaw`, `pitch`, `distance` and `fov`, and optionally `roll`, `up`
@@ -146,19 +146,19 @@ fn render_camera<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RenderCamera>
     let camera = Value::deserialize(d)?;
     // A saved setup reads a bad frame as none; a camera given now is refused for one.
     solidcraft_viewport::stated_frame(&camera).map_err(|e| D::Error::custom(whole(e)))?;
-    let setup: RenderSetup = serde_json::from_value(json!({"camera": camera})).map_err(|e| D::Error::custom(whole(e)))?;
+    let setup: RenderSetup = solidcraft_geom::path_de::from_value(json!({"camera": camera})).map_err(|e| D::Error::custom(whole(e)))?;
     setup.validate().map_err(|e| D::Error::custom(whole(e)))?;
     Ok(Some(RenderCamera(setup.camera)))
 }
 
 /// The camera set in the view, if any. No parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GetParams {}
 
 /// Fit the camera in the view to the visible product, keeping its direction: for a picture
 /// taller than wide it moves back, so the picture's sides hold the product too.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FitParams {
     // `skip_serializing_if` keeps schemars from publishing `"default": null`, which the reader
@@ -189,7 +189,7 @@ fn aspect_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Put a saved render setup's camera, with its roll and up axis, in the view. Nothing in the
 /// design changes, and there is no undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = name_required)]
 pub struct ApplyParams {
     /// The saved render setup, by name: trimmed, at most 128 bytes, with no control characters.

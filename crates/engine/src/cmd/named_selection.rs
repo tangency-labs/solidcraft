@@ -246,7 +246,7 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
     let Some(name) = it.get("name").and_then(Value::as_str) else {
         return b.body.is_mesh().then_some(it);
     };
-    let near: solidcraft_kernel::api::record::Vec3 = serde_json::from_value(it.get("point")?.clone()).ok()?;
+    let near: solidcraft_kernel::api::record::Vec3 = solidcraft_geom::path_de::from_value(it.get("point")?.clone()).ok()?;
     if kind == "face" {
         // A point that picks this face again: once the face has moved off the saved point, its
         // nearest point is on an edge, which the face beside it shares.

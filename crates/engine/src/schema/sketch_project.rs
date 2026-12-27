@@ -415,7 +415,7 @@ impl JsonSchema for SurfaceCurves {
 
 /// Project curves of other sketches along the active sketch's normal onto a face of the model,
 /// as linked 3D curves. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = surface_required)]
 pub struct ProjectToSurfaceParams {
     // Optional in the type and required in the schema (`surface_required`): left out, the handler
@@ -542,7 +542,7 @@ intersection_side!(
 
 /// Add where two pieces of model geometry meet to the active sketch, as a linked 3D curve. One
 /// undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sides_required)]
 pub struct IntersectionCurveParams {
     // Optional in the type and required in the schema, as `curves` above.
@@ -610,7 +610,7 @@ impl JsonSchema for SpunAxis {
 
 /// Add the outline of a body, revolved about an axis, to the active sketch as a linked 3D curve
 /// in the sketch plane. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = spun_required)]
 pub struct SpunProfileParams {
     // Optional in the type and required in the schema, as `curves` above.
@@ -660,7 +660,7 @@ impl JsonSchema for IsoDirection {
 
 /// Add the curve of constant u or v through a point of a face to the active sketch, as a linked
 /// 3D curve. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = face_required)]
 pub struct IsoCurveParams {
     // Optional in the type and required in the schema, as `curves` above.
@@ -684,7 +684,7 @@ fn face_required(schema: &mut Schema) {
 
 /// Fit lines and arcs to the section of a mesh or solid body with the sketch plane, and add them
 /// to the active sketch as normal (unlinked) geometry. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = body_required)]
 pub struct FitCurvesParams {
     // Optional in the type and required in the schema, as `curves` above.
@@ -727,7 +727,7 @@ impl JsonSchema for EntityIds {
 
 /// Turn linked sketch geometry into normal sketch geometry, by its link or by any of its curves
 /// and points. Give `link` or `entities`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = link_or_entities)]
 pub struct SketchBreakLinkParams {
     /// A link's id (`j1`). Text only; anything else is read as left out.
@@ -745,7 +745,7 @@ fn link_or_entities(schema: &mut Schema) {
 
 /// Choose whether a sketch created on a face projects that face's edges into it at once, or
 /// toggle the choice. A setting the session keeps: not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AutoProjectParams {
     /// True to project, false not to. Default: the opposite of what it is now. Anything but true

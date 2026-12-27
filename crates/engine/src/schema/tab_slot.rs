@@ -33,7 +33,7 @@ pub enum PlateParam {
 /// mesh body is refused as a pick. A plate that is sheet metal when the feature is built (an earlier
 /// feature made it so) has its pairs skipped as waiting for the sheet metal route, not built yet
 /// (`sheet_route_not_built`); one that is a mesh body then has its pairs skipped as `not_solid`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabSlotParams {
     /// The plates that get tabs, 1 to 64, each once and not a slot plate.

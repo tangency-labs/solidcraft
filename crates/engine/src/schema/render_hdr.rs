@@ -7,7 +7,7 @@
 //! doesn't depend on schemars), so its schema is written here by hand.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use solidcraft_doc::render_resources::HdrId;
 
@@ -38,7 +38,7 @@ fn set_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Read an HDR file and check it: its size in pixels, its byte count, its SHA-256 and the colour
 /// primaries it declares. Nothing is saved, and the design doesn't change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HdrInspectParams {
     /// The HDR file, in a folder the session may read: 1 to 4096 bytes, without control
@@ -49,7 +49,7 @@ pub struct HdrInspectParams {
 /// Copy an HDR file's bytes into the design and save a render setup that lights the product with
 /// them, in one undo step. The design keeps the bytes, so the setup still renders when the file
 /// is gone. No render device is needed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HdrCaptureParams {
     /// The render setup, saved or new.

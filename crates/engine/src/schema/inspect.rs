@@ -19,7 +19,7 @@ use super::materials::MaterialReply;
 use crate::params;
 
 /// Which command to describe.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DescribeParams {
     /// The command's id, such as `solid.extrude`.
@@ -53,7 +53,7 @@ pub struct DescribeResult {
 }
 
 /// Which commands' TypeScript declarations to write.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ScriptTypesParams {
     /// Command ids or families (`solid.box`, `sketch`); the declarations of these only, with the
@@ -72,7 +72,7 @@ pub struct ScriptTypesResult {
 }
 
 /// List a body's edges or faces, with what picks each one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyListParams {
     /// The body, by name.
@@ -85,7 +85,7 @@ pub const MAX_CLASSIFY_POINTS: usize = 256;
 /// Classify world-space points against an exact body. In the interior of a face the gap may
 /// reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm).
 /// At a vertex the combined body and vertex tolerances apply separately along each axis.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClassifyPointsParams {
     /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
@@ -109,11 +109,11 @@ fn body_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Poin
     if points.is_empty() || points.len() > MAX_CLASSIFY_POINTS {
         return Err(D::Error::custom("must contain 1 to 256 points"));
     }
-    points.iter().map(|p| serde_json::from_value(p.clone()).map_err(D::Error::custom)).collect()
+    points.iter().map(|p| solidcraft_geom::path_de::from_value(p.clone()).map_err(D::Error::custom)).collect()
 }
 
 /// Measure signed distances from world-space points to a closed, exact body.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DistanceToBodyParams {
     /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
@@ -179,12 +179,12 @@ pub enum ClassifiedPoint {
 }
 
 /// List the design's cosmetic threads.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ModelThreadsParams {}
 
 /// List the timeline features that built each body (#11945).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyFeaturesParams {
     /// One body, by name (a placed copy's name means the body it shows); every body when left out.
@@ -194,7 +194,7 @@ pub struct BodyFeaturesParams {
 
 /// Show or hide the temporary component colours (`inspect.colored_components`): the one flag
 /// the command reads, as its handler reads it (`cmd/inspect.rs`'s `colored_components`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ColoredComponentsParams {
     /// True shows the colours, false hides them; left out, the command toggles them.
@@ -223,7 +223,7 @@ pub struct ColoredComponentsResult {
 }
 
 /// Show or hide the Surface Types colours (`inspect.surface_types`), the Inspect panel's toggle.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceTypesParams {
     /// True colours every face by how the kernel holds it, false shows the model's own looks;
@@ -245,7 +245,7 @@ pub struct SurfaceTypesResult {
 }
 
 /// What the kernel holds for one face (`inspect.face_kernel_info`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FaceKernelInfoParams {
     /// The body, by name.
@@ -795,7 +795,7 @@ fn page_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Erro
 
 /// Read the design: its name, units, properties, parameters, timeline, bodies and sketches, the
 /// selection and the undo and redo depth. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DocumentInspectParams {
     /// Measure each body too (volume, area, centre of mass, box, counts, as `inspect.measure`
@@ -1063,7 +1063,7 @@ pub struct DocumentParam {
 
 /// A failed kernel call's stable code: equal for two failures of one kind at one place in the
 /// kernel, whatever the design, its numbers or its names, so failures are grouped by it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ErrorCodeReply {
     /// The kernel call that failed, such as `blend`.
     pub call: String,
@@ -1311,7 +1311,7 @@ impl From<solidcraft_sketch::SolveStatus> for SketchStatus {
 
 /// The design's id and the revision its contents were last seen under (`document.revision`):
 /// the command reads no keys.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DocumentRevisionParams {}
 
@@ -1330,7 +1330,7 @@ pub struct RevisionResult {
 }
 
 /// `doc.info` reads no keys.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DocInfoParams {}
 
@@ -1367,7 +1367,7 @@ pub struct DocInfoResult {
 }
 
 /// The world-coordinate box used to filter measured bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeasureRegion {
     pub min: super::types::Point3,
@@ -1375,7 +1375,7 @@ pub struct MeasureRegion {
 }
 
 /// How a body's bounding box must meet the query region.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasureRegionMode {
     Intersects,
@@ -1385,7 +1385,7 @@ pub enum MeasureRegionMode {
 /// How `inspect.measure` selects: bodies, or picked items (one or two, or three or more round
 /// ones for their spacing). With `items`, `bodies` and
 /// `names_only` are not read, so the check leaves them alone.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeasureKeys {
     /// The bodies to measure, by name. Default: all. Not read with `items`.
@@ -1472,7 +1472,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
                 items: Some(list.clone()),
             }));
         }
-        serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1793,7 +1793,7 @@ pub enum MeasureKind {
 
 /// List every command: its id, label, category, ribbon placements, icon, shortcut, parameter prose and
 /// whether it can run now.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CommandsParams {}
 
@@ -1844,7 +1844,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
 }
 
 /// `material.list` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialListParams {}
 
@@ -1884,7 +1884,7 @@ fn material_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
 
 /// Give bodies a physical material (a built-in one, or one made with `material.create`), which
 /// their mass and density come from. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_and_material_required)]
 pub struct MaterialAssignParams {
     // Optional in the type and required in the schema (`bodies_and_material_required`).
@@ -1963,7 +1963,7 @@ impl JsonSchema for SketchTarget {
 
 /// Read a sketch: its curves, points, constraints, profiles, links and 3D curves, with what is
 /// determined and what is not. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SketchInspectParams {
     /// The sketch. Default (also `null`): the one being edited.

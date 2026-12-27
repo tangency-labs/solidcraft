@@ -157,7 +157,7 @@ pub const DEFAULT_TEXT_MM: f64 = 3.5;
 pub const TEXT_HEIGHT_MM: std::ops::RangeInclusive<f64> = 1.0..=50.0;
 
 /// When a drawing's views follow what they draw.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Updates {
     /// As it changes.
@@ -393,7 +393,7 @@ const RECORD_FIELDS: &[&str] = &[
 
 /// A design the drawing draws: the design the drawing is in (no `path`), or another design file.
 /// Views, sheets and tables name it by its id.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     #[serde(with = "crate::ids")]
@@ -414,7 +414,7 @@ pub fn check_source_path(path: &str) -> Result<()> {
 }
 
 /// The length unit a drawing gives its measurements in.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Units {
     /// Each view's design's own units.
@@ -425,7 +425,7 @@ pub enum Units {
 }
 
 /// One sheet of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct Sheet {
     #[serde(with = "crate::ids")]
@@ -469,7 +469,7 @@ pub struct Sheet {
 }
 
 /// A component of one of the drawing's designs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct SheetComponent {
     /// The [`Source`]'s id.
@@ -486,7 +486,7 @@ impl SheetComponent {
 }
 
 /// What a sheet is left out of.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(default, deny_unknown_fields)]
 pub struct Excluded {
     /// The sheet count ("sheet 2 of 3" on the other sheets).
@@ -1794,7 +1794,7 @@ fn damaged(e: impl std::fmt::Display) -> DocError {
     DocError::Invalid(format!("damaged drawing: {e}"))
 }
 
-/// Format a direct streaming `serde_json::Error` matching `serde_json::from_value`'s message (no
+/// Format a direct streaming `serde_json::Error` matching `crate::json_budget::from_value_bounded`'s message (no
 /// trailing ` at line L column C` location suffix on data validation errors).
 fn damaged_json(e: serde_json::Error) -> DocError {
     let text = e.to_string();

@@ -210,7 +210,7 @@ fn property(name: &str, value: &Value, cmd: &str) -> Result<Option<String>> {
 }
 
 fn read_name_split(value: &Value, cmd: &str) -> Result<Option<ComponentNameSplit>> {
-    let rule: Option<ComponentNameSplit> = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("`name_split`: {e}")))?;
+    let rule: Option<ComponentNameSplit> = solidcraft_geom::path_de::from_value(value.clone()).map_err(|e| bad(cmd, format!("`name_split`: {e}")))?;
     if let Some(rule) = &rule {
         if rule.separator.is_empty() || rule.separator.len() > MAX_PROPERTY_NAME_BYTES || rule.separator.chars().any(char::is_control) {
             return Err(bad(cmd, format!("`name_split.separator` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));

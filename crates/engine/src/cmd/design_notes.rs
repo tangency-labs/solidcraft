@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// Turn recording on or off, or read it. Setting what it already is changes nothing (no undo step).
 fn record(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.record";
-    let params: DesignNotesRecordParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: DesignNotesRecordParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     if let Some(on) = params.on
         && s.doc.design_notes.record != on
     {
@@ -95,7 +95,7 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
 /// when its turn ends.
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.add";
-    let DesignNotesAddParams { text, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let DesignNotesAddParams { text, features } = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let text = reason(CMD, &text)?;
     let about = linked(CMD, s, features, &[])?;
     let at = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -106,7 +106,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// Change a note's reason, request or the features it is about. Without a change, no undo step.
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.update";
-    let DesignNotesUpdateParams { id, text, request, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let DesignNotesUpdateParams { id, text, request, features } =
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let Some(was) = s.doc.design_notes.entries.iter().find(|e| e.id == id).cloned() else {
         return Err(bad(CMD, format!("there is no note {id}")));
     };
@@ -128,7 +129,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
 /// Delete single notes; all of them must be there.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.delete";
-    let DesignNotesDeleteParams { ids } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let DesignNotesDeleteParams { ids } = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let ids: std::collections::HashSet<u64> = ids.into_iter().collect();
     if ids.is_empty() {
         return Err(bad(CMD, "ids names no note"));
@@ -188,5 +189,5 @@ fn written(cmd: &str, s: &Session, id: u64) -> Result<Value> {
 /// The parameters of a command that takes none: an empty object, or nothing at all.
 fn none<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
     let p = if p.is_null() { json!({}) } else { p.clone() };
-    serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))
 }

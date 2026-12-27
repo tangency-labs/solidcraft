@@ -330,7 +330,7 @@ pub struct FamilyStanding {
 
 /// How well founded a catalogue thread is: the catalogue's grade (the kernel's catalogue
 /// `Standing`), or for a custom thread that it is the user's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadStanding {
     /// Confirmed by the standard, handbook or specification that defines it (grade A): exactly the
@@ -344,6 +344,33 @@ pub enum ThreadStanding {
     /// A custom thread (the item `Custom`): the user's diameter and pitch on a standard's
     /// construction of its profile. No standard lists it, and it has no classes.
     UserDefined,
+}
+
+impl<'de> Deserialize<'de> for ThreadStanding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ThreadStanding {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("type")?;
+        match tag.as_str() {
+            "standard" => Ok(Self::Standard),
+            "publishers" => Ok(Self::Publishers {
+                account: r.def("account")?,
+            }),
+            "user_defined" => Ok(Self::UserDefined),
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["standard", "publishers", "user_defined"],
+            )),
+        }
+    }
 }
 
 /// A thread as data, the same view whatever its family: its designation, item and group, the unit
@@ -428,7 +455,7 @@ pub enum RestsOn {
 
 /// Where the limits of a class come from (the kernel's `Provenance`: the limits files' columns
 /// `limits_from` and `tolerances_from`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LimitsProvenance {
     /// The thread and class stand in the handbook's printed tables (unified).
@@ -455,6 +482,51 @@ pub enum LimitsProvenance {
         /// The tolerance.
         rests_on: RestsOn,
     },
+}
+
+impl<'de> Deserialize<'de> for LimitsProvenance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl LimitsProvenance {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("type")?;
+        match tag.as_str() {
+            "handbook_table" => Ok(Self::HandbookTable),
+            "handbook_construction" => Ok(Self::HandbookConstruction),
+            "specification_table" => Ok(Self::SpecificationTable),
+            "specification_construction" => Ok(Self::SpecificationConstruction),
+            "table" => Ok(Self::Table),
+            "formula" => Ok(Self::Formula),
+            "standard" => Ok(Self::Standard),
+            "two_publishers" => Ok(Self::TwoPublishers {
+                rests_on: r.req("rests_on")?,
+            }),
+            "reference_page" => Ok(Self::ReferencePage {
+                rests_on: r.req("rests_on")?,
+            }),
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &[
+                    "handbook_table",
+                    "handbook_construction",
+                    "specification_table",
+                    "specification_construction",
+                    "table",
+                    "formula",
+                    "standard",
+                    "two_publishers",
+                    "reference_page",
+                ],
+            )),
+        }
+    }
 }
 
 /// The limits of size of a catalogue thread in one class (the kernel's catalogue `ClassLimits`).
@@ -499,7 +571,7 @@ pub enum DrillTable {
 }
 
 /// Where a tap drill comes from (the kernel's catalogue `TapDrillFrom`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TapDrillFrom {
     /// A table of tap drills.
@@ -512,6 +584,33 @@ pub enum TapDrillFrom {
     /// The internal thread's basic minor diameter, to 0.001 mm: the one drill of a custom thread,
     /// which no standard gives a drill.
     BasicMinor,
+}
+
+impl<'de> Deserialize<'de> for TapDrillFrom {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TapDrillFrom {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("type")?;
+        match tag.as_str() {
+            "table" => Ok(Self::Table {
+                table: r.req("table")?,
+            }),
+            "pg_rule" => Ok(Self::PgRule),
+            "basic_minor" => Ok(Self::BasicMinor),
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["table", "pg_rule", "basic_minor"],
+            )),
+        }
+    }
 }
 
 /// The class a drill is given for (the kernel's `tap_drills::Class`).
@@ -673,7 +772,7 @@ pub struct ThreadGroove {
 /// variant, another refusal of the kernel's, a class the thread does not offer, or what a
 /// designation writes that its standard does not (the kernel's catalogue `Misread`). A client
 /// words a refusal for its users.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadRefusal {
     /// A number is NaN or infinite.
@@ -739,4 +838,69 @@ pub enum ThreadRefusal {
         /// The kernel routine that refused, by its path.
         operation: String,
     },
+}
+
+impl<'de> Deserialize<'de> for ThreadRefusal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ThreadRefusal {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("type")?;
+        match tag.as_str() {
+            "not_finite" => Ok(Self::NotFinite {
+                what: r.req("what")?,
+            }),
+            "out_of_range" => Ok(Self::OutOfRange {
+                what: r.req("what")?,
+                value: r.req("value")?,
+                above: r.req("above")?,
+                up_to: r.req("up_to")?,
+            }),
+            "invalid" => Ok(Self::Invalid { why: r.req("why")? }),
+            "not_found" => Ok(Self::NotFound {
+                what: r.req("what")?,
+            }),
+            "arithmetic" => Ok(Self::Arithmetic {
+                what: r.req("what")?,
+            }),
+            "class_not_offered" => Ok(Self::ClassNotOffered {
+                class: r.req("class")?,
+            }),
+            "not_a_class" => Ok(Self::NotAClass {
+                class: r.req("class")?,
+            }),
+            "repeated_class" => Ok(Self::RepeatedClass {
+                class: r.req("class")?,
+            }),
+            "symbol_mismatch" => Ok(Self::SymbolMismatch {
+                named: r.req("named")?,
+                found: r.req("found")?,
+            }),
+            "kernel" => Ok(Self::Kernel {
+                operation: r.req("operation")?,
+            }),
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &[
+                    "not_finite",
+                    "out_of_range",
+                    "invalid",
+                    "not_found",
+                    "arithmetic",
+                    "class_not_offered",
+                    "not_a_class",
+                    "repeated_class",
+                    "symbol_mismatch",
+                    "kernel",
+                ],
+            )),
+        }
+    }
 }

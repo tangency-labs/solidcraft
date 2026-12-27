@@ -1,12 +1,12 @@
 //! Contracts and result types for the commands in `cmd/metadata.rs`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// Read the design's properties: its `metadata` object as saved, and SolidCraft's own design
 /// properties (project, part number, revision…) as text.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MetadataParams {}
 
@@ -22,7 +22,7 @@ pub struct MetadataResult {
 
 /// Change design properties in one undo step: `key` and `value`, or `values` for several at
 /// once (all or nothing). A change that sets what is already there makes no undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MetadataSetParams {
     /// The property to set: one of SolidCraft's keys (the ones `document.metadata`'s
@@ -56,7 +56,7 @@ pub struct MetadataSetResult {
 
 /// Remove design properties in one undo step: `key`, or `keys` for several. Any key can go,
 /// also one another tool wrote; a key that isn't there is left out of `removed`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MetadataRemoveParams {
     /// The property to remove. Not with `keys`.

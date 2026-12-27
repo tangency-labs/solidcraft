@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
 use solidcraft_kernel::api::{Loop2, Plane, Seg2, Vec2, Vec3};
@@ -358,7 +358,7 @@ pub struct LoftHandleEnd {
 
 /// A point of one section, as the app asks for a new connector through it: the section's place
 /// (from 0, in the feature's order), the sketch curve and the fraction of its own parameter.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct LoftHandleAt {
     pub section: usize,
     pub curve: String,

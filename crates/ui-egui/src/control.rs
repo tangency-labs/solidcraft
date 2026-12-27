@@ -2055,7 +2055,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
         Ok(s) => s,
         Err(e) => return err(e),
     };
-    match (serde_json::from_value::<crate::UiState>(cur), serde_json::from_value::<solidcraft_engine::Visibility>(vis)) {
+    match (solidcraft_geom::path_de::from_value::<crate::UiState>(cur), solidcraft_geom::path_de::from_value::<solidcraft_engine::Visibility>(vis)) {
         (Ok(mut u), Ok(mut v)) => {
             if let Some(shown) = sketches {
                 v.hidden_folders.retain(|k| k != SKETCHES_FOLDER);
@@ -2136,7 +2136,7 @@ fn ui_view(app: &mut SolveApp, ctx: &egui::Context, q: params::View) -> Outcome 
 fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
     let id = q.command.as_str();
     if id == "plugin.edit" {
-        let p: solidcraft_engine::schema::plugin::EditParams = match serde_json::from_value(q.params) {
+        let p: solidcraft_engine::schema::plugin::EditParams = match solidcraft_geom::path_de::from_value(q.params) {
             Ok(p) => p,
             Err(e) => return err(e.to_string()),
         };
@@ -2665,7 +2665,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         for (k, x) in o.iter().filter(|(k, _)| *k != "fit") {
             v[k] = x.clone();
         }
-        cam = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
+        cam = solidcraft_geom::path_de::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
         // A reply (which always says its frame, null included) from another frame turns into the
         // active frame, keeping the view it was captured at; a partial update with no `frame` is
         // read in the active frame. A partial update that does set `frame` reads the fields it
@@ -3093,7 +3093,7 @@ fn execute_background(
     }
     if id == "document.list" {
         let _: solidcraft_engine::schema::documents::DocumentListParams =
-            serde_json::from_value(if params.is_null() { json!({}) } else { params }).map_err(|e| format!("{id}: {e}"))?;
+            solidcraft_geom::path_de::from_value(if params.is_null() { json!({}) } else { params }).map_err(|e| format!("{id}: {e}"))?;
         // The caller's commands act on this background design, not on the shown one.
         let active = &session.document_id;
         let documents: Vec<_> = bg

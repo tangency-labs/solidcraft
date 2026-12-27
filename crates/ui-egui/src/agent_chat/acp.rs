@@ -7,11 +7,11 @@
 //! reaches the design through SolidCraft's MCP server instead), and terminal login, so an agent
 //! that needs one describes a command for the user to run rather than asking for a key.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// One advertised value, with an optional human-readable group label.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConfigChoice {
     pub value: String,
@@ -20,7 +20,7 @@ pub struct ConfigChoice {
     pub group: Option<String>,
 }
 /// A supported ACP select option; identifiers and categories belong to the agent.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConfigOption {
     pub id: String,

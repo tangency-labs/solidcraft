@@ -387,7 +387,7 @@ fn resolve_contributor(
 }
 
 fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceStackParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let params: ToleranceStackParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
 
     if params.contributors.is_empty() {
         return Err(bad(CMD, "`contributors` must contain at least 1 contributor"));

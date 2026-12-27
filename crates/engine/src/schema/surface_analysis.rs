@@ -17,7 +17,7 @@ fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error
 
 /// Say which view analysis is on (zebra, draft, overhang, curvature map, environment map,
 /// accessibility, continuity, isocurves or curvature combs: one at a time), or turn it off.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AnalysisParams {
     /// Turn the view analysis on now off.
@@ -32,7 +32,7 @@ pub struct AnalysisState {
     pub active: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
@@ -40,7 +40,7 @@ pub struct ZebraParams {
     pub stripes: Option<f64>,
     pub clear: Option<bool>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DraftParams {
     /// Nonzero pull direction. Default +Z; normalised by the handler.
@@ -51,7 +51,7 @@ pub struct DraftParams {
     pub angle: Option<f64>,
     pub clear: Option<bool>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OverhangParams {
     /// Build axis or nonzero build direction. Default +Z.
@@ -67,7 +67,7 @@ pub struct OverhangParams {
     /// Turn Overhang Analysis off.
     pub clear: Option<bool>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OverhangReportParams {
     /// Placed body name. Omit to measure all visible bodies together on one build plate.
@@ -133,12 +133,12 @@ pub struct UncheckedOverhang {
     pub face: Option<usize>,
     pub reason: String,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EnvironmentParams {
     pub clear: Option<bool>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AccessibilityParams {
     /// Nonzero direction the tool comes from. Default +Z.
@@ -147,7 +147,7 @@ pub struct AccessibilityParams {
     pub direction: Option<AxisDir>,
     pub clear: Option<bool>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CurvatureParams {
     /// Radius in mm shown red, greater than 1e-6 and less than 1e9.
@@ -155,7 +155,7 @@ pub struct CurvatureParams {
     pub radius: Option<f64>,
     pub clear: Option<bool>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ThicknessParams {
     /// The thinnest wall wanted: a number in the design's length unit, or an expression. More
@@ -192,7 +192,7 @@ pub enum EdgePick {
     Index { index: usize },
     Point(Point3),
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ContinuityParams {
     /// Body name; otherwise visible bodies. At most 64 bodies in one call.

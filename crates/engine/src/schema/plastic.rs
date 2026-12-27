@@ -64,7 +64,7 @@ fn bodies_required(schema: &mut Schema) {
 /// their own), or delete it. A new rule starts from `from`; an existing one keeps the values not
 /// given. Each value is a number or an expression, and may use the design's parameters; in a
 /// rule's other values, `Thickness` is that rule's thickness.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = name_required)]
 pub struct ManageRulesParams {
     /// The rule, by name: a library rule (to edit it in this design) or a new one. Trimmed,
@@ -130,7 +130,7 @@ fn rule_name_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Assign a plastic rule to bodies, or take theirs away. Plastic features on those bodies take
 /// the rule's draft and clearance as defaults.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct AssignRuleParams {
     /// The bodies, by name: 1 to 10 000.
@@ -157,7 +157,7 @@ fn bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// List the plastic rules (the library's and the design's), the active rule and the rules
 /// assigned to bodies. No parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RulesParams {}
 
@@ -373,7 +373,7 @@ plastic_vector!(
 
 /// Add a boss: a round post standing on a face, for a screw, with an optional hole, draft, root
 /// fillet and ribs. It joins the body it stands on. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BossParams {
     pub position: FacePosition,
@@ -422,7 +422,7 @@ pub struct BossParams {
 /// Add a lip or a groove: a band along one edge of a shelled body's rim face, raised for a lip
 /// and cut for a groove, so two halves of a case fit together. A lip joins the body and a groove
 /// cuts it. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LipParams {
     pub face: RimFace,
@@ -453,7 +453,7 @@ pub struct LipParams {
 
 /// Add a snap fit: a cantilever arm standing on a face with a catch at its tip, which clips into
 /// another part. It joins the body it stands on, or makes a body of its own. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SnapFitParams {
     pub position: FacePosition,
@@ -491,7 +491,7 @@ pub struct SnapFitParams {
 
 /// Add a rest: a pad standing on a face for another part to rest on, round or rectangular, solid
 /// or hollow. It joins the body it stands on. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RestParams {
     pub position: FacePosition,

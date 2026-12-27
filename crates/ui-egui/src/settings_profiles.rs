@@ -340,7 +340,7 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
             if let Some(p) = probe.as_object_mut() {
                 p.insert(key.to_string(), value.clone());
             }
-            if serde_json::from_value::<prefs::Prefs>(probe).is_ok() {
+            if solidcraft_geom::path_de::from_value::<prefs::Prefs>(probe).is_ok() {
                 preferences.insert(key.to_string(), value.clone());
             } else {
                 log::warn!("settings profile `{name}`: `{key}` is not understood by this version; left out");
@@ -454,7 +454,9 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
     }
     let options = preferences
         .get("theme_options")
-        .map(|value| serde_json::from_value::<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>>(value.clone()))
+        .map(|value| {
+            solidcraft_geom::path_de::from_value::<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>>(value.clone())
+        })
         .transpose();
     // Leave malformed raw fields intact for the existing per-key skipped reporting.
     // In particular, a bad option map must not become an empty map that clears saved values.
@@ -479,7 +481,8 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         if key == "theme_options" {
             // Restoring saved state keeps stale entries just like loading preferences. The
             // control channel's strict merge is for new edits, not profile restoration.
-            match serde_json::from_value::<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>>(value.clone()) {
+            match solidcraft_geom::path_de::from_value::<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>>(value.clone())
+            {
                 Ok(options) => {
                     app.preferences.theme_options = options;
                 }

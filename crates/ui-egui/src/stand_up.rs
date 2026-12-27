@@ -28,14 +28,14 @@ use crate::ui_kit;
 pub const MAX_ANSWERS: usize = 500;
 
 /// The offered rotation is +90 degrees about X, taking Y up to Z up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Leave,
     YToZ,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, solidcraft_derive::DeserializePath)]
 struct Remembered {
     digest: String,
     answer: Answer,
@@ -77,7 +77,7 @@ impl<'de> serde::Deserialize<'de> for Answers {
         let mut answers = Self::default();
         if let Some(entries) = saved.as_array() {
             for entry in entries {
-                if let Ok(entry) = serde_json::from_value::<Remembered>(entry.clone()) {
+                if let Ok(entry) = solidcraft_geom::path_de::from_value::<Remembered>(entry.clone()) {
                     answers.remember(entry.digest, entry.answer);
                 }
             }

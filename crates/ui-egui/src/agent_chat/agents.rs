@@ -4,10 +4,10 @@
 //! one). Also the permission modes. Preferences only: no design data, no keys (those are in the
 //! system keychain).
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// How much the agent may do without asking.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Every change to the design, file and destructive action asks first.
@@ -40,7 +40,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// A program that speaks the Agent Client Protocol.
@@ -108,7 +108,7 @@ impl Protocol {
 const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
 
 /// The service tier requested for an endpoint turn. Default lets the provider choose.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceTier {
     #[default]
@@ -145,7 +145,7 @@ pub(super) fn is_opencode_go(base_url: &str) -> bool {
 }
 
 /// A model discovered for a harness/agent and persisted across restarts.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 pub struct CachedAgentModel {
     pub id: String,
@@ -155,7 +155,7 @@ pub struct CachedAgentModel {
 }
 
 /// An agent the user added.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 pub struct AgentConfig {
     pub id: String,

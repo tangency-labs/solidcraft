@@ -1,6 +1,5 @@
 //! Bounded immutable file capture; decoding is deferred to the admitted worker.
 use crate::{Result, params::bad};
-use serde::Deserialize;
 use solidcraft_geom::MeshGeom;
 use solidcraft_render::{
     ProductScene,
@@ -9,7 +8,7 @@ use solidcraft_render::{
 };
 use std::sync::Arc;
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Override {
     body_index: usize,
@@ -57,7 +56,8 @@ fn load(
     }
     let maximum = (*remaining).min(solidcraft_render::texture_input::MAX_TEXTURE_BYTES as u64);
     let bytes = if let Some(key) = path.strip_prefix("embedded://") {
-        let id: solidcraft_doc::render_resources::HdrId = serde_json::from_value(serde_json::json!(key)).map_err(|e| bad(command, e.to_string()))?;
+        let id: solidcraft_doc::render_resources::HdrId =
+            solidcraft_geom::path_de::from_value(serde_json::json!(key)).map_err(|e| bad(command, e.to_string()))?;
         let resource = resources
             .ok_or_else(|| bad(command, "embedded texture resources are unavailable"))?
             .required(&id)

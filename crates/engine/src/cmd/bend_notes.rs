@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "sheet.bend_notes.add";
-    let params: BendNotesAddParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: BendNotesAddParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let state = s.model.state();
     let body = match params.body {
         Some(b) => state
@@ -86,7 +86,7 @@ fn index(s: &Session, id: u64, cmd: &str) -> Result<usize> {
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bend_note.place";
-    let params: BendNotePlaceParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: BendNotePlaceParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let i = index(s, params.id, CMD)?;
     let mut at = if params.reset.unwrap_or(false) { None } else { s.doc.bend_notes[i].at };
     if let Some([x, y, z]) = params.at {
@@ -105,7 +105,7 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bend_note.delete";
-    let params: BendNoteDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: BendNoteDeleteParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let i = index(s, params.id, CMD)?;
     let n = s.doc_mut().bend_notes.remove(i);
     serde_json::to_value(BendNoteDeleted { deleted: n.id }).map_err(|e| bad(CMD, e.to_string()))
@@ -113,7 +113,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bend_note.list";
-    let _: BendNoteListParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let _: BendNoteListParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let notes = s
         .doc
         .bend_notes

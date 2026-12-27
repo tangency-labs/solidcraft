@@ -3,12 +3,12 @@
 //! open area. The field it is planned over is a list of [`Loop2`] (an outer loop is a field, a
 //! loop inside it a keep-out, a loop inside that a field again). Plain data: the meaning of each
 //! field, the lattice and the clipping are the kernel's.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use cad_values::{Loop2, Vec2};
 
 /// What a cell looks like. Every shape has its inscribed diameter `size`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum CellShape {
     /// Regular hexagons, flat-top at angle 0.
@@ -27,7 +27,7 @@ pub enum CellShape {
 }
 
 /// The grid of centres for circles and polygons.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum DotGrid {
     /// Rows of centres offset by half a pitch.
@@ -37,7 +37,7 @@ pub enum DotGrid {
 }
 
 /// What happens to a cell the field's edge crosses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Clip {
     /// Only cells entirely inside the field.
@@ -49,7 +49,7 @@ pub enum Clip {
 }
 
 /// The grid's parameters, in the sketch's units (mm and radians).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct CellGridSpec {
     /// The cell's shape.
     pub shape: CellShape,
@@ -117,7 +117,7 @@ fn default_irregularity() -> f64 {
 }
 
 /// How a cell's opening came about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum CellKind {
     /// The whole cell.
@@ -131,7 +131,7 @@ pub enum CellKind {
 }
 
 /// One cell's opening.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct GridCell {
     /// Lattice index along the first axis: with the parameters, `(i, j)` names the cell.
     pub i: i64,
@@ -148,7 +148,7 @@ pub struct GridCell {
 }
 
 /// The cells to open, and what they add up to.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct CellGridPlan {
     /// The cells.
     pub cells: Vec<GridCell>,
@@ -166,7 +166,7 @@ pub struct CellGridPlan {
 
 /// A sketched cell and its layout, in the sketch's units (mm and radians): one closed profile of
 /// lines and arcs repeated on the lattice `a = (pitch_x, 0)`, `b = (stagger * pitch_x, pitch_y)`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SketchCell {
     /// The cell's outline in the cell's own coordinates.
     pub profile: Loop2,

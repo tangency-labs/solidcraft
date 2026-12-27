@@ -106,7 +106,7 @@ fn len_fields(doc: &Document, v: Vec3) -> [String; 3] {
 }
 
 fn vector_data(extras: &Map<String, Value>, key: &str) -> Option<Vec3> {
-    let [x, y, z] = serde_json::from_value::<[f64; 3]>(extras.get(key)?.clone()).ok()?;
+    let [x, y, z] = solidcraft_geom::path_de::from_value::<[f64; 3]>(extras.get(key)?.clone()).ok()?;
     Some(Vec3::new(x, y, z))
 }
 
@@ -465,7 +465,7 @@ pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, proj: &Proj, position: Option
             json!([p.center.x, p.center.y, p.center.z, p.translation.x, p.translation.y, p.translation.z, p.angles.x, p.angles.y, p.angles.z]),
         );
     }
-    let start = d.extra.get("spatial_drag_start").and_then(|v| serde_json::from_value::<[f64; 9]>(v.clone()).ok());
+    let start = d.extra.get("spatial_drag_start").and_then(|v| solidcraft_geom::path_de::from_value::<[f64; 9]>(v.clone()).ok());
     if let Some([cx, cy, cz, tx, ty, tz, rx, ry, rz]) = start {
         let pose = Pose { center: Vec3::new(cx, cy, cz), translation: Vec3::new(tx, ty, tz), angles: Vec3::new(rx, ry, rz) };
         let doc = &app.session.doc;

@@ -1,5 +1,5 @@
 //! Shared render-quality controls and scene-linear supersample reconstruction.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::{CancelToken, ErrorCode, JobError, Result};
 
@@ -11,7 +11,7 @@ pub const MAX_TRACE_DIMENSION: u32 = MAX_OUTPUT_DIMENSION * 2;
 pub const MAX_TRACE_PIXELS: u64 = MAX_OUTPUT_PIXELS * 4;
 
 /// Conservative display filtering. Raw radiance and alpha never change.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct DenoiseSettings {
     pub passes: u32,

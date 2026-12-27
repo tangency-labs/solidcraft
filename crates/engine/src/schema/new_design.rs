@@ -6,12 +6,12 @@
 //! handler has no message of its own for the check to keep.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Start a new, empty design and make it the current one. Without `new_tab` it replaces the
 /// design that is open (save it first: this does not ask). A name you give is kept by Save As.
 /// Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NewDesignParams {
     /// The design's name. Default: "Untitled". A name other than "Untitled" (and not blank) is

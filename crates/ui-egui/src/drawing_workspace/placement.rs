@@ -427,7 +427,7 @@ pub(super) fn snapshot_marks(mut session: solidcraft_engine::Session, request: &
     // The transient snapshot reads the model. Only the scratch session leaves the drawing.
     session.open_drawing = None;
     let mut reply = session.execute("drawing.view.snapshot", request).ok()?;
-    let scene = serde_json::from_value::<Scene>(reply["scene"].take()).ok()?;
+    let scene = solidcraft_geom::path_de::from_value::<Scene>(reply["scene"].take()).ok()?;
     Some(Marks::of(&scene, 0, 0.1))
 }
 

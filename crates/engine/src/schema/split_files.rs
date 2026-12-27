@@ -3,13 +3,13 @@
 //! the design split into part files.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::component_link::ComponentRef;
 
 /// Move a component's history to a part file (`.scprt`) and link the component to it, as
 /// `component.extract` does. One undo step; the file written stays.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SavePartParams {
@@ -21,7 +21,7 @@ pub struct SavePartParams {
 }
 
 /// Every component at the top of the design that isn't linked yet to a part file of its own.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitAllParams {

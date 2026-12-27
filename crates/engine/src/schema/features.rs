@@ -30,7 +30,7 @@ use crate::params::MAX_STRING_LIST;
 /// moved component is active: the box goes into that component. In a component turned by other
 /// than quarter turns its sizes lie along the component's own axes; without `corner` or `center`
 /// it sits at the component's origin, along its axes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoxParams {
     /// Size along the world X axis.
@@ -95,7 +95,7 @@ pub struct BoxParams {
 }
 
 /// Create complementary fingers on intersecting pairs of selected plates.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FingerJointParams {
     /// Two to 32 distinct body names in processing order. Default: the selected bodies.
@@ -120,7 +120,7 @@ pub struct FingerJointParams {
 }
 
 /// Extrude sketch profiles (or a planar body face) into a solid.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExtrudeParams {
     /// How far: the length one way; with `direction: symmetric`, the total thickness (per side
@@ -321,7 +321,7 @@ pub struct ExtrudeParams {
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RevolveParams {
     /// The axis to turn about.
@@ -461,7 +461,7 @@ pub struct NoticeAction {
 
 /// Add a cylinder primitive. `base` and `axis` are in world coordinates, also while a moved
 /// component is active: the cylinder goes into that component.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CylinderParams {
     /// The radius. Give it or `diameter`; when both are given, `radius` is used.
@@ -524,7 +524,7 @@ pub struct CylinderParams {
 }
 
 /// Add a sphere primitive.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SphereParams {
     /// The radius. Give it or `diameter`; when both are given, `radius` is used.
@@ -575,7 +575,7 @@ pub struct SphereParams {
 /// collapses the face to an edge; both spans of no length is refused. Its corner is in world
 /// coordinates, also while a moved component is active: the wedge goes into that component. Its
 /// sizes and spans lie along the active component's own axes (the world's when it is not turned).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WedgeParams {
     /// Size along the component's X axis.
@@ -632,7 +632,7 @@ pub struct WedgeParams {
 }
 
 /// Add a torus primitive, around the Z axis.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TorusParams {
     /// The major radius: from the centre to the middle of the ring.
@@ -678,7 +678,7 @@ pub struct TorusParams {
 /// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle
 /// (either is a point when its radius is 1e-6 mm or less, not both). Its radii, height and base
 /// are within 1e7 mm.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConeParams {
     /// The base circle's radius, 0 or more; up to 1e-6 mm makes a cone pointed at its base (the
@@ -750,7 +750,7 @@ pub struct ConeParams {
 }
 
 /// Add a solid tube along a path of sketch curves, or along a chain of a body's edges.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PipeParams {
     /// The sketch holding the path, by id or name. Not needed when the path is a body's edges.
@@ -962,7 +962,7 @@ pub struct SurfaceSweepParams {
 /// and `features::sweep_rails` read it (solid.sweep and surface.sweep), flattened. Guide rails
 /// set the turn and the size themselves: with `rails`, the handler refuses `orientation`,
 /// `twist` and `scale`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SweepShape {
     /// How the profile turns as it follows the path. Default: perpendicular.
     #[serde(default)]
@@ -989,7 +989,7 @@ pub struct SweepShape {
 }
 
 /// Add a box around bodies, larger by a margin on every side.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoundingSolidParams {
     /// The bodies to enclose (`participants` doesn't change which). Default: all of them.
@@ -1032,14 +1032,14 @@ pub enum ScaleAboutParam {
 }
 
 /// The bodies' centre, in either spelling.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleCentre {
     Centre,
     Center,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, solidcraft_derive::DeserializePath)]
 struct ScaleParamsRaw {
     #[serde(default, deserialize_with = "scale_bodies_opt")]
     bodies: Option<StringList>,
@@ -1126,7 +1126,7 @@ fn feature_refs_non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Option<supe
     super::types::FeatureRefList::<true>::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, solidcraft_derive::DeserializePath)]
 struct CombineParamsRaw {
     #[serde(deserialize_with = "target_body")]
     target: String,
@@ -1333,7 +1333,7 @@ pub struct CombineResult {
 
 /// Add a construction plane parallel to `base`: `offset` away along its normal, or through a
 /// point.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OffsetPlaneParams {
     /// The plane it is parallel to: a plane, a planar face (the plane's origin at its middle) or
@@ -1360,7 +1360,7 @@ pub struct OffsetPlaneParams {
 
 /// Add a construction plane: `base` turned by `angle` about an axis, or a plane through one line
 /// turned about it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
     /// The plane to turn. Omit for an origin, construction or `{origin, dir}` axis to turn XY
@@ -1398,7 +1398,7 @@ pub struct PlaneAtAngleParams {
 /// `features`, `bodies` or `components`: a call with none is the handler's to refuse, with its
 /// message.
 /// Whether each name exists is the handler's to check.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MirrorParams {
     /// The features to mirror, by name. Read when `bodies` lists none.
@@ -1462,7 +1462,7 @@ fn fillet_selection(schema: &mut Schema) {
 
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
 /// section, two face setbacks or a radius varying along each edge (`type`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
     /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
@@ -1591,7 +1591,7 @@ fn face_or_edges(schema: &mut Schema) {
 /// material outward, a negative one cuts inward. A curved face offsets. A fillet's or chamfer's
 /// face changes that feature's size by the distance. Edges are rounded with the distance as the
 /// radius. `edges` is read before `face`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = face_or_edges)]
 pub struct PressPullParams {
     /// A point on the face to move.
@@ -1643,7 +1643,7 @@ pub enum PressPullResult {
 }
 
 /// A fillet corner set back.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SetbackParam {
     /// A point at the corner's vertex.
     pub vertex: Point3,
@@ -1654,7 +1654,7 @@ pub struct SetbackParam {
 /// Bevel edges of a body with a flat face: `distance` back from each edge along both faces, or
 /// along the first face with `distance2` along the second, or with the bevel at `angle` from the
 /// first. Giving both `distance2` and `angle` is the handler's to refuse.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ChamferParams {
     /// The edges to bevel: a point on each, or `{body, index}`.
@@ -1714,13 +1714,17 @@ pub struct FilletResult {
 /// A pattern's alignment under `key`, as `cmd::alignment_param` reads it, with its message.
 /// `null` is refused, as the reader refuses it.
 fn alignment_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<solidcraft_sketch::PatternAlignment>, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole(format!("`{key}` must be left, center or right"))))
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole(format!("`{key}` must be left, center or right"))))
 }
 
 /// A reversal flag under `key`, as `cmd::reversed_param` reads it, with its message. `null` is
 /// refused, as the reader refuses it.
 fn reversed_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<bool>, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole(format!("`{key}` must be true or false"))))
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole(format!("`{key}` must be true or false"))))
 }
 
 // serde's `deserialize_with` takes a path, not a closure, so each key has its own reader.
@@ -1742,7 +1746,7 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 
 /// Copy features, bodies, components or picked faces evenly round an axis. Give one of
 /// `features`, `bodies`, `components` or `faces`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
     /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
@@ -1851,7 +1855,7 @@ pub enum MoveMatrix {
 }
 
 /// Move or copy bodies, rotating about an origin before translating, in world coordinates.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveParams {
     /// Bodies to move or copy. May be omitted when copying only components.
@@ -2034,7 +2038,7 @@ fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Copy features, bodies, components or picked faces in a row, or a grid with a second direction.
 /// Give one of `features`, `bodies`, `components` or `faces`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
     /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
@@ -2184,7 +2188,7 @@ pub struct PatternRectangularParams {
 }
 
 /// A rectangular pattern direction's distance type, as `features::pattern_direction` reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PatternDistanceParam {
     CountSpacing,
@@ -2198,7 +2202,7 @@ pub enum PatternDistanceParam {
 fn distance_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<PatternDistanceParam>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        v => serde_json::from_value(v)
+        v => solidcraft_geom::path_de::from_value(v)
             .map(Some)
             .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent, count_list or count_total")))),
     }
@@ -2233,7 +2237,7 @@ fn copy_at_end2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Erro
 fn spacing_list_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<Vec<LengthExpr>>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        v => serde_json::from_value(v)
+        v => solidcraft_geom::path_de::from_value(v)
             .map(Some)
             .map_err(|_| D::Error::custom(whole(format!("`{key}` must be a list of spacings, each a number or an expression")))),
     }
@@ -2305,7 +2309,7 @@ impl JsonSchema for PathOrientationParam {
 
 /// Pattern on Path's `spacing_measured`: along the path, or the straight distance between
 /// neighbours' starts on it, as a chain's links sit on their pins.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PathSpacingMeasured {
     /// Along the path (the default).
@@ -2321,7 +2325,7 @@ fn path_required(schema: &mut Schema) {
 /// Copy features, bodies or components along a chain of sketch curves, or along a chain of a body's
 /// edges. Give one of `features`, `bodies` or `components`, the path (`path_sketch` and `path`, or
 /// `path_body` and `path_edges`), and `spacing` or `distance`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
     /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
@@ -2479,7 +2483,7 @@ fn faces_required(schema: &mut Schema) {
 
 /// Hollow a solid into walls of a thickness, opening the faces picked (none: a closed hollow
 /// body). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct ShellParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -2517,7 +2521,7 @@ fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, 
 
 /// Draft faces so the part comes out of its mould along the pull direction. By default,
 /// faces tilt about their intersection with the neutral plane. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_and_neutral_required)]
 pub struct DraftParams {
     // Required in the schema (`faces_and_neutral_required`), optional in the type, as Shell's.
@@ -2823,7 +2827,7 @@ impl JsonSchema for ThreadUpTo {
 /// the size is refused, saying why. Past a free end the groove runs out a pitch into the air (or through a
 /// chamfer). At a shoulder, a head or a blind hole's bottom it stops with its section clear of it.
 /// One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ThreadParams {
     #[serde(default)]

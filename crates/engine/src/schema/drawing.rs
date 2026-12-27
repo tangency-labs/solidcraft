@@ -17,7 +17,7 @@ use super::drawing_view::{LineGroupParam, SheetParam, TangentEdgesParam};
 use super::types::present;
 
 /// Make a drawing of the design from a template, with ids of its own, and open it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingCreateParams {
@@ -84,7 +84,7 @@ pub struct DrawingCreateParams {
 }
 
 /// Open one of the design's drawings.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingOpenParams {
     /// Its id (`drawing.list`), or a name only one drawing has.
@@ -96,7 +96,7 @@ pub struct DrawingOpenParams {
 }
 
 /// How creating or opening a drawing replies.
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DrawingReplyKind {
     /// The whole drawing inspection.
@@ -126,7 +126,7 @@ pub struct DrawingSheetShortReply {
 }
 
 /// Change the open drawing's own settings: one undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingSetParams {
@@ -319,7 +319,9 @@ fn units_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// `projection` as given: first or third angle.
 fn projection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Projection>, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole("`projection` is first or third (angle)")))
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`projection` is first or third (angle)")))
 }
 
 fn projection_schema(_: &mut SchemaGenerator) -> Schema {
@@ -328,7 +330,7 @@ fn projection_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// `dates` as given: a format of a day, or the computer's own.
 fn dates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateFormat>, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?)
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
         .map(Some)
         .map_err(|_| D::Error::custom(whole("`dates` is iso, day_month_year_slash, month_day_year_slash, day_month_year_dot or computer")))
 }
@@ -343,7 +345,7 @@ fn dates_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// `updates` as given: when the views follow a changed model.
 fn updates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Updates>, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole("`updates` is automatic or deferred")))
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole("`updates` is automatic or deferred")))
 }
 
 fn updates_schema(_: &mut SchemaGenerator) -> Schema {
@@ -356,7 +358,9 @@ fn updates_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// How new revisions are to be numbered. A start the record's rules refuse is refused with them.
 fn revision_numbering<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Numbering>, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole("`revision_numbering` is {start: 0 or 1}")))
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`revision_numbering` is {start: 0 or 1}")))
 }
 
 fn revision_numbering_schema(_: &mut SchemaGenerator) -> Schema {
@@ -371,7 +375,7 @@ fn revision_numbering_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Give each sheet of the drawing open the paper, drawing border and title block of a template's
 /// sheet, moving nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TemplateApplyParams {
     /// A built-in's name, as `drawing.template.list` lists it, or a .scdwgt template file
@@ -419,7 +423,7 @@ pub struct TemplateApplyResult {
 /// Write the drawing open as a template file: its sheets, borders, title blocks and the text typed
 /// over their cells, its projection, units, language and properties, and nothing it draws or
 /// documents.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TemplateSaveParams {
     /// The file to write: a .scdwgt path, at most 4096 bytes long. A .json or .scdwg path gets the
@@ -443,7 +447,7 @@ pub struct TemplateSaveResult {
 }
 
 /// List the templates a new drawing can start from.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TemplateListParams {}
 

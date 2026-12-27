@@ -57,7 +57,7 @@ pub const VERTICAL_TOLERANCE: f64 = solidcraft_feature_frames::frames_route::FRA
 
 /// A built-in profile and its dimensions (mm). `Option` dimensions take a default worked out from
 /// the profile's size ([`Profile::filled`] says which).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeTagged)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Profile {
     /// A solid rectangle (flat bar, square bar), its corners optionally rounded.
@@ -377,7 +377,7 @@ pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, 
 /// A frame member between two points (#15705): its id, which names the member as a line's id
 /// does (`names`, End Caps), and its two ends, found again on every evaluation so the member
 /// follows them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct MemberPair {
     pub id: String,
@@ -396,7 +396,7 @@ pub fn parse_pair_id(id: &str) -> Option<u32> {
 }
 
 /// Where a frame member's cross-section comes from.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeTagged, solidcraft_derive::Walk)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum MemberProfile {
     /// A built-in profile, from its dimensions.
@@ -416,7 +416,7 @@ pub enum MemberProfile {
 /// One member: the member a `FrameMember` feature lays on one of its lines. A member is known by
 /// its feature and line, not by its body, so its trims (and later its cut list row) stay with it
 /// when its body is rebuilt or renamed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 pub struct TrimMemberRef {
     /// The Frame Member feature, by id (#28953).
     pub feature: crate::FeatureId,
@@ -435,7 +435,7 @@ pub enum Side {
 }
 
 /// What a member is trimmed (or extended) to.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeTagged, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TrimTarget {
     /// A side of another member (a butt joint), worked out from that member's line and profile,
@@ -500,7 +500,7 @@ pub fn trim_offsets(to: &[TrimTarget], gap: f64) -> bool {
 
 /// A member as the model holds it after the features so far: its body, and where its ends are, so
 /// a trim rebuilds it from its feature's line and profile with its ends moved.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializePath)]
 pub struct MemberRecord {
     /// The `FrameMember` feature, by id, and the line.
     pub feature: u64,
@@ -1146,7 +1146,7 @@ pub fn placed(region: &Region2, anchor: Vec2, at: Vec2, angle: f64) -> Region2 {
 /// One group of a frame member feature: lines whose members share a placement on the profile
 /// (#4003). This records placement; joined finishing across several groups is explicitly
 /// unsupported until its per-group joint rules are defined.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 pub struct MemberGroup {
     /// The lines, by curve id; none (only in a feature's single group): every straight line drawn
     /// in the frame sketch.

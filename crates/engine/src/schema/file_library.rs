@@ -65,7 +65,7 @@ fn path_only_required(schema: &mut Schema) {
 
 /// Copy or move a saved design file, as `file.copy` and `file.move` read their parameters. The
 /// design that is open is not changed, and neither command makes an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = transfer_required)]
 pub struct FileTransferParams {
     // Optional in the type and required in the schema (`transfer_required`), so that the handler's
@@ -85,7 +85,7 @@ pub struct FileTransferParams {
 
 /// Move a saved design file to the system Trash, as `file.trash` reads its parameters. What is
 /// open, and what its components link, is never trashed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_only_required)]
 pub struct FileTrashParams {
     // Optional in the type and required in the schema (`path_only_required`).

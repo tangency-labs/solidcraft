@@ -20,7 +20,7 @@ pub const MAX_CELLS: usize = 20_000_000;
 pub const MAX_COLUMNS: usize = 64;
 
 /// The elements a column of numbers is on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub enum On {
     #[default]
@@ -43,7 +43,7 @@ impl On {
 }
 
 /// One named number on every element of a kind.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Column {
     pub name: String,
     /// Points unless said: a design saved with numbers on points alone says nothing.
@@ -66,7 +66,7 @@ impl Column {
 
 /// The complex a cloud's points span: segments and triangles over them, and named numbers on
 /// all three. Without segments or triangles, the points alone are a complex of dimension 0.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Complex {
     /// Point indices, two per segment.
     #[serde(default, skip_serializing_if = "Indices::is_empty")]
@@ -84,7 +84,7 @@ pub struct Complex {
 pub const MAX_NAMES: usize = 256;
 
 /// The names of a label's values.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Names {
     pub property: String,
     pub values: Vec<(i32, String)>,
@@ -215,7 +215,7 @@ impl Complex {
 
 /// Which elements are shown: those whose property lies in a range (both ends included), or, for
 /// a label, is one of a set of values.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Filter {
     pub property: String,
     #[serde(flatten)]

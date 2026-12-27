@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn params<P: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
     let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
-    serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {

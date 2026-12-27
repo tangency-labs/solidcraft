@@ -32,7 +32,7 @@ positive_mm!(diameter, diameter_schema, "diameter");
 positive_mm!(length, length_schema, "length");
 
 /// `inspect.socket_reach`: whether a socket can reach a fastener along its axis.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SocketReachParams {
     /// A point on a circular edge (a hole's rim, a bolt head's or a nut's top edge): the socket

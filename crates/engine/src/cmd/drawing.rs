@@ -125,12 +125,12 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// A sheet's `terminator` as given, refused as `cmd` in the words every end style is.
 pub(super) fn end_style(cmd: &str, v: &Value) -> Result<EndStyle> {
-    serde_json::from_value::<EndStyleParam>(v.clone()).map(|style| style.0).map_err(|e| bad(cmd, format!("`terminator` {e}")))
+    solidcraft_geom::path_de::from_value::<EndStyleParam>(v.clone()).map(|style| style.0).map_err(|e| bad(cmd, format!("`terminator` {e}")))
 }
 
 /// A sheet's `line_group` as given, refused as `cmd` in the words every line group is.
 pub(super) fn line_group(cmd: &str, v: &Value) -> Result<LineGroup> {
-    serde_json::from_value::<LineGroupParam>(v.clone()).map(|group| group.0).map_err(|e| bad(cmd, format!("`line_group` {e}")))
+    solidcraft_geom::path_de::from_value::<LineGroupParam>(v.clone()).map(|group| group.0).map_err(|e| bad(cmd, format!("`line_group` {e}")))
 }
 
 /// `font` as given: a font family's name, never a file (drawings name fonts by family, so they

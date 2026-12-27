@@ -56,7 +56,7 @@ impl JsonSchema for TagIdParam {
 }
 
 /// A row's texts as typed, and whether the table hides it: each left out stays as it is.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RowSet {
@@ -83,7 +83,7 @@ pub struct RowSet {
 }
 
 /// What `drawing.revision.add` takes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RevisionAddParams {
@@ -93,7 +93,7 @@ pub struct RevisionAddParams {
 }
 
 /// What `drawing.revise` takes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ReviseParams {
@@ -108,7 +108,7 @@ pub struct ReviseParams {
 }
 
 /// What `drawing.revision.edit` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RevisionEditParams {
@@ -117,7 +117,7 @@ pub struct RevisionEditParams {
 }
 
 /// What `drawing.revision.delete` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RevisionDeleteParams {
@@ -132,7 +132,7 @@ pub struct VersionResult {
 }
 
 /// What `drawing.revision.tag.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TagAddParams {
@@ -153,7 +153,7 @@ pub struct TagAddParams {
 }
 
 /// A tag's place, size and text: each left out stays as it is.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TagSet {
@@ -177,7 +177,7 @@ fn tag_sheet<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D
 }
 
 /// What `drawing.revision.tag.edit` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TagEditParams {
@@ -186,7 +186,7 @@ pub struct TagEditParams {
 }
 
 /// What `drawing.revision.tag.delete` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TagDeleteParams {

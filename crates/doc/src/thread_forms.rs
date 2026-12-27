@@ -23,13 +23,13 @@
 //! extents at a radius, its section for the sweep and its place along a taper are the service's
 //! (`solidcraft_kernel::threads::groove_width`, `groove_section`, `groove_at_major`, ...).
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_kernel::threads as kernel_threads;
 use solidcraft_kernel::threads::{CatalogueThread, TapDrillFrom, ThreadClass, ThreadDimensions, ThreadRefusal};
 pub use solidcraft_kernel::threads::{CustomProfile, FitRule, ThreadFamily, ThreadGroove, ThreadGroup, ThreadItem, ThreadSide};
 
 /// Which way a thread turns.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadHand {
     #[default]
@@ -41,7 +41,7 @@ pub enum ThreadHand {
 
 /// Which way the steep (load) flank of a buttress screw's teeth faces along the thread: towards
 /// the thread's end (the way its axis points) or its start. A nut cut with the same setting mates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum SteepFlank {
     Start,
@@ -50,7 +50,7 @@ pub enum SteepFlank {
 }
 
 /// Which of the thread's free ends are chamfered (ISO 4753's chamfered end).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadTip {
     /// Every end as cut.
@@ -590,7 +590,7 @@ pub fn series_from_name(name: &str) -> Option<ThreadItem> {
     if name.is_empty() || name.len() > MAX_TEXT {
         return None;
     }
-    serde_json::from_value(serde_json::Value::String(name.to_ascii_lowercase()))
+    crate::json_budget::from_value_bounded(serde_json::Value::String(name.to_ascii_lowercase()))
         .ok()
         .or_else(|| kernel_threads::items().into_iter().find(|i| i.name.eq_ignore_ascii_case(name)).map(|i| i.item))
 }

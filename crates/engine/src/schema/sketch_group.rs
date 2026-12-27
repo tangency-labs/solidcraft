@@ -50,7 +50,7 @@ impl JsonSchema for ScaleParam {
 /// is added: its start is the group origin. Coincident on the origin places the group; parallel,
 /// perpendicular or an angle on the axis turns it. Nothing moves. The constraints wholly inside
 /// the curves are held: kept, not solved, until the group is ungrouped.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GroupParams {
     /// The sketch: its feature id or name. Default: the one being edited.
@@ -105,7 +105,7 @@ pub struct GroupResult {
 /// Turn a group back into plain geometry, its axis staying as a plain construction line. Its
 /// held constraints that hold where the geometry is now drive again, a free group's dimensions
 /// that are plain numbers first scaled to its size; the others are removed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UngroupParams {
     /// The sketch: its feature id or name. Default: the one being edited.
@@ -136,7 +136,7 @@ pub struct UngroupResult {
 /// name and its members. The constraints wholly inside the new members are held, except those
 /// that drove while the group existed. Whether the constraints it holds are drawn can be changed
 /// on its own, without capturing its shape again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GroupPropertiesParams {
     /// The sketch: its feature id or name. Default: the one being edited.
@@ -167,7 +167,7 @@ pub struct GroupPropertiesParams {
 /// axis, and everything outside it, is held where it is while it is open), the constraints it
 /// holds drive again, and its curves can be changed with every sketch tool. Curves drawn while
 /// it is open join it when it closes. Another open group is closed first.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GroupOpenParams {
     /// The sketch: its feature id or name. Default: the one being edited.
@@ -200,7 +200,7 @@ pub struct GroupOpenResult {
 /// Close the group open for editing its contents: its new shape is captured into the same
 /// group, relative to its axis, which did not move. The curves drawn while it was open join it,
 /// and the constraints wholly inside it are held again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GroupCloseParams {
     /// The sketch: its feature id or name. Default: the one being edited.

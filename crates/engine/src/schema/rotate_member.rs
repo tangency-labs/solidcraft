@@ -2,10 +2,9 @@
 use super::end_cap::FacePick;
 use super::{AngleExpr, FeatureCommon, LengthExpr, feature_common};
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RotateMemberParams {
     /// A flat side or end face of the frame member to turn, picked in world mm.

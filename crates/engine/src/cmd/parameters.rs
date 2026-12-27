@@ -1232,7 +1232,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     // A kind by the name `Kind` has for itself (`length`, `mass`…), or `number` for a unit-less one.
     let kind = match (str_(p, "kind"), unit) {
         (Some("number"), _) => Some(Kind::Unitless),
-        (Some(name), _) => Some(serde_json::from_value::<Kind>(json!(name)).map_err(|_| {
+        (Some(name), _) => Some(solidcraft_geom::path_de::from_value::<Kind>(json!(name)).map_err(|_| {
             let names: Vec<String> = Kind::ALL.iter().filter_map(|k| json!(k).as_str().map(str::to_string)).collect();
             bad(cmd, format!("unknown kind `{name}` ({} or number)", names.join(", ")))
         })?),

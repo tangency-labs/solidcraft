@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, BoolOp};
 
@@ -15,7 +15,7 @@ use solidcraft_kernel::{self as kernel, BoolOp};
 pub const MAX_FACES: usize = 256;
 
 /// The member a capped face belongs to: its feature and line, which outlive body renames.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
     pub feature: crate::FeatureId,
@@ -23,7 +23,7 @@ pub struct Member {
 }
 
 /// One capped end: the member's planar end face and the member it belongs to.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct End {
     pub plane: PlaneRef,
@@ -31,7 +31,7 @@ pub struct End {
 }
 
 /// Which way the cap goes from the end face.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// Past the end: the frame gets longer by the thickness.

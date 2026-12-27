@@ -61,7 +61,7 @@ impl JsonSchema for OffsetFrom {
 /// source. On a plane it is the ordinary offset; on a cylinder, cone or extrusion it is the offset
 /// in the face unrolled flat, exactly. Where the offset would leave the face it stops at the
 /// face's edge. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct OffsetCurveParams {
     /// A point [x, y, z] in mm on the face: it picks the face (the body's face nearest it). From a

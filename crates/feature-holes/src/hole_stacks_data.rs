@@ -2,12 +2,12 @@
 //! ([`Stacks`]): the bores that line up through two or more touching bodies ([`Stack`], its
 //! [`Layer`]s) and the bores in none ([`Lone`]), each with its slot shape ([`Slot`]). Plain data:
 //! the query is the kernel's, through solidcore-ops' `hole_stacks`.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use cad_values::Vec3;
 
 /// What shapes the stacks: the gaps and offsets that hold, and which bores count.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Options {
     /// The largest gap between the layers of one stack, in mm.
     pub touching: f64,
@@ -21,7 +21,7 @@ pub struct Options {
 }
 
 /// An obround slot's shape across the axis.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Slot {
     /// The overall length, end to end, in mm.
     pub length: f64,
@@ -30,7 +30,7 @@ pub struct Slot {
 }
 
 /// One layer of a stack: the bores of one body that run together.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Layer {
     /// The body, by its index into the records the query took.
     pub body: usize,
@@ -43,7 +43,7 @@ pub struct Layer {
 }
 
 /// Bores that line up through two or more touching bodies.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Stack {
     /// Unit, from the start into the stack.
     pub axis: Vec3,
@@ -58,7 +58,7 @@ pub struct Stack {
 }
 
 /// A bore in no stack.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Lone {
     /// The body, by its index into the records the query took.
     pub body: usize,
@@ -75,7 +75,7 @@ pub struct Lone {
 }
 
 /// The stacks among bodies' records, and the bores in none.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Stacks {
     /// The stacks, ordered by their start points.
     pub stacks: Vec<Stack>,

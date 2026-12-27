@@ -52,7 +52,7 @@ fn error(s: impl Into<String>) -> EngineError {
 }
 
 /// Approved permissions, stored by plugin id outside the design.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Grants {
     /// Exact manifest and component approved at install. Legacy records require re-approval.

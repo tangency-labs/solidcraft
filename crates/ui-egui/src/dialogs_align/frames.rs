@@ -39,7 +39,7 @@ pub(crate) fn owner(app: &SolveApp, pick: &Sel) -> Option<Vec<u64>> {
 }
 
 pub(crate) fn axes(d: &Dialog) -> [bool; 6] {
-    d.extra.get("match_axes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or([true; 6])
+    d.extra.get("match_axes").and_then(|v| solidcraft_geom::path_de::from_value(v.clone()).ok()).unwrap_or([true; 6])
 }
 
 pub(crate) fn configure(d: &mut Dialog, on: bool) {

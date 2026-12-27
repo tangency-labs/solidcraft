@@ -2,7 +2,7 @@
 //! and the solver's settings. Everything is checked by [`Model::validate`] before a run.
 
 use cad_geom::det::DetMath;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Vec3;
 
@@ -29,7 +29,7 @@ pub const MAX_MAGNITUDE: f64 = 1e12;
 
 /// A rigid body. Lengths in mm, mass in kg, time in s, so forces are in kg·mm/s² (mN) and
 /// torques in mN·mm.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Body {
     /// Mass (kg), > 0.
     pub mass: f64,
@@ -71,7 +71,7 @@ impl Body {
 
 /// A frame on a body (in the body's own coordinates: origin at its centre of mass) or, with no
 /// body, fixed in the world. `z` and `x` need not be unit or square: `x` is laid square to `z`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Marker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<usize>,
@@ -91,7 +91,7 @@ impl Marker {
 }
 
 /// A point on a body (body coordinates) or, with no body, in the world.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Anchor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<usize>,
@@ -100,7 +100,7 @@ pub struct Anchor {
 
 /// The joints the solver knows; each holds `b`'s frame to `a`'s as the matching assembly joint
 /// does (z is the joint's axis), with the frames coinciding at zero joint values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum JointKind {
     /// No relative motion (6 equations).
@@ -141,7 +141,7 @@ impl JointKind {
 }
 
 /// A joint: `b`'s frame held to `a`'s.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Joint {
     pub kind: JointKind,
     pub a: Marker,
@@ -151,7 +151,7 @@ pub struct Joint {
 /// One value of a joint: `dof` indexes [`JointKind::values`]. Revolute, slider, cylindrical
 /// and planar joints have values that springs, motors, drives and links can act on; ball and
 /// rigid joints have none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Coord {
     pub joint: usize,
     #[serde(default)]
@@ -168,7 +168,7 @@ impl Coord {
 /// there, the rate that pushed it out taken away — a hard stop with no bounce. A drive that
 /// asks for a value beyond the range follows it to the stop and no further. Each arrival on a
 /// limit is an impact ([`crate::Impact`]): the kinetic energy it takes is counted as dissipated.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Stop {
     pub at: Coord,
     /// The least value the joint takes (radians or mm).
@@ -182,7 +182,7 @@ pub const MAX_PROFILE_POINTS: usize = 10_000;
 
 /// A value along time (s): a motor's torque or force, or the value a drive imposes (radians,
 /// mm).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Profile {
     Constant {
@@ -328,7 +328,7 @@ impl Profile {
 
 /// A joint value made to follow a profile along time (radians or mm): the joint turns or
 /// slides as told, whatever it takes; [`crate::Sample::drives`] reports what it takes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Drive {
     pub at: Coord,
     pub motion: Profile,
@@ -338,7 +338,7 @@ pub struct Drive {
 /// pair: angle to angle; a rack and pinion: angle to distance, the ratio being the pinion's
 /// radius; a screw: angle to distance along the same cylindrical joint, the ratio being
 /// pitch / 2π). Without an offset, the one that holds at the start is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Link {
     pub driver: Coord,
     pub follower: Coord,
@@ -348,7 +348,7 @@ pub struct Link {
 }
 
 /// A force element.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Force {
     /// A spring and damper on a joint value: the joint is pushed back by
@@ -407,7 +407,7 @@ pub enum Force {
 }
 
 /// How the equations are stepped in time.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Integrator {
     /// Classical fourth-order Runge–Kutta with a fixed step (s).
@@ -418,7 +418,7 @@ pub enum Integrator {
 }
 
 /// A run's settings.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Settings {
     /// Simulated time (s), > 0.
     pub duration: f64,
@@ -470,7 +470,7 @@ impl Settings {
 }
 
 /// A multibody system.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Model {
     pub bodies: Vec<Body>,
     #[serde(default)]

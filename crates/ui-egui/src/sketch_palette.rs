@@ -19,7 +19,7 @@ use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
 use std::cell::Cell;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 
@@ -30,7 +30,7 @@ pub(crate) const INSTANCE_ID: &str = "sketch-options";
 
 /// Which last editing view, if any, an existing sketch reuses when reopened (#18998).
 /// Chosen from the Sketch Palette; remembered cameras stay scoped to the open design.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum SketchOpenView {
     /// The existing behaviour: turn to face the sketch if the separate look-at option is on.

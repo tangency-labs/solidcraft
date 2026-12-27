@@ -176,7 +176,7 @@ fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
         }
         fields.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "face_names" | "edge_names")).for_each(|(_, v)| each_name(v, None, &mut rename));
     }
-    let mut new: Feature = serde_json::from_value(v).ok()?;
+    let mut new: Feature = crate::json_budget::from_value_bounded(v).ok()?;
     new.old_cap_names = kept.into_iter().collect();
     (new != *f).then_some(new)
 }

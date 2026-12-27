@@ -557,7 +557,8 @@ fn view_of(p: &Value, cmd: &str) -> Result<Option<View>> {
     match p.get("view").filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(v) => {
-            let view: View = serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`view` is {target: [x, y, z], yaw, pitch, distance, fov?}"))?;
+            let view: View =
+                solidcraft_geom::path_de::from_value(v.clone()).map_err(|_| bad(cmd, "`view` is {target: [x, y, z], yaw, pitch, distance, fov?}"))?;
             set::check_view(&view).map_err(|e| bad(cmd, format!("`view`: {e}")))?;
             Ok(Some(view))
         }

@@ -64,7 +64,7 @@ impl Drop for Finished {
 
 /// Cached exact mass properties and tight bounds stored in [`BINDING`] alongside an import cache
 /// entry's bodies, as raw IEEE-754 bit patterns.
-#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, solidcraft_derive::DeserializePath)]
 struct CachedMeasure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mass_bits: Option<[u64; 5]>,
@@ -276,7 +276,7 @@ impl ImportCache {
         }
         let model = reader.geometry()?;
         if let Some(raw_measures) = binding.get("measures") {
-            let measures: Vec<CachedMeasure> = serde_json::from_value(raw_measures.clone()).ok()?;
+            let measures: Vec<CachedMeasure> = solidcraft_geom::path_de::from_value(raw_measures.clone()).ok()?;
             if measures.len() != model.bodies.len() {
                 return None;
             }

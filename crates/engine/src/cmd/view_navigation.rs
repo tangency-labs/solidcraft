@@ -54,7 +54,7 @@ enum RenderBrowserRequest {
     Controls(RenderBrowserControls),
 }
 
-#[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RenderBrowserControls {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,7 +287,7 @@ fn isometric(s: &mut Session, p: &Value) -> Result<Value> {
 /// "invalid camera" (and `CameraParam`, its contract type, too).
 #[doc(hidden)]
 pub fn camera_form(v: &Value) -> Option<Camera> {
-    serde_json::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
+    solidcraft_geom::path_de::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
 }
 
 fn usable_camera(cam: &Camera) -> bool {
@@ -395,7 +395,8 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
     if !p.as_object().is_some_and(|object| object.is_empty()) {
         return Err(bad("view.status_details", "parameters must be an empty object"));
     }
-    let _: crate::schema::view_navigation::StatusItemsParams = serde_json::from_value(p).map_err(|e| bad("view.status_details", e.to_string()))?;
+    let _: crate::schema::view_navigation::StatusItemsParams =
+        solidcraft_geom::path_de::from_value(p).map_err(|e| bad("view.status_details", e.to_string()))?;
     let items =
         s.status_items().into_iter().map(|source| crate::status_details::StatusDetailItem { has_details: source.has_details(), source }).collect();
     serde_json::to_value(crate::status_details::StatusDetails {
@@ -552,7 +553,7 @@ fn browser_tree(_s: &mut Session, p: &Value) -> Result<Value> {
         Value::Object(_) => p.clone(),
         _ => return Err(bad(cmd, "parameters must be an object")),
     };
-    let request: BrowserTreeParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: BrowserTreeParams = solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     serde_json::to_value(BrowserTreeResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
@@ -565,7 +566,7 @@ fn timeline_panel(_s: &mut Session, p: &Value) -> Result<Value> {
         Value::Object(_) => p.clone(),
         _ => return Err(bad(cmd, "parameters must be an object")),
     };
-    let request: TimelinePanelParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: TimelinePanelParams = solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     serde_json::to_value(TimelinePanelResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
@@ -576,7 +577,7 @@ fn ribbon_tabs_only(_s: &mut Session, p: &Value) -> Result<Value> {
         Value::Object(_) => p.clone(),
         _ => return Err(bad(cmd, "parameters must be an object")),
     };
-    let request: RibbonTabsOnlyParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: RibbonTabsOnlyParams = solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     serde_json::to_value(RibbonTabsOnly { on: request.on, param_warnings: Vec::new() }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
@@ -589,7 +590,7 @@ fn toolbar_reset_all(_s: &mut Session, p: &Value) -> Result<Value> {
         Value::Object(_) => p.clone(),
         _ => return Err(bad(cmd, "parameters must be an object")),
     };
-    let _: ToolbarResetAllParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    let _: ToolbarResetAllParams = solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     serde_json::to_value(ToolbarResetAll { param_warnings: Vec::new() }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
@@ -598,14 +599,15 @@ fn status_items(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("view.status_items", "parameters must be an empty object"));
     }
     let _: crate::schema::view_navigation::StatusItemsParams =
-        serde_json::from_value(p.clone()).map_err(|e| bad("view.status_items", e.to_string()))?;
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.status_items", e.to_string()))?;
     Ok(json!(crate::status_items::StatusItems { items: s.status_items() }))
 }
 
 /// The app sets the navigator; the engine checks the parameters and that a named body exists.
 fn navigator(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.navigator";
-    let request: NavigatorParams = serde_json::from_value(if p.is_null() { json!({}) } else { p.clone() }).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: NavigatorParams =
+        solidcraft_geom::path_de::from_value(if p.is_null() { json!({}) } else { p.clone() }).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(Some(name)) = &request.body
         && s.world_state()?.body(name).is_none()
     {
@@ -615,17 +617,17 @@ fn navigator(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn render_focus(_s: &mut Session, p: &Value) -> Result<Value> {
-    let request: RenderFocus = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_focus", e.to_string()))?;
+    let request: RenderFocus = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_focus", e.to_string()))?;
     Ok(json!(request))
 }
 
 fn render_live(_s: &mut Session, p: &Value) -> Result<Value> {
-    let request: RenderLive = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_live", e.to_string()))?;
+    let request: RenderLive = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_live", e.to_string()))?;
     Ok(json!(request))
 }
 
 fn render_select(s: &mut Session, p: &Value) -> Result<Value> {
-    let request: RenderSelect = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_select", e.to_string()))?;
+    let request: RenderSelect = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_select", e.to_string()))?;
     let result = serde_json::to_value(request).map_err(|e| bad("view.render_select", e.to_string()))?;
     if s.has_selection() {
         s.clear_selection();
@@ -639,10 +641,10 @@ fn render_browser(_s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("view.render_browser", "expected an object with Browser controls"));
     }
     if p.get("open").is_some() {
-        let request: RenderBrowser = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_browser", e.to_string()))?;
+        let request: RenderBrowser = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_browser", e.to_string()))?;
         return Ok(json!(request));
     }
-    let request: RenderBrowserControls = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_browser", e.to_string()))?;
+    let request: RenderBrowserControls = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_browser", e.to_string()))?;
     if request.by_look.is_none() && request.search.is_none() && request.query.is_none() {
         return Err(bad("view.render_browser", "expected at least one Browser control"));
     }
@@ -656,7 +658,8 @@ static RENDER_FRAME_CONTRACT: crate::schema::TypedContract<crate::schema::view_n
 
 fn render_frame(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.render_frame";
-    let request: crate::schema::view_navigation::RenderFrame = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: crate::schema::view_navigation::RenderFrame =
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if request.aspect.is_none() && request.thirds.is_none() && request.safe_area.is_none() && request.centre_mark.is_none() {
         return Err(bad(cmd, "expected at least one frame control"));
     }
@@ -666,12 +669,12 @@ fn render_frame(_s: &mut Session, p: &Value) -> Result<Value> {
 const RENDER_STAGE_CONTRACT: TypedContract<RenderStageParams> = TypedContract::new();
 
 fn render_stage(_s: &mut Session, p: &Value) -> Result<Value> {
-    #[derive(serde::Deserialize)]
+    #[derive(solidcraft_derive::DeserializePath)]
     #[serde(deny_unknown_fields)]
     struct Request {
         stage: String,
     }
-    let request: Request = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_stage", e.to_string()))?;
+    let request: Request = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_stage", e.to_string()))?;
     if !matches!(request.stage.as_str(), "look" | "light" | "frame" | "output") {
         return Err(bad("stage", "expected look, light, frame or output"));
     }
@@ -682,17 +685,18 @@ const RENDER_DOCK_CONTRACT: crate::schema::TypedContract<crate::schema::view_nav
 
 fn render_dock(_s: &mut Session, p: &Value) -> Result<Value> {
     let request: crate::schema::view_navigation::RenderDock =
-        serde_json::from_value(p.clone()).map_err(|e| bad("view.render_dock", e.to_string()))?;
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_dock", e.to_string()))?;
     serde_json::to_value(request).map_err(|e| bad("view.render_dock", e.to_string()))
 }
 
 fn render_inspector(_s: &mut Session, p: &Value) -> Result<Value> {
-    let request: RenderPanelVisibilityParams = serde_json::from_value(p.clone()).map_err(|e| bad("view.render_inspector", e.to_string()))?;
+    let request: RenderPanelVisibilityParams =
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.render_inspector", e.to_string()))?;
     typed_reply("view.render_inspector", RenderPanelVisibilityResult { visible: request.visible, param_warnings: Vec::new() })
 }
 
 fn shots_strip(_s: &mut Session, p: &Value) -> Result<Value> {
-    let request: RenderPanelVisibilityParams = serde_json::from_value(p.clone()).map_err(|e| bad("view.shots_strip", e.to_string()))?;
+    let request: RenderPanelVisibilityParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("view.shots_strip", e.to_string()))?;
     typed_reply("view.shots_strip", RenderPanelVisibilityResult { visible: request.visible, param_warnings: Vec::new() })
 }
 
@@ -739,8 +743,8 @@ fn history_layout(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.navigate";
-    let mut cam: Camera =
-        serde_json::from_value(p.get("camera").cloned().ok_or_else(|| bad(cmd, "camera is required"))?).map_err(|_| bad(cmd, "invalid camera"))?;
+    let mut cam: Camera = solidcraft_geom::path_de::from_value(p.get("camera").cloned().ok_or_else(|| bad(cmd, "camera is required"))?)
+        .map_err(|_| bad(cmd, "invalid camera"))?;
     if !cam.is_valid()
         || !cam.fov.is_finite()
         || !(0.0..std::f64::consts::PI).contains(&cam.fov)

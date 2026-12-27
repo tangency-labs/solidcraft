@@ -10,28 +10,28 @@ use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderDock {
     pub panel: RenderPanel,
     pub side: DockSide,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RenderPanel {
     Inspector,
     Browser,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DockSide {
     Left,
     Right,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderFocus {
     /// Hide the Render docks while retaining their layout and the current camera.
@@ -39,14 +39,14 @@ pub struct RenderFocus {
 }
 
 /// Pause or resume the current document's live Render preview without saving a setup.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderLive {
     /// True pauses refinement; false resumes it using the current visual settings.
     pub paused: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderBrowser {
     /// Open the floating Browser card in a narrow Render window.
@@ -57,7 +57,7 @@ pub struct RenderBrowser {
 /// the Shots strip (`view.shots_strip`). Both read the one flag the same way, so one contract
 /// describes both calls. Unlike the viewport toggles below, neither command has a toggle form: the
 /// flag is required, and the schema says so.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderPanelVisibilityParams {
     /// True shows the panel, false hides it.
@@ -75,7 +75,7 @@ pub struct RenderPanelVisibilityResult {
 }
 
 /// Latch or release the viewport's Zoom tool. With no flag, the UI toggles it.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ZoomTool {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -85,7 +85,7 @@ pub struct ZoomTool {
 
 /// Viewport settings such as Grid and Quick Measurement share `view_toggle` and this contract.
 /// Omitting the key asks the UI to toggle the setting. An explicit `null` is invalid.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayToggleParams {
     /// True shows it or starts it, false hides it or stops it; omitted toggles it.
@@ -107,7 +107,7 @@ pub struct DisplayToggleResult {
 
 /// Show or hide the navigation bar. A window setting the app keeps, not saved with the design; the
 /// same optional flag as the other viewport toggles, under the key this command uses.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NavigationBarParams {
     /// True shows the bar, false hides it; omitted toggles it.
@@ -128,7 +128,7 @@ pub struct NavigationBarResult {
 }
 
 /// Empty input for the read-only viewport effect query.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatusItemsParams {}
 
@@ -136,7 +136,7 @@ pub struct StatusItemsParams {}
 /// and roll in degrees (the angles of `view.apply`'s camera, which takes them in radians) and Ortho
 /// or Persp for the projection. A display setting the app keeps: not saved with the design, not an
 /// undo step, and it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AngleReadoutParams {
     /// True shows the readout, false hides it.
@@ -164,7 +164,7 @@ pub struct AngleReadoutResult {
 
 /// Show long origin axes across the viewport, or keep the short axes. An application
 /// preference only: not saved with the design, not an undo step, and never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OriginAxesAcrossViewParams {
     /// True extends the axes across the view, false keeps the short axes.
@@ -183,7 +183,7 @@ pub struct OriginAxesAcrossViewResult {
 /// Show or hide the scale bar in the view's bottom left corner: a bar and the round length it
 /// stands for in the design's units, at the view's centre in perspective (#375). An application
 /// preference only: not saved with the design, not an undo step, and never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ScaleBarParams {
     /// True shows the scale bar, false hides it.
@@ -204,7 +204,7 @@ pub struct ScaleBarResult {
 /// Turn the view to the command's standard orientation (front, back, left, right, top, bottom
 /// or isometric), as the axes navigator does, keeping the camera's target, distance, projection and
 /// up axis. Display only: the design isn't changed and nothing is added to undo.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct StandardViewParams {
     /// The camera to turn. Default: the session's camera, or the home view when there is none.
@@ -219,7 +219,7 @@ pub struct StandardViewParams {
 /// centre for circular edges and arcs, the origin for planes and the centroid for profiles.
 /// Repeat to flip sides. Keeps the camera's distance, projection and up axis without editing
 /// the design or adding undo history.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
     /// The camera to turn. Default: the session's camera, or the home view when there is none.
@@ -271,7 +271,7 @@ pub struct NormalToReply {
 }
 
 /// `view.next_tab` and `view.previous_tab` take no parameters (#8565).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabStepParams {}
 
@@ -288,7 +288,7 @@ pub struct TabStep {
 }
 
 /// `view.ribbon_tabs_only`: fold the ribbon to its tab row, or show it whole (#10112).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RibbonTabsOnlyParams {
     /// True folds the ribbon to its tab row, false shows it whole; omitted switches between the two.
@@ -298,7 +298,7 @@ pub struct RibbonTabsOnlyParams {
 
 /// `view.toolbar_reset_all`: put every toolbar tab's buttons back to their defaults (#11471).
 /// It takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolbarResetAllParams {}
 
@@ -326,7 +326,7 @@ pub struct RibbonTabsOnly {
 /// `view.browser`: show or hide the Browser tree panel, the design's tree of components, bodies
 /// and sketches. A window setting the app keeps: not saved with the design, not an undo step,
 /// and it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserTreeParams {
     /// True shows the Browser tree panel, false hides it; omitted toggles it.
@@ -349,7 +349,7 @@ pub struct BrowserTreeResult {
 
 /// `view.timeline`: show or hide the History timeline bar with the design's features. A window
 /// setting the app keeps: not saved with the design, not an undo step, and it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TimelinePanelParams {
     /// True shows the History timeline bar, false hides it; omitted toggles it.
@@ -380,7 +380,7 @@ pub struct RenderSelect {
 
 impl<'de> Deserialize<'de> for RenderSelect {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
+        #[derive(solidcraft_derive::DeserializePath)]
         #[serde(deny_unknown_fields)]
         struct Request {
             kind: String,
@@ -431,7 +431,7 @@ impl JsonSchema for RenderSelect {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub enum FrameAspect {
     #[serde(rename = "16:9")]
     Wide,
@@ -447,7 +447,7 @@ pub enum FrameAspect {
     Custom,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderFrame {
     /// Overlay aspect selection only; output dimensions require render.settings.set.
@@ -469,7 +469,7 @@ pub struct RenderFrame {
 /// draws, its texture and the controls around it. The navigator is the app's, kept with the
 /// preferences and settings profiles, never in the design; without an app the call only checks
 /// its parameters. Never opens a dialog.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NavigatorParams {
     /// The navigator: signed axes, or a custom body (the signed axes until a body is
@@ -499,7 +499,7 @@ pub struct NavigatorParams {
 }
 
 /// A view navigator type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorStyle {
     Axes,
@@ -507,7 +507,7 @@ pub enum NavigatorStyle {
 }
 
 /// How the custom view navigator colours its body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorTexture {
     Themed,
@@ -528,7 +528,7 @@ pub(super) fn read_with<'de, D: Deserializer<'de>, T>(d: D, message: &str, read:
 
 /// A value `T` deserializes from, or the handler's message.
 pub(super) fn read_as<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D, message: &str) -> Result<Option<T>, D::Error> {
-    read_with(d, message, |v| serde_json::from_value(v.clone()).ok())
+    read_with(d, message, |v| solidcraft_geom::path_de::from_value(v.clone()).ok())
 }
 
 /// A deserializer for a key, with the handler's message for a value it refuses.
@@ -568,7 +568,7 @@ fn camera_required(schema: &mut Schema) {
 }
 
 /// How the workspace is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LayoutMode {
     Floating,
@@ -579,7 +579,7 @@ reads!(layout_mode -> LayoutMode, "mode must be floating or compact");
 
 /// `view.layout`: the workspace layout, floating or compact. A display preference the app keeps;
 /// the design, the camera and the active tool are not changed, and it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = mode_required)]
 pub struct LayoutParams {
     // Optional in the type and required in the schema (`mode_required`): left out, the handler
@@ -600,7 +600,7 @@ pub struct LayoutResult {
 }
 
 /// Where the history sits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryDock {
     Bottom,
@@ -617,7 +617,7 @@ reads!(history_collapsed -> bool, "collapsed must be a boolean");
 /// `view.history_layout`: the history's width, dock and whether it is collapsed; each given
 /// key is checked and echoed, and a key left out stays as it is. A display preference the app
 /// keeps; the design is not changed and it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HistoryLayoutParams {
     /// The history's width, 1 to 1000000.
@@ -649,7 +649,7 @@ pub struct HistoryLayoutResult {
 }
 
 /// A graphics preset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsPreset {
     Default,
@@ -671,7 +671,7 @@ reads!(graphics_preset_value -> GraphicsPreset, "preset must be default, perform
 /// Default: ambient occlusion on, Normal, no supersampling. Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
 /// occlusion, Normal, no supersampling. MSAA stays independent. A display setting the app keeps;
 /// the design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = preset_required)]
 pub struct GraphicsPresetParams {
     // Optional in the type and required in the schema (`preset_required`), as `mode` above.
@@ -700,7 +700,7 @@ reads!(ambient_occlusion_enabled -> bool, "enabled must be a boolean");
 
 /// `view.ambient_occlusion`: soft contact shading in the GPU viewport, on or off. A display
 /// setting the app keeps; the design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = enabled_required)]
 pub struct AmbientOcclusionParams {
     // Optional in the type and required in the schema (`enabled_required`), as `mode` above.
@@ -711,7 +711,7 @@ pub struct AmbientOcclusionParams {
 }
 
 /// How the view shows what an Isolate hid (#8120): not at all, see-through, or as its edges.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolateShow {
     /// Hidden, as Isolate always has.
@@ -725,7 +725,7 @@ pub enum IsolateShow {
 
 /// `view.isolate_others`: how the view shows what an Isolate hid. A display setting the app
 /// keeps; the design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct IsolateOthersParams {
     /// How the parts show: hidden, transparent or wireframe.
@@ -764,7 +764,7 @@ reads!(perspective_enabled -> bool, "enabled must be a boolean");
 
 /// `view.perspective`: draw the view in perspective or orthographic. A display setting the app
 /// keeps, not saved with the design; a sketch being edited is always drawn orthographic.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = enabled_required)]
 pub struct PerspectiveParams {
     // Optional in the type and required in the schema (`enabled_required`), as `mode` above.
@@ -785,7 +785,7 @@ pub struct PerspectiveResult {
 }
 
 /// What a navigation turns the camera by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigateAction {
     Left,
@@ -805,7 +805,7 @@ pub enum NavigateAction {
 }
 
 /// A direct manipulation of the camera.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigateMotion {
     Pan,
@@ -1054,7 +1054,7 @@ pub struct NavigateResult {
 }
 
 /// The camera tool the viewport latches: `view.tool`'s `tool`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NavigationTool {
     Orbit,
@@ -1069,7 +1069,7 @@ reads!(navigation_tool -> NavigationTool, "tool must be orbit, pan, zoom or none
 /// `view.tool`: latch one of the viewport's camera tools, or `none` to release the one that is
 /// latched. A display setting the window applies; the design and the camera are not changed, and
 /// it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = tool_required)]
 pub struct ToolParams {
     // Optional in the type and required in the schema (`tool_required`): left out, the handler
@@ -1091,7 +1091,7 @@ pub struct ToolResult {
 
 /// How the model is drawn in the viewport: `view.visual_style`'s `style`. The order of the
 /// variants is the index the window uses for the style.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualStyle {
     ShadedWithEdges,
@@ -1119,7 +1119,7 @@ reads!(
 
 /// `view.visual_style`: how the model is drawn in the viewport. A display setting the window
 /// applies; the design and the camera are not changed, and it never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = style_required)]
 pub struct VisualStyleParams {
     // Optional in the type and required in the schema (`style_required`): left out, the handler
@@ -1154,7 +1154,7 @@ fn style_required(schema: &mut Schema) {
 /// window applies in its own view (with a drawing open, its sheet): the design is not changed,
 /// nothing is added to undo, and no dialog opens. Both refuse a key they don't read, so one
 /// contract describes both calls.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FitHomeParams {}
 
@@ -1166,7 +1166,7 @@ pub struct FitHomeResult {}
 
 /// Which stage of the Render workspace's stage list the window shows. The names are the keys the
 /// window's own stages are kept under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RenderStage {
     Look,
@@ -1184,7 +1184,7 @@ reads!(render_stage_value -> RenderStage, "expected look, light, frame or output
 
 /// `view.render_stage`: show one of the four Render stages. Per-document UI state: the design is
 /// not changed or evaluated, nothing is added to undo, and no dialog opens.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = stage_required)]
 pub struct RenderStageParams {
     // Optional in the type and required in the schema (`stage_required`): left out, the handler
@@ -1207,7 +1207,7 @@ fn stage_required(schema: &mut Schema) {
 }
 
 /// Select a ground-shadow style, or retain the existing on/off/toggle request.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroundShadowParams {
     /// A style choice is used instead of the legacy visibility flag.
@@ -1220,7 +1220,7 @@ pub struct GroundShadowParams {
     pub on: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum GroundShadowMode {
     Off,

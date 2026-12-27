@@ -84,7 +84,7 @@ impl AlignmentArg {
             return Err("unknown alignment field".into());
         }
         if let Some(o) = m.get("occurrence") {
-            serde_json::from_value::<IdOrName>(o.clone()).map_err(|e| e.to_string())?;
+            solidcraft_geom::path_de::from_value::<IdOrName>(o.clone()).map_err(|e| e.to_string())?;
         }
         let reverse = match m.get("reverse") {
             None => false,
@@ -93,9 +93,10 @@ impl AlignmentArg {
         };
         let x = match (m.get("face"), m.get("reference")) {
             (Some(Value::String(face)), None) => solidcraft_doc::joints::XRef::Planar { planar_face: face.clone(), reverse },
-            (None, Some(r)) => {
-                solidcraft_doc::joints::XRef::Reference { reference: serde_json::from_value(r.clone()).map_err(|e| e.to_string())?, reverse }
-            }
+            (None, Some(r)) => solidcraft_doc::joints::XRef::Reference {
+                reference: solidcraft_geom::path_de::from_value(r.clone()).map_err(|e| e.to_string())?,
+                reverse,
+            },
             _ => return Err("select one named face or typed alignment reference".into()),
         };
         if !x.is_finite() {
@@ -129,7 +130,7 @@ impl JsonSchema for AlignmentArg {
 /// left out keeps its place, and the two must stay on different occurrences. The joint re-solves
 /// and keeps its limits, its drive and the expressions it follows; a relation's values start
 /// again where its parts are when its sides, type, offset, angle or flip change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EditJointParams {
     /// The joint, by id or name.
@@ -927,7 +928,7 @@ impl JsonSchema for CombineRefArg {
 
 /// One constraint of a Combine's `placement` (#23542): a rule between a reference on the target
 /// and one on the tool, as `assembly.constraint.create` takes its `a` and `b`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CombineConstraintParam {
@@ -1017,7 +1018,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
 /// Change a constraint (a joint made with `assembly.constraint.create`) in place: its rule, gap,
 /// angle, facing, name or suppression. A new rule must fit the references the constraint has; the gap
 /// carries over. The change goes through joint.edit: the values start again where the parts are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EditConstraintParams {
     /// The constraint, by id or name.
@@ -1362,7 +1363,7 @@ pub struct JointAddedResult {
 }
 
 /// The unit of a joint value.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ValueUnit {
     /// Degrees: an angle.
@@ -1665,7 +1666,7 @@ pub struct ListJointsResult {
 }
 
 /// A rigid group as `joint.list` gives it.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ListedRigidGroup {
     /// Its id.
@@ -1749,7 +1750,7 @@ pub struct RigidGroupSummary {
 /// List the joints, motion links and joint origins, with the solve. With no filter every joint is
 /// listed, as always; the filters keep a joint only when it passes all of them, and `omitted` then
 /// counts what they left out.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ListJointsParams {
     /// Leave out `dof` and `fixed` in the reply. Default: false.
@@ -1787,7 +1788,7 @@ pub struct ListJointsParams {
 }
 
 /// Re-place the occurrences from the joints, and report conflicts, errors and degrees of freedom.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SolveJointsParams {
     /// Leave out `dof` and `fixed` in the reply. Default: false.
@@ -1803,7 +1804,7 @@ pub struct SolveJointsParams {
 /// feature, face, edge or sketch curve each name refers to), whether each is found today and why
 /// not, its type, offset, angle, flip, values, expressions and motion links. Reads only: nothing
 /// changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectJointParams {
     /// The joint, by id or name. Default: every joint the filters keep.
@@ -2127,7 +2128,7 @@ pub struct FollowedValue {
 }
 
 /// Where contact stopped a drive.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ContactStop {
     /// One of the bodies that touch.
     pub a: String,
@@ -2138,7 +2139,7 @@ pub struct ContactStop {
 }
 
 /// Where a closed loop stopped a drive.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct LoopStop {
     /// The joint whose loop opens first, by name.
     pub joint: String,
@@ -2147,7 +2148,7 @@ pub struct LoopStop {
 }
 
 /// Where a contact check's budget stopped a drive (`stop_at_budget`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct BudgetStop {
     /// Which budget ran out: `samples`, `work` or `intersections`; or `frame`, a reach's `frame_checks`.
     pub budget: String,
@@ -2481,7 +2482,7 @@ impl JsonSchema for OccurrenceList {
 read_with!(JointKeyList, OccurrenceList);
 
 /// Which follower a cam drives.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CamFollower {
     /// A point on the cam's outline.
@@ -2882,7 +2883,7 @@ fn origin_x(m: &Map<String, Value>) -> Result<(), String> {
         None | Some(Value::Null) => Ok(()),
         Some(v) if face_name(v) => Ok(()),
         Some(Value::Object(o)) if o.contains_key("reference") || o.contains_key("planar_face") => {
-            let r: solidcraft_doc::joints::XRef = serde_json::from_value(Value::Object(o.clone())).map_err(|e| format!("`x`: {e}"))?;
+            let r: solidcraft_doc::joints::XRef = solidcraft_geom::path_de::from_value(Value::Object(o.clone())).map_err(|e| format!("`x`: {e}"))?;
             if r.is_finite() { Ok(()) } else { Err("invalid secondary reference".into()) }
         }
         Some(Value::Object(o)) => match o.get("face") {
@@ -3260,7 +3261,7 @@ impl<'de> Deserialize<'de> for ReachParams {
 }
 
 /// `joint.reach`'s `scope`: which joints of the occurrence's chain may move.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReachScopeName {
     Chain,
@@ -3729,7 +3730,7 @@ pub struct CamResult {
 
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the
 /// joint solver does not use them. Give none of the four to clear the value's dynamics.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct JointDynamicsParams {
     /// The joint, by id or name.
@@ -3802,7 +3803,7 @@ pub struct JointDynamicsResult {
 
 /// Mark a named joint origin as a frame of its own in robot exports (a tool tip, a sensor mount),
 /// or stop marking it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OriginFrameParams {
     /// The named joint origin.

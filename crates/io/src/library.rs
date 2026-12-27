@@ -126,7 +126,7 @@ impl Place {
 }
 
 /// One of the user's places: where, and whether SolidCraft may change the libraries there.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct PlaceRow {
     pub place: Place,
     pub read_only: bool,
@@ -182,7 +182,7 @@ fn place_key(path: &str) -> String {
 }
 
 /// A library folder's manifest.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub format: String,
@@ -776,7 +776,7 @@ fn unusable_look(local: &str) -> Reason {
 /// The id an entry file names, usable or not, when it is JSON that names one. A card file's id has
 /// no library in it.
 fn named_id(bytes: &[u8], library_id: &str) -> Option<String> {
-    #[derive(Deserialize)]
+    #[derive(solidcraft_derive::DeserializePath)]
     struct Named {
         id: String,
     }

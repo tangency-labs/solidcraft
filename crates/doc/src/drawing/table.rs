@@ -13,7 +13,7 @@
 //! [`Table::validate`]; its place is on paper ([`is_paper_coordinate`]); at most [`MAX_TABLES`],
 //! listed by id.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::cell::{CellAlign, Content, Format, PaperText, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
@@ -33,7 +33,7 @@ pub const MAX_TABLES: usize = 1_000;
 const MAX_MASS_DECIMALS: u8 = 6;
 
 /// A table on a sheet.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct SheetTable {
     #[serde(with = "crate::ids")]
@@ -47,7 +47,7 @@ pub struct SheetTable {
 }
 
 /// What a table lists.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Kind {
     PartsList(PartsList),
@@ -56,7 +56,7 @@ pub enum Kind {
 }
 
 /// The bill of materials view a parts list lists, in the words [`crate::bom::ItemNumbers`] saves.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct PartsList {
     /// The component listed (0: the design). Absent in a template, until its design is chosen.
@@ -87,7 +87,7 @@ fn is_unbound(of: &SheetComponent) -> bool {
 }
 
 /// How a parts list shows a mass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct MassFormat {
     pub unit: MassUnit,
@@ -100,7 +100,7 @@ impl Default for MassFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum MassUnit {
     G,
@@ -109,7 +109,7 @@ pub enum MassUnit {
 }
 
 /// Where a table sits.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Place {
     /// The table's `corner` at that corner of the sheet's drawing space, moved by `offset_mm`.
@@ -122,7 +122,7 @@ pub enum Place {
     At([f64; 2]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Corner {
     TopLeft,

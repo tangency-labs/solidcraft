@@ -1758,7 +1758,7 @@ fn part_pose(name: &str, m: &Mat) -> PartPose {
 
 /// `drive_with_contact`'s report, typed. Its other callers read it as JSON, so it stays JSON there.
 fn drive_report(cmd: &str, out: Value) -> Result<DriveReport> {
-    serde_json::from_value(out).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_geom::path_de::from_value(out).map_err(|e| bad(cmd, e.to_string()))
 }
 
 pub(crate) fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<()> {
@@ -2342,8 +2342,8 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
         }
     }
     let name = s.doc.occurrences.iter().find(|o| Some(&o.id) == path.last()).map_or_else(|| "root".to_string(), |o| o.name.clone());
-    let stopped_by_loop = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
-    let stopped_by_contact = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
+    let stopped_by_loop = solidcraft_geom::path_de::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
+    let stopped_by_contact = solidcraft_geom::path_de::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     // A point that moves was moved by some joint: the trace says nothing of the others.
     if points.first().is_some_and(|a| points.iter().any(|b| a.dist(*b) >= 1e-6)) {
         unmoved.clear();

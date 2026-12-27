@@ -3,7 +3,7 @@
 use super::{HdrDecodeTask, HdrSource, HdrTaskPoll};
 use crate::job::{CancelToken, ErrorCode, JobError, Result};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -21,7 +21,7 @@ fn reserve<T>(count: usize) -> Result<Vec<T>> {
 }
 
 /// Original artistic gradient, not a calibrated atmosphere. No imported image assets.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkyGradient {
     pub zenith: [f32; 3],

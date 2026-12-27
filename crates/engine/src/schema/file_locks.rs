@@ -58,7 +58,7 @@ fn folder_is_required(schema: &mut Schema) {
 /// another program, or it was not refreshed for three minutes. With `prune_stale: true`, the
 /// stale ones are deleted; a live lock, and one that can't be judged (another computer's or
 /// user's), are never touched.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = folder_is_required)]
 pub struct FileLocksParams {
     // Optional in the type and required in the schema (`folder_is_required`), so that the

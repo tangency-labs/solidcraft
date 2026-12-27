@@ -112,7 +112,7 @@ pub fn standard_word(standard: Standard) -> &'static str {
 }
 
 /// A material modifier, or none.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialParam {
     /// No modifier: the standard's default.
@@ -140,7 +140,7 @@ impl MaterialParam {
 /// For a position or concentricity frame, a rim or the wall of a whole round hole or boss controls its
 /// axis: the record then shows `{"axis": {"edge": …}}` or `{"axis": {"face": {"face": …, "end": […]}}}`.
 /// `drawing.gdt.choices` with `pick: surface` doesn't know a pick is such a rim or wall.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlsParam {
     Edge(EdgeParam),
@@ -149,7 +149,7 @@ pub enum ControlsParam {
 }
 
 /// One datum compartment: its letters and an optional modifier on the datum.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumRefParam {
@@ -158,7 +158,7 @@ pub struct DatumRefParam {
     pub material: Option<MaterialParam>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameAddParams {
@@ -186,7 +186,7 @@ pub struct FrameAddParams {
 }
 
 /// A frame's changes: each given field replaces the frame's.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameSet {
@@ -201,7 +201,7 @@ pub struct FrameSet {
     pub datums: Option<Vec<DatumRefParam>>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameEditParams {
@@ -211,14 +211,14 @@ pub struct FrameEditParams {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameParams {
     pub frame: FrameId,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumAddParams {
@@ -234,7 +234,7 @@ pub struct DatumAddParams {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumSet {
@@ -243,7 +243,7 @@ pub struct DatumSet {
     pub letters: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumEditParams {
@@ -253,14 +253,14 @@ pub struct DatumEditParams {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumParams {
     pub datum: DatumId,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StandardParams {
@@ -268,7 +268,7 @@ pub struct StandardParams {
 }
 
 /// What a pick of `controls` (or frame `frame`'s) may take, for `characteristic`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ChoicesParams {
@@ -278,7 +278,7 @@ pub struct ChoicesParams {
     pub characteristic: CharacteristicParam,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PickKind {
     Surface,

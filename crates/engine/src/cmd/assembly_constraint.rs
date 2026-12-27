@@ -284,7 +284,7 @@ pub(crate) fn saved_reference(v: &Value) -> bool {
 /// A reference as a Combine's placement saves it: on an occurrence the design has (0, the root),
 /// its snap finite and its `inside` path no longer than the design is deep.
 fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, String> {
-    let o: JointOrigin = serde_json::from_value(v.clone()).map_err(|e| format!("not a saved reference ({e})"))?;
+    let o: JointOrigin = solidcraft_geom::path_de::from_value(v.clone()).map_err(|e| format!("not a saved reference ({e})"))?;
     let known = |occ: u64| occ == 0 || s.doc.occurrences.iter().any(|x| x.id == occ);
     if !o.occurrences().all(known) {
         return Err("its occurrence is not in the design".into());

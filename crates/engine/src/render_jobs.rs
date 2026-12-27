@@ -550,7 +550,7 @@ impl crate::Session {
                 .ok_or_else(|| crate::EngineError::Other("queued render settings are missing".into()))?;
             settings.insert("camera".into(), serde_json::json!(shot.camera));
             let reply = self.execute("render.start", &params)?;
-            let job: JobId = serde_json::from_value(reply.get("job").cloned().unwrap_or_default())
+            let job: JobId = solidcraft_geom::path_de::from_value(reply.get("job").cloned().unwrap_or_default())
                 .map_err(|error| crate::EngineError::Other(format!("invalid queued render identity: {error}")))?;
             self.label_render_job(job, &shot.name)?;
             self.render_jobs.batch_job = Some(job);

@@ -35,7 +35,7 @@ pub const DPI_RANGE: std::ops::RangeInclusive<f64> = 25.0..=2400.0;
 
 /// What `drawing.view.snapshot` takes: the view's settings, the page it fits on, and where its
 /// centre goes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SnapshotParams {
@@ -89,7 +89,7 @@ pub struct SnapshotParams {
 }
 
 /// A value to read on a view, from model points in the design's frame.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MeasureParam {
     /// How far apart two points are along the view's x or y.
@@ -103,7 +103,7 @@ pub enum MeasureParam {
 }
 
 /// Which way a linear measurement reads.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlongParam {
     X,
@@ -119,7 +119,7 @@ pub enum AngleFromParam {
 }
 
 /// One of the view's own lines.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewLineParam {
     Horizontal,
@@ -128,7 +128,7 @@ pub enum ViewLineParam {
 
 /// What a view draws: occurrence paths from the design's root, each the subtree it places, with
 /// `[]` for the design's own bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SourceParam {
@@ -138,7 +138,7 @@ pub struct SourceParam {
 /// One body of a part a view leaves out (#22107): the occurrences that place it, from the design's root
 /// (`[]`, the default, for the design's own bodies), and its definition's body name, as
 /// `drawing.view.inspect` lists the bodies a view draws.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct HiddenBodyParam {
@@ -275,7 +275,7 @@ pub struct LineGroupParam(pub LineGroup);
 
 impl<'de> Deserialize<'de> for LineGroupParam {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value(Value::deserialize(d)?).map(LineGroupParam).map_err(|_| {
+        solidcraft_geom::path_de::from_value(Value::deserialize(d)?).map(LineGroupParam).map_err(|_| {
             let (last, rest) = LineGroup::NAMES.split_last().map_or(("", &[][..]), |(last, rest)| (*last, rest));
             serde::de::Error::custom(format!("must be one of {} or {last}", rest.join(", ")))
         })
@@ -298,7 +298,7 @@ pub struct EndStyleParam(pub EndStyle);
 
 impl<'de> Deserialize<'de> for EndStyleParam {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value(Value::deserialize(d)?).map(EndStyleParam).map_err(|_| {
+        solidcraft_geom::path_de::from_value(Value::deserialize(d)?).map(EndStyleParam).map_err(|_| {
             let (last, rest) = EndStyle::NAMES.split_last().map_or(("", &[][..]), |(last, rest)| (*last, rest));
             serde::de::Error::custom(format!("must be one of {} or {last}", rest.join(", ")))
         })
@@ -416,7 +416,7 @@ pub enum PoseParam {
 
 /// One joint of a position, as given: the joint by its id or name, and its values as `joint.drive` takes
 /// them (degrees and millimetres, numbers or expressions).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct JointPoseParam {
     pub joint: Value,
@@ -425,7 +425,7 @@ pub struct JointPoseParam {
 
 /// A step of a motion study, as given: the study by its id or name, as `motion.play` finds it, and a
 /// whole step of its timeline.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct StudyPoseParam {
     pub study: Value,
@@ -515,7 +515,7 @@ impl JsonSchema for ChordParam {
 }
 
 /// The page the view fits on: its size, the way it lies and its picture resolution.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SheetParam {
     pub size: SheetSize,
@@ -603,7 +603,7 @@ impl JsonSchema for PlaceParam {
 }
 
 /// What `drawing.view.inspect` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
@@ -612,7 +612,7 @@ pub struct InspectParams {
 }
 
 /// What `drawing.view.edit` takes: the view, and what to change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
@@ -625,7 +625,7 @@ pub struct EditParams {
 /// the view's parent, `null` means follow it (a base
 /// or flat pattern view's scale follows its sheet's, and can't when the sheet has none; a base view's
 /// line group follows its sheet's, then its drawing's).
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewSet {
@@ -731,7 +731,7 @@ pub struct ViewSet {
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct LabelSet {
@@ -1035,7 +1035,7 @@ pub struct EditResult {
 }
 
 /// What `drawing.view.standard` takes: the sheet, and how its standard views are drawn and spaced.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StandardParams {
@@ -1088,7 +1088,7 @@ pub struct StandardResult {
 }
 
 /// What `drawing.view.move_to_sheet` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveParams {
@@ -1107,7 +1107,7 @@ pub struct MoveParams {
 }
 
 /// What `drawing.view.move` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewMoveParams {
@@ -1137,7 +1137,7 @@ pub struct ViewMoveResult {
 }
 
 /// What `drawing.view.copy_to_sheet` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CopyParams {
@@ -1159,7 +1159,7 @@ pub struct CopyParams {
 
 /// What `drawing.view.base` takes: the sheet, which way the view looks, its scale and where its
 /// centre goes, and each setting it sets itself (a setting left out follows the default).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct BaseParams {
@@ -1234,7 +1234,7 @@ pub struct BaseParams {
 }
 
 /// What `drawing.view.projected` takes: its parent, the side of it it sits on, and where.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectedParams {
@@ -1252,7 +1252,7 @@ pub struct ProjectedParams {
 }
 
 /// How an auxiliary view looks at the edge or face it is given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuxiliaryMode {
     /// Folded from its parent, square to the edge or along an edge-on face's normal.
@@ -1263,7 +1263,7 @@ pub enum AuxiliaryMode {
 
 /// What `drawing.view.auxiliary` takes: its parent, the edge or the face it looks square to (one of
 /// them), the side of its parent it sits on, and where.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
@@ -1299,7 +1299,7 @@ pub struct AuxiliaryParams {
 
 /// What `drawing.view.flat` takes: the sheet, the sheet-metal body whose flat pattern it draws, its
 /// scale, where its centre goes and how far it is turned.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FlatParams {
@@ -1338,13 +1338,13 @@ pub enum FlatAlignment {
     Bend(FlatBendAlignment),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FlatEdgeAlignment {
     LongestEdge,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlatBendAlignment {
     /// A current bend number from sheet.flat_pattern, numbered from 1, not a persistent reference.
@@ -1352,7 +1352,7 @@ pub struct FlatBendAlignment {
     pub to: FlatAlignmentAxis,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FlatAlignmentAxis {
     Horizontal,
@@ -1422,7 +1422,7 @@ impl JsonSchema for AxonometryParam {
 
 /// What `drawing.view.projection_for` takes: the parent, a point by its offset from the parent's
 /// centre, and the axonometry of a pictorial view there.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectionForParams {
@@ -1464,7 +1464,7 @@ pub struct ProjectionForResult {
 
 /// What `drawing.view.detail` takes: its parent, the region of the parent it shows (on the parent's
 /// plane, or as drawn on the sheet), its scale and where it sits.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DetailParams {
@@ -1492,7 +1492,7 @@ pub struct DetailParams {
 }
 
 /// A detail's region: a circle or a rectangle with its sides along x and y.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DetailBoundaryParam {
     Circle { centre: Point2, radius: f64 },
@@ -1518,7 +1518,7 @@ impl From<DetailBoundary> for DetailBoundaryResult {
 
 /// What `drawing.view.section` takes: its parent, the cutting line drawn across the parent, and
 /// where it sits.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
@@ -1542,7 +1542,7 @@ pub struct SectionParams {
 }
 
 /// A section view's cutting line, as the drawing saves it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CuttingLineParam {

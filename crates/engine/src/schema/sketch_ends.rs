@@ -75,7 +75,7 @@ impl JsonSchema for PointIds {
 
 /// The ends of a sketch's profile curves (not construction, projected or text curves) that can
 /// make a profile fail.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LooseEndsParams {
     #[serde(default)]
@@ -84,7 +84,7 @@ pub struct LooseEndsParams {
 
 /// Tie each untied end to what it touches: coincident with another curve's end, or on another
 /// curve. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TieLooseEndsParams {
     #[serde(default)]

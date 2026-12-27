@@ -8,12 +8,12 @@
 //! and checking the numbers are `joint_plate`'s (on `cad_geom::plate_layout`), and the recipe
 //! turns each into the layout's value (`frame_joint_plate::Joint::from_data`,
 //! `Settings::from_data`, `Layout::data`).
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use cad_values::{Plane, Region2, Vec2, Vec3};
 
 /// One member line at the joint: its direction there and its frame.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Axes {
     /// Unit direction away from J, in the joint frame's x/y.
     pub dir: Vec2,
@@ -26,7 +26,7 @@ pub struct Axes {
 
 /// A joint: the plate's frame (origin J on the picked face's plane, z its outward normal) and each
 /// member line's axes there, in line order.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Joint {
     /// The plate's frame.
     pub frame: Plane,
@@ -36,7 +36,7 @@ pub struct Joint {
 
 /// A member's body measured in its [`Axes::to_local`] frame: its exact bounds, its section's
 /// stored sides and outer corner radius, and its reach (used unless holes are fitted).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Measured {
     /// The bounds' low corner.
     pub lo: Vec3,
@@ -55,7 +55,7 @@ pub struct Measured {
 }
 
 /// Which sides of the joint are plated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Sides {
     /// A plate on the members' top faces.
@@ -65,7 +65,7 @@ pub enum Sides {
 }
 
 /// How the outline runs between corners the plate covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Edges {
     /// Straight from corner to corner.
@@ -75,7 +75,7 @@ pub enum Edges {
 }
 
 /// The hole lines along each member.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Lines {
     /// One line on the axis.
@@ -90,7 +90,7 @@ pub enum Lines {
 }
 
 /// How holes are laid out, within each member's flat face.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct HoleSettings {
     /// Hole diameter d0.
     pub d0: f64,
@@ -105,7 +105,7 @@ pub struct HoleSettings {
 }
 
 /// How the plates are laid out.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Settings {
     /// The outline's edges between covered corners.
     pub edges: Edges,
@@ -124,7 +124,7 @@ pub struct Settings {
 }
 
 /// Something the outline changed from what was asked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Note {
     /// The corners don't sit on one circle: straight edges instead.
@@ -134,7 +134,7 @@ pub enum Note {
 }
 
 /// One body to extrude: its plane, region and extrusion range along the plane's normal.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Slab {
     /// The plane the region lies in.
     pub plane: Plane,
@@ -147,7 +147,7 @@ pub struct Slab {
 }
 
 /// A joint's plates and packers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Layout {
     /// The near plate, then the far one when [`Sides::Both`].
     pub plates: Vec<Slab>,

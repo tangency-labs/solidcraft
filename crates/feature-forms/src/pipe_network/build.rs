@@ -3,7 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel_api::pipe::PipeEnd;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct SegmentOverride {
     pub diameter: Option<f64>,
@@ -41,7 +41,7 @@ impl EndShape {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct PipeSettings {
     pub diameter: f64,
@@ -80,7 +80,7 @@ impl PipeSettings {
         Ok(())
     }
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SegmentGeometry {
     pub key: String,

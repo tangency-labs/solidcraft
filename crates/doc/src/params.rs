@@ -1354,7 +1354,7 @@ impl Document {
 }
 
 /// A named group in the Parameters window, in creation order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct UserParameterGroup {
     pub id: u64,
     pub name: String,
@@ -1366,7 +1366,7 @@ pub struct UserParameterGroup {
 }
 
 /// Document organization for the Named view.
-#[derive(Clone, Debug, Default, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct UserParameterGroups {
     #[serde(default)]
     groups: Vec<UserParameterGroup>,
@@ -2003,7 +2003,7 @@ impl Document {
 }
 
 /// Something that uses a parameter.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeTagged)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParamUser {
     /// Another parameter's expression (a stored one or a feature input).

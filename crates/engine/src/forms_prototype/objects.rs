@@ -2,7 +2,7 @@
 use super::*;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
     pub name: String,

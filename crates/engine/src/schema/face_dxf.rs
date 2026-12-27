@@ -1,7 +1,6 @@
 //! Contract for the command in `cmd/face_dxf.rs`. It replies as `sketch.export_dxf` does.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
 
 use super::types::Point3;
 
@@ -9,7 +8,7 @@ use super::types::Point3;
 /// `path`, or, without it, as text in the reply. The drawing has the face's outline and its holes,
 /// seen from outside the body, with lines, arcs, circles, ellipses and splines written as
 /// themselves. Its 0,0 is the model origin seen square to the face. The design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportFaceDxfParams {
     /// The body, by name. Solid bodies only.

@@ -1,6 +1,6 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
 use crate::{DocError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 pub(crate) use solidcraft_feature_forms::fitting::StarFit;
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
 use solidcraft_geom::prelude::*;
@@ -39,7 +39,7 @@ pub use unweld::prepare_refined_unweld;
 pub use weld_native::{PreparedRefinedWeld, RefinedWeldFace, prepare_refined_weld};
 pub use weld_seam::RefinedWeldSeam;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Imported {
     pub file: String,
@@ -60,7 +60,7 @@ impl Imported {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,7 +89,7 @@ pub struct Definition {
 }
 /// What a Form makes when it is finished. Create Form on the Model tab starts a solid Form, on
 /// the Surface tab a surface Form; the Form's card switches it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum FormResult {
     /// A closed solid; a cage with openings is refused.

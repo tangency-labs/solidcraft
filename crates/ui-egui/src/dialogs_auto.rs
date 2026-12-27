@@ -230,7 +230,7 @@ fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
 /// Whether a saved reference is a fixed point or plane: a place, not a reference to anything.
 fn fixed(reference: &Value) -> bool {
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
-    match serde_json::from_value::<GeoRef>(reference.clone()) {
+    match solidcraft_geom::path_de::from_value::<GeoRef>(reference.clone()) {
         Ok(GeoRef::Point { .. } | GeoRef::Plane { plane: PlaneRef::Custom { .. } }) => true,
         Ok(_) => false,
         // A fixed plane saved as its frame (`refill_plane_input`).

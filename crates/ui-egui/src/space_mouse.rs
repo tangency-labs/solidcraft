@@ -156,7 +156,7 @@ pub struct Buttons {
 }
 
 /// A key a 3D mouse button can stand in for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonKey {
     Esc,
@@ -170,7 +170,7 @@ pub enum ButtonKey {
 }
 
 /// What a 3D mouse button does.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonJob {
     /// Opens Preferences at Navigation, where the 3D mouse's settings are.

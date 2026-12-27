@@ -44,7 +44,7 @@ fn refused(errors: &[RowError]) -> EngineError {
 }
 
 fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: WeldImportPointsParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: WeldImportPointsParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let WeldImportCoordinates::TopFace = params.coordinates;
     let bytes = match (params.text, params.path) {
         (Some(text), None) => text.into_bytes(),

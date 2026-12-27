@@ -1,10 +1,10 @@
 //! `assembly.drag_scope`: what a left drag on a part moves, the Navigation Bar's Drag menu.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// What a left drag on a part does: `assembly.drag_scope`'s `scope`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DragScope {
     /// Every joint on the part's chain moves (`joint.reach`'s `chain`).
@@ -41,7 +41,7 @@ impl DragScope {
 
 /// `assembly.drag_scope`: what a left drag on a part does, in any workspace. A setting the window
 /// keeps for the session; the design doesn't change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 #[serde(deny_unknown_fields)]
 pub struct DragScopeParams {

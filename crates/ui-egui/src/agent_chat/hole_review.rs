@@ -1,7 +1,6 @@
 //! The Assistant can hold a proposed Hole for a person to check on the model. The preview
 //! runs the very same command the Apply button submits, on a scratch session.
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ui_kit;
@@ -11,7 +10,7 @@ use solidcraft_ui_text::tr;
 
 pub(super) const COMMAND: &str = "assistant.review_hole";
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
     target: String,

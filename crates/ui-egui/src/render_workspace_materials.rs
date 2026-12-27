@@ -4,7 +4,6 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use std::sync::{Arc, Weak};
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_engine::{
     doc::{
@@ -24,7 +23,7 @@ use solidcraft_viewport::{clear_coat::ClearCoat, surface::OpaqueSurface};
 
 const MAX_BINDINGS: usize = 128;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, PartialEq, Eq)]
 pub(super) struct Target {
     #[serde(default)]
     pub stable_target: Option<solidcraft_engine::doc::render_surface::RenderBodyTarget>,

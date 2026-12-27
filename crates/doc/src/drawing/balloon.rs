@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::Ballooned;
@@ -45,7 +45,7 @@ use crate::{DocError, Document, Model, ModelState, Result, ids};
 pub const MAX_BALLOONS: usize = 10_000;
 
 /// One balloon of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Balloon {
     #[serde(with = "crate::ids")]

@@ -69,8 +69,8 @@ pub struct NormalOffset {
 }
 
 /// How a sweep carries its profile.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SweepMotion {
     /// About the axis through `origin` along the unit `axis`, rising `pitch` per turn (signed:
     /// positive is right-handed about `axis`), first moved by the radial `law`, if any.
@@ -78,9 +78,46 @@ pub enum SweepMotion {
         origin: [f64; 3],
         axis: [f64; 3],
         pitch: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         law: Option<RadialLaw>,
     },
+}
+
+impl<'de> Deserialize<'de> for SweepMotion {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl SweepMotion {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> std::result::Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "screw" => {
+                let origin = r.req("origin")?;
+                let axis = r.req("axis")?;
+                let pitch = r.req("pitch")?;
+                let law = r.def("law")?;
+                r.deny_unknown(&["origin", "axis", "pitch", "law"])?;
+                Ok(Self::Screw {
+                    origin,
+                    axis,
+                    pitch,
+                    law,
+                })
+            }
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["screw"],
+            )),
+        }
+    }
 }
 
 /// The offset `delta(theta)` along the unit `direction`, square to the axis, piecewise linear

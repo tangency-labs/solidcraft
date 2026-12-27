@@ -311,7 +311,7 @@ fn stop_warnings(map: &Mapping, samples: &[dyn_::Sample]) -> Vec<String> {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: SimulateParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: SimulateParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let duration = finite_positive("duration", params.duration)?;
     if duration > MAX_DURATION {
         return Err(bad(CMD, format!("`duration` is at most {MAX_DURATION} s")));

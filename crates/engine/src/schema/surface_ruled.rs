@@ -24,7 +24,7 @@ use crate::params;
 /// rulings set by `mode`. A constant ruling, or one keeping its angle to an arc's axis, gives an
 /// exact plane, cylinder or cone; where the rulings turn freely along an edge, the strip is the
 /// exact ruled surface to a far curve of its own.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceRuledParams {
     /// The body whose edges the strip starts from, by name.

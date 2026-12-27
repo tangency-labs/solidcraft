@@ -3,12 +3,12 @@
 //! its schema.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 /// `solid.loft.handles` and `surface.loft.handles`: what the app draws to edit a loft's shape,
 /// for an existing loft of the query's kind or for the loft its command would make.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LoftHandlesParams {
     /// An existing loft of the query's kind, by name (instead of `params`).

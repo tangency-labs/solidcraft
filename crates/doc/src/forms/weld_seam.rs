@@ -1,7 +1,7 @@
 //! Persisted source topology of a qualified two-Form weld.
 use crate::{DocError, Document, FeatureId, FeatureKind, Operation, Result};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_feature_forms::hierarchy::{FreeRimSide, Hierarchy};
 
 const MAX_RIM_SIDES: usize = 256;
@@ -11,7 +11,7 @@ const MAX_RIM_SIDES: usize = 256;
 /// The source features remain independently editable. Each side has a logical
 /// face and edge in that feature's namespace. Evaluator-depth paths are resolved
 /// from the current source, so increasing depth away from the rim is harmless.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct RefinedWeldSeam {
     sources: [FeatureId; 2],
@@ -19,7 +19,7 @@ pub struct RefinedWeldSeam {
     sides: Vec<[Side; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 struct Side {
     edge: [usize; 2],

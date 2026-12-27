@@ -1,10 +1,10 @@
 //! Contract and reply types for `inspect.tolerance_stack` in `cmd/tolerance_stack.rs` (#24699).
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Statistical distribution assumed across a contributor's tolerance band.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToleranceDistribution {
     /// Gaussian distribution centred on the tolerance band midpoint with `±sigma_level·σ` spanning
@@ -18,7 +18,7 @@ pub enum ToleranceDistribution {
 }
 
 /// How surface coating buildup shifts the 1D stackup clearance.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CoatingEffect {
     /// Coating adds material on every coated surface and always reduces mating clearance
@@ -32,7 +32,7 @@ pub enum CoatingEffect {
 }
 
 /// A live measurement in one saved drawing. IDs keep the source independent of the open view.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingDimensionReference {
     /// The drawing's stable ID, as `drawing.create` or `drawing.inspect` reports it.
@@ -49,7 +49,7 @@ pub struct DrawingDimensionReference {
 }
 
 /// One dimensional contributor in a 1D tolerance stackup chain.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct StackContributorInput {
     /// Display name for this contributor (defaults to `item_<index>`).
@@ -117,7 +117,7 @@ fn sigma_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// `inspect.tolerance_stack`: 1D worst-case, RSS and Monte Carlo fit/clearance stackup analysis.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToleranceStackParams {
     /// Ordered list of 1 to 256 dimensional contributors forming the 1D chain.

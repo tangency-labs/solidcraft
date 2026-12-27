@@ -334,7 +334,7 @@ pub(crate) fn edited(app: &mut SolveApp, command: &str, params: &Value, reply: &
     let remap = reply
         .get("id_remap")
         .filter(|value| value.as_array().is_some_and(|array| array.len() <= 20))
-        .and_then(|value| serde_json::from_value::<Vec<LightIdRemap>>(value.clone()).ok())
+        .and_then(|value| solidcraft_geom::path_de::from_value::<Vec<LightIdRemap>>(value.clone()).ok())
         .unwrap_or_default();
     let remap_id = |id: &str| {
         remap.iter().find(|entry| entry.before.id == id && before.iter().any(|light| light == &entry.before)).map(|entry| entry.after_id.clone())
@@ -387,7 +387,7 @@ pub(crate) fn edited(app: &mut SolveApp, command: &str, params: &Value, reply: &
     app.render_workspace.view.lights.draft = None;
     loaded(app);
     if let Some(aim) = params.get("set").and_then(|set| set.get("aim_at")) {
-        app.render_workspace.view.lights.aim = serde_json::from_value(aim.clone()).ok();
+        app.render_workspace.view.lights.aim = solidcraft_geom::path_de::from_value(aim.clone()).ok();
     }
     // Add/set/duplicate select the command's actual result. Removing another
     // source preserves an unrelated selected source through its explicit map.
@@ -435,7 +435,7 @@ pub(crate) fn filter_request(app: &SolveApp, mut request: Value) -> Result<Value
         return Err("render request must be an object".into());
     }
     let mut setup = if let Some(inline) = request.get("settings").filter(|value| !value.is_null()) {
-        let mut setup = serde_json::from_value::<RenderSetup>(inline.clone()).map_err(|e| e.to_string())?;
+        let mut setup = solidcraft_geom::path_de::from_value::<RenderSetup>(inline.clone()).map_err(|e| e.to_string())?;
         if inline.as_object().is_some_and(|o| !o.contains_key("camera"))
             && let Some(camera) = app.session.effective_render_camera()
         {
@@ -463,7 +463,7 @@ pub(crate) fn filter_request(app: &SolveApp, mut request: Value) -> Result<Value
         let gpu_lighting = request
             .get("lighting")
             .filter(|value| !value.is_null())
-            .map(|value| serde_json::from_value(value.clone()).map_err(|e| e.to_string()))
+            .map(|value| solidcraft_geom::path_de::from_value(value.clone()).map_err(|e| e.to_string()))
             .transpose()?;
         let environment = request.get("environment").filter(|value| !value.is_null()).map(|_| SkyEnvironment::Sky {
             gradient: Default::default(),
@@ -485,7 +485,7 @@ pub(crate) fn filter_request(app: &SolveApp, mut request: Value) -> Result<Value
         }
     } else if request.get("integrator").and_then(Value::as_str) == Some("raytrace") {
         let options: solidcraft_engine::render::job::RaytraceOptions =
-            serde_json::from_value(request.get("raytrace").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!({})))
+            solidcraft_geom::path_de::from_value(request.get("raytrace").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!({})))
                 .map_err(|e| e.to_string())?;
         let mut lighting = RenderSetup {
             job: Some(RenderJob::CpuRaytrace {

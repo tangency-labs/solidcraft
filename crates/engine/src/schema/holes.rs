@@ -32,7 +32,7 @@ fn tolerance_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// `inspect.holes`: the holes of the final bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HolesParams {
     /// The body to inspect (default: every solid body).

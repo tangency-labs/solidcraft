@@ -216,7 +216,7 @@ fn decode_held(bytes: &[u8], restore: &RestoreHeld<'_>) -> Result<Body> {
     let size =
         header.get("size").and_then(serde_json::Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0).ok_or_else(|| invalid("runtime values"))?;
     let saved: solidcore_record::brep::envelope::Metadata =
-        serde_json::from_value(header.get("metadata").cloned().ok_or_else(|| invalid("held body metadata"))?).map_err(invalid)?;
+        solidcraft_geom::path_de::from_value(header.get("metadata").cloned().ok_or_else(|| invalid("held body metadata"))?).map_err(invalid)?;
     let stored = solidcraft_kernel_api::StoredBody { version: version.to_owned(), bytes: input.to_vec() };
     let mut body = restored(kernel, &stored, restore)?;
     check_held_metadata(&saved, body.face_count(), body.edge_count())?;

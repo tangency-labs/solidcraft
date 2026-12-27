@@ -162,7 +162,7 @@ fn run(session: &mut Session, value: &Value) -> Result<Value> {
 }
 
 fn preview(_session: &mut Session, value: &Value) -> Result<Value> {
-    let p: PreviewParams = serde_json::from_value(value.clone()).map_err(|e| bad(ID, e.to_string()))?;
+    let p: PreviewParams = solidcraft_geom::path_de::from_value(value.clone()).map_err(|e| bad(ID, e.to_string()))?;
     let scale: Scale = p.scale.parse().map_err(|e: solidcraft_geom::drawing_view::Invalid| bad(ID, e.to_string()))?;
     let bands: Vec<_> = p.breaks.iter().map(|b| Band { start: b.start, end: b.end, gap_mm: b.gap_mm }).collect();
     let map = BreakMap::new(p.angle_rad, Vec2::new(p.shortening_axis[0], p.shortening_axis[1]), scale, &bands).map_err(|e| bad(ID, e.to_string()))?;

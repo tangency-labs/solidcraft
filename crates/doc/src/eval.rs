@@ -24,7 +24,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;

@@ -415,7 +415,8 @@ const DIMENSIONS_ON_CLICK_CONTRACT: TypedContract<DimensionsOnClickParams> = Typ
 const PLAY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::TimelinePlayParams> = crate::schema::TypedContract::new();
 
 fn play(_s: &mut Session, p: &Value) -> Result<Value> {
-    let request: crate::schema::edit::TimelinePlayParams = serde_json::from_value(p.clone()).map_err(|e| bad("timeline.play", e.to_string()))?;
+    let request: crate::schema::edit::TimelinePlayParams =
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("timeline.play", e.to_string()))?;
     serde_json::to_value(crate::schema::edit::TimelinePlayResult { action: request.action }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -1957,7 +1958,7 @@ fn reads_field(merged: &Value, path: &[Step]) -> bool {
             },
             _ => return false,
         }
-        serde_json::from_value::<Feature>(v).is_err()
+        solidcraft_geom::path_de::from_value::<Feature>(v).is_err()
     })
 }
 
@@ -2151,7 +2152,7 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
         }
         let mut v = before.clone();
         merge(&mut v, &marked, 0);
-        let f: Feature = serde_json::from_value(v).ok()?;
+        let f: Feature = solidcraft_geom::path_de::from_value(v).ok()?;
         Some(f.kind.expressions().into_iter().filter(|e| e.starts_with('\u{1}')).map(str::to_string).collect())
     };
     let all: Vec<usize> = (0..found.len()).collect();
@@ -2203,7 +2204,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
         {
             let mut typed = pv.clone();
             typed.insert("type".into(), json!(kind));
-            if serde_json::from_value::<solidcraft_doc::ProfileSel>(Value::Object(typed.clone())).is_ok() {
+            if solidcraft_geom::path_de::from_value::<solidcraft_doc::ProfileSel>(Value::Object(typed.clone())).is_ok() {
                 *pv = typed;
             }
         }
@@ -2770,7 +2771,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         object.remove("mirror_outward");
     }
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
-    let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
+    let mut nf: Feature = solidcraft_geom::path_de::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.

@@ -122,14 +122,28 @@ pub enum AcceptanceRule {
     Median,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct IsoParameterLine {
     pub parameter: IsoParameter,
     pub tolerance: ToleranceType,
     /// Parameter amplitude in micrometres. Not a length in model millimetres.
     pub limit_um: f64,
     pub acceptance: AcceptanceRule,
+}
+
+impl<'de> Deserialize<'de> for IsoParameterLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut r = crate::path_de::PathObjReader::deserialize_from(deserializer)?;
+        let res = (|| -> std::result::Result<Self, crate::path_de::JsonError> {
+            let parameter = r.req_key("parameter")?;
+            let tolerance = r.req_key("tolerance")?;
+            let limit_um = r.req_key("limit_um")?;
+            let acceptance = r.req_key("acceptance")?;
+            r.deny_unknown(&["parameter", "tolerance", "limit_um", "acceptance"])?;
+            Ok(Self { parameter, tolerance, limit_um, acceptance })
+        })();
+        res.map_err(crate::path_de::map_json_err)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,8 +165,7 @@ pub enum AsmeParameter {
     Rv,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AsmeParameterLine {
     pub parameter: AsmeParameter,
     /// A maximum when `minimum` is absent, otherwise the upper end of an inclusive range.
@@ -160,8 +173,22 @@ pub struct AsmeParameterLine {
     pub minimum: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "standard", rename_all = "snake_case", deny_unknown_fields)]
+impl<'de> Deserialize<'de> for AsmeParameterLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut r = crate::path_de::PathObjReader::deserialize_from(deserializer)?;
+        let res = (|| -> std::result::Result<Self, crate::path_de::JsonError> {
+            let parameter = r.req_key("parameter")?;
+            let maximum = r.req_key("maximum")?;
+            let minimum = r.opt_null_key("minimum")?;
+            r.deny_unknown(&["parameter", "maximum", "minimum"])?;
+            Ok(Self { parameter, maximum, minimum })
+        })();
+        res.map_err(crate::path_de::map_json_err)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "standard", rename_all = "snake_case")]
 pub enum Specification {
     #[serde(rename = "iso_21920_1_2021")]
     Iso21920_1_2021 { lines: Vec<IsoParameterLine> },
@@ -169,8 +196,35 @@ pub enum Specification {
     AsmeY14_36_2018 { unit: AmplitudeUnit, lines: Vec<AsmeParameterLine> },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl<'de> Deserialize<'de> for Specification {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let r = crate::path_de::PathObjReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(r).map_err(crate::path_de::map_json_err)
+    }
+}
+
+impl Specification {
+    #[inline(never)]
+    fn deserialize_tagged(mut r: crate::path_de::PathObjReader) -> std::result::Result<Self, crate::path_de::JsonError> {
+        let tag = r.take_tag("standard")?;
+        match tag.as_str() {
+            "iso_21920_1_2021" => {
+                let lines = r.vec_req_key("lines")?;
+                r.deny_unknown(&["lines"])?;
+                Ok(Self::Iso21920_1_2021 { lines })
+            }
+            "asme_y14_36_2018" => {
+                let unit = r.req_key("unit")?;
+                let lines = r.vec_req_key("lines")?;
+                r.deny_unknown(&["unit", "lines"])?;
+                Ok(Self::AsmeY14_36_2018 { unit, lines })
+            }
+            other => Err(crate::path_de::PathObjReader::unknown_variant(other, &["iso_21920_1_2021", "asme_y14_36_2018"])),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Indication {
     pub specification: Specification,
     pub kind: SymbolKind,
@@ -179,6 +233,26 @@ pub struct Indication {
     pub process: Option<String>,
     /// Retained as semantic intent. This module does not attach the mark to a leader.
     pub all_round: bool,
+}
+
+impl<'de> Deserialize<'de> for Indication {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let r = crate::path_de::PathObjReader::deserialize_from(deserializer)?;
+        Self::deserialize_map(r).map_err(crate::path_de::map_json_err)
+    }
+}
+
+impl Indication {
+    #[inline(never)]
+    fn deserialize_map(mut r: crate::path_de::PathObjReader) -> std::result::Result<Self, crate::path_de::JsonError> {
+        let specification = r.req_key("specification")?;
+        let kind = r.req_key("kind")?;
+        let lay = r.opt_null_key("lay")?;
+        let process = r.opt_null_key("process")?;
+        let all_round = r.req_key("all_round")?;
+        r.deny_unknown(&["specification", "kind", "lay", "process", "all_round"])?;
+        Ok(Self { specification, kind, lay, process, all_round })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

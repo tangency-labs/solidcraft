@@ -49,7 +49,7 @@ pub const MAX_PER_PLANE: usize = 1_000;
 pub const MAX_NAME_BYTES: usize = 256;
 
 /// A design's annotations (`Document::annotations`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Annotations {
     /// ISO or ASME for each component that has chosen one (0 = root), as a drawing has one
@@ -61,7 +61,7 @@ pub struct Annotations {
 }
 
 /// What an annotation plane lies on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlaneSource {
     /// A plane the design has: an origin plane (XY, XZ, YZ), a construction plane, a plane offset
@@ -79,7 +79,7 @@ pub enum PlaneSource {
 
 /// A plane that plane-bound annotations are read on (ISO 16792 and ASME Y14.41 use the same idea).
 /// Its sketch's +Y is the reading direction.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct AnnotationPlane {
     pub id: u64,
@@ -103,7 +103,7 @@ pub struct AnnotationPlane {
 }
 
 /// What a frame controls, or what a datum feature is, on the model.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelControls {
     /// A surface: the leader ends on the face at `at`, a point of it in the design's frame when it
@@ -140,7 +140,7 @@ impl ModelControls {
 }
 
 /// A feature control frame on the model: the drawing frame's content, hosted on a plane.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct ModelFrame {
     pub id: u64,
@@ -168,7 +168,7 @@ impl ModelFrame {
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDatum {
     pub id: u64,

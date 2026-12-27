@@ -159,7 +159,7 @@ mod tests {
 
 /// What an ellipse is measured against ([`EllipseClosest`], solidcore-ops'
 /// `curve::ellipse_closest`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EllipseTarget {
     /// A point.
@@ -200,6 +200,49 @@ pub enum EllipseTarget {
         /// The ellipse.
         curve: crate::brep::Curve,
     },
+}
+
+impl<'de> Deserialize<'de> for EllipseTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl EllipseTarget {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "point" => Ok(Self::Point {
+                point: r.req("point")?,
+            }),
+            "segment" => Ok(Self::Segment {
+                start: r.req("start")?,
+                end: r.req("end")?,
+            }),
+            "arc" => Ok(Self::Arc {
+                center: r.req("center")?,
+                normal: r.req("normal")?,
+                start: r.req("start")?,
+                radius: r.req("radius")?,
+                angle: r.req("angle")?,
+            }),
+            "plane" => Ok(Self::Plane {
+                point: r.req("point")?,
+                normal: r.req("normal")?,
+            }),
+            "ellipse" => Ok(Self::Ellipse {
+                curve: r.req("curve")?,
+            }),
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["point", "segment", "arc", "plane", "ellipse"],
+            )),
+        }
+    }
 }
 
 /// The closest points of an ellipse, over a range of its parameter, and an [`EllipseTarget`].

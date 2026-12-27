@@ -1,6 +1,5 @@
 //! Request-only coat overrides on immutable captured geometry; no saved appearance changes.
 use crate::{Result, params::bad};
-use serde::Deserialize;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_render::ProductScene;
 use solidcraft_viewport::{
@@ -9,7 +8,7 @@ use solidcraft_viewport::{
     surface::{OpaqueSurface, srgb8_to_linear},
 };
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Override {
     body_index: usize,

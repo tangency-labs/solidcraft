@@ -5,17 +5,17 @@
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// List the generator packages installed for this user.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorListParams {}
 
 /// Read an ordering code with a generator and say what it means, without changing the design. A
 /// code the generator refuses is an answer (`ok` false), not an error.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorParseParams {
     /// The generator: an installed package's id, or the path of its folder (or its
@@ -30,7 +30,7 @@ pub struct GeneratorParseParams {
 }
 
 /// Print parameters as an ordering code.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorCodeParams {
     /// The generator: an installed package's id, or the path of its folder.
@@ -44,7 +44,7 @@ pub struct GeneratorCodeParams {
 
 /// Try a field template alone: read a code into fields, or print fields as a code. Every field
 /// needs its own spec, as `{length: int 40..2000}`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorTemplateParams {
     /// The template, at most 256 characters.
@@ -60,7 +60,7 @@ pub struct GeneratorTemplateParams {
 /// Insert a generator's part: a component linked to the package's parametric design, built for
 /// an ordering code (or for field values) with its configuration row and parameters, as one undo
 /// step. The part stays parametric: `component.set_link_parameters` changes its values later.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorInsertParams {
     /// The generator: an installed package's id, or the path of its folder. Omit with `code` to
@@ -85,7 +85,7 @@ pub struct GeneratorInsertParams {
 /// Run the checks a package declares (its `[[example]]` codes): each must read, print back, insert
 /// in a scratch design and measure as declared; refusals must refuse. The open design is not
 /// changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorCheckParams {
     /// The generator: an installed package's id, or the path of its folder.

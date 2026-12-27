@@ -155,7 +155,7 @@ pub const MAX_SAMPLES_PER_PIXEL: u32 = 65_536;
 pub const MAX_CAUSTIC_PHOTONS: u32 = 1_048_576;
 
 /// Runtime sampling intent, separate from saved documents and device resources.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct JobOptions {
     /// Explicit ray-footprint mip and bounded anisotropic texture filtering.
@@ -500,7 +500,7 @@ pub trait ImageExecutor: Send + Sync {
     fn begin(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct JobId {
     pub session: u64,
@@ -606,13 +606,13 @@ pub enum ReflectionMode {
     Mirror,
     RoughSpecular,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct ReflectionBody {
     pub body: String,
     pub mode: ReflectionMode,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReflectionOptions {
     #[serde(deserialize_with = "bounded_reflection_bodies")]
@@ -664,7 +664,7 @@ impl ReflectionOptions {
 }
 
 /// Linear-light runtime inputs. These are never design settings or GPU presets.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct DirectionalLightOptions {
     pub direction: [f64; 3],
@@ -713,7 +713,7 @@ impl LightingPreset {
 }
 
 /// Full world-space side vectors; U cross V is the emitting side.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct RectangleLightOptions {
     pub center_mm: [f64; 3],
@@ -733,7 +733,7 @@ pub enum AnisotropicOrientation {
 }
 
 /// Runtime-only captured planar face selector; no persistent naming is invented.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct AnisotropicFaceOptions {
     pub body_index: usize,
@@ -775,7 +775,7 @@ pub enum EmissionSides {
     Both,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceEmission {
     pub body_index: usize,
@@ -856,7 +856,7 @@ pub enum DielectricBoundary {
     ClosedMesh,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct DielectricOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -879,7 +879,7 @@ pub struct DielectricOptions {
 }
 
 /// Explicit constant secondary-ray environment; independent of display background.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct RaytraceEnvironmentOptions {
     pub color: [f64; 3],
@@ -929,7 +929,7 @@ fn bounded_dielectrics<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std
 }
 
 /// CPU camera sampling, independent of the registered GPU's `progressive` wire flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct CpuProgressiveOptions {
     pub samples_per_pixel: u32,
@@ -1003,7 +1003,7 @@ pub fn validate_cpu_denoise_image(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct RaytraceOptions {
     /// Zero selects a bounded native worker count; one keeps serial execution.
@@ -1623,7 +1623,7 @@ impl RaytraceOptions {
 }
 
 /// Fully resolved input; no mutable session, topology graph or GPU resources.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct ImageRequest {
     /// Transient visibility of the three implicit studio lights; never saved in a design.

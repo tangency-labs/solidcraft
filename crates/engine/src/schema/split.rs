@@ -22,7 +22,7 @@ use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlanePar
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
 /// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
 /// `tool_sheet` `body` is cut into its connected regions, each a surface body.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitBodyParams {
     /// The body to split, by name.
@@ -102,7 +102,7 @@ pub struct SplitBodyParams {
 /// Divide faces of a body along a plane, a face of another body (its surface extended), a
 /// sketch's curves (along the sketch's normal) or a sketch's 3D curves (along the faces' normal
 /// at them), without cutting the body: each face becomes several, and the body keeps its shape.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitFaceParams {
     /// The faces to split.
@@ -151,7 +151,7 @@ pub struct SplitFaceParams {
 }
 
 /// What of Split Body's tool body cuts (`tool_sheet`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSheet {
     /// The tool face's surface, extended.
@@ -174,7 +174,7 @@ pub enum TrimPlaneParam {
 }
 
 /// One result of splitting a solid by the trim planes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrimPieceParams {
     /// One side per plane in selection order, true for the positive side.

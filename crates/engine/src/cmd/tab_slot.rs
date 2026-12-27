@@ -151,7 +151,7 @@ fn feature_kind(cmd: &str, p: &Value) -> Result<FeatureKind> {
     }
     o.entry("clearance").or_insert_with(|| DEFAULT_CLEARANCE.into());
     relief_args(cmd, p, &mut o)?;
-    serde_json::from_value(Value::Object(o)).map_err(|e| bad(cmd, format!("invalid tab and slot: {e}")))
+    solidcraft_geom::path_de::from_value(Value::Object(o)).map_err(|e| bad(cmd, format!("invalid tab and slot: {e}")))
 }
 
 /// The router relief keys of `p` into the stored feature `o`: `relief` (none is left out),

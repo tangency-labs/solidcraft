@@ -1,9 +1,9 @@
 //! Environment editor commands; saved values retain the existing render setup format.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentParams {
     pub name: String,
@@ -27,7 +27,7 @@ pub struct EnvironmentResult {
 }
 
 /// Shared clear-coat numbers; the handler validates the renderer's exact domain.
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoatNumbers {
     pub weight: f64,
@@ -53,7 +53,7 @@ impl CoatNumbers {
     }
 }
 /// Paint flake numbers (docs/render-flakes.md); the handler validates their ranges.
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlakeNumbers {
     /// Share of the surface covered, 0..1.
@@ -90,7 +90,7 @@ impl FlakeNumbers {
         solidcraft_doc::render_coat::FlakeMaterial { coverage, size_mm, spread, depth, color, metallic, roughness }
     }
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CoatBindParams {
     pub name: String,
@@ -104,7 +104,7 @@ pub struct CoatBindParams {
     #[serde(default)]
     pub replace: bool,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CoatUnbindParams {
     pub name: String,

@@ -321,7 +321,7 @@ pub(crate) fn pattern_skip_members(v: &Value) -> std::result::Result<Vec<Pattern
             if !(source.as_u64().is_some() || source.as_str().is_some_and(|name| !name.trim().is_empty() && name.len() <= 4096)) {
                 return Err(WRONG);
             }
-            let member: PatternMemberKey = serde_json::from_value(member.clone()).map_err(|_| WRONG)?;
+            let member: PatternMemberKey = solidcraft_geom::path_de::from_value(member.clone()).map_err(|_| WRONG)?;
             let name = |text: &str| !text.is_empty() && text.len() <= 4096;
             let valid = match &member {
                 PatternMemberKey::Index(index) => *index < MAX_PATTERN_MEMBERS,

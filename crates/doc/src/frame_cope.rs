@@ -3,7 +3,7 @@
 //! is the kernel's, through `solidcraft_feature_frames::tube_cope_route`. No display mesh is used.
 
 use cad_values::{Vec2, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_feature_frames::tube_cope_route::{self as ops, Refusal, TemplateRefusal};
 
 use crate::{DocError, ModelBody, Result};
@@ -14,7 +14,7 @@ pub const MAX_CUTTERS: usize = 16;
 pub const MAX_TEMPLATE_SEGMENTS: usize = 65_536;
 
 /// Which end of the original ordered member path a cope treats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum End {
     Start,
@@ -32,7 +32,7 @@ impl End {
 }
 
 /// An axis-aligned box, as the kernel gave it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Bounds {
     pub min: Vec3,
     pub max: Vec3,
@@ -45,7 +45,7 @@ impl From<ops::Box3> for Bounds {
 }
 
 /// Local datum at an uncoped stock end's section centre; positive station goes into the member.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Terminal {
     pub origin: Vec3,
     pub axis: Vec3,
@@ -68,7 +68,7 @@ impl Terminal {
 }
 
 /// A mating member's outside cylinder, the retained cutter of a cope.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Cylinder {
     pub origin: Vec3,
     pub axis: Vec3,
@@ -86,7 +86,7 @@ pub struct Mate {
 }
 
 /// One retained end cut: the treated end, its cutters and how far it reaches into the stock.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Cut {
     pub end: End,
     pub cylinders: Vec<Cylinder>,
@@ -94,7 +94,7 @@ pub struct Cut {
 }
 
 /// Evaluated physical-member data. Only member creation and retained coping produce it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct RoundMember {
     pub radius: f64,
     pub wall: f64,

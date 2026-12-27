@@ -12,7 +12,7 @@
 //! and the plane.
 
 use cad_values::{Plane, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Body;
 
@@ -25,7 +25,7 @@ use crate::{DocError, Document, Mat, ModelState, Occurrence, PlaneRef, Result};
 pub const MAX_MIRRORS: usize = 10_000;
 
 /// An occurrence placed as the mirror image of another one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct OccurrenceMirror {
     /// The occurrence this relation places.
     pub occurrence: u64,

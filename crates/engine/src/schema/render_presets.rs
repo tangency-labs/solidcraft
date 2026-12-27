@@ -4,7 +4,7 @@
 //! unknown keys.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// `set`'s default: no change to the setup.
@@ -57,7 +57,7 @@ fn set_schema(_: &mut SchemaGenerator) -> Schema {
 /// without changing the design. `render.preset.apply` saves it, in one undo step, after that
 /// review. The camera, the output size, sampling, optical bindings and the design itself are
 /// kept. Needs a build with the bundled render library.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PresetParams {
     /// The native studio: `NATIVE-STUDIO-` and its number, as `render.library.list` with
@@ -86,7 +86,7 @@ pub struct PresetParams {
 /// Work out the GPU path tracer's fixed sampling budget for a quality profile: the image size,
 /// samples, depth and seed it asks for. Nothing is saved, and the design doesn't change. A
 /// profile the GPU path tracer can't meet whole is refused, never silently reduced.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QualityParams {
     /// The quality profile: `Q-` and its number, as `render.library.list` with `kind: quality`
@@ -108,7 +108,7 @@ fn variant_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// CPU quality context, deserialized with the renderer's original field types.
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CpuQuality {
     #[schemars(schema_with = "budget_schema")]

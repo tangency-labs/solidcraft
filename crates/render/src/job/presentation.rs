@@ -2,11 +2,11 @@
 //! regrading. Raw scene-linear samples are immutable; this is not denoising.
 use super::finishing::{Backdrop, Finishing};
 use super::{CancelToken, ErrorCode, JobError, JobId, Result, ToneMap};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Portable output intent. Exposure and the background remain owned by the image request.
 /// This contains presentation only; it never enables another transport integrator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputOptions {
     pub tone_map: ToneMap,
@@ -59,7 +59,7 @@ impl OutputOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct Presentation {
     pub exposure_ev: f64,

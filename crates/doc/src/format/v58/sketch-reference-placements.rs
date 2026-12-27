@@ -105,11 +105,11 @@ pub fn step(value: &mut Value) -> Result<()> {
     // Only assembly frames are needed. Unknown feature types in a newer file must not prevent
     // known sketches from capturing their saved context.
     let mut context = Document::new("sketch reference migration");
-    context.components = match serde_json::from_value(value.get("components").cloned().unwrap_or_else(|| json!([]))) {
+    context.components = match crate::json_budget::from_value_bounded(value.get("components").cloned().unwrap_or_else(|| json!([]))) {
         Ok(components) => components,
         Err(_) => return Ok(()),
     };
-    context.occurrences = match serde_json::from_value(value.get("occurrences").cloned().unwrap_or_else(|| json!([]))) {
+    context.occurrences = match crate::json_budget::from_value_bounded(value.get("occurrences").cloned().unwrap_or_else(|| json!([]))) {
         Ok(occurrences) => occurrences,
         Err(_) => return Ok(()),
     };
@@ -141,7 +141,7 @@ pub fn step(value: &mut Value) -> Result<()> {
         if author == 0 {
             continue;
         }
-        let plane = feature.get("plane").cloned().and_then(|p| serde_json::from_value::<PlaneRef>(p).ok());
+        let plane = feature.get("plane").cloned().and_then(|p| crate::json_budget::from_value_bounded::<PlaneRef>(p).ok());
         let frame = match plane.as_ref().and_then(crate::face_anchor::plane_face_anchor) {
             // A dangling attachment remains a feature error, not a reason to refuse the file.
             // Newer-file salvage also checks individual features without assembly context.
@@ -163,7 +163,9 @@ pub fn step(value: &mut Value) -> Result<()> {
             if link.get("sketch_placements").is_some() {
                 continue;
             }
-            let Some(source) = link.get("source").cloned().and_then(|s| serde_json::from_value::<solidcraft_sketch::LinkSource>(s).ok()) else {
+            let Some(source) =
+                link.get("source").cloned().and_then(|s| crate::json_budget::from_value_bounded::<solidcraft_sketch::LinkSource>(s).ok())
+            else {
                 continue;
             };
             let mut pins = Vec::new();

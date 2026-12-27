@@ -3275,7 +3275,7 @@ impl SolveApp {
             }
             "camera" => {
                 let Some(value) = reply.pointer("/view/camera").filter(|value| !value.is_null()) else { return };
-                let Ok(camera) = serde_json::from_value::<solidcraft_viewport::Camera>(value.clone()) else { return };
+                let Ok(camera) = solidcraft_geom::path_de::from_value::<solidcraft_viewport::Camera>(value.clone()) else { return };
                 self.session.camera = Some(camera);
                 self.follow_view_request(true);
             }
@@ -3362,7 +3362,7 @@ fn apply_background_plugin_view(session: &mut solidcraft_engine::Session, cam: &
         },
         "camera" => {
             let Some(value) = reply.pointer("/view/camera").filter(|value| !value.is_null()) else { return };
-            let Ok(mut camera) = serde_json::from_value::<solidcraft_viewport::Camera>(value.clone()) else { return };
+            let Ok(mut camera) = solidcraft_geom::path_de::from_value::<solidcraft_viewport::Camera>(value.clone()) else { return };
             if camera.is_valid() {
                 camera.up = cam.up;
                 *cam = camera;

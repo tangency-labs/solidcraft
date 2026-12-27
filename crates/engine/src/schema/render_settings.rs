@@ -88,7 +88,7 @@ pub(super) fn setup_patch_schema(description: &str) -> Schema {
 
 /// Give every saved render setup and the defaults a new one starts from, or one setup by name.
 /// Nothing is changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GetParams {
     /// The saved setup, by name: trimmed, at most 128 bytes, with no control characters. Left out
@@ -104,7 +104,7 @@ fn optional_setup_name_schema(generator: &mut SchemaGenerator) -> Schema {
 
 /// Change a render setup's fields, or make a new setup from the defaults with them; the fields
 /// left out keep their values. One undo step, none when nothing changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SetParams {
     // Both keys are required, so the check refuses a call without one ("`name` is required")

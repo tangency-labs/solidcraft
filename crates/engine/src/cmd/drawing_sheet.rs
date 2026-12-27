@@ -144,12 +144,12 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         sheet.name = name.as_str().ok_or_else(|| bad(cmd, "`name` must be text"))?.to_string();
     }
     if let Some(size) = p.get("size") {
-        sheet.sheet.size = serde_json::from_value::<SheetSize>(size.clone())
+        sheet.sheet.size = solidcraft_geom::path_de::from_value::<SheetSize>(size.clone())
             .map_err(|_| bad(cmd, "`size` is {\"standard\": \"a3\"} or {\"custom\": {\"sides_mm\": [w, h]}}"))?;
     }
     if let Some(orientation) = p.get("orientation") {
-        sheet.sheet.orientation =
-            serde_json::from_value::<Orientation>(orientation.clone()).map_err(|_| bad(cmd, "`orientation` is landscape or portrait"))?;
+        sheet.sheet.orientation = solidcraft_geom::path_de::from_value::<Orientation>(orientation.clone())
+            .map_err(|_| bad(cmd, "`orientation` is landscape or portrait"))?;
     }
     let lost = match p.get("title_block") {
         None => Vec::new(),
@@ -158,7 +158,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         Some(Value::String(name)) if name == "iso-7200" => sheet.set_title_block(Some(title_block::iso_7200_block())),
         Some(Value::String(name)) if name == "compact" => sheet.set_title_block(Some(title_block::compact_block())),
         Some(block) => {
-            let block = serde_json::from_value::<TitleBlock>(block.clone()).map_err(|e| bad(cmd, format!("`title_block`: {e}")))?;
+            let block = solidcraft_geom::path_de::from_value::<TitleBlock>(block.clone()).map_err(|e| bad(cmd, format!("`title_block`: {e}")))?;
             sheet.set_title_block(Some(block))
         }
     };
@@ -190,7 +190,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         None => {}
         Some(Value::Null) => sheet.scale = None,
         Some(scale) => {
-            let scale = serde_json::from_value::<Scale>(scale.clone()).map_err(|e| bad(cmd, format!("`scale`: {e}")))?;
+            let scale = solidcraft_geom::path_de::from_value::<Scale>(scale.clone()).map_err(|e| bad(cmd, format!("`scale`: {e}")))?;
             sheet.scale = Some(scale);
         }
     }

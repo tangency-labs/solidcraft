@@ -34,7 +34,7 @@ pub use kept::NameNow;
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
 /// Which normal a [`LinkSource::OnSurface`] curve is projected along onto its face.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceDirection {
     /// The normal of the sketch that holds the link (designs saved before #6994 mean this).
@@ -70,7 +70,7 @@ pub struct PickedSide {
 }
 
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum HelixInput {
     /// The turns: the helix runs the face's height (or to its end point), the pitch follows.
@@ -84,7 +84,7 @@ pub enum HelixInput {
 
 /// Where a [`LinkSource::Helix`] starts or ends: at an angle about the face's axis (degrees), or
 /// at a point (in the frame of the link's `at`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum HelixEnd {
     Angle(f64),
@@ -99,7 +99,7 @@ impl Default for HelixEnd {
 
 /// Which way a [`LinkSource::Helix`] winds, seen from its start looking along the face's axis
 /// toward its end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum HelixDirection {
     /// Clockwise: a right-hand helix.
@@ -113,7 +113,7 @@ pub enum HelixDirection {
 /// and [`HelixInput::TurnsAndPitch`], `pitch` (mm per turn) with [`HelixInput::Pitch`] and
 /// [`HelixInput::TurnsAndPitch`]. The turns are a target: the helix makes the nearest number of
 /// turns that ends at its end angle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct HelixSpec {
     #[serde(default)]
     pub input: HelixInput,
@@ -130,7 +130,7 @@ pub struct HelixSpec {
 }
 
 /// How the geometry was brought in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkKind {
     /// Projected onto the sketch plane along its normal.
@@ -146,7 +146,7 @@ pub enum LinkKind {
 
 /// What a link refers to. Model geometry is referenced by a point on it plus the body name and
 /// re-found on every recompute (like fillet edges), so it follows upstream edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LinkSource {
     /// A body edge through `at`.
@@ -264,7 +264,7 @@ pub enum LinkSource {
 /// Expressions behind a text's position, height, angle, spacing, words and font family.
 /// `LinkSource::Text` keeps the last values. The document evaluates the expressions against
 /// its parameters before rebuilding the outlines (`Document::apply_text_values`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct TextExprs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -434,7 +434,7 @@ pub fn sketch_axis_geom(name: &str) -> Option<LinkGeom> {
 
 /// A source sketch's component frame relative to the author when a link was made.
 /// The document keeps source geometry live while assembly motion leaves this relationship fixed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct SketchPlacement {
     pub sketch: u64,
@@ -463,7 +463,7 @@ impl SectionReading {
 }
 
 /// One link and its state.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Link {
     pub id: String,
     #[serde(default)]
@@ -561,7 +561,7 @@ pub const MAX_PLACEMENT_PATH: usize = 64;
 /// placement of the same part does not, and moving both together leaves it where it is. A
 /// source point the link keeps is in the source body's own frame, so it stays on the body
 /// wherever that placement goes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct LinkPlacement {
     pub source: Vec<u64>,

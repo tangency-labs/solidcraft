@@ -997,7 +997,7 @@ pub(super) fn flange_corners(s: &Session, p: &Value, cmd: &str) -> Result<Vec<so
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            serde_json::from_value::<crate::schema::sheet::FlangeCornerParams>(item.clone())
+            solidcraft_geom::path_de::from_value::<crate::schema::sheet::FlangeCornerParams>(item.clone())
                 .map_err(|error| bad(cmd, format!("corner {}: {error}", index + 1)))?;
             read_corner_join(s, item, cmd)
         })
@@ -1018,7 +1018,7 @@ fn read_corner_join(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc:
     let covering = source("covering")?;
     let covered = source("covered")?;
     let kind = match p.get("kind").filter(|value| !value.is_null()) {
-        Some(value) => serde_json::from_value::<CornerJoinKind>(value.clone()).map_err(|error| bad(cmd, format!("kind: {error}")))?,
+        Some(value) => solidcraft_geom::path_de::from_value::<CornerJoinKind>(value.clone()).map_err(|error| bad(cmd, format!("kind: {error}")))?,
         None => CornerJoinKind::default(),
     };
     let overlap = if kind == CornerJoinKind::PartialOverlap {

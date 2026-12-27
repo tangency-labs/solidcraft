@@ -17,7 +17,7 @@ use crate::params;
 /// Rebuild one face of a surface body so that its boundary nearest a picked edge chain of another
 /// body lies on that chain and repeats that body's shape there up to `order`, while the opposite
 /// boundary keeps its place. The body keeps its name: a match changes it rather than making one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MatchSurfaceParams {
     /// The surface body whose face is rebuilt, by name.

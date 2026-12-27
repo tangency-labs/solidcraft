@@ -434,7 +434,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         // Any items named beside the scope go too.
         if let Some(Value::Array(a)) = p.get("items") {
             for v in a.iter().take(10_000) {
-                let x = serde_json::from_value::<Sel>(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))?.in_edited_sketch(s);
+                let x =
+                    solidcraft_geom::path_de::from_value::<Sel>(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))?.in_edited_sketch(s);
                 if !items.contains(&x) {
                     items.push(x);
                 }
@@ -446,7 +447,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) if a.len() <= 10_000 => a
                 .iter()
-                .map(|v| serde_json::from_value::<Sel>(v.clone()).map(|x| x.in_edited_sketch(s)).map_err(|e| bad(cmd, format!("bad item {v}: {e}"))))
+                .map(|v| {
+                    solidcraft_geom::path_de::from_value::<Sel>(v.clone())
+                        .map(|x| x.in_edited_sketch(s))
+                        .map_err(|e| bad(cmd, format!("bad item {v}: {e}")))
+                })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(bad(cmd, "`items` must be a list of selection items")),
         }

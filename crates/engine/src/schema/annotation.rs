@@ -14,7 +14,7 @@ use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, Stan
 /// construction plane by name), `{view: "front"}` (a fixed plane square to a standard view:
 /// front, back, top, bottom, right or left, through the origin), or `{face}` (a planar face by
 /// persistent name, which the plane follows), each moved `offset_mm` along its normal.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlaneOnParam {
     Plane(String),
@@ -23,7 +23,7 @@ pub enum PlaneOnParam {
 }
 
 /// What `annotation.plane.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAddParams {
@@ -40,7 +40,7 @@ pub struct PlaneAddParams {
 }
 
 /// An annotation plane's changes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneSet {
@@ -50,7 +50,7 @@ pub struct PlaneSet {
 }
 
 /// What `annotation.plane.edit` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneEditParams {
@@ -59,7 +59,7 @@ pub struct PlaneEditParams {
 }
 
 /// One annotation plane by id.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneParams {
@@ -67,7 +67,7 @@ pub struct PlaneParams {
 }
 
 /// What `annotation.plane.list` takes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneListParams {
@@ -104,7 +104,7 @@ pub struct PlaneListResult {
 /// ends where it is picked), `{edge, along?}` an edge (the leader ends `along` it, 0 to 1 from its
 /// start; default its middle), or `{dimension}` a size dimension on the same plane (its constraint
 /// id).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelControlsParam {
     Face(FaceParam),
@@ -117,7 +117,7 @@ pub enum ModelControlsParam {
 }
 
 /// What `annotation.frame.add` takes: `drawing.gdt.frame.add`'s parameters on a plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameAddParams {
@@ -145,7 +145,7 @@ pub struct FrameAddParams {
 }
 
 /// A frame's changes: each given field replaces the frame's.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameSet {
@@ -161,7 +161,7 @@ pub struct FrameSet {
 }
 
 /// What `annotation.frame.edit` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameEditParams {
@@ -172,7 +172,7 @@ pub struct FrameEditParams {
 }
 
 /// One frame by id.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameParams {
@@ -180,7 +180,7 @@ pub struct FrameParams {
 }
 
 /// What `annotation.datum.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumAddParams {
@@ -196,7 +196,7 @@ pub struct DatumAddParams {
 }
 
 /// A datum's changes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumSet {
@@ -206,7 +206,7 @@ pub struct DatumSet {
 }
 
 /// What `annotation.datum.edit` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumEditParams {
@@ -217,7 +217,7 @@ pub struct DatumEditParams {
 }
 
 /// One datum by id.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumParams {
@@ -225,7 +225,7 @@ pub struct DatumParams {
 }
 
 /// What `annotation.standard` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StandardParams {
@@ -255,7 +255,7 @@ pub enum ModelPickKind {
 
 /// What `annotation.choices` takes: `pick` for what a kind of pick allows, or `plane` and
 /// `controls` for what fits the picked face, edge or dimension itself.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ChoicesParams {
@@ -391,7 +391,7 @@ pub struct ChangeResult {
 }
 
 /// What `annotation.list` takes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ListParams {
@@ -405,7 +405,7 @@ pub struct ListParams {
 }
 
 /// An annotation kind.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KindParam {
     Frame,
@@ -420,7 +420,7 @@ pub struct ListResult {
 }
 
 /// What `annotation.begin` takes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct BeginParams {
@@ -441,7 +441,7 @@ pub struct ModeResult {
 }
 
 /// What `annotation.check` takes.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckParams {

@@ -2,10 +2,10 @@
 //! plan the planner returns (`crate::living_hinge`): the slots in the hinge frame, the rows and
 //! the lattice slots left out. Plain data: the lattice, the edge rules and the report's sums are
 //! the planner's.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// What happens to slots the edges cross.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum HingeClip {
     /// Of two neighbouring rows, the one whose slot centre is nearer the plate's edge runs out
@@ -19,7 +19,7 @@ pub enum HingeClip {
 }
 
 /// The pattern's parameters, in mm.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct LivingHingeSpec {
     /// A slot's length tip to tip, round ends included.
     pub slot_length: f64,
@@ -38,7 +38,7 @@ pub struct LivingHingeSpec {
 }
 
 /// How a slot came about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotKind {
     /// A lattice slot cut as it is.
@@ -50,7 +50,7 @@ pub enum SlotKind {
 }
 
 /// One planned slot, in the hinge frame.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct HingeSlot {
     /// The row index.
     pub row: i64,
@@ -70,7 +70,7 @@ pub struct HingeSlot {
 }
 
 /// The plan: the slots, the rows holding one and the lattice slots left out.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct LivingHingePlan {
     /// Slots sorted by row, then along it.
     pub slots: Vec<HingeSlot>,

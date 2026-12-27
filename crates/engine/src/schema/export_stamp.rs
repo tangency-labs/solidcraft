@@ -2,10 +2,10 @@
 //! `drawing.export` and a STEP `file.export` report they stamped, and `file.verify_export`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Check an exported drawing PDF or SVG, or a STEP file, against the design it was made from.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct VerifyExportParams {

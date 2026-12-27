@@ -69,7 +69,7 @@ fn diameters_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// `inspect.hole_stacks`: find the holes that line up through two or more touching bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HoleStacksParams {
     /// The bodies to look at (default: every body but already placed standard parts).

@@ -16,7 +16,7 @@ pub const MAX_VARIANTS: usize = 12;
 pub const MAX_VARIANT_PARAMETERS: usize = 16;
 
 /// Compare independent sets of parameter values without editing the design.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterVariantsParams {
     /// Candidates to evaluate, in order, each starting from the open design.
@@ -24,7 +24,7 @@ pub struct ParameterVariantsParams {
     pub variants: Vec<ParameterVariant>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterVariant {
     /// A unique nonblank label, at most 80 bytes.
@@ -87,7 +87,7 @@ pub struct VariantResult {
 /// Rebuild the design in a copy at each value of a parameter and report what fails, turns over
 /// or loses its reference there, against the design as it is. The design itself isn't changed.
 /// Give `values`, or `from` and `to`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = parameter_required)]
 pub struct ParameterSweepParams {
     /// The parameter, by name, as `parameters.list` lists it.

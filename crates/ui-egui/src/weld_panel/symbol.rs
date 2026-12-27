@@ -84,7 +84,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
     };
     // the spots where they are, for a row labelled once (`WeldSettings::spot_row`)
     let spot_picks: Vec<solidcraft_engine::doc::weld::WeldPick> = if state.weld_type == WeldType::Spot && state.spots_grouped {
-        state.spot_points.iter().filter_map(|p| serde_json::from_value(serde_json::json!({ "point": p })).ok()).collect()
+        state.spot_points.iter().filter_map(|p| solidcraft_geom::path_de::from_value(serde_json::json!({ "point": p })).ok()).collect()
     } else {
         Vec::new()
     };

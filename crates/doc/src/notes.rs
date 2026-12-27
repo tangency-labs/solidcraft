@@ -16,7 +16,7 @@ pub const MAX_NOTE_CHARS: usize = 4000;
 
 /// A note: an anchor point in model space (mm, design coordinates) and the text shown at
 /// its projection. The callout always faces the screen because it is drawn in screen space.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Note {
     #[serde(deserialize_with = "read_numbered_note_id")]
     pub id: ObjectId,

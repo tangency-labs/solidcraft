@@ -12,12 +12,12 @@ const MAX_POINTS: usize = 1000;
 /// A method's params as `T`; no params (`null`) reads as `{}`.
 pub(crate) fn parse<T: DeserializeOwned>(p: &Value) -> Result<T, String> {
     let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
-    serde_json::from_value(p).map_err(|e| format!("bad params: {e}"))
+    solidcraft_geom::path_de::from_value(p).map_err(|e| format!("bad params: {e}"))
 }
 
 /// A field as `T`, `None` when it is absent.
 fn field<T: DeserializeOwned>(p: &Value, k: &str) -> Result<Option<T>, String> {
-    p.get(k).map(|v| serde_json::from_value(v.clone()).map_err(|e| format!("bad `{k}`: {e}"))).transpose()
+    p.get(k).map(|v| solidcraft_geom::path_de::from_value(v.clone()).map_err(|e| format!("bad `{k}`: {e}"))).transpose()
 }
 
 fn yes() -> bool {
@@ -34,7 +34,7 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 #[serde(try_from = "RawXy")]
 pub(crate) struct Xy(pub egui::Pos2);
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 struct RawXy {
     x: f64,
     y: f64,
@@ -51,7 +51,7 @@ impl TryFrom<RawXy> for Xy {
 }
 
 /// A pointer button by name, the left one when left out.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Button {
     #[default]
@@ -71,7 +71,7 @@ impl Button {
 }
 
 /// The modifier keys a request holds down, none when left out.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 pub(crate) struct Mods {
     shift: bool,
@@ -129,7 +129,7 @@ impl IdOrName {
 }
 
 /// `engine.execute {command, params?}` (`id` for `command` too).
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Execute {
     #[serde(alias = "id")]
     pub command: String,
@@ -152,7 +152,7 @@ impl Execute {
 }
 
 /// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, discard?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
     #[serde(default = "yes")]
@@ -191,7 +191,7 @@ pub(crate) struct Click {
 }
 
 /// `ui.drag {x0, y0, x1, y1, button?, shift?, ctrl?, alt?, steps?, hold?, hold_end?, via?, chord?, chord_tap?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Drag {
     pub x0: f64,
     pub y0: f64,
@@ -227,7 +227,7 @@ impl Drag {
 }
 
 /// `ui.scroll {x, y, delta?, ctrl?, alt?, hold_modifiers?, unit?}`: `unit` is checked where it is read, as `point` or `line`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Scroll {
     #[serde(flatten)]
     pub at: Xy,
@@ -248,7 +248,7 @@ impl Scroll {
 }
 
 /// `ui.key {key, shift?, ctrl?, alt?, cmd?, pressed?}`: without `pressed`, a press and a release.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct KeyPress {
     pub key: Key,
     #[serde(default)]
@@ -271,14 +271,14 @@ impl KeyPress {
 }
 
 /// `ui.text {text}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Text {
     #[serde(default)]
     pub text: String,
 }
 
 /// `ui.file {path, insert?, units?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct File {
     pub path: String,
     #[serde(default)]
@@ -288,33 +288,33 @@ pub(crate) struct File {
 }
 
 /// `ui.handles {prefix?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Handles {
     #[serde(default)]
     pub prefix: String,
 }
 
 /// `ui.editFeature {feature}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct EditFeature {
     pub feature: IdOrName,
 }
 
 /// `ui.dialogInput {index?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct DialogInput {
     #[serde(default)]
     pub index: usize,
 }
 
 /// `ui.confirm {accept?}`: without `accept`, what the confirmation lists.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Confirm {
     pub accept: Option<bool>,
 }
 
 /// `ui.shortcut {command, key?, slot?, replace?}`: without `key`, the command's keys.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Shortcut {
     pub command: String,
     pub key: Option<String>,
@@ -324,13 +324,13 @@ pub(crate) struct Shortcut {
 }
 
 /// `ui.workspace {workspace?}`: built-in name or `plugin:<package>/<workspace>`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct WorkspaceParams {
     pub workspace: Option<String>,
 }
 
 /// `ui.home {open?, sample?}`: `sample` is checked where it is read, against the samples there are.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Home {
     pub open: Option<bool>,
     #[serde(default, deserialize_with = "present")]
@@ -338,7 +338,7 @@ pub(crate) struct Home {
 }
 
 /// `ui.view {view?, animate?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct View {
     #[serde(default = "View::home")]
     pub view: String,
@@ -353,7 +353,7 @@ impl View {
 }
 
 /// `ui.start {command, params?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Start {
     pub command: String,
     #[serde(default)]
@@ -391,7 +391,7 @@ impl Menu {
 }
 
 /// `ui.help {item?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Help {
     pub item: Option<String>,
 }
@@ -399,7 +399,7 @@ pub(crate) struct Help {
 /// `ui.render {path?, width?, height?, grid?, axes?, threads?, labels?, transparent?, supersample?,
 /// isolate?, hide?, opacity?, fit?}`: `grid` and `axes` as the window shows them when left out; cosmetic
 /// thread marks drawn unless `threads` is false; `supersample` 1 or 2, the device's default when left out.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Render {
     pub path: Option<String>,
     #[serde(default = "Render::default_width")]
@@ -428,7 +428,7 @@ impl Render {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum RenderLabels {
     Bodies,
@@ -444,19 +444,19 @@ impl Render {
 }
 
 /// `ui.screenshot {path?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Screenshot {
     pub path: Option<String>,
 }
 
 /// `ui.menuPick {item}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct MenuPick {
     pub item: String,
 }
 
 /// `ui.rename {text?, commit?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Rename {
     pub text: Option<String>,
     #[serde(default = "yes")]
@@ -464,13 +464,13 @@ pub(crate) struct Rename {
 }
 
 /// `ui.window {action}` and `ui.capture {action?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Action {
     pub action: Option<String>,
 }
 
 /// `app.quit {force?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct Quit {
     #[serde(default = "yes")]
     pub ask: bool,
@@ -481,7 +481,7 @@ pub(crate) struct Quit {
 /// `assistant.read {document?, since?, limit?, summary_only?, include_model_summary?}` (#23624,
 /// #24085): `document` is a tab's document id, tab id, path or title (the shown tab when left
 /// out); `since` the first transcript item to return (the newest `limit` when left out).
-#[derive(Default, Deserialize)]
+#[derive(Default, solidcraft_derive::DeserializePath)]
 pub(crate) struct AssistantRead {
     pub document: Option<IdOrName>,
     pub since: Option<u64>,
@@ -493,14 +493,14 @@ pub(crate) struct AssistantRead {
 }
 
 /// `assistant.send {prompt, document?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct AssistantSend {
     pub prompt: String,
     pub document: Option<IdOrName>,
 }
 
 /// `assistant.stop {document?}`.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct AssistantStop {
     pub document: Option<IdOrName>,
 }
@@ -508,7 +508,7 @@ pub(crate) struct AssistantStop {
 /// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
 /// conversation to a fresh zero-context session (leaving the person's unsent composer text and
 /// the design geometry untouched), and optionally switch the tab's agent profile.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 pub(crate) struct AssistantReset {
     pub document: Option<IdOrName>,
     pub agent: Option<String>,
@@ -517,7 +517,7 @@ pub(crate) struct AssistantReset {
 /// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
 /// (#24085): wait without polling until an Assistant tab settles, pauses for approval, emits items
 /// past `since`, closes, or `timeout_ms` elapses.
-#[derive(Default, Deserialize)]
+#[derive(Default, solidcraft_derive::DeserializePath)]
 pub(crate) struct AssistantWait {
     pub document: Option<IdOrName>,
     pub documents: Option<Vec<IdOrName>>,
@@ -540,7 +540,7 @@ pub(crate) struct Points<T> {
 
 fn first_points<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
     let all = Vec::<Value>::deserialize(d)?;
-    all.into_iter().take(MAX_POINTS).map(|v| serde_json::from_value(v).map_err(serde::de::Error::custom)).collect()
+    all.into_iter().take(MAX_POINTS).map(|v| solidcraft_geom::path_de::from_value(v).map_err(serde::de::Error::custom)).collect()
 }
 
 /// What `ui.at` finds the screen point of: one of these, tried in this order.

@@ -258,7 +258,7 @@ impl<'de> serde::de::Visitor<'de> for ResourceSeed {
         f.write_str("a complete Radiance HDR resource with kind and base64 data")
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<HdrResource, A::Error> {
-        #[derive(Deserialize)]
+        #[derive(solidcraft_derive::DeserializePath)]
         #[serde(rename_all = "snake_case")]
         enum Kind {
             RadianceHdr,
@@ -438,7 +438,7 @@ impl<'de> serde::de::Visitor<'de> for ResourceBudget {
             Data,
             HdrBlob,
         }
-        #[derive(Deserialize)]
+        #[derive(solidcraft_derive::DeserializePath)]
         #[serde(rename_all = "snake_case")]
         enum Kind {
             RadianceHdr,
@@ -532,7 +532,7 @@ pub(crate) fn json_base64_length(raw: &str, maximum: usize) -> Result<usize> {
 }
 
 /// Persistent CPU controls; unlike GPU, CPU always requires declared sRGB/D65 primaries.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CpuHdrEnvironment {
     pub resource: HdrId,
@@ -561,7 +561,7 @@ impl CpuHdrEnvironment {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct GpuHdrEnvironment {
     pub resource: HdrId,

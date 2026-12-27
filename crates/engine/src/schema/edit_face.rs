@@ -311,7 +311,7 @@ fn body_schema(_: &mut SchemaGenerator) -> Schema {
 /// offset field over the face and added again whenever the design is evaluated, so the edit
 /// follows the face through upstream changes. Analytic faces are refused (not supported yet). One
 /// undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EditFaceParams {
     /// The body the face is on; else the body the pick finds.
@@ -332,7 +332,7 @@ pub struct EditFaceParams {
 
 /// `form.edit_face`'s parameters: the face whose control net Form mode opens as its cage, and
 /// what its sides keep when Finish adds the Edit Face.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EditFaceInFormParams {
     /// The body the face is on; else the body the pick finds.

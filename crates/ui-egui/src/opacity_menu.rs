@@ -62,7 +62,7 @@ impl Targets {
     /// The targets `params` gives back, as [`Self::params`] wrote them.
     fn of(p: &Value) -> Targets {
         fn list<T: serde::de::DeserializeOwned>(p: &Value, key: &str) -> Vec<T> {
-            p.get(key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+            p.get(key).and_then(|v| solidcraft_geom::path_de::from_value(v.clone()).ok()).unwrap_or_default()
         }
         Targets { bodies: list(p, "bodies"), paths: list(p, "paths") }
     }

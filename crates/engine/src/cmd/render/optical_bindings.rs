@@ -36,7 +36,7 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &OpticalBindi
         let mut value = serde_json::to_value(optics).map_err(|e| bad(command, e.to_string()))?;
         value["body_index"] = json!(index);
         value["body_name"] = json!(name);
-        serde_json::from_value(value).map_err(|e| bad(command, e.to_string()))
+        solidcraft_geom::path_de::from_value(value).map_err(|e| bad(command, e.to_string()))
     })
 }
 

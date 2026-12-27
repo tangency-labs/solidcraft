@@ -46,7 +46,7 @@ fn segments_required(schema: &mut Schema) {
 }
 
 /// Place points that divide curves into pieces of equal length.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = segments_required)]
 pub struct DivideParams {
     /// The sketch: its feature id or name. Default: the one being edited.

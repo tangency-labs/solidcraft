@@ -184,7 +184,7 @@ fn rename(name: &mut String, at: Option<Vec3>, on: Option<&str>, to: Rename<'_>)
 fn rename_in(v: &mut Value, to: Rename<'_>) {
     match v {
         Value::Object(o) => {
-            let at = o.get("at").and_then(|at| serde_json::from_value::<Vec3>(at.clone()).ok());
+            let at = o.get("at").and_then(|at| crate::json_budget::from_value_bounded::<Vec3>(at.clone()).ok());
             let on = o.get("body").and_then(Value::as_str).map(str::to_owned);
             let face = o.get("type").and_then(Value::as_str) == Some("face");
             for (key, x) in o.iter_mut() {
@@ -210,7 +210,7 @@ fn rename_typed<T: serde::Serialize + serde::de::DeserializeOwned>(value: &mut T
     let mut after = before.clone();
     rename_in(&mut after, to);
     if after != before
-        && let Ok(new) = serde_json::from_value(after)
+        && let Ok(new) = crate::json_budget::from_value_bounded(after)
     {
         *value = new;
     }

@@ -34,8 +34,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Current Vi
     .params("camera: Camera (current view); hidden?: omit|dashed (default omit); tolerance?: 0.0001..1 mm (curve chord tolerance, default 0.01); curves?: lines|arcs (lines, default, writes the short lines the view is built from; arcs writes visible circles and arcs as CIRCLE and ARC); tangent_edges?: bool (default true; false leaves out the edges where two faces run smoothly into each other, as a flat face into a fillet; one that is also the outline stays); zero?: target|origin (where the drawing's 0,0 is: the camera target, default, or the model origin as seen from the camera); section?: [{origin, normal}] (up to 6 planes the view is cut with, the normal side left out, the cut faces' outlines drawn; default the session's Section Analysis, [] draws bodies whole); path?: .dxf file (else returns dxf text). Visible placed bodies and shown sketches' profile curves (no construction geometry, points, dimensions or constraints); 2D LINE/LWPOLYLINE entities on VISIBLE/HIDDEN layers (sketch curves on SKETCH), mm; finished sketches are hidden behind bodies, the active sketch is drawn on top; perspective projected onto the camera target plane; no viewport crop or overlays.")];
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    let cam: Camera =
-        serde_json::from_value(p.get("camera").cloned().ok_or_else(|| bad(CMD, "camera is required"))?).map_err(|_| bad(CMD, "invalid camera"))?;
+    let cam: Camera = solidcraft_geom::path_de::from_value(p.get("camera").cloned().ok_or_else(|| bad(CMD, "camera is required"))?)
+        .map_err(|_| bad(CMD, "invalid camera"))?;
     if !cam.is_valid()
         || !(0.0..std::f64::consts::PI).contains(&cam.fov)
         || cam.pitch.abs() > std::f64::consts::FRAC_PI_2
@@ -216,8 +216,8 @@ fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
     let given: Vec<(Vec3, Vec3)> = match p.get("section") {
         None => s.section.iter().map(|plane| (plane.origin, plane.normal)).collect(),
         Some(v) => {
-            let planes: Vec<DxfSectionPlane> =
-                serde_json::from_value(v.clone()).map_err(|_| bad(CMD, "section must be a list of planes, each with an origin and a normal"))?;
+            let planes: Vec<DxfSectionPlane> = solidcraft_geom::path_de::from_value(v.clone())
+                .map_err(|_| bad(CMD, "section must be a list of planes, each with an origin and a normal"))?;
             if planes.len() > solidcraft_viewport::MAX_SECTION_PLANES {
                 return Err(bad(CMD, format!("a section cuts with at most {} planes", solidcraft_viewport::MAX_SECTION_PLANES)));
             }

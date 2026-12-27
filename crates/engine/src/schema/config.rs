@@ -22,12 +22,12 @@ use crate::params::{self, MAX_STRING_LIST, json_brief};
 
 /// The configuration table: its columns, rows and rules, the active row, and whether the design
 /// still matches it. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigTableParams {}
 
 /// Read the configuration table, optionally leaving out its cell values and rules.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigTableReadParams {
     /// `short` returns column keys, row ids and names, the row count and active row. Default: full.
@@ -40,7 +40,7 @@ pub struct ConfigTableReadParams {
 /// fails in it (#28994): failing features in `errors`, and on the row (`failures`, `warnings`,
 /// `sketches`) also the joints it breaks, the face colours it can't place, and sketches that
 /// keep their last shape. `refuse_failures` refuses such a row instead, changing nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigRowParams {
     /// The row, by name or by id.
@@ -54,7 +54,7 @@ pub struct ConfigRowParams {
 }
 
 /// Activate a configuration, optionally returning only its active row, errors and body changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigActivateParams {
     #[serde(flatten)]
@@ -67,7 +67,7 @@ pub struct ConfigActivateParams {
 /// Take the design's current values into a configuration row: each of its cells becomes what the
 /// design has now for that column. Only the table's columns are taken; changes to features and
 /// parameters the table has no column for are listed, not added. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigUpdateParams {
     /// The row, by name or id; the active row when left out.
@@ -114,7 +114,7 @@ fn row<'de, D: Deserializer<'de>>(d: D) -> Result<RowRef, D::Error> {
 /// components' materials and looks, each filled in every row with the design's current value. A
 /// column the table has is left as it is. With no rows yet, a "Default" row takes the current
 /// values and becomes the active row. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigConfigureParams {
     /// Parameters to configure, by name, as `parameters.list` gives them.
@@ -162,7 +162,7 @@ pub struct ConfigConfigureParams {
 /// `feature`, `joint`, `occurrence`, `material`, `appearance`, `component_appearance`, `face_appearance` and `folder`.
 /// An added column is filled in every row with the design's current value; the rows are checked
 /// against the table's rules afterwards. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = exactly_one_target)]
 pub struct ConfigColumnParams {
     /// A parameter, by name: its value in each row.
@@ -213,7 +213,7 @@ pub struct ConfigColumnParams {
 /// against the table's rules, and a parameter value against the parameters it drives, before
 /// anything changes. The design keeps its active row's values until a row is activated. One undo
 /// step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigRowEditParams {
     /// The row, by name (1 to 128 bytes once spaces at either end are dropped) or by id. A name the
@@ -252,7 +252,7 @@ pub struct ConfigRowEditParams {
 }
 
 /// How configuration commands reply.
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RowReplyKind {
     /// The command's complete result.
@@ -266,7 +266,7 @@ pub enum RowReplyKind {
 /// suppressions from conditions, in the order they run. Give `rule`, `rules`, or `id` with
 /// `delete` or `index`. Every row is then checked against the rules; if one fails, nothing
 /// changes. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigRuleParams {
     /// A rule to add, or to replace the rule with its id.
@@ -923,7 +923,7 @@ pub struct ConfigRowReply {
 /// Rebuild every configuration row on a copy of the design, one after another, and remember on
 /// each row the features and sketches that fail in it (the table's `failures`). The design and
 /// its history are unchanged.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigRebuildAllParams {}
 

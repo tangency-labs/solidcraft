@@ -48,7 +48,7 @@ pub(super) fn ignore_thread_engagement_key<'de, D: Deserializer<'de>>(d: D) -> R
 /// Find the solid bodies that overlap, and those closer than `clearance`, in world placement.
 /// Distances are measured on the exact faces and edges; the meshes only rule pairs out. Mesh
 /// bodies aren't measured: each is listed in `unchecked`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClearanceParams {
     /// The bodies to check (default: every solid body but those in `against`).

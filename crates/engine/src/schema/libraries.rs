@@ -3,12 +3,12 @@
 //! like them, a contract refuses unknown keys.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use solidcraft_io::catalog::{Catalog, Definition, FORMAT, Provenance, V1_FORMAT};
 
 /// Read a local library file and check it, without changing the design.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryInspectParams {
     /// The library file (`solidcraft-library/1` or `/2` JSON, at most 4 MiB).
@@ -17,7 +17,7 @@ pub struct LibraryInspectParams {
 
 /// Write the looks assigned in this design and its own physical materials to a library file.
 /// The design is never changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryExportParams {
     /// Where to write it: a `.json` file.
@@ -57,7 +57,7 @@ fn default_format() -> String {
 
 /// Copy one library entry, at an exact revision, into this design in one undo step: an
 /// appearance onto bodies, faces or components, or a physical material (assigned to bodies).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryApplyParams {
     /// The library file.
@@ -78,7 +78,7 @@ pub struct LibraryApplyParams {
 }
 
 /// What a library entry is copied onto: at most 1024 targets in all.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryTargets {
     /// Bodies, by name.
@@ -93,7 +93,7 @@ pub struct LibraryTargets {
 }
 
 /// A face, by its body and a point on it.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryFace {
     /// The body's name.
@@ -281,7 +281,7 @@ fn applied_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// List the library places: the built-in library, My Library and the user's places, in the
 /// order their libraries are used. Reads no files: it answers from what the session holds.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPlacesListParams {}
 
@@ -332,7 +332,7 @@ pub struct ListedLibrary {
 }
 
 /// Add a library place. The app keeps the list: the engine checks the change and echoes it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPlacesAddParams {
     /// The place's folder: an absolute path, at most 4096 bytes.
@@ -348,7 +348,7 @@ pub struct LibraryPlacesAddParams {
 }
 
 /// Remove a library place from the list. Its files are left as they are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPlacesRemoveParams {
     /// The place's folder, as listed.
@@ -356,7 +356,7 @@ pub struct LibraryPlacesRemoveParams {
 }
 
 /// Change a library place: whether it is read-only, and where it is in the list.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPlacesSetParams {
     /// The place's folder, as listed.
@@ -387,7 +387,7 @@ pub struct LibraryPlaceChange {
 }
 
 /// Scan library places again: one place, or every place.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPlacesRefreshParams {
     /// The place's folder, as listed. Default: every place.
@@ -417,7 +417,7 @@ fn place_kind_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Make a new library in a listed place.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryCreateParams {
     /// A listed place's folder, as `library.places.list` gives it. In a folder place the library
@@ -433,7 +433,7 @@ pub struct LibraryCreateParams {
 
 /// List one library's entries, refused ones included. Reads no files: it answers from what the
 /// session holds.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryListParams {
     /// The library's id, as `library.places.list` gives it.
@@ -441,7 +441,7 @@ pub struct LibraryEntryListParams {
 }
 
 /// Add an entry to a library, under a new id made from its name.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryAddParams {
     /// The library's id.
@@ -456,7 +456,7 @@ pub struct LibraryEntryAddParams {
 }
 
 /// Change an entry, when its file still holds the revision the caller read.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryEditParams {
     /// The entry's id, as `library.entry.list` gives it.
@@ -474,7 +474,7 @@ pub struct LibraryEntryEditParams {
 
 /// Move an entry's file to its library's `.removed` folder, when it still holds the revision
 /// read. Nothing is deleted.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryRemoveParams {
     /// The entry's id, as `library.entry.list` gives it.
@@ -484,7 +484,7 @@ pub struct LibraryEntryRemoveParams {
 }
 
 /// Copy an entry into a library, under a new id there.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryCopyParams {
     /// The entry's id, in any library, the built-in one too.
@@ -550,7 +550,7 @@ pub struct ListedEntry {
 
 /// Say whether each of this design's copies of library entries is up to date, compared with the
 /// libraries the session holds. Reads no files and changes nothing.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryStatusParams {
     /// Only these design materials, by name (at most 1000), each one copied from a library.
@@ -607,7 +607,7 @@ pub struct LibraryCopy {
 /// Replace copies' values with their library entries' current ones, in one undo step. A copy
 /// changed in this design is replaced only with `discard_changes`; one whose entry can't be read
 /// is refused with the reason.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryUpdateParams {
     /// Design materials copied from a library, by name (at most 1000). Their names, bodies and
@@ -657,7 +657,7 @@ pub struct UpdatedCopy {
 /// Star a library entry, or take its star away. A material entry's star is kept in the user's
 /// library favourites; an appearance entry's in the Render library's favourites, by its look, as
 /// `appearance.favorite` keeps one. The app keeps both; nothing in the design changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryFavoriteParams {
     /// The entry's id, `<library id>/<entry id>`. Only an entry the session's libraries can use is
@@ -687,7 +687,7 @@ pub struct LibraryEntryFavorited {
 
 /// List the user's starred material entries and the entries copied into a design most recently,
 /// each with whether the session's libraries can use it now. Reads no files.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryPicksParams {}
 

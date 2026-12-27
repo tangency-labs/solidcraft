@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::ObjectKind;
@@ -15,7 +15,7 @@ use super::drawing_view::{BoxResult, LineSourceResult, LinesStatsResult, PathSeg
 use crate::drawing_scene::{FillState, FillStatus, SheetObject, SketchState, SketchStatus, ViewState};
 
 /// Draw one sheet of the open drawing. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetSceneParams {
     /// The sheet, by id or name.
@@ -275,7 +275,7 @@ impl From<SheetObject> for SheetObjectResult {
 }
 
 /// What is under a point of one sheet of the open drawing. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetHitParams {
@@ -308,7 +308,7 @@ pub struct SheetHitResult {
 }
 
 /// The line under a point of one sheet of the open drawing. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetLineParams {
@@ -371,13 +371,13 @@ pub struct SheetLineResult {
 }
 
 /// Where the drawing open stands. It takes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingStatusParams {}
 
 /// Lets the drawing open draw from the model as it is now. It takes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingUpdateParams {}

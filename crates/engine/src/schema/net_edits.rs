@@ -192,7 +192,7 @@ fn body_schema(_: &mut SchemaGenerator) -> Schema {
 /// Rebuild the B-spline faces of one body: each face's surface refitted to `degree` and `spans`
 /// along u and v, its edges and trim kept, and refused unless the new face stays within
 /// `tolerance` of the old one by the kernel's certified bound. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RebuildParams {
     /// The body the faces are on; else the body the picks find (all on one body).

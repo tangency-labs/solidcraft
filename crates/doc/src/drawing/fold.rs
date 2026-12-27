@@ -15,7 +15,7 @@
 
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::validate_plane;
@@ -58,7 +58,7 @@ pub fn axonometric(frame: &Plane, corner: [f64; 3]) -> Result<Plane> {
 /// half, ISO's §5.2: the parent is the view of main importance), or any three scales, such as a
 /// trimetric view's, for which ISO gives no standard values. Read and written as `"isometric"`,
 /// `"dimetric"` or `{"scales": [x, y, depth]}`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Axonometry {
     /// All three at the same scale, the default.

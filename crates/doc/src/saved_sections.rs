@@ -15,7 +15,7 @@ fn yes() -> bool {
 }
 
 /// One cutting plane of a saved section: what lies on the side its normal points to is hidden.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct SavedSectionPlane {
     /// Absent for fixed cuts, including all sections written before Follow reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,7 +36,7 @@ pub struct SavedSectionPlane {
 }
 
 /// A named Section Analysis.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct SavedSection {
     /// Document identity. Legacy sections acquire one the next time they are saved.
     // Older readers match these records by name. A numeric "id" would override

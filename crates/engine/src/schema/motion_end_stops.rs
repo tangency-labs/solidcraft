@@ -2,12 +2,12 @@
 //! `motion.simulate` (`cmd/motion_limits.rs`).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::schema::types::IdOrName;
 
 /// Which end of a joint value's limits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitBound {
     /// The lower limit: stops the value going down.
@@ -22,7 +22,7 @@ pub enum LimitBound {
 /// that only push back, both limits of a value alike. A compliant end-stop a value starts past
 /// pushes it back at once. A value that a drive or a motion link imposes keeps its rigid stops
 /// (the run says so).
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EndStopsParam {
@@ -35,7 +35,7 @@ pub struct EndStopsParam {
 }
 
 /// One limit (or both limits) of a joint value that stops differently from the rest.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EndStopOverride {
@@ -52,7 +52,7 @@ pub struct EndStopOverride {
 }
 
 /// How a damper's force follows the compression and its speed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DamperModelParam {
     /// `c·v`, with `c` in N·s/mm (N·m·s/rad on an angle).
@@ -67,7 +67,7 @@ pub enum DamperModelParam {
 
 /// A damper's internal return spring: it pushes the value back out by `stiffness·x + preload`
 /// (x the compression) whatever the speed.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ReturnSpringParam {
@@ -82,7 +82,7 @@ pub struct ReturnSpringParam {
 /// compression grows it resists with a force of the compression speed (`c·v`, `c·v²`) or of the
 /// compression (`table`), and its return spring pushes back. The joint's end-stop behind it takes
 /// over where the stroke is used up (the damper has bottomed out, and the run says so).
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DamperParam {
@@ -111,7 +111,7 @@ pub struct DamperParam {
 }
 
 /// What took the impact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImpactElement {
     /// The rigid stop at a joint limit (a hard stop with no bounce).
@@ -123,7 +123,7 @@ pub enum ImpactElement {
 }
 
 /// One impact of a joint value on an end-stop or a damper.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ImpactReport {
     /// When the value reached it, s.
     pub time: f64,

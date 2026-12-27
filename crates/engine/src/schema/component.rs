@@ -26,7 +26,7 @@ use crate::params;
 /// on a network location not allowed yet or open in another SolidCraft. Asked while the
 /// assembly's agent is in its turn, the part opens once the turn ends (`queued`). Outside the
 /// window it only checks the component and the placement.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EditInPlaceParams {
     /// The linked component, by id or name.
@@ -58,7 +58,7 @@ pub struct EditInPlaceResult {
 /// it. It fails while the part has unsaved changes (save it first) or something is open in it;
 /// asked while the part's agent is in its turn, it finishes once the turn ends (`queued`). Outside the window
 /// nothing is edited in place, so nothing changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FinishEditParams {}
 
@@ -281,7 +281,7 @@ impl JsonSchema for AlignPlaneParam {
 
 /// Align one or more component occurrence placements in world coordinates without modifying
 /// shared component geometry.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OccurrenceAlignParams {
     /// A single occurrence to align, by id or name (optionally disambiguated by `path`).
@@ -390,7 +390,7 @@ pub struct OccurrenceAlignResult {
 /// stay, the geometry stays where it is in the world, and the bodies they made move with them.
 /// Nothing changes when the move would break a feature, while the timeline is rolled back, or
 /// for a component placed more than once.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveFeaturesParams {
     /// The features to move, by id or name.
@@ -403,7 +403,7 @@ pub struct MoveFeaturesParams {
 /// Move sketches to the part whose face they are drawn on (`component.move_sketches.to_parts`),
 /// in one undo step. A sketch whose plane is an exactly attached face of a part's body goes to
 /// that part, staying where it is on the face; the others stay where they are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveSketchesToPartsParams {
     /// The sketches to look at, by id or name. Default: every sketch in the design.
@@ -474,7 +474,7 @@ pub enum PlacementRef {
 /// nothing. Placements move first and take what they hold, then features, which take the bodies
 /// they made, then the bodies still elsewhere (a body transfer, which leaves its features
 /// behind). Anything already in the component is left alone.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ReparentItemsParams {
     /// The placements to move.
@@ -587,7 +587,7 @@ fn component_or_components(schema: &mut Schema) {
 /// Make a new component, in the active component unless `parent` says another, and make it the
 /// active one unless `activate` is false. The design's first part is grounded; the others are
 /// not. Bodies are not moved here (`component.move_bodies`, `component.from_bodies`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CreateParams {
     /// The new component's name. Default: a name made from the design's naming.
@@ -679,7 +679,7 @@ fn bodies_required(schema: &mut Schema) {
 /// Make one new component per body, in the active component and named after the body, and move
 /// each body into its component, keeping it where it is in the world. All or nothing, one undo
 /// step; refused while the timeline is rolled back.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct FromBodiesParams {
     // Optional in the type and required in the schema (`bodies_required`).
@@ -741,7 +741,7 @@ fn activate_schema(schema: &mut Schema) {
 /// Make a component the active one: new sketches and features go into it, authored in its
 /// frame. With `occurrence` (and `path`), the placement that shared geometry is authored
 /// through. A change of what is active, not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = activate_schema)]
 pub struct ActivateKeys {
     // Optional in the type and required in the schema (`activate_schema`).
@@ -770,7 +770,7 @@ pub struct ActivateParams(pub ActivateKeys);
 impl<'de> Deserialize<'de> for ActivateParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: ActivateKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: ActivateKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.path.is_some() && keys.occurrence.is_none() {
             return Err(D::Error::custom(whole("`occurrence` must be an id or name")));
         }
@@ -790,7 +790,7 @@ impl JsonSchema for ActivateParams {
 /// Make the parent of the active component the active one, at the placement the active one sits
 /// in: one level up a call, the design at the top. Refused while the design itself is active. A
 /// change of what is active, not an undo step. Replies as `component.activate` does.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ActivateParentParams {}
 
@@ -807,7 +807,7 @@ pub struct ActivateResult {
 /// List the components as a tree: each with its bodies, features, sketches, construction planes,
 /// placements and children, the active component and the pending moves. The design is not
 /// changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ListKeys {
     /// Counts of bodies, features, sketches and construction planes instead of their names;
@@ -833,7 +833,7 @@ impl<'de> Deserialize<'de> for ListParams {
         {
             keys.remove("bodies");
         }
-        serde_path_to_error::deserialize(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1035,7 +1035,7 @@ impl JsonSchema for About {
 /// material-aware mass and centre of mass in world coordinates, volume, density, and inertia
 /// for closed, consistently oriented bodies, with totals and principal moments. Pending moves
 /// are included. The design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PropertiesParams {
     /// The component, by id or name. Default: the active component.
@@ -1249,7 +1249,7 @@ fn rename_schema(schema: &mut Schema) {
 }
 
 /// Rename a component, or the design itself (id 0). Placements still named after it follow.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rename_schema)]
 pub struct RenameParams {
     // Optional in the type and required in the schema (`rename_schema`).
@@ -1279,7 +1279,7 @@ pub struct RenameResult {
 /// one undo step. Refused for the design itself, and for a tree that supplies a body transfer
 /// recorded outside it. Features outside them that fail without them stay and are named in
 /// `failing`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_or_components)]
 pub struct DeleteParams {
     // Both optional in the type, one required in the schema (`component_or_components`).
@@ -1313,7 +1313,7 @@ pub struct DeleteResult {
 /// Remove the rigid joints that hold a component's contents together (an imported assembly's
 /// rigid group), so its parts move and take joints one by one. Refused for the design and when
 /// nothing holds the contents together.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct UnlockParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -1342,7 +1342,7 @@ pub struct UnlockResult {
 /// Keep a component's features in the design but out of the History bar (`component.hide_history`),
 /// or put them back (`component.show_history`). A component inside one that is hidden is left out of
 /// the bar too; the design itself never is, and its features always show.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct HistoryVisibilityParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -1354,7 +1354,7 @@ pub struct HistoryVisibilityParams {
 
 /// Give a component the next colour of the Component Colors palette (`component.cycle_color`). The
 /// colour is shared by every instance of the component and is separate from its appearances.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct CycleColorParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -1369,7 +1369,7 @@ pub struct CycleColorParams {
 /// separate from its appearances. Unlike `component.cycle_color` this leaves the Component Colors
 /// switch as the user set it: the Browser marks a component that has a colour of its own whether
 /// or not the 3D view tints its bodies (#16677).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct SetColorParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -1453,13 +1453,13 @@ fn only(value: &Value, keys: &[&str]) -> Value {
 /// handler reads them in, so the first refusal is the handler's), then from all of it.
 fn staged<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<K, E> {
     read_stages::<K, E>(value, stages)?;
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// What [`staged`] reads first: just the keys of each of `stages` in turn, for the first refusal.
 fn read_stages<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<(), E> {
     for stage in stages {
-        serde_path_to_error::deserialize::<_, K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
+        super::path_de::deserialize_value::<K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
     }
     Ok(())
 }
@@ -1613,7 +1613,7 @@ impl JsonSchema for MoveAngle {
 }
 
 /// Which frame `occurrence.move` reads its move in: `local` or `world`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MoveSpace {
     Local,
@@ -1829,7 +1829,7 @@ fn sketch_names_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// One occurrence move in explicit [`CapturePositionParams::moves`] (used by `timeline.redefine`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CapturedMoveParam {
     /// The occurrence, by id.
@@ -1858,7 +1858,7 @@ pub struct CapturedMoveParam {
 }
 
 /// One non-rigid joint snapshot in explicit [`CapturePositionParams::joints`] (used by `timeline.redefine`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CapturedJointParam {
     /// The non-rigid joint, by id.
@@ -1874,7 +1874,7 @@ pub struct CapturedJointParam {
 /// Make every pending occurrence move a timeline `CapturePosition` feature and save every moving
 /// joint's current values for Revert Position, or record explicit moves and joints (`timeline.redefine`).
 /// The exploded view is shown, never captured: it stays shown, and the design keeps its placements.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CapturePositionParams {
     /// Explicit occurrence moves to record instead of draining pending moves.
@@ -1906,7 +1906,7 @@ pub struct CapturePositionResult {
 /// Drop pending occurrence moves, putting the occurrences back where they were captured. Without
 /// `occurrences`, the joints also go back to the values Capture Position saved, clamped to their
 /// limits. One undo step, not a history step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RevertPositionParams {
     /// The occurrences to put back, by id. Default: every one with a pending move.
@@ -1930,7 +1930,7 @@ pub struct RevertPositionResult {
 
 /// Ground a placement, or let it go (a grounded part stays where it is when joints move
 /// things). Without `grounded` it toggles.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = occurrence_required)]
 pub struct GroundParams {
     // Optional in the type and required in the schema (`occurrence_required`).
@@ -1972,7 +1972,7 @@ pub struct GroundResult {
 /// Place a component again (Paste as an instance): a new occurrence of the same component, which
 /// shares its contents, at the selected placement's transform (pending moves included) moved by
 /// `translate`. Give the `occurrence` to copy, or the `component`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = occurrence_or_component_required)]
 pub struct CopyKeys {
     // `occurrence` or `component` is needed: optional in the type and required in the schema
@@ -2051,7 +2051,7 @@ pub struct CopyResult {
 /// moves included) moved by `translate`. Unlike `occurrence.copy`, the copy shares nothing with
 /// the original. A body reassigned from outside becomes base geometry; links kept to outside
 /// things and joints omitted at the boundary are listed in `notices`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct PasteNewKeys {
     // Optional in the type and required in the schema (`component_required`).
@@ -2135,7 +2135,7 @@ pub struct PasteNewResult {
 /// a rigid `matrix` instead of those. Nested occurrences' definitions stay shared. A grounded
 /// occurrence refuses unless `move_grounded` is true. When joints hold it to something fixed and
 /// put it back, the reply says so (`reverted`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_schema)]
 pub struct MoveKeys {
     // Optional in the type and required in the schema (`move_schema`).
@@ -2233,7 +2233,7 @@ fn until_contact_tolerance(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// `occurrence.move`'s `until_contact`: what the occurrence stops at.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UntilContact {
     /// The bodies or occurrences (ids or names) it may meet. Default: every other solid body.
@@ -2251,7 +2251,7 @@ pub struct UntilContact {
 }
 
 /// `occurrence.move`'s `to`: a placement as a position and a turn about an axis through it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MoveTo {
     /// Where the occurrence's origin goes, in mm.
@@ -2368,7 +2368,7 @@ pub struct BodyPair {
 /// moves with it; other pending moves stay pending; shared definitions move in all their
 /// placements. Grounded parts and parts that joints hold to something fixed are refused
 /// (`joint.reach` moves those).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = drag_schema)]
 pub struct DragKeys {
     // `occurrence` or `path` is needed, and `at` and `point` both: optional in the type and
@@ -2414,7 +2414,7 @@ pub struct DragTurned {
 }
 
 /// `occurrence.drag`'s `rotate`: a turn about a world line.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DragRotate {
     /// A point on the line turned about, in world coordinates (mm).
@@ -2477,7 +2477,7 @@ pub struct DragResult {
 /// it unless `descendants` is false: material-aware mass and centre of mass, and volume, density
 /// and inertia for closed, consistently oriented bodies, with totals and principal moments.
 /// Pending moves are included. The design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = occurrence_required)]
 pub struct OccurrencePropertiesParams {
     // Optional in the type and required in the schema (`occurrence_required`).
@@ -2570,7 +2570,7 @@ pub struct OccurrencePropertiesResult {
 
 /// Move bodies into another component, keeping them where they are in the world. All or
 /// nothing, one undo step; refused while the timeline is rolled back.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_and_bodies_required)]
 pub struct MoveBodiesParams {
     // Optional in the type and required in the schema (`component_and_bodies_required`).
@@ -2612,7 +2612,7 @@ pub struct MoveBodiesResult {
 /// Move sketches into another component. They keep their own coordinates (`component.move_features`
 /// keeps them where they are in the world), except that a sketch on an exactly attached face
 /// stays where it is on the face.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_and_sketches_required)]
 pub struct MoveSketchesParams {
     // Optional in the type and required in the schema (`component_and_sketches_required`): left
@@ -2645,7 +2645,7 @@ pub struct MoveSketchesResult {
 /// mid-plane, which shows the mirror image exactly. The mirrored occurrence follows its source
 /// and the plane until either is deleted (unless `follow` is false). Joints of the source are
 /// not copied. Never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MirrorComponentsParams {
     /// What to mirror: occurrence names (`Bracket:2`) or ids, or component names or ids (their
@@ -2781,7 +2781,7 @@ pub struct MirrorComponentsResult {
 /// Set or clear the mass values robot exports use for a component's own bodies (a bought motor
 /// modelled as a solid block). Its nested components keep theirs. Give none to clear them.
 /// Properties and the bill of materials keep the mass worked out from the bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PhysicalOverrideParams {
     /// The component, by id or name. Not the root design.
@@ -2812,7 +2812,7 @@ pub struct PhysicalOverrideResult {
 }
 
 /// Set what a body, or every body of a component, looks like to a simulator.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyCollisionParams {
     /// The body, by name. Give this or `component`.
@@ -2826,7 +2826,7 @@ pub struct BodyCollisionParams {
 }
 
 /// Draw bodies with or without their edge lines, whatever the visual style.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyEdgeLinesParams {
     /// The body, by name. Give this or `bodies`.
@@ -2854,7 +2854,7 @@ pub struct BodyEdgeLinesResult {
 }
 
 /// Draw mesh bodies with or without their triangles' sides as faint lines.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyTriangleEdgesParams {
     /// The mesh body, by name. Give this or `bodies`.
@@ -2894,7 +2894,7 @@ pub struct BodyCollisionResult {
 }
 
 /// Count bodies in the mass, or leave them out of it (a body there only to be seen).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyMassParams {
     /// The body, by name. Give this, `bodies` or `component`.

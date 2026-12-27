@@ -2,7 +2,7 @@
 //! The page retains the command stamp and history; only the worker evaluates geometry.
 use super::*;
 use crate::geom::{Mesh, MeshBufferLimits, MeshIndex, MeshIndexWire};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use solidcraft_feature_forms::{Cage, SurfacePreview, hierarchy::MAX_DEPTH};
 use solidcraft_kernel::api::Vec3;
@@ -20,7 +20,7 @@ const MAX_DISPLAY_STATIONS: usize = 200_000;
 /// This is not a saved-design or recovery format.
 pub struct BrowserTransform;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, solidcraft_derive::DeserializePath, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Space {
     Control,
@@ -43,7 +43,7 @@ impl From<Space> for FormTargetSpace {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(solidcraft_derive::DeserializePath, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     version: u32,
@@ -55,7 +55,7 @@ struct Input {
     tolerance: Option<f64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(solidcraft_derive::DeserializePath, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
     version: u32,
@@ -63,7 +63,7 @@ struct Output {
     outcome: std::result::Result<Answer, String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(solidcraft_derive::DeserializePath, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
     materialized: Option<Materialized>,
@@ -72,7 +72,7 @@ struct Answer {
     metadata: Value,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(solidcraft_derive::DeserializePath, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Materialized {
     definition: doc::forms::Definition,
@@ -82,7 +82,7 @@ struct Materialized {
     levels: usize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(solidcraft_derive::DeserializePath, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Display {
     mesh: Mesh,
@@ -234,7 +234,7 @@ impl BrowserTransform {
         }
         let before = form.source_revision();
         let metadata = schema::run_detached_checked(check, &input.params, space.command(), || {
-            let mut params: schema::forms_prototype::SetVertices = serde_json::from_value(input.params.clone()).map_err(error)?;
+            let mut params: schema::forms_prototype::SetVertices = solidcraft_geom::path_de::from_value(input.params.clone()).map_err(error)?;
             params.checkpoint = false;
             form.require_editable()?;
             form.apply_transform_targets(&params, space)?;
@@ -344,7 +344,7 @@ impl FormTransformJob {
             mesh.smooth_edges = smooth_edges;
             mesh.sharp_edges = sharp_edges;
             let index = MeshIndex::from_wire(index, &mesh).ok_or_else(|| error("invalid browser Form display index"))?;
-            let params: schema::forms_prototype::SetVertices = serde_json::from_value(self.params.clone()).map_err(error)?;
+            let params: schema::forms_prototype::SetVertices = solidcraft_geom::path_de::from_value(self.params.clone()).map_err(error)?;
             if params.checkpoint {
                 form.checkpoint();
             }

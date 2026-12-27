@@ -1,12 +1,11 @@
 //! Contracts for weldment mounting plates.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
 
 use super::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common, present};
 
 /// Outline of the plate. Dimensions are required for the chosen shape.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlateOutline {
     #[default]
@@ -15,7 +14,7 @@ pub enum PlateOutline {
 }
 
 /// A bolt pattern centred on the plate, turning with it. Holes affect the plate only.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(tag = "pattern", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BoltPattern {
     #[default]
@@ -44,7 +43,7 @@ pub enum BoltPattern {
 
 /// Create a separate mounting plate centred on a persistently identified planar face.
 /// The member is not modified. `participants` has no effect on the result.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlateParams {
     /// A world-space point on the planar support face, in millimetres.

@@ -7,7 +7,6 @@
 //! profile exists is the handler's to check.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
 
 use super::config::NameList;
 use super::types::{
@@ -19,7 +18,7 @@ use super::types::{
 ///
 /// The extent keys `solid.extrude` has beyond these (`through_all`, `extent`, `taper2` and
 /// `from`) are left out: a surface extrude refuses them as "not supported yet".
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceExtrudeParams {
     /// How far: the length one way; with `direction: symmetric`, the total (per side with
@@ -95,7 +94,7 @@ pub struct SurfaceExtrudeParams {
 
 /// Revolve a sketch's curves or profiles about an axis into a surface body: no caps, and a solid
 /// where a full turn closes it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceRevolveParams {
     /// The axis to turn about.

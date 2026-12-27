@@ -104,7 +104,7 @@ impl BreakPreview {
         let result = serde_json::to_value(params)
             .map_err(|e| e.to_string())
             .and_then(|p| self.session.execute("drawing.break.preview", &p).map_err(|e| e.to_string()))
-            .and_then(|r| serde_json::from_value(r).map_err(|e| e.to_string()))
+            .and_then(|r| solidcraft_geom::path_de::from_value(r).map_err(|e| e.to_string()))
             .and_then(|output: PreviewResult| {
                 // The example needs retained edges to define finite canvas bounds.
                 if output.lines.is_empty() { Err("Breaks would remove all sample geometry".into()) } else { Ok(output) }

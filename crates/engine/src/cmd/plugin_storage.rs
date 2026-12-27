@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))
 }
 fn reply<T: serde::Serialize>(cmd: &str, value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(|e| bad(cmd, e.to_string()))

@@ -2,11 +2,11 @@
 //! drawing file (`.scdwg`) of its own beside the design it draws.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Open a drawing file on this design, the design it draws: the drawing opens, and saving the
 /// design writes it back to its own file.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenFileParams {
@@ -32,7 +32,7 @@ pub struct OpenFileResult {
 
 /// Keep a drawing of this design in a drawing file of its own: write it there, and from then on
 /// saving the design writes it to that file instead of into the design's own file.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SaveFileParams {

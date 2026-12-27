@@ -66,13 +66,13 @@ pub(in crate::cmd) fn copy(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(in crate::cmd) fn favorite(_s: &mut Session, p: &Value) -> Result<Value> {
-    #[derive(serde::Deserialize)]
+    #[derive(solidcraft_derive::DeserializePath)]
     #[serde(deny_unknown_fields)]
     struct Request {
         look: Value,
         favorite: bool,
     }
-    let request: Request = serde_json::from_value(p.clone()).map_err(|e| bad("appearance.favorite", e.to_string()))?;
+    let request: Request = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("appearance.favorite", e.to_string()))?;
     let look = super::appearance_look("appearance.favorite", &request.look)?.ok_or_else(|| bad("appearance.favorite", "give a look"))?;
     Ok(json!({"look":super::look_json(&look), "favorite":request.favorite}))
 }

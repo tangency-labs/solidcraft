@@ -8,7 +8,7 @@ mod mirror;
 
 const MAX_EXTRUSIONS: usize = 32;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LevelExtrusion {
     pub level: usize,

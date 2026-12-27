@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use solidcraft_doc::{Document, drawing};
 use solidcraft_io::design_lock::FileStamp;
 
@@ -88,7 +88,7 @@ fn dir_under(root: &Path, title_case: bool) -> PathBuf {
 }
 
 /// What an entry's `<id>.json` holds.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Entry {
     pub id: String,
     /// The design's file, if it had one.
@@ -101,7 +101,7 @@ pub struct Entry {
 
 /// How the design may be saved over its file, kept beside the entry in `<id>.json`: the file as
 /// the app last read or wrote it, and whether it opened it read-only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub(crate) struct Saving {
     #[serde(default)]
     pub(crate) disk: Option<FileStamp>,
@@ -136,7 +136,7 @@ fn read_entry(path: &Path) -> Option<Entry> {
 
 /// An entry's [`Saving`] (the default for a copy an earlier release wrote).
 pub(crate) fn saving(dir: &Path, id: &str) -> Saving {
-    #[derive(Deserialize)]
+    #[derive(solidcraft_derive::DeserializePath)]
     struct Read {
         #[serde(default)]
         saving: Saving,
@@ -392,7 +392,7 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
 /// One run of the app, as a crash restart names it (`apps/solidcraft/src/watchdog.rs`): its
 /// process id and when it started and ended (seconds since 1970). Process ids repeat (every
 /// Flatpak start may get the same one), so what a run left is told apart by both.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Run {
     pub pid: u32,
     pub from: u64,
@@ -422,7 +422,7 @@ fn record_stamp() -> u128 {
 }
 
 /// What a running app records of its open designs ([`record_open_designs`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct OpenDesigns {
     /// The design files open, in tab order.
     pub files: Vec<String>,

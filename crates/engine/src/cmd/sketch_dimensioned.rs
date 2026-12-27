@@ -300,11 +300,11 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
 /// a radius moves the end the creator told of (#38824). The warning then compares that end with
 /// the `end` given as two numbers; one given another way keeps no warning about an end that moved.
 fn arc_end_now(scratch: &Session, params: &Value, out: &mut Value) {
-    let Some(before) = out.get("end").and_then(|end| serde_json::from_value::<[f64; 2]>(end.clone()).ok()) else { return };
+    let Some(before) = out.get("end").and_then(|end| solidcraft_geom::path_de::from_value::<[f64; 2]>(end.clone()).ok()) else { return };
     let Some(arc) = out["curves"].get(0).and_then(Value::as_str).map(str::to_owned) else { return };
     let Some(sketch) = solved_now(scratch, params) else { return };
     let Some(end) = sketch.resolve_point(&format!("{arc}.end")).and_then(|point| sketch.point(point)) else { return };
-    let given = params.get("end").and_then(|end| serde_json::from_value::<[f64; 2]>(end.clone()).ok());
+    let given = params.get("end").and_then(|end| solidcraft_geom::path_de::from_value::<[f64; 2]>(end.clone()).ok());
     let Some(reply) = out.as_object_mut() else { return };
     reply.insert("end".to_owned(), json!([end.x, end.y]));
     let warning = given.map(|[x, y]| super::arc_end_warning(&arc, end, Vec2::new(x, y)));

@@ -69,7 +69,7 @@ pub(super) fn listed(app: &mut SolveApp, view: u64, source: Option<&[Vec<u64>]>)
         .as_array()?
         .iter()
         .filter_map(|body| {
-            let path = serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?;
+            let path = solidcraft_geom::path_de::from_value::<Vec<u64>>(body["path"].clone()).ok()?;
             let name = body["body"].as_str()?.to_owned();
             let drawn = body["drawn"].as_bool().unwrap_or(true);
             Some(Listed { path, body: name, drawn })

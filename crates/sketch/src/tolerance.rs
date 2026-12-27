@@ -36,21 +36,21 @@ enum DimensionToleranceWire {
     Fit(FitWire),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct PlusMinusWire {
     plus: f64,
     minus: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct LimitsWire {
     upper: f64,
     lower: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct FitWire {
     fit: String,
@@ -175,7 +175,7 @@ impl DimensionTolerance {
 /// What a dimension is beside its value (ISO 129-1, ASME Y14.5): a normal one, an auxiliary
 /// (reference) one shown in parentheses, or an exact (basic, theoretically exact) one shown in a box,
 /// as a frame's true-position dimensions are. Auxiliary and exact dimensions take no tolerance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum DimensionRole {
     #[default]

@@ -2,7 +2,7 @@
 //! (#32248): pairs of parts that touch or overlap by design, saved in the design.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::motion::PartRef;
 
@@ -12,7 +12,7 @@ pub const MAX_REASON: usize = 500;
 /// Save a pair of parts as touching or overlapping by design, with why: Interference and
 /// Clearance then list the pair as intended, apart from the clashes to fix. A pair saved again
 /// takes the new reason. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct IntendedContactAddParams {
     /// One side: a body's name, or an occurrence's id or name, which means every body under it.
@@ -25,7 +25,7 @@ pub struct IntendedContactAddParams {
 }
 
 /// Remove a saved pair: the two sides as they were saved, in either order. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct IntendedContactRemoveParams {
     /// One side: a body's name, or an occurrence's id or name.
@@ -35,7 +35,7 @@ pub struct IntendedContactRemoveParams {
 }
 
 /// No parameters: `assembly.intended_contact.list` lists every saved pair.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct IntendedContactListParams {}
 

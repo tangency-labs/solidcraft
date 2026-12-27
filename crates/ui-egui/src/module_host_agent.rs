@@ -17,7 +17,7 @@ struct Pending {
     reply: Sender<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Describe {
     pub module: Option<ModuleId>,

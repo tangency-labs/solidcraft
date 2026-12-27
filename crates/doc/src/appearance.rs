@@ -28,7 +28,7 @@ pub struct Look {
     pub pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializeDoc)]
 struct LookWire {
     name: String,
     color: [u8; 3],
@@ -112,7 +112,7 @@ impl Look {
 }
 
 /// A face's appearance: the face of `body` through `point` (world, on the face).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct FaceLook {
     pub body: String,
     pub point: Vec3,
@@ -166,7 +166,7 @@ impl ImportedLook {
 }
 
 /// The design's appearances.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Appearances {
     /// By body name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

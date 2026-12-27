@@ -128,7 +128,7 @@ pub enum SlotParam {
 }
 
 /// One of a cylinder's silhouettes to measure from: a face on the cylinder, and which silhouette.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SilhouetteParam {
@@ -242,7 +242,7 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
         let (Some(edge), Some(side)) = (o.get("extreme").filter(|e| alone && e.get("path").is_none()), o.get("side")) else {
             return Err(CORNER.to_string());
         };
-        let side = serde_json::from_value::<Extreme>(side.clone()).map_err(|_| CORNER.to_string())?;
+        let side = solidcraft_geom::path_de::from_value::<Extreme>(side.clone()).map_err(|_| CORNER.to_string())?;
         return Ok(CornerParam { pick: CornerPick::Extreme { edge: edge_pick(edge)?, side }, path });
     }
     let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection"), o.get("midpoint")) {
@@ -493,7 +493,7 @@ impl JsonSchema for DimensionIdParam {
 }
 
 /// Which of a view's two directions an overall dimension measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OverallAxis {
     Horizontal,
@@ -538,7 +538,7 @@ pub enum AngleLineParam {
 
 /// What a dimension measures, as `drawing.dimension.add` takes it: the saved record's kinds, with
 /// picks for its names.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum KindParam {
     /// The distance between two corners.
@@ -749,7 +749,7 @@ pub enum KindParam {
 
 /// A place on a flat pattern view's flat, by a point in the flat's own millimetres (as
 /// `sheet.flat_pattern` reports them, before the view's turn): the nearest of its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FlatPlaceParam {
     /// A straight edge of the outline or of a cut-out that isn't round: a point on it.
@@ -771,7 +771,7 @@ pub enum BendParam {
 }
 
 /// Symmetric or asymmetric deviations from the nominal, in the drawing's units (degrees for an angle).
-#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlusMinusToleranceParam {
@@ -782,7 +782,7 @@ pub struct PlusMinusToleranceParam {
 }
 
 /// Absolute upper and lower limits, in the drawing's units (degrees for an angle).
-#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct LimitsToleranceParam {
@@ -791,7 +791,7 @@ pub struct LimitsToleranceParam {
 }
 
 /// An ISO 286 fit code, e.g. `"H7"`.
-#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FitToleranceParam {
@@ -809,7 +809,7 @@ pub enum ToleranceParam {
 }
 
 /// What `drawing.dimension.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
@@ -891,7 +891,7 @@ pub struct AddParams {
 }
 
 /// What `drawing.dimension.inspect` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
@@ -899,7 +899,7 @@ pub struct InspectParams {
 }
 
 /// What `drawing.dimension.snaps` takes: the dimension being dragged.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SnapsParams {
@@ -952,7 +952,7 @@ pub struct SnapsResult {
 }
 
 /// What `drawing.dimension.edit` takes: the dimension, and what to change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
@@ -962,7 +962,7 @@ pub struct EditParams {
 
 /// What `drawing.dimension.edit` changes, each only when given. What a dimension measures isn't
 /// one of them, a set's targets aside: to measure something else, add a new one.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DimensionSet {
@@ -1046,7 +1046,7 @@ pub struct DimensionSet {
 }
 
 /// The targets a set's edit takes out and adds.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TargetsSet {
@@ -1058,7 +1058,7 @@ pub struct TargetsSet {
 
 /// What `drawing.dimension.repair` takes: the dimension, which of its references, and what that
 /// reference names now.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RepairParams {
@@ -1069,7 +1069,7 @@ pub struct RepairParams {
 
 /// What `drawing.dimension.attach` takes: the dimension, which of its references, what that
 /// reference goes onto, and whether only to answer.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AttachParams {
@@ -1085,7 +1085,7 @@ pub struct AttachParams {
 
 /// What `drawing.dimension_spacing.set` takes: the drawing's dimension spacing, on paper, in
 /// millimetres. Left out, it keeps its value.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SpacingParams {

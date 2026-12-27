@@ -2,10 +2,10 @@
 use super::gusset::FacePick;
 use super::types::{FeatureCommon, IdOrName, LengthExpr, feature_common};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// A member meeting at a joint.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MemberPick {
     /// The member's body: a body a Frame Member made.
@@ -16,7 +16,7 @@ pub struct MemberPick {
 }
 
 /// A joint: the face the plate lies on and the members meeting there.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JointPick {
     /// A planar face of one of the members, on the side the plate goes.
@@ -25,7 +25,7 @@ pub struct JointPick {
     pub members: Vec<MemberPick>,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Edges {
     #[default]
@@ -33,7 +33,7 @@ pub enum Edges {
     Arc,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Sides {
     #[default]
@@ -41,7 +41,7 @@ pub enum Sides {
     Both,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Lines {
     #[default]
@@ -50,7 +50,7 @@ pub enum Lines {
     Two,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Pattern {
     #[default]
@@ -58,7 +58,7 @@ pub enum Pattern {
     Staggered,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct JointPlateParams {
     #[schemars(length(min = 1, max = 64))]
@@ -96,7 +96,7 @@ pub struct JointPlateParams {
     pub common: FeatureCommon,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JointPlateCheckParams {
     /// The Joint Plate feature.

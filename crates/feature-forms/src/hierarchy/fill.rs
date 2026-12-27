@@ -7,7 +7,7 @@ const MAX_QUAD_CAPS: usize = 8;
 const MAX_FILL_CELLS: usize = 4096;
 
 /// A cap rim side in the new face winding, opposite the retained skin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct QuadCapSide {
     pub edge: [usize; 2],
@@ -34,7 +34,7 @@ pub struct FreeRimSide {
 // leaf array gives the derived face the same stable ID space as ordinary faces.
 const CAP_SLOT: Leaf = Leaf { root: 0, domain: [0; 4], active: false };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QuadCap {
     pub(super) face: usize,

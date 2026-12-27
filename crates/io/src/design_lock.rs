@@ -17,7 +17,7 @@
 //!
 //! The browser build keeps neither: it has no shared folders, and no clock in `std`.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ pub const STALE_SECS: u64 = 3 * REFRESH_SECS;
 const MAX_LOCK_BYTES: u64 = 4096;
 
 /// A file's size and modification time, with a digest when its contents are known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct FileStamp {
     pub len: u64,
     /// Nanoseconds since the Unix epoch (`None` where the file system keeps no time).
@@ -113,7 +113,7 @@ pub fn now_secs() -> u64 {
 }
 
 /// Who has a design open, as its lock file says.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Lock {
     /// The computer's name.
     pub host: String,

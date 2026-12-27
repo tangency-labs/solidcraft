@@ -158,10 +158,9 @@ impl Session {
             {
                 return true;
             }
-            let selected = params
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(|item| serde_json::from_value::<crate::Sel>(item.clone()).ok()).collect::<Vec<_>>());
+            let selected = params.get("items").and_then(Value::as_array).map(|items| {
+                items.iter().filter_map(|item| solidcraft_geom::path_de::from_value::<crate::Sel>(item.clone()).ok()).collect::<Vec<_>>()
+            });
             // A mixed delete must consume the active sketch entities before its nested
             // structural commands finish the edit. Finishing here would make the delete
             // handler skip those entities as geometry outside an open sketch.

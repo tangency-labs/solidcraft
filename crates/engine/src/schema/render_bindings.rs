@@ -10,7 +10,7 @@
 //! - `surface` is passed on whole to `render.library.surface.prepare`, which checks it.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use solidcraft_doc::render_optics::OpticalMaterial;
 use solidcraft_doc::render_surface::RenderBodyTarget;
@@ -165,7 +165,7 @@ fn surface_schema(_: &mut SchemaGenerator) -> Schema {
 /// in one undo step. The binding keeps the maps' exact source hashes and the body's identity,
 /// mapped in the body's own millimetres, so it follows the body when it moves. Needs a build with
 /// the bundled render library and a CPU or GPU setup.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceBindParams {
     /// The render setup, saved or new.
@@ -182,7 +182,7 @@ pub struct SurfaceBindParams {
 
 /// Remove one body's surface binding from a render setup, in one undo step. The design's
 /// geometry, and any render device, aren't needed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceUnbindParams {
     /// The saved render setup. A name that no setup has is refused.
@@ -197,7 +197,7 @@ pub struct SurfaceUnbindParams {
 /// Bind a body of a render setup to optical numbers (glass, tinted media, subsurface
 /// scattering), for the CPU or GPU renderer, in one undo step. The design's geometry and engineering
 /// materials don't change. The setup may render on the CPU or GPU.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpticsBindParams {
     /// The render setup, saved or new.
@@ -220,7 +220,7 @@ pub struct OpticsBindParams {
 }
 
 /// Remove one body's optical binding from a saved render setup, in one undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpticsUnbindParams {
     /// The saved render setup.

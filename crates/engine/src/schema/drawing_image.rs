@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::drawing_sheet::sheet_ref;
 
 /// What `drawing.image.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
@@ -34,7 +34,7 @@ pub struct AddResult {
 }
 
 /// What `drawing.title_block.logo` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct LogoParams {

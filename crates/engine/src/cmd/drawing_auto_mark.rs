@@ -279,7 +279,7 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
     let edge: ModelEdge = match (request.edge, request.reference) {
         (Some(edge), None) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?,
-        (None, Some(reference)) => serde_json::from_value(reference).map_err(|e| bad(EXCLUDE, format!("`reference`: {e}")))?,
+        (None, Some(reference)) => solidcraft_geom::path_de::from_value(reference).map_err(|e| bad(EXCLUDE, format!("`reference`: {e}")))?,
         _ => return Err(bad(EXCLUDE, "give `edge` or `reference`, not both")),
     };
     let sources = crate::drawing_scene::excludable_automatic_marks(s, id).map_err(|e| bad(EXCLUDE, e.to_string()))?;
@@ -303,7 +303,7 @@ fn include(s: &mut Session, p: &Value) -> Result<Value> {
     let request: IncludeParams = crate::schema::read(INCLUDE, p)?;
     let id = request.view.resolve(s, INCLUDE)?;
     let reference: Option<ModelEdge> = match (request.reference, request.all) {
-        (Some(reference), false) => Some(serde_json::from_value(reference).map_err(|e| bad(INCLUDE, e.to_string()))?),
+        (Some(reference), false) => Some(solidcraft_geom::path_de::from_value(reference).map_err(|e| bad(INCLUDE, e.to_string()))?),
         (None, true) => None,
         _ => return Err(bad(INCLUDE, "give `reference` or `all: true`, not both")),
     };

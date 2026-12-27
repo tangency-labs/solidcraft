@@ -23,7 +23,7 @@ fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(message.into())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeTagged)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PipeSource {
     Sketch { sketch: SketchId, curves: Vec<String> },
@@ -31,7 +31,7 @@ pub enum PipeSource {
 }
 /// What a Form's source curves make when they are not the path of a round pipe. The source is
 /// then one closed profile.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Generator {
     /// The profile extruded along the normal of its plane (Form Extrude).
@@ -54,7 +54,7 @@ pub struct Pipe {
 }
 /// A [`Pipe`] as a design has it: a pipe's record has its settings, and only one with a
 /// generator may leave them out.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 struct PipeRecord {
     source: PipeSource,

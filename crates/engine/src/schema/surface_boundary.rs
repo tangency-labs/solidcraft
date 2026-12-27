@@ -27,7 +27,7 @@ const CMD: &str = "surface.boundary";
 /// A surface through curves: either one patch through a loop of two to four curves of one sketch
 /// (`curves`, with `continuity`, `crown` and `samples`), or one surface through a curve network
 /// (`u`, with `v` and `operation`). The keys of one form are refused with the other's.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoundaryParams {
     /// The sketch the loop's curves, or a network's bare curve ids, are in (default: the one being

@@ -2,14 +2,13 @@
 //! reply is `drawing.note.inspect`'s ([`super::drawing_note::NoteResult`]).
 
 use schemars::JsonSchema;
-use serde::Deserialize;
 
 use super::drawing_dimension::CornerParam;
 use super::drawing_view::ViewIdParam;
 use super::hole_callout::HoleFeatureParam;
 
 /// What `drawing.hardware_callout.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {

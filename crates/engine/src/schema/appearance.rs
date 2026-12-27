@@ -59,7 +59,7 @@ pub struct IdentificationColorResult {
 /// recipe by `appearance`, or a `color`. With neither (or `color: null`) the targets' own looks
 /// are cleared, so a face follows its body, a body its component and a component its material.
 /// One undo step; no dialogs.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceAssignParams {
     /// Bodies, by name (a placed copy's name, `KB (K:2)`, means the body it shows).
@@ -302,7 +302,7 @@ pub struct AppearanceAssignResult {
 }
 
 /// `appearance.library` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceLibraryParams {}
 
@@ -361,7 +361,7 @@ pub struct StarterAppearance {
 }
 
 /// `appearance.list` takes two optional parameters: `body` and `active_only`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceListParams {
     /// A body (or a placed copy's name, `KB (K:2)`, for the body it shows): the reply adds
@@ -479,7 +479,7 @@ pub struct FaceIndexLook {
 
 /// `appearance.paint` takes a look exactly as `appearance.assign` does — the same five keys, read
 /// by the same parser (`cmd::appearance_look`) — and `done: true` to end the UI's paint tool.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearancePaintParams {
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
@@ -519,7 +519,7 @@ pub struct AppearancePaintResult {
 }
 
 /// `appearance.pick_up` takes one parameter, `target`, optional.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearancePickUpParams {
     /// The body, face or component whose look to read. Left out, the reply asks the UI to
@@ -616,7 +616,7 @@ impl JsonSchema for ChainTarget {
 /// `appearance.chain` takes one parameter: the body, face or component whose look chain to read.
 /// This is the same target `appearance.copy` and `appearance.pick_up` take; reading a chain changes
 /// nothing, so unlike the pick-up it has no ask-the-UI form.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceChainParams {
     /// The body, face or component whose look chain to read.
@@ -652,7 +652,7 @@ pub struct AppearanceChainResult {
 /// `appearance.copy` takes one parameter, the `appearance.chain` target whose look goes into the
 /// session's look clipboard. Unlike `appearance.pick_up`, which asks the UI to sample one, this call
 /// has no form without a target.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceCopyParams {
     /// The body, face or component whose look to copy.
@@ -674,7 +674,7 @@ pub struct AppearanceCopyResult {
 /// The look `appearance.favorite` asks about: the same five keys `appearance.assign` and
 /// `appearance.paint` take, read by the same parser (`cmd::appearance_look`), so a call either
 /// names a library appearance or a starter recipe, or describes a look by `color`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FavoriteLook {
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
@@ -699,7 +699,7 @@ pub struct FavoriteLook {
 /// `appearance.favorite` takes the look to mark and the preference: `look` is read as
 /// `appearance.assign` reads one, `favorite` says whether to mark it. It writes nothing to the
 /// design (its `doc_only`), so the reply is what the call described.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceFavoriteParams {
     /// The look to mark or unmark.
@@ -852,7 +852,7 @@ impl JsonSchema for ReplaceScope {
 /// opacity and PBR alike — with `to`, in `scope` or in the whole design. One undo step; a call
 /// that matches nothing changes neither the design nor its history. Physical-material defaults are
 /// outside its scope.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceReplaceParams {
     /// The look to replace: a library appearance or starter recipe by name, or a look object.
@@ -892,7 +892,7 @@ pub struct AppearanceReplaceResult {
 /// what `appearance.copy` put in the session's look clipboard. Naming a look here (`appearance`,
 /// `color`, `opacity`, `name` or `pbr`) is refused rather than dropped in silence, and the reply is
 /// the same object `appearance.assign` answers with.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearancePasteParams {
     /// Bodies, by name (a placed copy's name, `KB (K:2)`, means the body it shows).

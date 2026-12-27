@@ -1,9 +1,9 @@
 //! The contract and reply of `weld.import_points` (#24180).
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Where a file's points lie on the parts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldImportCoordinates {
     /// On the outer face of the top sheet, in the design's coordinates, in millimetres.
@@ -11,7 +11,7 @@ pub enum WeldImportCoordinates {
 }
 
 /// Import resistance spot-weld points from CSV text or a CSV file.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct WeldImportPointsParams {

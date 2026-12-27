@@ -11,7 +11,7 @@ use super::types::{Direction3, LengthExpr, NumberExpr, Point3, StringList};
 
 /// Morph a solid or sheet body (or selected faces of it) by mapping a base reference surface onto
 /// a target reference surface.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MorphSurfaceParams {
     /// The solid or sheet body to morph, by name.

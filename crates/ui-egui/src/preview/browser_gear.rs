@@ -1,16 +1,16 @@
 //! Gear preview evaluation in the browser's existing compute worker.
 //! Only display data returns; the worker never replaces the live document.
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub type BrowserGearOutcome = Result<BrowserGearPreview, String>;
 
 const TOO_LARGE: &str = "gear.preview_too_large";
 const UNAVAILABLE: &str = "gear.preview_unavailable";
 
-#[derive(Serialize, Deserialize)]
-struct Input<D> {
-    document: D,
+#[derive(Serialize, solidcraft_derive::DeserializePath)]
+struct Input {
+    document: String,
     commands: Vec<(String, Value)>,
     colors: Colors,
     validation: solidcraft_engine::kernel::Validation,
@@ -22,7 +22,7 @@ struct Input<D> {
 }
 
 /// CPU display buffers only, with their own palette and bounds.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, solidcraft_derive::DeserializePath)]
 pub struct BrowserGearPreview {
     palette: Vec<[u8; 4]>,
     buffers: [Vec<u8>; 8],
@@ -34,7 +34,7 @@ pub struct BrowserGearPreview {
 }
 
 // These display flags are deliberately not part of Mesh's saved geometry JSON.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, solidcraft_derive::DeserializePath)]
 struct Outline {
     name: String,
     mesh: Arc<Mesh>,
@@ -75,9 +75,13 @@ impl BrowserGearPreview {
         if !session.doc.plugin_data.is_empty() || session.doc.newer_file.is_some() {
             return Err(UNAVAILABLE.into());
         }
+        let document = serde_json::to_string(session.doc.as_ref()).map_err(|error| error.to_string())?;
+        if document.len() > Self::MAX_REQUEST {
+            return Err(TOO_LARGE.into());
+        }
         encode(
             &Input {
-                document: session.doc.as_ref(),
+                document,
                 commands,
                 colors,
                 validation: session.validation(),
@@ -100,11 +104,16 @@ impl BrowserGearPreview {
         if bytes.len() > Self::MAX_REQUEST {
             return Err(TOO_LARGE.into());
         }
-        let input: Input<solidcraft_engine::doc::Document> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let input: Input = solidcraft_geom::path_de::from_json_bytes(bytes).map_err(|error| error.to_string())?;
         if input.commands.len() != 1 || !input.commands.iter().all(|(command, _)| matches!(command.as_str(), "gear.insert" | "gear.edit")) {
             return Err("expected one gear preview command".into());
         }
-        let mut session = Session::opened_validating(input.document, None, input.validation);
+        let document: solidcraft_engine::doc::Document = solidcraft_engine::doc::json_budget::from_str_bounded_streaming(
+            &input.document,
+            solidcraft_engine::doc::json_budget::MAX_VALUE_MEMORY_BYTES,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut session = Session::opened_validating(document, None, input.validation);
         session.active_component = input.active_component;
         session.active_occurrence_path = input.active_occurrence_path;
         session.pending_moves = input.pending_moves;
@@ -137,7 +146,7 @@ impl BrowserGearPreview {
         if bytes.len() > Self::MAX_REPLY {
             return Err(TOO_LARGE.into());
         }
-        serde_json::from_slice(bytes).map_err(|error| error.to_string())?
+        solidcraft_geom::path_de::from_json_bytes(bytes).map_err(|error| error.to_string())?
     }
 
     fn into_built(self, colors: Colors) -> Built {

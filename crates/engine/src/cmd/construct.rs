@@ -185,7 +185,7 @@ pub(crate) fn is_model_axis(v: &Value) -> bool {
 /// The id or key that finds again a construction axis or a component origin axis given as a
 /// design stores it (`{type: axis, feature}`, `{type: datum, …}`); `None` for any other form.
 pub(crate) fn stored_axis_key(v: &Value) -> Option<String> {
-    match serde_json::from_value::<GeoRef>(v.clone()).ok()? {
+    match solidcraft_geom::path_de::from_value::<GeoRef>(v.clone()).ok()? {
         GeoRef::Axis { feature } => Some(feature.0.to_string()),
         GeoRef::Datum { datum } if matches!(datum.item, DatumItem::X | DatumItem::Y | DatumItem::Z) => Some(datum.key()),
         _ => None,
@@ -315,7 +315,7 @@ fn refuse_point_beyond_the_file(g: &GeoRef) -> std::result::Result<(), String> {
 pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormError> {
     let p3 = |k: &str| v.get(k).and_then(vec3);
     Ok(if v.get("type").is_some() {
-        let saved = serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?;
+        let saved = solidcraft_geom::path_de::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?;
         refuse_point_beyond_the_file(&saved).map_err(GeoFormError::Saved)?;
         GeoForm::Saved(saved)
     } else if let Some(at) = p3("face") {

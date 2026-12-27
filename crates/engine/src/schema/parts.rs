@@ -13,7 +13,7 @@ use super::types::{Direction3, Point3};
 use crate::params;
 
 /// List the standard part families, or one family's sizes with their dimensions (mm).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartsLibraryParams {
     /// One family, as the list names it (default: every family).
@@ -23,7 +23,7 @@ pub struct PartsLibraryParams {
 
 /// Insert a standard part as a new component: seated in holes with a rigid joint each (`at`),
 /// placed at a point (`point`) or at many (`placements`), or at the origin. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
@@ -134,7 +134,7 @@ pub struct PartsInsertParams {
 
 /// One free pose of `parts.insert`'s `placements`: `point` with `direction?` and `x_axis?`, or a
 /// `matrix`, in the parent component's frame.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartPlacement {
     /// Where the part's seating plane's centre (its origin) goes.
@@ -195,7 +195,7 @@ fn property_class_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Resolve bore picks before placing custom hardware. Each pick names its world body.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartsSeatsParams {
     #[schemars(length(min = 1, max = 1000))]
@@ -205,7 +205,7 @@ pub struct PartsSeatsParams {
     pub countersunk_shank_diameter: Option<f64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct BorePick {
     #[serde(rename = "type")]
     pub kind: BorePickKind,
@@ -214,7 +214,7 @@ pub struct BorePick {
     pub point: Point3,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BorePickKind {
     Edge,
@@ -230,7 +230,7 @@ pub struct PartsSeats {
 
 /// The size the hole a pick names was made for, in one family: what `parts.insert` makes there
 /// when it is given no `size`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartsHoleSizeParams {
     /// The family, as `parts.library` lists it.
@@ -282,7 +282,7 @@ pub struct BoreOrigin {
 
 /// Change an inserted standard part's size or length, rebuilding it in place; its joints keep it
 /// seated. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartsResizeParams {
     /// The part's component, by id or name.

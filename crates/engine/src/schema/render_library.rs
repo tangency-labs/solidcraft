@@ -49,7 +49,7 @@ const KINDS: &[&str] = &[
 /// List a page of one catalog of the built-in render library: each resource's id and name, its
 /// family, its source's status, and what the app can do with it. Nothing is changed, read from a
 /// file or rendered.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = availability_by_kind)]
 pub struct LibraryListParams {
@@ -113,7 +113,7 @@ fn availability_by_kind(schema: &mut Schema) {
 /// Describe one resource of a catalog of the built-in render library: the resource as its
 /// source holds it, and what the app can do with it. A described concept is not a preset the
 /// app can run.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryDescribeParams {
     /// The catalog, as `render.library.list` takes it.
@@ -131,7 +131,7 @@ fn kind_schema(_: &mut SchemaGenerator) -> Schema {
 /// List a page of the bodies a render would show, with their place in the render scene and
 /// their looks, to pick the targets for the library's surfaces. The model is brought up to date
 /// first, as for any command; no mesh is returned.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct LibraryTargetsParams {
     /// Text to look for in a body's name, ignoring case: at most 512 bytes (`MAX_BODY_NAME_BYTES`,
@@ -153,7 +153,7 @@ impl Default for LibraryTargetsParams {
 
 /// Preview a hash-checked bundled source. Surface previews are original base-colour PNGs;
 /// HDR previews are fixed-exposure equirectangular PNGs from the actual source, not CAD renders.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPreviewParams {
     /// The exact surface or HDR id (`SURF-…` or `HDR-…`) from `render.library.list`.
@@ -413,7 +413,7 @@ pub struct LibraryPreview {
 /// anything it refuses gets serde's own message, whole (no key put in front), as the handler
 /// words it.
 fn read_value<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    serde_json::from_value(Value::deserialize(d)?).map_err(|e| D::Error::custom(whole(e)))
+    solidcraft_geom::path_de::from_value(Value::deserialize(d)?).map_err(|e| D::Error::custom(whole(e)))
 }
 
 /// A deserializer for a key the handler reads as a `$ty`: a value `null` or of another type is
@@ -483,7 +483,7 @@ fn require_all(schema: &mut Schema, keys: &[&str]) {
 /// PBR response) to bodies, through the ordinary appearance assignment, in one undo step. The
 /// physical properties of the bodies are kept. Spatial maps and advanced target effects are
 /// left out.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = appearance_required)]
 pub struct AppearanceApplyParams {
     // `id`, `variant` and `bodies` are optional in the type and required in the schema
@@ -590,7 +590,7 @@ fn look_pbr_schema(_: &mut SchemaGenerator) -> Schema {
 /// one undo step. The image's original bytes are checked against their hash and kept in the
 /// design, so it reopens without the library. The setup's existing environment is replaced only
 /// with `replace_environment`. An HDR that carries the sun cannot be used beside an analytic sun.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = environment_required)]
 pub struct EnvironmentApplyParams {
     // `id` and `name` are optional in the type and required in the schema
@@ -723,7 +723,7 @@ fn setup_reply_schema(_: &mut SchemaGenerator) -> Schema {
 /// `material.create` call that carries the profile's density and its native card, the receipts
 /// of the sources it came from, and what the card leaves out. Nothing is created or assigned.
 /// A profile with no single supported density is refused: nothing is guessed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = physical_required)]
 pub struct PhysicalPrepareParams {
     // All three are optional in the type and required in the schema (`physical_required`).
@@ -819,7 +819,7 @@ fn physical_card_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Which plane a surface's maps lie in.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Plane {
     /// The XY plane, repeating along X and Y.
@@ -835,7 +835,7 @@ pub enum Plane {
 /// GPU path tracer, and as the source `render.library.surface.bind` saves. Nothing in the design
 /// changes. Height and displacement maps and true anisotropy are not included. The body must be
 /// opaque.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = surface_required)]
 pub struct SurfacePrepareParams {
     // `id`, `body_index` and `body_name` are optional in the type and required in the schema
@@ -961,7 +961,7 @@ fn frame_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// A rig as the studio commands take it: which authored rig, how much of it, and where the
 /// subject is.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RigInput {
     /// The rig, as `render.library.list` gives its id with `kind` `rigs` (`RIG-…`).
@@ -997,7 +997,7 @@ fn centre_schema(_: &mut SchemaGenerator) -> Schema {
 /// CPU raytrace would save, and what adopting a sun's indirect lighting needs. Nothing is
 /// changed. Rigs whose calibration is unresolved or that use an external sun are refused, and a
 /// light brighter than the CPU takes is refused, not scaled.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = studio_prepare_required)]
 pub struct StudioPrepareParams {
     // `id`, `variant`, `center_mm` and `subject_extent_mm` are optional in the type and required
@@ -1184,7 +1184,7 @@ fn stage_schema(_: &mut SchemaGenerator) -> Schema {
 /// step: its lights, and its passive cards as the setup's stage. The setup's existing lighting
 /// and environment go, and with them an existing stage only with `replace_stage`. The subject's
 /// clearance from the lights is checked against bounding boxes, not exact geometry.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = studio_apply_required)]
 pub struct StudioApplyParams {
     // `rig`, `name` and `replace_lighting_and_environment` are optional in the type and required

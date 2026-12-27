@@ -16,7 +16,7 @@ pub enum MarkupRef {
 
 /// The camera a markup is seen from: the orbit camera's target (mm), yaw and pitch (degrees),
 /// distance (mm, above 0) and field of view (degrees, 0 for orthographic, below 180).
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupView {
     pub target: [f64; 3],
@@ -42,7 +42,7 @@ pub enum FeatureRef {
 
 /// List a design's review markups, with where each one's face, edge, body, feature or
 /// component stands in the model now.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupListParams {
     /// The set's file (`…markups.json`). Default: the one beside the design's file.
@@ -56,7 +56,7 @@ pub struct MarkupListParams {
 /// Mark a place in the design with a note. Say what it is on with one of `face`, `edge`,
 /// `feature`, `occurrence`, `body` or `at`; with none, the `view`, else the one thing selected.
 /// Writes only the set beside the design: the design and its undo history stay as they are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupAddParams {
     /// The note (1 to 4,000 characters).
@@ -96,7 +96,7 @@ pub struct MarkupAddParams {
 
 /// Change a markup's note (its maker only), pin it again, or change its view. The thread,
 /// pictures and status stay as they are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupEditParams {
     /// The markup.
@@ -135,7 +135,7 @@ pub struct MarkupEditParams {
 }
 
 /// Add a message to a markup's thread without closing it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupReplyParams {
     /// The markup.
@@ -154,7 +154,7 @@ pub struct MarkupReplyParams {
 /// Attach a picture to a markup, or take one off. Give exactly one of `file` and `remove`. A
 /// picture is a PNG or a JPEG (by its first bytes), at most 16 MiB, at most 8 a markup. Its bytes
 /// go in the design, an entry of their own; the set names the entry.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupImageParams {
     /// The markup.
@@ -178,7 +178,7 @@ pub struct MarkupImageParams {
 
 /// Close an open markup as done (`markup.resolve`) or not done (`markup.reject`), with a reason.
 /// The reason goes in the thread too, under the same length rule as a reply.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupCloseParams {
     /// The markup.
@@ -194,7 +194,7 @@ pub struct MarkupCloseParams {
 }
 
 /// Open a resolved or rejected markup again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupReopenParams {
     /// The markup.
@@ -211,7 +211,7 @@ pub struct MarkupReopenParams {
 }
 
 /// Delete a markup and its pictures.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupDeleteParams {
     /// The markup.

@@ -39,7 +39,7 @@ impl JsonSchema for VertexPoints {
 /// Cut off corners of a body (#24590): at each picked vertex, where three straight edges meet,
 /// the plane through the points `distance` along the edges from the vertex takes the corner
 /// away, leaving one planar triangle. `distance2` and `distance3` make the distances differ.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct VertexChamferParams {
     /// The vertices whose corners to cut off: a point at each. The corners are kept as points,

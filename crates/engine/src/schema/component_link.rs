@@ -230,7 +230,7 @@ impl JsonSchema for Translation {
 /// part properties, so a bill of materials counts them. They stay where that design has them
 /// and the subassembly moves as one, also by a joint made to one of its components. With
 /// `flexible`, the design's own joints are joints here too, for the occurrence made.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_or_document_required)]
 pub struct InsertDesignKeys {
     // Optional in the type and required in the schema (`path_or_document_required`).
@@ -339,7 +339,7 @@ impl<'de> Deserialize<'de> for InsertDesignParams {
         {
             return Err(D::Error::custom(whole(format!("give either {key} or {k}, not both"))));
         }
-        let keys: InsertDesignKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: InsertDesignKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.configuration_identity.is_some() && keys.configuration.is_none() {
             return Err(D::Error::custom(whole("`configuration_identity` requires an explicit, non-null `configuration`")));
         }
@@ -464,7 +464,7 @@ impl JsonSchema for ComponentList {
 /// Read the linked designs and STEP files again and replace the bodies of the components whose file changed,
 /// as one undo step. Without `component` or `components`, every linked component is read. A
 /// component that is not linked is refused.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UpdateLinksKeys {
     /// One linked component, by id or name. Not with `components`.
@@ -506,7 +506,7 @@ impl<'de> Deserialize<'de> for UpdateLinksParams {
         if value.get("component").is_some() && value.get("components").is_some() {
             return Err(D::Error::custom(whole("give `component` or `components`, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(UpdateLinksParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(UpdateLinksParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -553,7 +553,7 @@ pub struct LinkFailure {
 /// Replace the source of a linked component with another saved design, for all its occurrences,
 /// keeping their identities and placements, or with `occurrence` for that one only. The design is
 /// read and checked before anything changes; one undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = relink_schema)]
 pub struct RelinkParams {
     // Optional in the type and required in the schema (`component_and_path_required`).
@@ -604,7 +604,7 @@ pub struct RelinkParams {
 /// Which names `component.relink` leaves on the linked bodies: `keep` (the names they have) or
 /// `sync` (the new source's names). The variants carry no docs of their own, so the schema is a
 /// plain `enum` of the two strings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RelinkNames {
     Keep,
@@ -625,7 +625,7 @@ fn names_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RelinkNames>, D:
 /// rigid (moving as one, as the design was saved) or flexible (the design's joints are joints
 /// here too, on that occurrence's own copy of its components). Making an occurrence rigid needs
 /// no reading of the linked design; anything else reads it again. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct LinkModeParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -768,7 +768,7 @@ pub struct MovedOccurrence {
 /// Break a component's link to its design file: the design's history comes in and becomes the
 /// component's own (a STEP or importer link, or a design that can't be read, keeps its bodies as
 /// they are, without history, and says why). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct BreakLinkParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -825,7 +825,7 @@ pub struct RenamedParameter {
 }
 
 /// `component.links` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LinksParams {}
 
@@ -950,7 +950,7 @@ pub enum LinkInfo {
 /// link the component to that file, as `component.insert_design` would have made it. The
 /// component must not be linked already. Anything that crosses the component's boundary is
 /// refused. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_and_path_required)]
 pub struct ExtractParams {
     // Optional in the type and required in the schema (`component_and_path_required`).
@@ -998,7 +998,7 @@ pub struct CopyInfo {
 
 /// Find the components, not linked, whose own history builds the same bodies as a linked
 /// component. The design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct CopiesParams {
     // Optional in the type and required in the schema (`component_required`).
@@ -1054,7 +1054,7 @@ impl JsonSchema for ReplaceTargets {
 /// Make components that are not linked, and build the same bodies as a linked component, more
 /// placements of it: each one's history goes and its placements become placements of the linked
 /// component. One is refused when its bodies are not the same as the link's. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = replace_required)]
 pub struct ReplaceWithLinkKeys {
     // The schema asks for `component` or `components`, and `with` or `path` (`replace_required`).
@@ -1088,7 +1088,7 @@ impl<'de> Deserialize<'de> for ReplaceWithLinkParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("with")) {
             keys.remove("path");
         }
-        serde_path_to_error::deserialize(&value).map(ReplaceWithLinkParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ReplaceWithLinkParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

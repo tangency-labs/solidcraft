@@ -13,7 +13,7 @@ use crate::{DocError, Result};
 pub const MAX_RENDER_SETUPS: usize = 32;
 pub const MAX_SETUP_NAME_BYTES: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderSetup {
     pub backend: BackendId,
@@ -289,7 +289,7 @@ pub struct RenderSettings {
     pub texture_resources: crate::render_texture_resources::TextureResources,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 struct UncheckedSettings {
     setups: BTreeMap<String, RenderSetup>,

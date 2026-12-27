@@ -111,8 +111,8 @@ pub struct Region {
 
 /// A connected boundary component (SMLib `SmShellData`; STEP `CLOSED_SHELL`/`OPEN_SHELL`,
 /// `WIRE_SHELL`, `VERTEX_SHELL`). One record stands for both runtime sides of a shell.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Shell {
     /// Connected faces, with wire edges embedded in them (`wires`, edges no face uses).
     Faces {
@@ -123,6 +123,46 @@ pub enum Shell {
     Wire { edges: Vec<u32> },
     /// One isolated point.
     Vertex { vertex: u32 },
+}
+
+impl<'de> Deserialize<'de> for Shell {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Shell {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> std::result::Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "faces" => {
+                let faces = r.req("faces")?;
+                let wires = r.req("wires")?;
+                r.deny_unknown(&["faces", "wires"])?;
+                Ok(Self::Faces { faces, wires })
+            }
+            "wire" => {
+                let edges = r.req("edges")?;
+                r.deny_unknown(&["edges"])?;
+                Ok(Self::Wire { edges })
+            }
+            "vertex" => {
+                let vertex = r.req("vertex")?;
+                r.deny_unknown(&["vertex"])?;
+                Ok(Self::Vertex { vertex })
+            }
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["faces", "wire", "vertex"],
+            )),
+        }
+    }
 }
 
 /// A face as one shell uses it (SMLib `SmFaceuseData`, STEP `ORIENTED_FACE`).
@@ -163,13 +203,47 @@ pub struct Face {
 }
 
 /// A face boundary (SMLib `SmLoopData`; STEP `FACE_BOUND` of an `EDGE_LOOP` or `VERTEX_LOOP`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Loop {
     /// A closed chain of oriented edges, in traversal order (STEP `EDGE_LOOP`).
     Edges { edges: Vec<OrientedEdge> },
     /// A one-vertex loop: a pole or a collapsed boundary (STEP `VERTEX_LOOP`). Inner only.
     Vertex { vertex: u32 },
+}
+
+impl<'de> Deserialize<'de> for Loop {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Loop {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> std::result::Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "edges" => {
+                let edges = r.req("edges")?;
+                r.deny_unknown(&["edges"])?;
+                Ok(Self::Edges { edges })
+            }
+            "vertex" => {
+                let vertex = r.req("vertex")?;
+                r.deny_unknown(&["vertex"])?;
+                Ok(Self::Vertex { vertex })
+            }
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["edges", "vertex"],
+            )),
+        }
+    }
 }
 
 /// One occurrence of an edge in a face's loop (SMLib `SmEUData`, one mated pair of runtime
@@ -243,8 +317,8 @@ pub struct Frame {
 }
 
 /// Unbounded 3D curves, each with its parameter `t` (docs/native-brep.md, "Curves").
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Curve {
     /// The line through both points: `start + t * (end - start)`, t = 0 at `start` and 1 at
     /// `end` (STEP `LINE`; truck's `Line`).
@@ -275,10 +349,88 @@ pub enum Curve {
     },
 }
 
+impl<'de> Deserialize<'de> for Curve {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Curve {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> std::result::Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "line" => {
+                let start = r.req("start")?;
+                let end = r.req("end")?;
+                r.deny_unknown(&["start", "end"])?;
+                Ok(Self::Line { start, end })
+            }
+            "circle" => {
+                let frame = r.req("frame")?;
+                let radius = r.req("radius")?;
+                r.deny_unknown(&["frame", "radius"])?;
+                Ok(Self::Circle { frame, radius })
+            }
+            "ellipse" => {
+                let frame = r.req("frame")?;
+                let radii = r.req("radii")?;
+                r.deny_unknown(&["frame", "radii"])?;
+                Ok(Self::Ellipse { frame, radii })
+            }
+            "polyline" => {
+                let points = r.req("points")?;
+                r.deny_unknown(&["points"])?;
+                Ok(Self::Polyline { points })
+            }
+            "spline" => {
+                let knots = r.req("knots")?;
+                let points = r.req("points")?;
+                r.deny_unknown(&["knots", "points"])?;
+                Ok(Self::Spline { knots, points })
+            }
+            "rational_spline" => {
+                let knots = r.req("knots")?;
+                let homogeneous = r.req("homogeneous")?;
+                r.deny_unknown(&["knots", "homogeneous"])?;
+                Ok(Self::RationalSpline { knots, homogeneous })
+            }
+            "surface_intersection" => {
+                let surfaces = r.req("surfaces")?;
+                let leader = r.req("leader")?;
+                let tolerance = r.req("tolerance")?;
+                r.deny_unknown(&["surfaces", "leader", "tolerance"])?;
+                Ok(Self::SurfaceIntersection {
+                    surfaces,
+                    leader,
+                    tolerance,
+                })
+            }
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &[
+                    "line",
+                    "circle",
+                    "ellipse",
+                    "polyline",
+                    "spline",
+                    "rational_spline",
+                    "surface_intersection",
+                ],
+            )),
+        }
+    }
+}
+
 /// Unbounded surfaces, each with its (u, v) (docs/native-brep.md, "Surfaces"). Natural
 /// normals are ∂S/∂u × ∂S/∂v.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Surface {
     /// `origin + u * u_axis + v * v_axis` (STEP `PLANE`).
     Plane {
@@ -319,7 +471,7 @@ pub enum Surface {
         frame: Frame,
         major_radius: f64,
         minor_radius: f64,
-        #[serde(default, skip_serializing_if = "is_zero")]
+        #[serde(skip_serializing_if = "is_zero")]
         tube_start: f64,
     },
     /// A rational patch on the sphere of `center` and `radius`: the corner of three equal rounds as
@@ -367,6 +519,154 @@ pub enum Surface {
     Sweep {
         definition: Box<sweep::SweepDefinition>,
     },
+}
+
+impl<'de> Deserialize<'de> for Surface {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Surface {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> std::result::Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "plane" => {
+                let origin = r.req("origin")?;
+                let u_axis = r.req("u_axis")?;
+                let v_axis = r.req("v_axis")?;
+                r.deny_unknown(&["origin", "u_axis", "v_axis"])?;
+                Ok(Self::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                })
+            }
+            "plane_through" => {
+                let origin = r.req("origin")?;
+                let u_point = r.req("u_point")?;
+                let v_point = r.req("v_point")?;
+                r.deny_unknown(&["origin", "u_point", "v_point"])?;
+                Ok(Self::PlaneThrough {
+                    origin,
+                    u_point,
+                    v_point,
+                })
+            }
+            "cylinder" => {
+                let frame = r.req("frame")?;
+                let radius = r.req("radius")?;
+                r.deny_unknown(&["frame", "radius"])?;
+                Ok(Self::Cylinder { frame, radius })
+            }
+            "cone" => {
+                let frame = r.req("frame")?;
+                let radius_at_origin = r.req("radius_at_origin")?;
+                let half_angle = r.req("half_angle")?;
+                r.deny_unknown(&["frame", "radius_at_origin", "half_angle"])?;
+                Ok(Self::Cone {
+                    frame,
+                    radius_at_origin,
+                    half_angle,
+                })
+            }
+            "sphere" => {
+                let frame = r.req("frame")?;
+                let radius = r.req("radius")?;
+                r.deny_unknown(&["frame", "radius"])?;
+                Ok(Self::Sphere { frame, radius })
+            }
+            "torus" => {
+                let frame = r.req("frame")?;
+                let major_radius = r.req("major_radius")?;
+                let minor_radius = r.req("minor_radius")?;
+                let tube_start = r.def("tube_start")?;
+                r.deny_unknown(&["frame", "major_radius", "minor_radius", "tube_start"])?;
+                Ok(Self::Torus {
+                    frame,
+                    major_radius,
+                    minor_radius,
+                    tube_start,
+                })
+            }
+            "ball_patch" => {
+                let center = r.req("center")?;
+                let radius = r.req("radius")?;
+                r.deny_unknown(&["center", "radius"])?;
+                Ok(Self::BallPatch { center, radius })
+            }
+            "spline" => {
+                let u_knots = r.req("u_knots")?;
+                let v_knots = r.req("v_knots")?;
+                let points = r.req("points")?;
+                r.deny_unknown(&["u_knots", "v_knots", "points"])?;
+                Ok(Self::Spline {
+                    u_knots,
+                    v_knots,
+                    points,
+                })
+            }
+            "rational_spline" => {
+                let u_knots = r.req("u_knots")?;
+                let v_knots = r.req("v_knots")?;
+                let homogeneous = r.req("homogeneous")?;
+                r.deny_unknown(&["u_knots", "v_knots", "homogeneous"])?;
+                Ok(Self::RationalSpline {
+                    u_knots,
+                    v_knots,
+                    homogeneous,
+                })
+            }
+            "placed_revolution" => {
+                let profile = r.req("profile")?;
+                let origin = r.req("origin")?;
+                let axis = r.req("axis")?;
+                let matrix = r.req("matrix")?;
+                let forward = r.req("forward")?;
+                r.deny_unknown(&["profile", "origin", "axis", "matrix", "forward"])?;
+                Ok(Self::PlacedRevolution {
+                    profile,
+                    origin,
+                    axis,
+                    matrix,
+                    forward,
+                })
+            }
+            "blend" => {
+                let definition = r.req("definition")?;
+                r.deny_unknown(&["definition"])?;
+                Ok(Self::Blend { definition })
+            }
+            "sweep" => {
+                let definition = r.req("definition")?;
+                r.deny_unknown(&["definition"])?;
+                Ok(Self::Sweep { definition })
+            }
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &[
+                    "plane",
+                    "plane_through",
+                    "cylinder",
+                    "cone",
+                    "sphere",
+                    "torus",
+                    "ball_patch",
+                    "spline",
+                    "rational_spline",
+                    "placed_revolution",
+                    "blend",
+                    "sweep",
+                ],
+            )),
+        }
+    }
 }
 
 /// Why a record is refused.

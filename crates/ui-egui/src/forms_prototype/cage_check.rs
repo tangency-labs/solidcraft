@@ -70,7 +70,7 @@ fn refresh(app: &mut SolveApp) {
         .session
         .execute("form.prototype.cage_check", &json!({}))
         .map_err(|error| error.to_string())
-        .and_then(|reply| serde_json::from_value::<CageCheckReply>(reply).map_err(|error| error.to_string()));
+        .and_then(|reply| solidcraft_geom::path_de::from_value::<CageCheckReply>(reply).map_err(|error| error.to_string()));
     let mut marks = Marks::default();
     if let (Ok(report), Some(form)) = (&report, &app.session.forms_prototype) {
         // Only points Select takes are marked.

@@ -29,7 +29,7 @@ fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
 /// A paper size, as `SheetSize` reads it.
 fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
-    match serde_json::from_value::<solidcraft_geom::drawing_sheet::SheetSize>(v.clone()) {
+    match solidcraft_geom::path_de::from_value::<solidcraft_geom::drawing_sheet::SheetSize>(v.clone()) {
         Ok(_) => Ok(Some(v)),
         Err(_) => Err(serde::de::Error::custom(whole("`size` is {\"standard\": \"a3\"} or {\"custom\": {\"sides_mm\": [w, h]}}"))),
     }
@@ -50,7 +50,7 @@ const BLOCKS: [&str; 3] = ["built-in", "iso-7200", "compact"];
 fn title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
     if !v.is_null() && !v.as_str().is_some_and(|name| BLOCKS.contains(&name)) {
-        serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
+        solidcraft_geom::path_de::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
             .map_err(|e| serde::de::Error::custom(whole(format!("`title_block`: {e}"))))?;
     }
     Ok(Some(v))
@@ -120,7 +120,7 @@ fn every_sheet<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error>
 /// unless told otherwise, and a name of its own; it documents nothing and leaves nothing out unless
 /// told.
 /// One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetAddParams {
     /// The sheet it follows, by id or name. Default: the last.
@@ -132,7 +132,7 @@ pub struct SheetAddParams {
 }
 
 /// Change a sheet's settings, the rest kept: one undo step, none when nothing changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetSetParams {
     /// The sheet, by id or name.
@@ -151,7 +151,7 @@ pub struct SheetSetParams {
 }
 
 /// Any of a sheet's four border margins, in millimetres.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BorderMargins {
     #[serde(default, deserialize_with = "margin", skip_serializing_if = "Option::is_none")]
@@ -177,7 +177,7 @@ fn margin<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
 }
 
 /// A sheet's settings, each optional.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SheetSettings {
     /// Its name: 1 to 256 bytes, not only spaces. Names may repeat (a sheet is then named by id).
     #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
@@ -242,7 +242,7 @@ pub struct SheetSettings {
 }
 
 /// Put the sheets in a new order. One undo step, none when the order is the same.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetReorderParams {
     /// Every sheet's id, once each, in the new order.
@@ -260,7 +260,7 @@ fn contents<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error>
 
 /// Delete a sheet; a drawing keeps at least one. A sheet with anything on it is refused, naming
 /// what, unless `contents` is `delete`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SheetDeleteParams {
     /// The sheet, by id or name.

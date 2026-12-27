@@ -65,7 +65,7 @@ pub struct ImageFile {
 
 /// An image file's record: its file is the container's part it names (`part`), or, in an older
 /// drawing, base64 in `data`. Written, `data` is always empty: the bytes are never text.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 struct ImageRecord {
     #[serde(with = "crate::ids")]
@@ -103,7 +103,7 @@ impl Serialize for ImageFile {
 }
 
 /// One place an image file sits, on a sheet of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct SheetImage {
     #[serde(with = "crate::ids")]
@@ -266,7 +266,7 @@ pub(super) const PLACED: &str = "placed_images";
 pub(super) const LOGOS: &str = "logo_cells";
 
 /// A logo's on-disk placement, separate from the text cell it accompanies.
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LogoCell {
     #[serde(with = "crate::ids")]
@@ -401,7 +401,7 @@ pub(super) fn take_back_typed(
     if let Some(raw) = placed_images
         && let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
     {
-        #[derive(Deserialize)]
+        #[derive(solidcraft_derive::DeserializeDoc)]
         struct SheetPeek {
             #[serde(default)]
             sheet: Option<String>,
@@ -423,7 +423,7 @@ pub(super) fn take_back_typed(
     if let Some(raw) = logo_cells
         && let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
     {
-        #[derive(Deserialize)]
+        #[derive(solidcraft_derive::DeserializeDoc)]
         struct LogoPeek {
             #[serde(default)]
             sheet: Option<String>,
@@ -457,7 +457,7 @@ pub(super) fn take_back_typed(
     }
     let mut files_out: Vec<Arc<ImageFile>> = Vec::new();
     if let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(files_raw.get()) {
-        #[derive(Deserialize)]
+        #[derive(solidcraft_derive::DeserializeDoc)]
         struct IdPeek {
             #[serde(default)]
             id: Option<String>,

@@ -892,7 +892,7 @@ fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
     if str_(p, "save").is_none() || p.get("at").is_some() {
         return Err(bad(cmd, "follow needs save and a relative offset, not a world coordinate"));
     }
-    let mut pick: SectionReference = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut pick: SectionReference = solidcraft_geom::path_de::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if !matches!(pick, SectionReference::Named(true)) && p.get("plane").is_some_and(|v| !v.is_object()) {
         return Err(bad(cmd, "with an explicit reference, omit plane or give a world origin and normal"));
     }

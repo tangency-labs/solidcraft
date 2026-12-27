@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::SolveApp;
 use crate::agent_chat::backend::HttpRequest;
@@ -114,7 +114,7 @@ pub struct Report {
 }
 
 /// What one day counted so far.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 pub struct Day {
     pub active_minutes: u32,
@@ -129,7 +129,7 @@ pub struct Day {
 }
 
 /// What the app keeps between starts (the host stores it under [`STORAGE_KEY`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 pub struct Store {
     /// Random, made on first use and by Reset ID; never derived from the computer.

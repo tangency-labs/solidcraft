@@ -30,7 +30,7 @@ fn param_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 /// Add a user parameter: a named number with a unit, or a named text. Features, sketches and
 /// other parameters can use it by name. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = expression_or_value)]
 pub struct ParamAddParams {
     /// A free user name or an existing namespace followed by a dot and a free name.
@@ -92,7 +92,7 @@ fn expression_or_value(schema: &mut Schema) {
 
 /// Rename a parameter, a user parameter or a feature's named input. The expressions, feature
 /// inputs and dimensions that use it follow. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamRenameParams {
     /// The parameter, by name.
@@ -114,7 +114,7 @@ fn new_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 /// Give a driven dimension that has no name one, so it is listed as a parameter (#25214). Works
 /// outside sketch editing. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamNameDrivenParams {
     /// The sketch feature's id.
@@ -130,7 +130,7 @@ pub struct ParamNameDrivenParams {
 
 /// Delete a user parameter. It's refused while an expression, a feature input or a dimension
 /// uses it; the message lists them. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamNameParams {
     /// The parameter, by name.
@@ -140,7 +140,7 @@ pub struct ParamNameParams {
 }
 
 /// Set a parameter's comment, a note shown with it. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = comment_required)]
 pub struct ParamCommentParams {
     /// The parameter, by name.
@@ -175,7 +175,7 @@ fn comment_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Er
 }
 
 /// Mark a parameter as a favourite, listed first, or unmark it. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamFavoriteParams {
     /// The parameter, by name.
@@ -189,7 +189,7 @@ pub struct ParamFavoriteParams {
 
 /// Move a user parameter just before or after another, in the order the user parameters are
 /// listed. Give exactly one of `before` and `after`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = before_or_after)]
 pub struct ParamMoveParams {
     /// The user parameter, by name.
@@ -365,7 +365,7 @@ fn text_or_null<'de, D: Deserializer<'de>>(d: D, message: &str) -> Result<Option
 }
 
 /// What `parameters.change` takes, in the form it's read in: see [`ParamChangeParams`].
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = change_forms)]
 pub struct ParamChangeKeys {
     /// Several existing parameters at once, `{name: expression}`: they are checked together and
@@ -520,7 +520,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
                 keys.remove("value");
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -703,7 +703,7 @@ pub struct ParamChangedOne {
 
 /// List the parameters: the user's, the sketch dimensions' and the feature inputs', favourites
 /// first, with each one's expression, value, uses and users, and any cycles. Changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamListKeys {
     /// Include the saved user groups and the group ID of each member.
@@ -742,7 +742,7 @@ impl<'de> Deserialize<'de> for ParamListParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.get("favorites") == Some(&Value::Bool(true))) {
             keys.remove("filter");
         }
-        serde_path_to_error::deserialize(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -836,7 +836,7 @@ pub struct ParamListResult {
 }
 
 /// The name for a new group.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamGroupCreate {
     pub name: String,
@@ -854,7 +854,7 @@ fn parent_change<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>,
 }
 
 /// Rename an existing group.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamGroupRename {
     pub group: u64,
@@ -865,7 +865,7 @@ pub struct ParamGroupRename {
 }
 
 /// Delete an existing group while keeping all its parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamGroupDelete {
     pub group: u64,
@@ -876,7 +876,7 @@ fn assign_group_schema(schema: &mut Schema) {
 }
 
 /// Move a parameter into a group. An explicit null removes its assignment.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = assign_group_schema)]
 pub struct ParamGroupAssign {
     #[serde(deserialize_with = "param_name")]
@@ -920,7 +920,7 @@ pub struct ParamGroupAssigned {
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,
 /// configurations, joints, rules and canvases, and the features it drives. Changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamUsersParams {
     /// The parameter, by name: a user parameter, a dimension or a feature's named input.
@@ -1011,7 +1011,7 @@ pub struct ParamUsersResult {
 }
 
 /// `parameters.graph` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamGraphParams {}
 
@@ -1033,7 +1033,7 @@ pub struct ParamGraphResult {
 
 /// Export parameters as CSV or JSON text, and write it to a file when a path is given.
 /// By default the table holds only user parameters, ready for `parameters.import`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamExportParams {
     /// `csv` or `json`, ignoring case. Default: `json` when `path` ends in `.json`, else `csv`.
@@ -1070,7 +1070,7 @@ pub struct ParamExportResult {
 }
 
 /// What `parameters.import` takes, as the handler reads it: see [`ParamImportParams`].
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = import_forms)]
 pub struct ParamImportKeys {
     /// The table as text: CSV with a header (`name`, `expression`, and optionally `unit` and
@@ -1127,7 +1127,7 @@ impl<'de> Deserialize<'de> for ParamImportParams {
                 _ => {}
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1158,7 +1158,7 @@ pub struct ParamImportResult {
 }
 
 /// What `expr.evaluate` takes, as the handler reads it: see [`ExprEvaluateParams`].
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = expression_required)]
 pub struct ExprEvaluateKeys {
     /// The expression: text (`25 mm`, `W / 2`, `name = 3 * W`) or a number. With unit `text`, the
@@ -1234,7 +1234,7 @@ impl<'de> Deserialize<'de> for ExprEvaluateParams {
         {
             keys.remove("kind");
         }
-        serde_path_to_error::deserialize(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1345,7 +1345,7 @@ pub enum ExprEvaluatedBody {
 
 /// Suggest completions for the word at the end of some expression text: parameters (by name,
 /// anywhere in it), functions, constants and units. Changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExprCompleteParams {
     /// Include navigable namespace prefixes with a trailing dot. Off by default.

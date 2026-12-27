@@ -80,7 +80,7 @@ fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error
 /// Add a rib or a web, thin walls from open sketch curves grown until they meet the part. A rib
 /// (`solid.rib`) is one wall along a chain of curves, in order; a web (`solid.web`) is one wall
 /// along each curve. It joins the part by default. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = curves_required)]
 pub struct RibParams {
     #[serde(default, deserialize_with = "present")]
@@ -182,7 +182,7 @@ fn faces_and_target(schema: &mut Schema) {
 
 /// Move planar faces onto a plane, or onto the plane of a parallel planar face. `target_face` is
 /// read before `target`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_and_target)]
 pub struct ReplaceFaceParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -216,7 +216,7 @@ fn bodies_required(schema: &mut Schema) {
 }
 
 /// Remove bodies from the design, from this point in the timeline on. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct RemoveParams {
     // Required in the schema (`bodies_required`), optional in the type, as Rib's `curves`.
@@ -298,7 +298,7 @@ fn tools_and_cells_required(schema: &mut Schema) {
 
 /// Add a solid made of the cells that tool bodies enclose, each picked by a point inside it, and
 /// combine it with the design's bodies. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = tools_and_cells_required)]
 pub struct BoundaryFillParams {
     // Required in the schema (`tools_and_cells_required`), optional in the type: left out, the
@@ -339,7 +339,7 @@ pub struct BoundaryFillParams {
 /// Add a coil: a section swept along a helix. Give two of `revolutions` (or `turns`), `height` and
 /// `pitch`. The section is either made from `diameter` and `section_size`, or taken from `sketch`.
 /// One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CoilParams {
     /// The helix's diameter, greater than zero. Refused with `sketch`. Without `sketch` it is
@@ -441,7 +441,7 @@ pub struct CoilParams {
 }
 
 /// Raise a sketch's profiles from a face of the part, or sink them into it. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EmbossParams {
     /// The sketch, by id or name. Default: the active sketch, else the last one.
@@ -485,7 +485,7 @@ pub struct EmbossParams {
 }
 
 /// Raise a planar face of a body into a dome along its outward normal. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DomeParams {
     /// The face: a point [x, y, z] on it, or a face name from `model.faces`.

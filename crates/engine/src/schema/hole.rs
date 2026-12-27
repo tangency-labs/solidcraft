@@ -26,7 +26,7 @@ use crate::params;
 /// counterbored or countersunk, through all or to a depth or an object, sized by `diameter`, by a
 /// tapped `thread` (drilled with the thread service's drill) or by a bolt's `clearance` (ISO 273),
 /// optionally with a recess sized to a screw's `head`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HoleParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

@@ -3,12 +3,12 @@
 //! Units at the command surface are the design's own: mm and kg, angles in degrees.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::schema::types::IdOrName;
 
 /// What `assembly.stability` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StabilityParams {
@@ -29,7 +29,7 @@ pub struct StabilityParams {
 }
 
 /// One place the assembly touches the ground.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ContactParam {
@@ -41,7 +41,7 @@ pub struct ContactParam {
 }
 
 /// A payload mass at a point.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PayloadParam {

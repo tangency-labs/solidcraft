@@ -1210,7 +1210,7 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_kernel::{Members, PointClass, point_closest};
 
     let cmd = "inspect.distance_to_body";
-    let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: DistanceToBodyParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if args.body.is_empty() || args.body.len() > 512 {
         return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
     }
@@ -1343,7 +1343,8 @@ const SCRIPT_TYPES_CONTRACT: crate::schema::TypedContract<crate::schema::inspect
 
 /// The `.d.ts` of a code-mode script's globals (`crate::script_api::declarations`).
 fn script_types(_s: &mut Session, p: &Value) -> Result<Value> {
-    let p: crate::schema::inspect::ScriptTypesParams = serde_json::from_value(p.clone()).map_err(|e| bad("engine.script_types", e.to_string()))?;
+    let p: crate::schema::inspect::ScriptTypesParams =
+        solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad("engine.script_types", e.to_string()))?;
     let only: Vec<String> = p.commands.unwrap_or_default();
     for o in &only {
         if crate::script_api::selected(&[o.as_str()]).is_empty() {

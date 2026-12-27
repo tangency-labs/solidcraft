@@ -8,14 +8,14 @@
 //! has no `JsonSchema`, and these commands describe them for reading, not for sending back.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// A JSON object whose fields the render crate defines.
 pub type RenderObject = Map<String, Value>;
 
 /// No parameters: an empty object, as the handlers take it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoParams {}
 

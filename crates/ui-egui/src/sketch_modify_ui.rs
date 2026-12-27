@@ -1289,7 +1289,7 @@ pub fn arrow2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     let plane = crate::open_meshing::session_world(&app.session).sketch(app.session.active_sketch?)?.plane;
     let dir = match d.inputs.get(2).and_then(|i| i.items.first()) {
         Some(sel) => sketch_dir(app, sel)?,
-        None => match d.extra.get("dir2").and_then(|v| serde_json::from_value::<Vec2>(v.clone()).ok()).and_then(Vec2::normalized) {
+        None => match d.extra.get("dir2").and_then(|v| solidcraft_geom::path_de::from_value::<Vec2>(v.clone()).ok()).and_then(Vec2::normalized) {
             Some(kept) => kept,
             None => pattern_dir(app, d)?.perp(),
         },
@@ -2009,7 +2009,8 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 let group = extra.get("group").and_then(Value::as_str).ok_or("Select the group to edit first")?;
                 let live = group_members(app, group).ok_or("That group is no longer in the sketch")?;
                 // Changes against the members the dialog showed: a member added since stays.
-                let shown: Vec<String> = extra.get("members").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_else(|| live.clone());
+                let shown: Vec<String> =
+                    extra.get("members").and_then(|m| solidcraft_geom::path_de::from_value(m.clone()).ok()).unwrap_or_else(|| live.clone());
                 let (live, shown_set, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (
                     live.iter().map(String::as_str).collect(),
                     shown.iter().map(String::as_str).collect(),

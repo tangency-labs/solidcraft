@@ -74,7 +74,7 @@ fn save_library(app: &mut SolveApp, token: Arc<()>, overwrite: bool) {
         }
         match app.run("library.export", json!({"path":path,"overwrite":overwrite})) {
             Ok(result) => {
-                let parsed = result.get("catalog").cloned().and_then(|v| serde_json::from_value::<Catalog>(v).ok()).map(display_order);
+                let parsed = result.get("catalog").cloned().and_then(|v| solidcraft_geom::path_de::from_value::<Catalog>(v).ok()).map(display_order);
                 let count = parsed.as_ref().map_or(0, |c| c.entries.len());
                 if let Some(k) = editor(app, &token) {
                     k.local.path = path;
@@ -114,7 +114,7 @@ fn open_library(app: &mut SolveApp, token: Arc<()>) {
 fn export(app: &mut SolveApp, k: &mut Ap, path: String, overwrite: bool) {
     k.note = Some(match app.run("library.export", json!({"path":path,"overwrite":overwrite})) {
         Ok(result) => {
-            let parsed = result.get("catalog").cloned().and_then(|v| serde_json::from_value::<Catalog>(v).ok()).map(display_order);
+            let parsed = result.get("catalog").cloned().and_then(|v| solidcraft_geom::path_de::from_value::<Catalog>(v).ok()).map(display_order);
             let count = parsed.as_ref().map_or(0, |c| c.entries.len());
             k.local.path = path;
             k.local.catalog = parsed;
@@ -164,7 +164,8 @@ fn catalog_name(k: &Ap) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String> {
     let result = app.run("library.inspect", json!({"path":library.path}))?;
-    let catalog: Catalog = serde_json::from_value(result.get("catalog").cloned().ok_or("Library response is missing")?).map_err(|e| e.to_string())?;
+    let catalog: Catalog =
+        solidcraft_geom::path_de::from_value(result.get("catalog").cloned().ok_or("Library response is missing")?).map_err(|e| e.to_string())?;
     let note = format!("Opened {} ({} entries)", catalog.name, catalog.entries.len());
     library.catalog = Some(display_order(catalog));
     library.selected = None;

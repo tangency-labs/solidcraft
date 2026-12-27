@@ -1,7 +1,7 @@
 //! Contract and reply types for `inspect.machinability` in `cmd/machinability.rs` (#24119).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::types::{Direction3, StringList};
 
@@ -11,7 +11,7 @@ use super::types::{Direction3, StringList};
 /// stage 1 approximates with the same six cardinal directions as `3plus2` (a face no cardinal
 /// direction reaches is reported). (No doc on the variants: they would make the schema a `oneOf`
 /// of constants instead of a plain `enum`.)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub enum Machine {
     #[default]
     #[serde(rename = "3axis")]
@@ -24,7 +24,7 @@ pub enum Machine {
 
 /// `inspect.machinability`: check whether bodies can be milled, and which cutters their inside
 /// corners ask for.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MachinabilityParams {
     /// One body to check (default: every visible solid body).

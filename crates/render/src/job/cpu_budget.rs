@@ -1,6 +1,6 @@
 //! Explicit CPU resource envelopes. Larger profiles are opt-in saved intent, not
 //! automatic quality changes or promises about available RAM, speed or convergence.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::{CpuProgressiveOptions, ErrorCode, JobError, Result};
 use crate::RenderLimits;
@@ -16,7 +16,7 @@ pub const MAX_CPU_BODIES: usize = 262_144;
 /// Maximum admitted primary-film samples, shared with the display resolver.
 pub const MAX_CPU_SAMPLES_PER_PIXEL: u32 = super::MAX_SAMPLES_PER_PIXEL;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBudget {
     #[default]

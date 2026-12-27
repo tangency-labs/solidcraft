@@ -66,7 +66,7 @@ pub struct PointCloudDeviationParams(pub PointCloudDeviationKeys);
 impl<'de> Deserialize<'de> for PointCloudDeviationParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: PointCloudDeviationKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: PointCloudDeviationKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         // As the handler counts them: a key given as `null` is given.
         let both = value.get("cloud").is_some() && value.get("mesh").is_some();
         if both || (keys.cloud.is_none() && keys.mesh.is_none()) {

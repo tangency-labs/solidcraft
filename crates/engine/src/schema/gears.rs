@@ -1,11 +1,11 @@
 //! Contract and reply type for `gear.insert` in `cmd/gears.rs`: involute spur gears (#6796).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Insert an involute spur gear, external or internal, as a new component: a tooth outline sketched on
 /// the XY plane and extruded along +Z. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GearInsertParams {
     /// Module in millimetres: pitch diameter divided by tooth count. Above 0.
@@ -67,7 +67,7 @@ pub struct GearInsertParams {
 /// and its joints stay. A straight external gear without a built-in bore can keep holes
 /// drilled at positions after insertion. If an edit cannot keep them it leaves the design
 /// unchanged. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GearEditParams {
     /// The gear's component, by id or name.

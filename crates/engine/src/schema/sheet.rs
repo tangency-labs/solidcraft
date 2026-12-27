@@ -59,7 +59,7 @@ impl JsonSchema for CornerJoinType {
 }
 
 /// Join two edge flanges by their centrally named cap/bend boundaries.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CornerJoinParams {
     /// The central edge name of the flange that covers the other.
@@ -84,7 +84,7 @@ pub struct CornerJoinParams {
 }
 
 /// One corner choice made with an edge flange, without a separate feature or body target.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlangeCornerParams {
     /// The source rim of the flange that covers the other.
@@ -555,7 +555,7 @@ impl JsonSchema for PerforationCutParam {
 /// chain of sketch lines and tangent arcs, or edge flanges on a sheet's edges. Thickness, K-factor, bend radius
 /// and reliefs come from the sheet metal rule (`sheet.manage_rules`), so those keys are refused;
 /// an edge flange may set its own `radius` and corner relief. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FlangeParams {
     /// Which flange: base, edge or contour, in any case. Default: edge when `edges` is given,
@@ -703,7 +703,7 @@ pub struct FlangeParams {
 }
 
 /// What press-in hardware a mounting hole is for (`sheet.hardware`'s `kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareKindParam {
     /// A self-clinching nut.
@@ -722,7 +722,7 @@ pub enum HardwareKindParam {
 /// (`docs/hardware-catalogue.md`), in the folded part, the flat pattern and the DXF. A sheet
 /// thinner than the hardware's minimum is refused; a hole centre closer to an edge, a cut-out or a
 /// bend than the hardware's minimum is a warning.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HardwareParams {
     /// The kind of hardware.
@@ -790,7 +790,7 @@ pub struct HardwareInfo {
 /// Add a field of round perforations over a whole flat sheet, or inside a sketch's outline: holes
 /// in the flat pattern, the DXF (layer PERFORATION) and the measured volume, and with `cut: model`
 /// in the solid too. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PerforateParams {
     /// The holes' diameter, more than 0.
@@ -836,7 +836,7 @@ pub struct PerforateParams {
 /// when the profile doesn't touch or overlap the face's outline, adds nothing to it, reaches into
 /// a bend zone, or would overlap another panel once folded or in the flat pattern, and while the
 /// sheet is unfolded. Makes no body.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabParams {
     /// The tab's sketch, by id or name, drawn on a flat face of the sheet. Default: the active
@@ -864,7 +864,7 @@ pub struct TabParams {
 /// Press formed beads (stiffening ribs) into a sheet along straight sketch lines on a face of one
 /// of its planar panels: each keeps the sheet's thickness, is in the folded solid, and is listed
 /// in the flat pattern and drawn in its DXF (the flat blank stays flat).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BeadParams {
     /// The sketch holding the centrelines, by id or name: on a face of a planar panel of the
@@ -916,7 +916,7 @@ pub struct BeadParams {
 }
 
 /// Add hems: the sheet folded back on itself along edges. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HemParams {
     /// The edges to hem.
@@ -941,7 +941,7 @@ pub struct HemParams {
 /// Fold a sheet along a line on its top or bottom face: a sketch line (followed when the sketch
 /// changes) or two points. The bend zone comes out of the sheet, so the flat pattern keeps its
 /// size. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FoldParams {
     /// The fold line's two ends, instead of `sketch` and `curve`.
@@ -998,7 +998,7 @@ pub struct FoldParams {
 /// along a sketch line (followed when the sketch changes) or two points. The bend zones come out
 /// of the sheet, so the flat pattern keeps its size. An offset too small for the two bends is
 /// refused with the smallest that fits. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct JogParams {
     /// The jog line's two ends, instead of `sketch` and `curve`.
@@ -1051,7 +1051,7 @@ pub struct JogParams {
 
 /// Unfold every bend of a sheet (`sheet.unfold`), or fold an unfolded sheet back
 /// (`sheet.refold`). `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UnfoldParams {
     /// The sheet metal body. Default: the one sheet with a flat panel at `fixed`, else the only one
@@ -1076,7 +1076,7 @@ pub struct UnfoldParams {
 /// picked to `engrave` are a pocket of the panel round it. The thickness, radius and reliefs are
 /// the rule's, whatever the body's; the material lies on the faces' `direction` side, and panels
 /// whose material would overlap are refused. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConvertParams {
     /// The body to convert: a solid or a surface body.
@@ -1122,7 +1122,7 @@ pub struct ConvertParams {
 /// thickness is refused. `new_rule` first makes a rule from the body (its thickness and the
 /// radius most of its modelled bends have; the rest the active rule's), and the sheet takes it.
 /// `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RecognizeParams {
     /// The body that is sheet metal already.
@@ -1151,7 +1151,7 @@ pub struct RecognizeParams {
 }
 
 /// Measure a body as sheet metal (#6748), as Recognize reads it. Reads only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeasureBodyParams {
     /// The body to measure.
@@ -1173,14 +1173,14 @@ pub struct SheetBodyMeasure {
 }
 
 /// List the design's sheet metal rules (the built-in steel rule if none are saved).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RulesParams {}
 
 /// Create or edit a sheet metal rule, activate it, or delete it. Expressions may use design
 /// parameters; `Thickness` inside a rule's other expressions is that rule's thickness.
 /// The handler evaluates dimensions and ranges against the design after checking the contract.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ManageRulesParams {
     /// The rule's name (trimmed, nonempty, at most 128 bytes). A new rule inherits the active
@@ -1237,7 +1237,7 @@ pub struct ManageRulesParams {
 }
 
 /// The standard library of sheet metal materials and gauges, each value with its sources.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RuleLibraryParams {
     /// Only this material's gauges (ignoring case). Default: every material.
@@ -1503,7 +1503,7 @@ impl JsonSchema for SheetEdgePoint {
 /// sheet edge, from the edge out. Each line is one flange as long as the line (to the outer face
 /// from the virtual sharp) and each corner one bend, turning the way the lines turn. One
 /// feature, one body. `participants` changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PathFlangeParams {
     /// A point on a top or bottom edge of the sheet, where the path starts.
@@ -1527,7 +1527,7 @@ pub struct PathFlangeParams {
 /// flat coordinates (mm, in the sheet's flat: the plane its surface is laid out in, where the
 /// feature that made the sheet put it, its sketch's plane or the converted face's). Refused while
 /// a feature that is not sheet metal (a fillet, a join) has changed the body.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FlatPatternParams {
     /// The sheet metal body. Default: the last sheet.
@@ -1540,7 +1540,7 @@ pub struct FlatPatternParams {
 
 /// Export a sheet's bend table: a row per bend, in mm and degrees, with the rule and the bend's
 /// centre line in flat coordinates. A bend that cut-outs split has a row for each piece.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BendTableParams {
     /// The sheet metal body. Default: the last sheet.
@@ -1557,7 +1557,7 @@ pub struct BendTableParams {
 
 /// Export a sheet's flat pattern as a DXF drawing (AutoCAD 2000, mm): the outline, the cut-outs,
 /// the letters, the bend lines and their notes, each on the layer for its role.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportDxfParams {
     /// The sheet metal body. Default: the last sheet. Not with `per_body`.

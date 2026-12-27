@@ -182,7 +182,7 @@ fn metrics(s: &mut Session) -> Result<VariantMetrics> {
 }
 
 fn variants(s: &mut Session, p: &Value) -> Result<Value> {
-    let input: ParameterVariantsParams = serde_json::from_value(p.clone()).map_err(|e| bad(VARIANTS_CMD, e.to_string()))?;
+    let input: ParameterVariantsParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(VARIANTS_CMD, e.to_string()))?;
     if input.variants.is_empty() || input.variants.len() > MAX_VARIANTS {
         return Err(bad(VARIANTS_CMD, format!("`variants` must list 1…{MAX_VARIANTS} candidates")));
     }

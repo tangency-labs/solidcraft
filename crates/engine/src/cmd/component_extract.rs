@@ -504,7 +504,7 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             continue;
         }
         let Some(now_body) = now.iter().find(|b| b.name == body) else { continue };
-        let near = item.get("point").and_then(|p| serde_json::from_value::<Vec3>(p.clone()).ok());
+        let near = item.get("point").and_then(|p| solidcraft_geom::path_de::from_value::<Vec3>(p.clone()).ok());
         let renamed = match (item.get("name").and_then(Value::as_str), near) {
             (Some(name), Some(near)) if kind != "body" => linked_rename(old, old_bodies, &now, name, near),
             _ => None,

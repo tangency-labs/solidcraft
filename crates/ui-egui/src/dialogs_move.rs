@@ -355,7 +355,7 @@ fn bodies_empty(d: &Dialog) -> bool {
 
 /// The move made under earlier types, which the current type moves the bodies on from.
 fn chain(d: &Dialog) -> Option<Mat> {
-    let m: Mat = serde_json::from_value(d.extra.get("chain")?.clone()).ok()?;
+    let m: Mat = solidcraft_geom::path_de::from_value(d.extra.get("chain")?.clone()).ok()?;
     (!is_identity(&m)).then_some(m)
 }
 
@@ -1159,7 +1159,7 @@ pub(crate) fn take_handles_request(app: &mut SolveApp) -> Option<(Vec<u64>, Vec<
     let d = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Move { .. }))?;
     d.extra.remove(HANDLES_ASKED)?;
     let mut places = placements(d);
-    let picks = d.extra.get(HANDLES_PICK).and_then(|v| serde_json::from_value::<Vec<Sel>>(v.clone()).ok());
+    let picks = d.extra.get(HANDLES_PICK).and_then(|v| solidcraft_geom::path_de::from_value::<Vec<Sel>>(v.clone()).ok());
     (places.len() == 1).then(|| (places.remove(0), picks.unwrap_or_else(|| items(d, 0).to_vec())))
 }
 

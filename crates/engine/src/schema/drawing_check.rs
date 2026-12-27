@@ -1,10 +1,10 @@
 //! Contracts and result types for `drawing.check` (`cmd/drawing_check.rs`, #13054).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Check the open drawing, or one of its sheets. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckParams {

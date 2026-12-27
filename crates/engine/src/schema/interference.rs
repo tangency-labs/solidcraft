@@ -23,7 +23,7 @@ const MAX_BUDGET_S: f64 = 86_400.0;
 /// ruled out by their boxes and certified contact. The solid pairs left are intersected exactly,
 /// slowest first, within `budget_s`. Mesh bodies aren't intersected: each is listed in
 /// `unchecked`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct InterferenceParams {
     /// The bodies to check, by name. Default (or `null`): every body (but those in `against`,

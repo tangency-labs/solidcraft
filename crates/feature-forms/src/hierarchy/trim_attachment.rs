@@ -8,7 +8,7 @@ const MAX_ATTACHMENTS: usize = 256;
 type LogicalSide = (usize, [usize; 2]);
 
 /// Oriented boundary of an active leaf next to a hidden evaluator face.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct TrimAttachment {
     /// Directed in the active region's winding.

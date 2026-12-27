@@ -13,7 +13,7 @@ pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
     if !params.is_object() {
         return Err(bad(cmd, "expected an object"));
     }
-    let request: ListParams = serde_json::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let request: ListParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if params.get("setup").is_some_and(Value::is_null) || params.get("settings").is_some_and(Value::is_null) {
         return Err(bad(cmd, "setup and settings cannot be null"));
     }
@@ -27,7 +27,7 @@ pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
             if !settings.is_object() {
                 return Err(bad(cmd, "settings must be an object"));
             }
-            serde_json::from_value(settings).map_err(|e| bad(cmd, e.to_string()))?
+            solidcraft_geom::path_de::from_value(settings).map_err(|e| bad(cmd, e.to_string()))?
         }
         (None, None) => RenderSetup::default(),
     };
@@ -67,13 +67,13 @@ fn change(s: &mut Session, params: &Value, operation: &str) -> Result<Value> {
     if !params.is_object() {
         return Err(bad(&command, "expected an object"));
     }
-    let input: EditParams = serde_json::from_value(params.clone()).map_err(|e| bad(&command, e.to_string()))?;
+    let input: EditParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(&command, e.to_string()))?;
     RenderSettings::validate_name(&input.name).map_err(|e| bad(&command, e.to_string()))?;
     if input.expected_revision.is_some_and(|revision| revision != s.revision) {
         return Err(bad(&command, "light settings changed; refresh before editing"));
     }
     let mut setup = match input.settings {
-        Some(value) if value.is_object() => serde_json::from_value::<RenderSetup>(value).map_err(|e| bad(&command, e.to_string()))?,
+        Some(value) if value.is_object() => solidcraft_geom::path_de::from_value::<RenderSetup>(value).map_err(|e| bad(&command, e.to_string()))?,
         Some(_) => return Err(bad(&command, "settings must be an object")),
         None => s.doc.render.setups.get(&input.name).cloned().unwrap_or_default(),
     };

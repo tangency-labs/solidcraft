@@ -70,7 +70,7 @@ optional_up_to!(contact_tolerance, contact_tolerance_schema, "contact_tolerance"
 /// Slide an occurrence along a direction, or drive one of its joints, in steps, and report at
 /// each step which bodies it overlaps or comes closer to than `clearance`. The design is not
 /// changed: every position is tried on a copy. Give `direction` or `joint`, not both.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SweepClearanceParams {
     /// The occurrence that moves: its id or name.

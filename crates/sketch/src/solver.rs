@@ -15,7 +15,7 @@
 
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
@@ -78,7 +78,7 @@ const SLIDE_WEIGHT: f64 = 0.01;
 /// put when the geometry it mirrors is edited.
 const MIRROR_AXIS_WEIGHT: f64 = 1e8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum SolveStatus {
     /// All constraints satisfied.
@@ -88,7 +88,7 @@ pub enum SolveStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SolveReport {
     pub status: SolveStatus,
     /// Remaining degrees of freedom as the rank of the constraints counts them: with each

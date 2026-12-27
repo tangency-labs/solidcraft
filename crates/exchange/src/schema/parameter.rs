@@ -6,7 +6,7 @@ use super::geometry::Quantity;
 use super::ids::ParameterName;
 
 /// One parameter: a user parameter, a sketch dimension, a feature input or a text parameter.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Parameter {
@@ -33,7 +33,7 @@ impl Parameter {
 }
 
 /// A parameter's value.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ParameterValue {

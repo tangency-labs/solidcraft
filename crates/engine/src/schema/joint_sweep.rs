@@ -30,7 +30,7 @@ const MAX_BUDGET_S: f64 = 86_400.0;
 /// first contact between the parts checked (bisected to `refine`), where a closed loop can't
 /// close, or at a limit. Closed loops follow; contact sets don't stop it. The design is not
 /// changed unless `apply` is true.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = from_and_to_required)]
 pub struct SweepParams {
     pub joint: JointRef,

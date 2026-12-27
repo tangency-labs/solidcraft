@@ -1,7 +1,7 @@
 //! Typed parameter contract and result schema for `scan.align` (#14353).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::types::IdOrName;
@@ -12,7 +12,7 @@ use super::types::IdOrName;
 ///
 /// Pass `preview: true` to compute the fit residuals, source/target frames, and rigid transform
 /// without modifying the document.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ScanAlignParams {
     /// Point cloud to align, by id or name. Give `cloud` or occurrence target keys, not both.
@@ -73,7 +73,7 @@ pub struct ScanAlignParams {
 }
 
 /// Primary plane fit and unsigned residual statistics (in mm).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ScanPlaneFitInfo {
     /// Point on the plane (centroid of samples for fitted planes), in mm.
     pub origin: [f64; 3],
@@ -90,7 +90,7 @@ pub struct ScanPlaneFitInfo {
 }
 
 /// Explicit source origin and its orthogonal projection onto the primary plane (in mm).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ScanOriginInfo {
     /// Original picked/supplied origin point, in mm.
     pub raw_origin: [f64; 3],
@@ -101,7 +101,7 @@ pub struct ScanOriginInfo {
 }
 
 /// Right-handed orthonormal 3D frame (`x × y = z`, `det = +1`).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ScanFrameInfo {
     /// Frame origin, in mm.
     pub origin: [f64; 3],
@@ -114,7 +114,7 @@ pub struct ScanFrameInfo {
 }
 
 /// What `scan.align` returns (for both `preview: true` and applied alignment).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct ScanAlignResult {
     /// Whether this call only previewed without modifying the document.
     pub preview: bool,

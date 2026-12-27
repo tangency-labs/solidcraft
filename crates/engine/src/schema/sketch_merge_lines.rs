@@ -1,7 +1,7 @@
 //! Contract and result type for Merge Lines, `cmd/sketch_merge_lines.rs` (#20317).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::config::NameList;
@@ -9,7 +9,7 @@ use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
 
 /// Merge lines joined end to end on one straight line into one line.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MergeLinesParams {
     /// The sketch: its feature id or name. Default: the one being edited.

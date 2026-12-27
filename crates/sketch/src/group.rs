@@ -70,7 +70,7 @@ pub struct GroupText {
 }
 
 /// A set of sketch curves that keeps its shape (see the module documentation).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SketchGroup {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,7 +108,7 @@ pub struct SketchGroup {
 }
 
 /// What a group open for editing its contents keeps until it closes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct GroupOpen {
     /// The constraints wholly inside the group that drove when it was opened (a free group's
     /// size): they keep driving when it closes, and every other constraint then wholly inside

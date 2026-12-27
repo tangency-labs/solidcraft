@@ -26,7 +26,7 @@ pub(crate) struct Shown {
 
 /// Show `result`'s loss report, when it is the reply of an import by a plugin.
 pub(crate) fn offer(app: &mut SolveApp, result: &Value) {
-    let Some(report) = result.get("loss_report").and_then(|r| serde_json::from_value::<LossReport>(r.clone()).ok()) else { return };
+    let Some(report) = result.get("loss_report").and_then(|r| solidcraft_geom::path_de::from_value::<LossReport>(r.clone()).ok()) else { return };
     let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let plugin = text("plugin");
     let name = text("name");

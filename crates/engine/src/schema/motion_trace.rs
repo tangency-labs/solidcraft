@@ -40,7 +40,7 @@ fn sketch_required(schema: &mut Schema) {
 
 /// The motion a trace samples: a study played from start to end, or one joint value driven from
 /// `from` to `to`. Give `study` or `joint`, not both.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct TraceMotionParams {
     #[serde(default, deserialize_with = "some_study", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_ref_schema")]
@@ -68,7 +68,7 @@ pub struct TraceMotionParams {
 
 /// Trace a point on a part as a motion study plays or a joint is driven, on a copy: the design is
 /// not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = occurrence_and_point_required)]
 pub struct TraceParams {
     // `occurrence` and `point` are optional in the type and required in the schema: left out,
@@ -84,7 +84,7 @@ pub struct TraceParams {
 }
 
 /// Keep a trace as a spline in a new 3D sketch of the root component. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = occurrence_and_point_required)]
 pub struct KeepTraceParams {
     // Required in the schema, optional in the type, as Motion Trace's.
@@ -113,7 +113,7 @@ pub struct KeepTraceParams {
 
 /// Change a kept associative trace's motion or sample count, or detach it, in one undo step.
 /// `study` or `joint` replaces the motion; `from`, `to` and `index` alone change a joint motion's.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sketch_required)]
 pub struct EditTraceParams {
     // Required in the schema, optional in the type: left out, the handler says "give a sketch".

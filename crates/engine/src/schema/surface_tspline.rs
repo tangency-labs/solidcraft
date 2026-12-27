@@ -35,7 +35,7 @@ use super::features::FeatureResult;
 use super::types::{FeatureCommon, IdOrName, Move3, PlaneParam, Point3, feature_common};
 
 /// A new T-spline Surface: a flat grid of control points on a plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TsplineParams {
     /// The plane the grid lies on (default XY): an origin plane, a construction plane, or
@@ -66,7 +66,7 @@ pub struct TsplineParams {
 }
 
 /// Move control points of a T-spline Surface.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MovePointsParams {
     /// The T-spline Surface feature, by id or name.
@@ -115,7 +115,7 @@ impl SquarePick {
 }
 
 /// Grid squares of a T-spline Surface to merge.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SquaresParams {
     /// The T-spline Surface feature, by id or name.
@@ -159,7 +159,7 @@ pub enum SplitCut {
 }
 
 /// Read the control net of a T-spline Surface.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NetParams {
     /// The T-spline Surface feature, by id or name.

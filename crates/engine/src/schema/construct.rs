@@ -6,13 +6,13 @@
 //! is refused when the feature is evaluated, which fails the command.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisThroughCylinderParams {
     /// The face or circular edge whose axis it is. Any line works: a straight edge or sketch
@@ -23,7 +23,7 @@ pub struct AxisThroughCylinderParams {
 }
 
 /// Add a construction axis square to a face, through a point.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisNormalToFaceParams {
     /// The face: a plane, or a planar, cylindrical, conical, spherical or toroidal face.
@@ -38,7 +38,7 @@ pub struct AxisNormalToFaceParams {
 }
 
 /// Add a construction axis where two planes meet.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisTwoPlanesParams {
     /// The first plane or planar face.
@@ -50,7 +50,7 @@ pub struct AxisTwoPlanesParams {
 }
 
 /// Add a construction axis through two points, from `a` towards `b`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisTwoPointsParams {
     /// The first point: a vertex, a construction point, a sketch point, a fixed point, or the
@@ -63,7 +63,7 @@ pub struct AxisTwoPointsParams {
 }
 
 /// Add a construction axis along a straight edge or line.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisEdgeParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a cylinder, cone
@@ -74,7 +74,7 @@ pub struct AxisEdgeParams {
 }
 
 /// Add a construction point at a vertex or point.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointVertexParams {
     /// The point: a vertex, a construction point, a sketch point, a fixed point, or the centre of
@@ -85,7 +85,7 @@ pub struct PointVertexParams {
 }
 
 /// Add a construction point where two lines meet, or midway between their closest points.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointTwoEdgesParams {
     /// The first line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular
@@ -98,7 +98,7 @@ pub struct PointTwoEdgesParams {
 }
 
 /// Add a construction point where three planes meet.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointThreePlanesParams {
     /// The first plane or planar face.
@@ -112,7 +112,7 @@ pub struct PointThreePlanesParams {
 }
 
 /// Add a construction point at the centre of a circle, sphere or torus.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCenterParams {
     /// A circular edge, a sketch circle or arc, a spherical or toroidal face, or a flat face whose
@@ -123,7 +123,7 @@ pub struct PointCenterParams {
 }
 
 /// Add a construction point where a line meets a plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointEdgePlaneParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular edge
@@ -142,7 +142,7 @@ pub struct PointEdgePlaneParams {
 }
 
 /// Add a construction point part way along a path.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointAlongPathParams {
     /// The path: an edge or a sketch curve, with some length.
@@ -162,7 +162,7 @@ pub struct PointAlongPathParams {
 }
 
 /// Add a construction point at the average (the centroid) of two or more points.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointAverageParams {
     /// The points, in any order: vertices, construction points, sketch points, fixed points, or
@@ -176,7 +176,7 @@ pub struct PointAverageParams {
 
 /// Add a construction plane halfway between two planes: midway between parallel ones, else
 /// through the line where they meet, halving the smaller angle between them.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidplaneParams {
     /// The first plane or planar face; between parallel planes, the new plane faces as this one.
@@ -192,7 +192,7 @@ pub struct MidplaneParams {
 }
 
 /// Add a construction plane through two lines in one plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneTwoEdgesParams {
     /// The first line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular
@@ -205,7 +205,7 @@ pub struct PlaneTwoEdgesParams {
 }
 
 /// Add a construction plane containing an axis and a point off that axis.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAxisPointParams {
     /// An origin axis, construction axis, straight edge or sketch line reference.
@@ -217,7 +217,7 @@ pub struct PlaneAxisPointParams {
 }
 
 /// Add a construction plane through three points.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneThreePointsParams {
     /// The first point (the plane's origin): a vertex, a construction point, a sketch point, a
@@ -233,7 +233,7 @@ pub struct PlaneThreePointsParams {
 }
 
 /// Add a construction plane that touches a face at a point.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneTangentParams {
     /// The face: a plane or any face of a body. On a cylindrical, conical, spherical or toroidal
@@ -266,7 +266,7 @@ pub struct PlaneTangentParams {
 }
 
 /// Add a construction plane square to a path, part way along it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAlongPathParams {
     /// The path: an edge or a sketch curve, with some length.
@@ -294,7 +294,7 @@ pub struct PlaneAlongPathParams {
 }
 
 /// Which way a plane along a path stands.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PathPlaneOrientation {
     /// Square to the path.
@@ -305,7 +305,7 @@ pub enum PathPlaneOrientation {
 }
 
 /// Add a construction plane that holds a line and is square to a plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlanePerpendicularParams {
     /// The plane or planar face the new plane is square to.
@@ -318,7 +318,7 @@ pub struct PlanePerpendicularParams {
 }
 
 /// Add a construction plane that passes through a point and is square to a line.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneSquareToLineParams {
     /// The line the new plane is square to: a straight edge, a sketch line, X, Y, Z or a
@@ -334,7 +334,7 @@ pub struct PlaneSquareToLineParams {
 /// Add a construction plane, axis or point (`construct.plane`, `construct.axis`,
 /// `construct.point`) with the first of the family's methods (`construct.plane.*`…, in the order
 /// the commands are listed) that takes the references in its reference parameters, with `with`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConstructAutoParams {
     /// What to build it from, one to three references in any order.

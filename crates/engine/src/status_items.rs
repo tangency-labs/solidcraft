@@ -2,12 +2,12 @@
 //! existing effect fields; only activation order is recorded separately, never in a design.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{Session, SurfaceAnalysis};
 
 /// Stable identity of an effect slot, retained when its analysis is replaced.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusId {
     SurfaceAnalysis,
@@ -21,7 +21,7 @@ pub enum StatusId {
     ControlNet,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusKind {
     Mode,
@@ -30,7 +30,7 @@ pub enum StatusKind {
 }
 
 /// Structured settings, without unit formatting or translated text.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StatusSetting {
     Zebra {
@@ -95,20 +95,20 @@ pub enum StatusSetting {
 }
 
 /// An executable request that ends this effect, through the same command as other clients.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusClear {
     pub command: String,
     pub params: StatusClearParams,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusClearParams {
     pub clear: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusItem {
     pub id: StatusId,
@@ -120,7 +120,7 @@ pub struct StatusItem {
     pub clear: StatusClear,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusItems {
     /// Oldest active slot first; replacing an analysis retains its position.

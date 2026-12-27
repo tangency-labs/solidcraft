@@ -2,11 +2,11 @@
 //! (#24115).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// `inspect.fastener_rationalize`: the library fasteners of the assembly by SKU, and the rare
 /// ones that a longer screw of the common SKU can replace.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FastenerRationalizeParams {
     /// A SKU with this many fasteners or fewer is rare, a candidate to fold into another (a

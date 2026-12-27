@@ -80,7 +80,7 @@ impl JsonSchema for PiecesParam {
 }
 
 /// What `drawing.symbol.define` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DefineParams {
@@ -90,7 +90,7 @@ pub struct DefineParams {
 }
 
 /// What `drawing.symbol.edit` takes: the symbol, and what to change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
@@ -99,7 +99,7 @@ pub struct EditParams {
 }
 
 /// What `drawing.symbol.edit` changes, each only when given. The pieces are replaced whole.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SymbolSet {
@@ -112,7 +112,7 @@ pub struct SymbolSet {
 }
 
 /// What `drawing.symbol.delete` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DeleteParams {
@@ -123,14 +123,14 @@ pub struct DeleteParams {
 }
 
 /// What becomes of a deleted symbol's placements.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementsParam {
     Delete,
 }
 
 /// What `drawing.symbol.place` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaceParams {
@@ -155,7 +155,7 @@ fn one() -> f64 {
 }
 
 /// What `drawing.symbol.placed.edit` takes: the placement, and what to change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlacedEditParams {
@@ -164,7 +164,7 @@ pub struct PlacedEditParams {
 }
 
 /// What `drawing.symbol.placed.edit` changes, each only when given. The answers are replaced whole.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlacedSet {
@@ -184,7 +184,7 @@ pub struct PlacedSet {
 }
 
 /// What `drawing.symbol.placed.delete` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlacedDeleteParams {
@@ -192,7 +192,7 @@ pub struct PlacedDeleteParams {
 }
 
 /// What `drawing.symbol.placed.inspect` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlacedInspectParams {

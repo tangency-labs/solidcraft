@@ -5,14 +5,14 @@
 //! changes nothing.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::motion::PartRef;
 
 /// List the top-level occurrences that are not grounded and have degrees of freedom left (or no
 /// joint at all), from the joint solve, with each one's nearest neighbour measured on the exact
 /// bodies, and the library fasteners (standard parts) with no joint to the part they touch.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FreeOccurrencesParams {
     /// Only these occurrences, each an id or a name (default or `null`: every top-level

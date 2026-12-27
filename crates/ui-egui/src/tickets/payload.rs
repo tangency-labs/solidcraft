@@ -1,11 +1,11 @@
 //! What a report sends: built from the boxes the user ticked and nothing else. Each attachment's
 //! text is the text the dialog shows; the design goes only when its box is ticked.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The kind of ticket.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum Kind {
     #[default]
     Bug,
@@ -28,7 +28,7 @@ impl Kind {
 /// is off by default. A crash report's details (`crash`, the report's JSON, never its minidump)
 /// start ticked, as the log does: they are what makes a crash fixable, the person sees them and can
 /// untick them, and nothing is sent until they press Submit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Ticks {
     pub system: bool,
     pub repro: bool,
@@ -50,7 +50,7 @@ impl Default for Ticks {
 
 /// The operation that failed, as the command API took it: what a triager replays on the
 /// attached design (`solidcraft-cli run replay.json --in design.sc`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Failing {
     /// The command id (`solid.fillet`), when the failure came from one.
     pub command: Option<String>,
@@ -119,7 +119,7 @@ pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// One file to upload.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct File {
     pub name: String,
     pub content_type: String,
@@ -134,7 +134,7 @@ pub struct File {
 }
 
 /// A report ready to send, or waiting in the queue: the ticket and its files. Holds no token.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Outgoing {
     pub ticket: Value,
     pub files: Vec<File>,

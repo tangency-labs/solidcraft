@@ -9,12 +9,12 @@
 //! the kernel's, and `solidcore-ops` turns each back into the kernel's value with its checks
 //! (`frame_member::Piece::from_data`, `frame_trim::Member::from_data`,
 //! `frame_gusset::Support::from_data`).
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use cad_values::{Plane, Region2, Vec2, Vec3};
 
 /// One exact segment of a stock path, as the sweep takes it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Segment {
     /// A straight run between its two ends.
@@ -38,7 +38,7 @@ pub enum Segment {
 }
 
 /// One validated piece of a stock path: its ends, its unit tangents there and its exact segment.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct PieceData {
     /// Start.
     pub a: Vec3,
@@ -55,7 +55,7 @@ pub struct PieceData {
 /// A straight member laid out: its section's plane at the line's start (the profile's own
 /// origin at the plane's origin, `x × y` along the line), the line's unit direction and length,
 /// and the section's box in the plane's coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct MemberData {
     /// The section's plane at the line's start.
     pub frame: Plane,
@@ -70,7 +70,7 @@ pub struct MemberData {
 }
 
 /// Which end of a member moves: the one nearer the target, or the start or the end of the line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum End {
     /// The end nearer the target.
@@ -82,7 +82,7 @@ pub enum End {
 }
 
 /// A side of a member's section box, in its plane's x and y (`Right` is +x, `Top` +y).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     /// +x.
@@ -97,7 +97,7 @@ pub enum Side {
 
 /// A member's middle line (through the middle of its section box): its point at the line's
 /// start, how far along the line from there each end crosses it, and the length between them.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Axis {
     /// The middle line's point at the line's start.
     pub centre: Vec3,
@@ -111,7 +111,7 @@ pub struct Axis {
 
 /// Where an end is cut: a point on its plane and the plane's unit normal, out of the member. The
 /// plane's in-plane axes are the application's to choose.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Cut {
     /// A point on the plane.
     pub origin: Vec3,
@@ -121,7 +121,7 @@ pub struct Cut {
 
 /// The range along the line a member's section is extruded over, and which ends (start, end)
 /// are then cut at a slant in their planes. A square end is the range's own end.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Extent {
     /// Where the extrusion starts, along the line from the section's plane.
     pub from: f64,
@@ -132,7 +132,7 @@ pub struct Extent {
 }
 
 /// A gusset's evaluated dimensions, in millimetres.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Dimensions {
     /// Length on the first support.
     pub leg1: f64,
@@ -149,7 +149,7 @@ pub struct Dimensions {
 }
 
 /// A gusset plate's side of the joint plane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     /// Half the thickness on either side.
@@ -161,7 +161,7 @@ pub enum Placement {
 }
 
 /// The frames and tolerance of a gusset support's faces.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SupportFrames {
     /// Support plane in the plate's author frame.
     pub plane: Plane,
@@ -177,7 +177,7 @@ pub struct SupportFrames {
 
 /// A gusset support's material: its frames and its trimmed regions (holes included) in the
 /// source plane's coordinates.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SupportData {
     /// Its frames and tolerance.
     pub frames: SupportFrames,
@@ -186,7 +186,7 @@ pub struct SupportData {
 }
 
 /// A gusset plate's exact planar region and extrusion levels.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Prepared {
     /// Profile frame in author coordinates.
     pub plane: Plane,

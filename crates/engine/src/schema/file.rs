@@ -20,7 +20,7 @@ use super::sketch_import::{AngleDegrees, DrawingAlign};
 use super::types::{Point2, StringList, not_blank_pattern};
 
 /// How closely an exported mesh follows curved faces.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MeshQualityParam {
     /// A chord tolerance of 2e-4 of each body's size.
@@ -32,7 +32,7 @@ pub enum MeshQualityParam {
 }
 
 /// How a mesh export meshes the faces that lie on a plane (#24520).
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FlatFacesParam {
     /// As every curved face: points a set side apart, shaped to a smallest angle of 25 degrees.
@@ -43,7 +43,7 @@ pub enum FlatFacesParam {
 }
 
 /// How a mesh export meshes the faces that do not lie on a plane (#25950).
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CurvedFacesParam {
     /// Points a set side apart, refined to the chord, then shaped to a smallest angle of 25
@@ -57,7 +57,7 @@ pub enum CurvedFacesParam {
 }
 
 /// What each 3MF object holds.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ObjectsParam {
     /// One object per body.
@@ -68,7 +68,7 @@ pub enum ObjectsParam {
 }
 
 /// Which program writes a STEP or IGES file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportWriter {
     /// SolidCraft's own STEP and IGES writers (the default).
@@ -78,7 +78,7 @@ pub enum ExportWriter {
 }
 
 /// What an OpenUSD file is for: the defaults of what it holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum UsdPurpose {
     /// For another CAD program: each body's exact shape beside its mesh (the default).
@@ -139,7 +139,7 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 }
 
 /// How to group the bodies of a STEP export.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStructureParam {
     /// Use the sole, untransformed top-level occurrence as the root, keeping its assembly tree.
@@ -151,7 +151,7 @@ pub enum StepStructureParam {
 /// Export bodies as a STEP file. By default a design with components exports as an assembly, with
 /// `bodies` only of the components those are in, and a design without as one product. The file is
 /// STEP whatever the path's extension; `.stpx`, STEP written as XML, is refused.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
     /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
@@ -256,7 +256,7 @@ pub struct PmiWritten {
 
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
 /// library, `.mtl`, written next to it. The file is OBJ whatever the path's extension.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportMeshParams {
     /// The file to write.
@@ -289,7 +289,7 @@ pub struct ExportMeshParams {
 }
 
 /// Export bodies as a binary STL file (`file.export_stl`), whatever the path's extension.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStlParams {
     /// The file to write.
@@ -336,7 +336,7 @@ pub struct ExportStlParams {
 }
 
 /// What `solids` splits an STL export into.
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SolidsParam {
     /// One solid for the file, as always.
@@ -346,7 +346,7 @@ pub enum SolidsParam {
 }
 
 /// Export bodies as a 3MF file, whatever the path's extension.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Export3mfParams {
     /// The file to write.
@@ -388,7 +388,7 @@ pub struct Export3mfParams {
 
 /// Export the whole assembly as a robot description (URDF), with an STL mesh for each link
 /// written next to it (docs/urdf.md).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportUrdfParams {
     /// The `.urdf` file to write; the meshes go in its folder unless `mesh_prefix` names another.
@@ -440,7 +440,7 @@ pub struct ExportUrdfParams {
 }
 
 /// The joint values a robot file is written at (`pose`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RobotPose {
     /// The design as it is now.
@@ -547,7 +547,7 @@ impl From<&solidcraft_io::urdf::RobotReport> for RobotExportReport {
 /// `meshes/` folder with an STL mesh for each body and, for each shown decal, an OBJ quad with
 /// texture coordinates, and a `textures/` folder with each decal's image, which `model.sdf` names
 /// as the visual's mesh and its albedo map.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportSdfParams {
     /// The model folder to write, made if missing; a `.sdf` ending is dropped. Files of the model
@@ -615,7 +615,7 @@ pub struct ExportSdfParams {
 
 /// Export the whole assembly as a MuJoCo model (MJCF, docs/mjcf.md), with an STL mesh for each
 /// body written next to it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportMjcfParams {
     /// The `.xml` file to write; the meshes go in its folder.
@@ -1562,7 +1562,7 @@ impl JsonSchema for MaxPoints {
 
 /// `history` of `doc.open`: rebuild a FreeCAD file's sketches and features, or bring in only
 /// its solids.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryParam {
     /// The file's sketches and features, when every one rebuilds and they build what the file
@@ -1694,7 +1694,7 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// tab of its own then, and `new_tab` requests one even for an empty design. When the
 /// window reuses an existing tab the reply says `already_open: true`, `reloaded: false`,
 /// and whether the tab has unsaved changes (`dirty`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
     /// The file to open; the kind of file is read from its extension.
@@ -1856,7 +1856,7 @@ pub struct OpenParams {
 }
 
 /// The placement and reading options shared with `sketch.insert_svg`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SvgPlacement {
     /// Where the anchor goes, in millimetres. Default: [0, 0].
@@ -2002,7 +2002,7 @@ pub struct SignatureRecord {
 }
 
 /// `file.verify`'s parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct VerifyParams {
     /// The design file to verify. Default: the design's current file.
@@ -2019,7 +2019,7 @@ pub struct VerifyResult {
 }
 
 /// `file.gpg_keys` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GpgKeysParams {}
 
@@ -2220,7 +2220,7 @@ pub struct OpenReply {
 
 /// List the designs that apps which crashed, or closed with unsaved changes, autosaved. Nothing is
 /// changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RecoveryListParams {
     /// The recovery folder. Default: the app's own; a blank value, or one of 4096 bytes or more, counts as no value.
@@ -2263,7 +2263,7 @@ pub struct RecoveryListResult {
 }
 
 /// Open an autosaved design, replacing the open design, with its file path and as unsaved.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RecoverParams {
     /// The entry to open: an `id` from `doc.recovery_list`.
@@ -2316,7 +2316,7 @@ pub struct RecoverResult {
 }
 
 /// Delete one autosaved design, or all of them.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RecoveryDiscardParams {
     /// The entry to delete: an `id` from `doc.recovery_list`. Needed unless `all` is true, and
@@ -2357,13 +2357,13 @@ pub enum FileExportResult {
     Sdf(SdfExportResult),
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportCacheClearParams {}
 
 /// Read the active design again from the file it was opened or saved as, as File > Revert to
 /// Saved does. It takes nothing and never asks: unsaved changes are lost.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevertSavedParams {}
 

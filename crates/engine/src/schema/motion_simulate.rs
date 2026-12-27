@@ -9,7 +9,7 @@ use crate::schema::types::IdOrName;
 
 /// Simulate the assembly's moving rigid groups as rigid bodies under gravity, through its joints
 /// and motion links, from where they are now and at rest. Read-only: the design does not move.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SimulateParams {
     /// Simulated time, s (> 0, at most 3600).
@@ -54,7 +54,7 @@ pub struct SimulateParams {
 }
 
 /// A fixed-step integrator's name.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FixedIntegrator {
     /// Classical fourth-order Runge–Kutta with the run's `step`.
@@ -62,14 +62,14 @@ pub enum FixedIntegrator {
 }
 
 /// The adaptive integrator's name.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AdaptiveTag {
     Adaptive,
 }
 
 /// Dormand–Prince 5(4) with error control.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AdaptiveIntegrator {
@@ -97,11 +97,11 @@ impl<'de> Deserialize<'de> for IntegratorParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = serde_json::Value::deserialize(d)?;
         match v {
-            serde_json::Value::String(_) => serde_json::from_value(v)
+            serde_json::Value::String(_) => solidcraft_geom::path_de::from_value(v)
                 .map(IntegratorParam::Fixed)
                 .map_err(|_| D::Error::custom("`integrator` must be \"rk4\" or {\"type\": \"adaptive\", ...}")),
             serde_json::Value::Object(_) => {
-                serde_json::from_value(v).map(IntegratorParam::Adaptive).map_err(|e| D::Error::custom(format!("`integrator`: {e}")))
+                solidcraft_geom::path_de::from_value(v).map(IntegratorParam::Adaptive).map_err(|e| D::Error::custom(format!("`integrator`: {e}")))
             }
             _ => Err(D::Error::custom("`integrator` must be \"rk4\" or {\"type\": \"adaptive\", ...}")),
         }
@@ -111,7 +111,7 @@ impl<'de> Deserialize<'de> for IntegratorParam {
 /// A value along time (s). Its numbers are in the units of what it describes: degrees (and
 /// degrees per second) for an angular drive, mm for a linear one, N·m for a motor on an angular
 /// value, N for one on a linear value. `phase` is in degrees and `frequency` in Hz.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProfileParam {
     /// `value`.
@@ -142,7 +142,7 @@ pub enum ProfileParam {
 }
 
 /// A joint value made to follow a profile.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct JointDrive {
@@ -154,7 +154,7 @@ pub struct JointDrive {
 }
 
 /// The joint values of a motion study followed as drives.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StudyDrive {
@@ -177,9 +177,9 @@ impl<'de> Deserialize<'de> for DriveParam {
         let v = serde_json::Value::deserialize(d)?;
         let (has_study, has_joint) = (v.get("study").is_some(), v.get("joint").is_some());
         if has_study && !has_joint {
-            serde_json::from_value(v).map(DriveParam::Study).map_err(|e| D::Error::custom(format!("a study drive: {e}")))
+            solidcraft_geom::path_de::from_value(v).map(DriveParam::Study).map_err(|e| D::Error::custom(format!("a study drive: {e}")))
         } else if has_joint && !has_study {
-            serde_json::from_value(v).map(DriveParam::Joint).map_err(|e| D::Error::custom(format!("a drive: {e}")))
+            solidcraft_geom::path_de::from_value(v).map(DriveParam::Joint).map_err(|e| D::Error::custom(format!("a drive: {e}")))
         } else {
             Err(D::Error::custom("a drive is {joint, index?, profile} or {study, duration?}"))
         }
@@ -187,7 +187,7 @@ impl<'de> Deserialize<'de> for DriveParam {
 }
 
 /// A point of a part, or of the ground.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AnchorParam {
@@ -199,7 +199,7 @@ pub struct AnchorParam {
 }
 
 /// A force element.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ForceParam {
     /// A motor: an effort (N·m on an angular value, N on a linear one) along a joint value, on a
@@ -224,7 +224,7 @@ pub enum ForceParam {
 }
 
 /// A rigid group's frame at one time (world, mm): its origin and unit axes.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct GroupPose {
     pub group: usize,
     pub origin: [f64; 3],
@@ -234,7 +234,7 @@ pub struct GroupPose {
 }
 
 /// A joint's values at one time, in the units `joint.list` gives (degrees and mm).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct JointValues {
     pub joint: u64,
     pub values: Vec<f64>,
@@ -244,7 +244,7 @@ pub struct JointValues {
 }
 
 /// Energies at one time, J.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SimulationEnergy {
     pub kinetic: f64,
     /// Gravity's potential energy, zero at the world origin.
@@ -261,7 +261,7 @@ pub struct SimulationEnergy {
 }
 
 /// What a joint puts on its B side at one time.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct JointReaction {
     pub joint: u64,
     /// World force, N.
@@ -271,7 +271,7 @@ pub struct JointReaction {
 }
 
 /// What a drive takes at one time.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct DriveSample {
     pub joint: u64,
     pub index: usize,
@@ -284,7 +284,7 @@ pub struct DriveSample {
 }
 
 /// A joint's reaction over the run.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct JointSummary {
     pub joint: u64,
     /// Largest force magnitude over the output samples, N.
@@ -297,7 +297,7 @@ pub struct JointSummary {
 }
 
 /// A drive over the run.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct DriveSummary {
     pub joint: u64,
     pub index: usize,
@@ -310,7 +310,7 @@ pub struct DriveSummary {
 }
 
 /// Peaks and root mean squares over the output samples (each counting once).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SimulationSummary {
     pub joints: Vec<JointSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -318,7 +318,7 @@ pub struct SimulationSummary {
 }
 
 /// The assembly at one time.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SimulationSample {
     /// s.
     pub time: f64,
@@ -335,7 +335,7 @@ pub struct SimulationSample {
 }
 
 /// A moving rigid group of the run.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SimulatedGroup {
     pub group: usize,
     /// Its occurrences (as `assembly.mass_properties` lists them).
@@ -344,7 +344,7 @@ pub struct SimulatedGroup {
 }
 
 /// What `motion.simulate` returns.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SimulateResult {
     pub groups: Vec<SimulatedGroup>,
     /// The joints simulated (between two rigid groups, one at least moving), by id.

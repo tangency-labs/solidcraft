@@ -106,7 +106,7 @@ fn bodies_required(schema: &mut Schema) {
 /// Sew surface bodies into the first one along the edges they share; a solid when they close,
 /// unless `stays_surface`.
 /// Keeps the first body's name unless `body_name` is given. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct StitchParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -134,7 +134,7 @@ pub struct StitchParams {
 /// Take faces out of a body, each a surface body of its own; the rest stay together under the
 /// body's name. A solid comes apart into surfaces. Or, with `edges`, open the body along edges.
 /// One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UnstitchParams {
     /// The body, by name.
@@ -172,7 +172,7 @@ fn unstitch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
 }
 
 /// Turn faces of a surface body over, so their normals point the other way. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ReverseNormalParams {
     /// The surface body, by name.
@@ -187,7 +187,7 @@ pub struct ReverseNormalParams {
 
 /// Give surface bodies a thickness, making solids, and combine them with other bodies. One undo
 /// step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct ThickenParams {
     // Required in the schema (`bodies_required`), optional in the type, as Stitch's.
@@ -280,7 +280,7 @@ fn faces_required(schema: &mut Schema) {
 /// Copy faces at a distance along their normals, as a new surface body (a solid where its faces
 /// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
 /// over is refused. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -317,7 +317,7 @@ pub struct OffsetParams {
 }
 
 /// Surface Offset's `corners`.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OffsetCornersParam {
     /// Faces across a sharp edge move as one sheet, extended or trimmed to meet.
@@ -435,7 +435,7 @@ fn face_required(schema: &mut Schema) {
 
 /// Remove a face's holes, or restore its outer boundary, as a surface body; the face keeps its
 /// name. A solid's face is copied out. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = face_required)]
 pub struct UntrimParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -503,7 +503,7 @@ fn fair_iterations_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Fair a surface body's free-form faces: smooth their control points so curvature changes
 /// evenly, staying within `tolerance` of where they are. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FairParams {
     /// The surface body, by name.
@@ -603,7 +603,7 @@ fn extend_required(schema: &mut Schema) {
 }
 
 /// Push boundary edges of a surface body out. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
     /// The surface body, by name.
@@ -777,7 +777,7 @@ fn trim_required(schema: &mut Schema) {
 
 /// Cut a surface body with a plane, a face or sketch curves and keep the side or regions asked
 /// for, or trim two surfaces against each other. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = trim_required)]
 pub struct SurfaceTrimParams {
     /// The surface body, by name.
@@ -1080,7 +1080,7 @@ fn loft_leave_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// A surface body through sections in order, ruled between two and smooth through three or more,
 /// with no caps. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sections_required)]
 pub struct SurfaceLoftParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -1345,7 +1345,7 @@ fn loft_centerline_schema(generator: &mut SchemaGenerator) -> Schema {
 
 /// Build a solid through sketch profiles or planar faces in order. A sketch point can close
 /// an end. The solid can be a new body or can join, cut or intersect existing bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sections_required)]
 pub struct SolidLoftParams {
     // As in Surface Loft, a missing list goes to the handler for its own message.
@@ -1585,7 +1585,7 @@ fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// A planar face on a sketch's regions or on its planar 3D-sketch loops, or one face on a closed
 /// loop of a body's edges. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatchParams {
     /// The sketch to patch, by id or name. Default: the active sketch, else the last sketch.

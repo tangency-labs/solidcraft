@@ -26,7 +26,7 @@ use crate::params;
 
 /// Switch a circle's or an arc's dimension between its radius and its diameter, or a distance from
 /// a construction line, centreline or axis between the distance and the diameter (twice it).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToggleDiameterParams {
     /// The radius, diameter or distance dimension's constraint id.
@@ -169,7 +169,7 @@ fn snap_required(schema: &mut Schema) {
 }
 
 /// Make two curves meet with curvature continuity (G2): they must share an end point.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = curvature_required)]
 pub struct CurvatureParams {
     // Optional in the type and required in the schema (`curvature_required`): left out, the
@@ -191,7 +191,7 @@ pub struct CurvatureParams {
 
 /// Make a closed chain of lines a regular polygon: the sides equal and every corner on one
 /// (construction) circle, which is added.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = polygon_required)]
 pub struct PolygonParams {
     // Optional in the type and required in the schema, as `a` above.
@@ -207,7 +207,7 @@ pub struct PolygonParams {
 /// Apply the constraint one or two sketch entities nearly have already: horizontal or vertical
 /// for one line; for two, coincident, point on curve, collinear, parallel, perpendicular, equal,
 /// concentric or tangent, whichever the geometry is closest to.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = constrainer_required)]
 pub struct ConstrainerParams {
     // Optional in the type and required in the schema, as `a` above.
@@ -226,7 +226,7 @@ pub struct ConstrainerParams {
 /// Infer the constraints the sketch's geometry nearly has (coincident points, horizontal and
 /// vertical lines, tangent joints), then dimension what is left until it is fully constrained.
 /// A constraint that removes no freedom or that the sketch could not solve with is dropped.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AutoConstrainParams {
     /// How close two points must be to be made coincident, in mm (a number of 0 or less, or of
@@ -251,7 +251,7 @@ pub struct AutoConstrainParams {
 
 /// Auto Constrain with the position dimensions measured from a datum point instead of the
 /// origin.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AutoConstrainDatumParams {
     /// How close two points must be to be made coincident, in mm (a number of 0 or less, or of
@@ -275,7 +275,7 @@ pub struct AutoConstrainDatumParams {
 }
 
 /// Auto Constrain, then Finish Sketch: the sketch is closed when it is done.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FinishAutoConstrainParams {
     /// How close two points must be to be made coincident, in mm (a number of 0 or less, or of
@@ -300,7 +300,7 @@ pub struct FinishAutoConstrainParams {
 
 /// Make a dimension driven (it measures; with `name`, exposes its value as a read-only parameter)
 /// or driving again (it gets a parameter holding its current value).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = driven_required)]
 pub struct ToggleDrivenParams {
     // Optional in the type and required in the schema, as `a` above.
@@ -320,7 +320,7 @@ pub struct ToggleDrivenParams {
 
 /// List every constraint of a sketch with where its glyph is drawn (sketch coordinates), what it
 /// is and whether it fails or is redundant, with the sketch's freedom. Changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GlyphsParams {
     /// The sketch (default: the one being edited).
@@ -348,7 +348,7 @@ pub struct SnapStep {
 /// What a click at a point in the sketch being edited would snap to or infer, best first: a
 /// point, a line's midpoint, a point on a curve, and horizontal or vertical alignment with the
 /// previous click. Changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = snap_required)]
 pub struct SnapParams {
     // Optional in the type and required in the schema, as `a` above.

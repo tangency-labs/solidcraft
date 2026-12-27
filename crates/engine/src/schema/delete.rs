@@ -28,7 +28,7 @@ const MAX_LIST: usize = 10_000;
 /// refused. With a drawing open, `items` may instead name its views, dimensions, balloons,
 /// notes, tables, placed symbols and placed images (`{"type": "drawing", "drawing": id, "object": id}`),
 /// deleted apart from the model.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionDeleteParams {
     /// Keep identifiable surviving projection edges linked when deleting sketch geometry. Default: false, break the remaining link.
@@ -86,7 +86,7 @@ impl<'de> Deserialize<'de> for SelectionItems {
         match Value::deserialize(d)? {
             Value::Array(a) if a.len() <= MAX_LIST => a
                 .into_iter()
-                .map(|v| serde_json::from_value(v.clone()).map_err(|e| D::Error::custom(whole(format!("bad item {v}: {e}")))))
+                .map(|v| solidcraft_geom::path_de::from_value(v.clone()).map_err(|e| D::Error::custom(whole(format!("bad item {v}: {e}")))))
                 .collect::<Result<_, _>>()
                 .map(SelectionItems),
             _ => Err(D::Error::custom(whole("`items` must be a list of selection items"))),

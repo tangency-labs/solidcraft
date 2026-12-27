@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cad_values::{Region2, Vec2};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
@@ -27,7 +27,7 @@ pub const MAX_FILL_REGION_PIECES: usize = 8192;
 /// One refresh solves each affected filled sketch once, at most this many.
 pub const MAX_FILLED_SKETCHES: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct PatternSnapshot {
     #[serde(with = "crate::ids")]
@@ -36,7 +36,7 @@ pub struct PatternSnapshot {
     pub pattern: Pattern,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeTagged)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FillPaint {
     Solid,
@@ -48,7 +48,7 @@ pub enum FillPaint {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct SketchFill {
     #[serde(with = "crate::ids")]

@@ -27,7 +27,7 @@ use crate::model::{MAX_MAGNITUDE, MAX_PROFILE_POINTS};
 pub const MAX_IMPACTS: usize = 100_000;
 
 /// Which end of a joint value's range a stop guards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Bound {
     /// The lower end: the stop is passed by a value going down.
@@ -48,7 +48,7 @@ impl Bound {
 
 /// How a damper's force follows the compression `x` (rad or mm from where it starts) and its rate
 /// `ẋ`, while it is being compressed (`ẋ > 0`). Forces in mN (mN·mm on an angle).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DamperForce {
     /// `c·ẋ`.
@@ -108,7 +108,7 @@ fn table_force(points: &[(f64, f64)], x: f64) -> f64 {
 }
 
 /// What an end-stop element does to a value that goes past its position.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StopLaw {
     /// A one-sided spring-damper: `stiffness` (kg/s² for a length, mN·mm/rad for an angle) and
@@ -192,7 +192,7 @@ pub enum ImpactOn {
 
 /// One impact on a rigid stop, a compliant end-stop or a damper. Values in the solver's units
 /// (rad or mm, mN, mN·mm, µJ = kg·mm²/s²).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Impact {
     /// When the value reached the stop (s).
     pub time: f64,

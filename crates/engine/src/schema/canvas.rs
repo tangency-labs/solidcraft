@@ -25,7 +25,7 @@ use crate::params;
 /// Place an image on a plane as a reference to trace, kept in the design. Give the image file as
 /// `path`; PNG, JPEG and SVG are taken, up to 16 MiB, an SVG drawn into a
 /// PNG. The image goes into the active component. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = image_required)]
 pub struct CanvasInsertParams {
     /// The PNG, JPEG or SVG file to read (not blank, under 4096 characters).
@@ -87,7 +87,7 @@ pub enum FrameParam {
 }
 
 /// The one word `frame` takes besides true and false.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameAuto {
     Auto,
@@ -97,7 +97,7 @@ pub enum FrameAuto {
 /// a URDF export as a textured visual of its component's link. Give the image file as `path`;
 /// PNG, JPEG and SVG are taken, up to 16 MiB, an SVG drawn into a PNG. The image
 /// goes into the active component. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = decal_required)]
 pub struct CanvasDecalParams {
     /// The PNG, JPEG or SVG file to read (not blank, under 4096 characters).
@@ -152,7 +152,7 @@ pub struct CanvasDecalParams {
 
 /// Change a canvas or decal: its place, size, angle, opacity, mirroring, visibility or name. Keys
 /// left out stay as they are. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = canvas_required)]
 pub struct CanvasEditParams {
     /// The canvas, by id or name.
@@ -197,7 +197,7 @@ pub struct CanvasEditParams {
 }
 
 /// The sketch points a canvas's corners follow, as `canvas.edit` reads them.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CanvasAnchorParam {
     /// The sketch's feature id.
@@ -217,7 +217,7 @@ pub struct CanvasAnchorParam {
 /// to that sketch's own geometry), or, with no sketch being edited, into a new sketch on the
 /// image's plane. The canvas must belong to the active component and follow no sketch yet. One
 /// undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = canvas_required)]
 pub struct CanvasFrameSketchParams {
     /// The canvas, by id or name.
@@ -233,7 +233,7 @@ pub struct CanvasFrameSketchParams {
 
 /// Scale a canvas so that two points on it are a known distance apart: the image is scaled about
 /// the first point. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = calibrate_required)]
 pub struct CanvasCalibrateParams {
     /// The canvas, by id or name.
@@ -259,7 +259,7 @@ pub struct CanvasCalibrateParams {
 /// 0 makes it horizontal, 90 vertical. The image turns about `a`, the shorter way (a line has no
 /// arrow, so the turn is at most 90 degrees either way and the image stays the right way up). Its
 /// size does not change. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = straighten_required)]
 pub struct CanvasStraightenParams {
     /// The canvas, by id or name.
@@ -308,7 +308,7 @@ impl JsonSchema for StraightenAngle {
 }
 
 /// Remove a canvas or decal from the design. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = canvas_required)]
 pub struct CanvasDeleteParams {
     /// The canvas, by id or name.
@@ -322,7 +322,7 @@ pub struct CanvasDeleteParams {
 /// told from the background, its outlines become lines and cubic splines, and its holes stay
 /// holes. Give `at` to trace one region of one colour instead (a click-to-pick). The picture is
 /// read at up to 512 pixels on a side, at most 40 megapixels.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = trace_region_exclusivity)]
 pub struct CanvasToSketchParams {
     /// The canvas, by id or name. Default: the last canvas in the design.
@@ -376,7 +376,7 @@ fn trace_region_exclusivity(schema: &mut Schema) {
 }
 
 /// One connected colour region on the canvas plane.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TraceRegion {
     /// Seed point on the canvas plane, in mm.

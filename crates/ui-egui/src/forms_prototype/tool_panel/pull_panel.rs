@@ -161,7 +161,7 @@ pub(super) fn marks(report: &serde_json::Value) -> Vec<Vec3> {
         .into_iter()
         .filter(|part| matches!(part["verdict"].as_str(), Some("broken" | "unproven")))
         .filter_map(|part| {
-            let [x, y, z] = serde_json::from_value::<[f64; 3]>(part["at"].clone()).ok()?;
+            let [x, y, z] = solidcraft_geom::path_de::from_value::<[f64; 3]>(part["at"].clone()).ok()?;
             Some(Vec3::new(x, y, z))
         })
         .collect()

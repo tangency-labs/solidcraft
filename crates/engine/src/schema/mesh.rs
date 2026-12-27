@@ -2,13 +2,13 @@
 //! reply, [`super::features::FeatureResult`]; Section Stack with [`MeshSectionStackResult`].
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::sketch_session::SketchPlane;
 use super::types::{LengthExpr, StringList};
 
 /// How Convert Mesh finds the mesh's faces.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MeshConvertMethodParam {
     /// Planes and cylinders where the kernel can certify them (straight-extrusion parts and
@@ -26,7 +26,7 @@ pub enum MeshConvertMethodParam {
 /// Whether the body exists and is a mesh, and whether the active component may edit it, stay the
 /// handler's to check. The kernel checks the tolerance's range when the feature evaluates, so an
 /// expression is taken here whatever its value.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeshConvertParams {
     /// The mesh body, by name. Default: the one selected body. A blank name also means the
@@ -75,7 +75,7 @@ pub struct MeshConvertParams {
 /// onto it. Both ends are kept 0.001 mm inside the body's reach along the normal, so no plane
 /// lies exactly on a flat end face. Whether the body exists and is a mesh, and the numbers'
 /// ranges, stay the handler's to check.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeshSectionStackParams {
     /// The mesh body, by name. Default: the one selected body. A blank name also means the
@@ -152,7 +152,7 @@ pub struct MeshSectionStackResult {
 }
 
 /// Create a reduced mesh in the source body's component, leaving the source unchanged.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeshReduceParams {
     /// Mesh body name; omitted or blank uses the selected body.

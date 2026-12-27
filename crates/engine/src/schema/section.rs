@@ -10,7 +10,7 @@ pub enum Plane {
     Id(u64),
     Explicit { origin: Option<Point3>, normal: AxisDir },
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
     /// Follow the named construction plane (true), or place the given world cut relative to this support.
@@ -122,7 +122,7 @@ pub struct SectionPlaneState {
 
 /// Keep the Section Analysis on show as a named one of the design (`inspect.section.save`). One
 /// undo step. A saved section of the same name is replaced.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionSaveParams {
     /// The name, 1 to 128 characters once surrounding spaces are cut.
@@ -133,7 +133,7 @@ pub struct SectionSaveParams {
 
 /// Show a saved section (`inspect.section.show`): in place of the one on show, or with `add`
 /// beside the planes on show.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionShowParams {
     /// The saved section, by name.
@@ -145,7 +145,7 @@ pub struct SectionShowParams {
 }
 
 /// A saved section by name (`inspect.section.delete`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionNamedParams {
     /// The saved section, by name.
@@ -153,7 +153,7 @@ pub struct SectionNamedParams {
 }
 
 /// Rename a saved section (`inspect.section.rename`). One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionRenameParams {
     /// The saved section to rename, by name.
@@ -164,7 +164,7 @@ pub struct SectionRenameParams {
 }
 
 /// `inspect.section.list` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionListParams {}
 

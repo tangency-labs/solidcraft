@@ -540,7 +540,7 @@ fn described(c: &Selected) -> String {
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let s: &Session = s;
-    let args: SelectParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let args: SelectParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let body = args.body.clone();
     let q = Query::read(s, args)?;
     // One state of the design for the whole query: every row, name and reach comes from it.

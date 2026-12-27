@@ -15,7 +15,7 @@ use super::file::{CloudUnits, MaxPoints, OpenPath};
 use super::types::IdOrName;
 
 /// The up axis of a point cloud file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CloudUp {
     /// Z up, as the design is.
@@ -30,7 +30,7 @@ pub enum CloudUp {
 /// colours, the other properties of a PLY or PCD and an E57 file's intensity can colour and filter
 /// the points, every scan of an E57 file is read and moved by its pose, and a PLY's edge and face
 /// elements become segments and triangles.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudInsertParams {
     /// The file to read: a `.ply`, `.pcd`, `.e57`, `.xyz`, `.pts` or `.asc` file. Any other file
@@ -108,7 +108,7 @@ pub struct PointCloudInsertResult {
 /// coloured and which of them are shown. A key left out keeps what the cloud has; the points
 /// themselves change only with `units`, which scales them, `up`, which turns them, and `matrix`,
 /// which moves them.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudEditParams {
     /// The point cloud, by id or name.
@@ -366,7 +366,7 @@ impl JsonSchema for CloudFilters {
 /// triangles and properties are replaced; the name, placement, units, point size and colouring
 /// are kept, and so are the filters on properties the file still has. The file is read under the
 /// limit the cloud was inserted with, so a file that grew is thinned only past that limit.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudReloadParams {
     /// The point cloud, by id or name.
@@ -390,7 +390,7 @@ pub struct PointCloudReloadResult {
 }
 
 /// Delete a point cloud. Its file is left where it is; only the design forgets the cloud.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudDeleteParams {
     /// The point cloud, by id or name.
@@ -409,7 +409,7 @@ pub struct PointCloudDeleteResult {
 }
 
 /// `pointcloud.list` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudListParams {}
 

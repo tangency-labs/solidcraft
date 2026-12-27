@@ -158,7 +158,7 @@ impl Setup {
                     Some(tiles.to_json())
                 }
             };
-            let options = window.get("options").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+            let options = window.get("options").cloned().and_then(|value| solidcraft_geom::path_de::from_value(value).ok()).unwrap_or_default();
             let panel_layout = window.get("panel_layout").and_then(solidcraft_views::ViewSet::read_panel_layout);
             windows.push(SetupWindow { views, level, options, panel_layout, placement, tiles });
         }

@@ -535,10 +535,10 @@ impl KeptShape {
         let smooth = |g: Continuity| g != Continuity::G0;
         let of_kept = |kept: &Value| {
             // A boundary's are a list, one for each side; a patch's one for all, and edges with their own.
-            if let Ok(orders) = serde_json::from_value::<Vec<Continuity>>(kept.clone()) {
+            if let Ok(orders) = solidcraft_geom::path_de::from_value::<Vec<Continuity>>(kept.clone()) {
                 return Some(orders.into_iter().any(smooth));
             }
-            let kept: solidcraft_engine::doc::PatchContinuity = serde_json::from_value(kept.clone()).ok()?;
+            let kept: solidcraft_engine::doc::PatchContinuity = solidcraft_geom::path_de::from_value(kept.clone()).ok()?;
             Some(kept.edges.iter().any(|e| smooth(e.g)) || smooth(kept.all) && kept.edges.len() < sides)
         };
         KeptShape {
@@ -1909,7 +1909,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 p["face"] = pt(*point);
             }
             // A picked direction, else the one the feature was made with (Edit Feature).
-            let kept = extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
+            let kept = extra
+                .get("direction")
+                .and_then(|v| solidcraft_geom::path_de::from_value::<[f64; 3]>(v.clone()).ok())
+                .map(|a| Vec3::new(a[0], a[1], a[2]));
             let dir = match items(inputs, 2).first() {
                 Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
                 None => kept,

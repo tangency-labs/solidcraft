@@ -148,7 +148,7 @@ impl JsonSchema for DimensionValues {
 /// from the sketch origin with horizontal and vertical distances, only where each takes freedom
 /// away. Either one makes `dimensions` optional. A size the sketch already has is placed as a
 /// driven (reference) dimension rather than refused.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = draw_required)]
 pub struct DrawDimensionedParams {
     /// The sketch creation command to run: one of the listed creators.

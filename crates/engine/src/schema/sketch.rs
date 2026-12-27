@@ -22,7 +22,7 @@ use super::check::whole;
 use super::motion::require;
 use super::types::{IdOrName, Point3, present};
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
     /// Open Model view to edit in; defaults to the focused or most recent Model view.
@@ -79,7 +79,7 @@ impl JsonSchema for EditMarker {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExitParams {
     /// Restore the temporary editor marker (default true). False transfers it directly to

@@ -45,7 +45,7 @@ fn anchor_occurrence_schema(generator: &mut SchemaGenerator) -> Schema {
 }
 
 /// One anchor of a route: a point on a part, as Motion Trace's `occurrence` and `point`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = occurrence_and_point_required)]
 pub struct RouteAnchorParam {
     // `occurrence` and `point` are optional in the type and required in the schema, as Motion
@@ -88,7 +88,7 @@ pub struct RouteAnchorParam {
 }
 
 /// A plane or cylinder the cable leans on, anchored to a part.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = wall_occurrence_and_plane)]
 pub struct RouteWallParam {
     // `occurrence`, `point` and `normal` are optional in the type and required in the schema,
@@ -164,7 +164,7 @@ pub(crate) const MOTION_KEYS: [&str; 6] = ["study", "joint", "from", "to", "inde
 /// Check a cable, hose or wire route in its current pose or along a motion, without changing the design.
 /// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
 /// of the two.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = route_and_sampling)]
 pub struct RouteCheckParams {
     /// The route's anchors, in order along it: 2 to 64. Give these, or a saved `route` —
@@ -688,7 +688,7 @@ pub struct RouteSelfContact {
 }
 
 /// One driven joint's values at a pose, as the motion asked for them and as it reached them.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct RouteJointValues {
     /// The joint's id.
     pub joint: u64,

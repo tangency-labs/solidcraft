@@ -168,7 +168,7 @@ fn number_schema(_: &mut SchemaGenerator) -> Schema {
 /// Curvature combs: teeth along each curve, edge or face isocurve, each as long as the curvature
 /// there times `scale`, standing out on the convex side. Give `curves`, `edges` or `faces`, or
 /// more than one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CurvatureCombParams {
     /// Sketch curve ids, flat or 3D (the first 1000 are used).
@@ -212,7 +212,7 @@ pub struct CurvatureCombParams {
 /// The smallest radius of curvature of each sketch curve, edge or face, and where it is. With
 /// none of `curves`, `edges` and `faces`: every face of every shown body. A pick finds only a
 /// shown body's edge or face.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MinimumRadiusParams {
     /// Sketch curve ids, flat or 3D (the first 1000 are used).
@@ -229,7 +229,7 @@ pub struct MinimumRadiusParams {
 
 /// The isoparametric curves of faces, u = const and v = const of each face's surface, cut to its
 /// trims; `faces` unless `clear`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct IsocurveParams {
     #[serde(default)]
@@ -248,7 +248,7 @@ pub struct IsocurveParams {
 
 /// The centre of mass of bodies, at uniform density, each and all together, where the bodies
 /// are placed in the assembly.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CenterOfMassParams {
     /// The bodies, by name (default: all). A body whose volume can't be measured is left out.

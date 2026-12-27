@@ -2,7 +2,7 @@
 use super::Column;
 use crate::{DocError, Document, FeatureKind, ModelState, Result};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
 
@@ -32,7 +32,7 @@ pub(crate) fn untapered(extent: &crate::Extent) -> bool {
     [&extent.taper, &extent.taper2].into_iter().all(|taper| taper.as_deref().is_none_or(|value| literal_zero(value, crate::expr::Kind::Angle)))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFaceTarget {
     pub body: String,

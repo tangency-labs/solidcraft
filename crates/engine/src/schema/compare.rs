@@ -13,7 +13,7 @@ use super::check::whole;
 /// surface's distance to the other, and find, measure and (with `color`) colour the places where
 /// only one of them has material. It works from the two surfaces, without a boolean of the
 /// bodies, so near-identical bodies compare too.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CompareParams {
     /// The first body, by name. Give both `a` and `b`, or neither: then the two selected bodies,

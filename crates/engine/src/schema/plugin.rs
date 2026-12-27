@@ -1,9 +1,9 @@
 //! Input and output schemas for explicit plugin inspection and execution.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InspectParams {
     /// Package folder containing plugin.json and its component; subject to the caller's file scope.
@@ -24,7 +24,7 @@ pub struct InspectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunParams {
     pub path: String,
@@ -51,7 +51,7 @@ pub struct RunParams {
     #[serde(default)]
     pub preview: bool,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditParams {
     pub plugin: String,
@@ -59,7 +59,7 @@ pub struct EditParams {
     #[serde(default = "empty_params")]
     pub params: Value,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FormGuard {
     pub document_id: String,
@@ -86,7 +86,7 @@ pub struct FormValidation {
 fn empty_params() -> Value {
     Value::Object(Default::default())
 }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct PluginMessage {
     pub level: craft_plugin::LogLevel,
     pub message: String,
@@ -133,7 +133,7 @@ pub enum PluginView {
 }
 
 /// Read a body's evaluated triangle mesh in its owning component's coordinates (millimetres).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MeshParams {
     pub body: String,
@@ -155,7 +155,7 @@ pub struct MeshResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListParams {}
 #[derive(Debug, Serialize, JsonSchema)]
@@ -178,7 +178,7 @@ pub struct ListResult {
 }
 
 /// Ask whether the plugin run under way is a live preview (`plugin.preview`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewParams {}
 #[derive(Debug, Serialize, JsonSchema)]
@@ -190,7 +190,7 @@ pub struct PreviewResult {
     pub param_warnings: Vec<String>,
 }
 /// Ask for the last failed run of the plugin whose run is under way (`plugin.last_failure`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LastFailureParams {}
 #[derive(Debug, Serialize, JsonSchema)]
@@ -202,7 +202,7 @@ pub struct LastFailureResult {
     pub param_warnings: Vec<String>,
 }
 /// List the installed, enabled plugins' entries as tools for agents (`plugin.tools`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolsParams {
     /// Only this tool (`<plugin>.<entry>`), with its `approval`. Without it every tool is
@@ -300,7 +300,7 @@ pub struct ExportedFile {
 }
 
 /// Open a file with an installed importer plugin, as a new, unsaved design. Never opens a dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportParams {
     /// The file to import; subject to the caller's file scope.
@@ -342,7 +342,7 @@ pub struct ImportedDesign {
 }
 
 /// Install a plugin from a local `.zip` or a release package of a GitHub repository.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallParams {
     /// The `.zip` to install; subject to the caller's file scope.
@@ -455,7 +455,7 @@ pub struct InstallResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveParams {
     pub id: String,
@@ -471,7 +471,7 @@ pub struct RemoveResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GrantsParams {}
 /// Whether a stored approval still applies to the installed plugin.
@@ -514,7 +514,7 @@ pub struct GrantsResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeParams {
     pub id: String,
@@ -529,7 +529,7 @@ pub struct RevokeResult {
 }
 
 /// A subset of the manifest's requested permissions; no unrequested access is accepted.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallApproval {
     #[serde(default)]
@@ -549,7 +549,7 @@ pub struct InstallApproval {
     #[serde(default)]
     pub input_folder: bool,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedFolder {
     pub name: String,
@@ -576,7 +576,7 @@ impl From<InstallApproval> for crate::plugin::Grants {
 }
 
 /// Check a plugin package without running it: what Install and a call would check.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckParams {
     /// A package folder (`plugin.json` and its component; its `tests` folder is left out) or a
@@ -643,7 +643,7 @@ pub struct CheckResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrecompileParams {
     pub plugin: String,
@@ -665,7 +665,7 @@ pub struct PrecompileResult {
 /// Mark the face a live-screen plugin (`screen@0.1`) draws on, or clear it. The face is kept with
 /// the design by its persistent name, so it is found again after edits; the app shows the
 /// plugin's frames on it while the screen runs.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenParams {
     /// The plugin, by id.
@@ -693,7 +693,7 @@ pub struct ScreenResult {
 }
 
 /// List the faces live-screen plugins draw on (`plugin.screen`). Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreensParams {}
 
@@ -730,7 +730,7 @@ pub struct ScreensResult {
 }
 
 /// Start, pause or stop a live-screen plugin's screen in the app.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenRunParams {
     /// The plugin, by id.
@@ -741,7 +741,7 @@ pub struct ScreenRunParams {
 }
 
 /// What `plugin.screen_run` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenAction {
     Play,

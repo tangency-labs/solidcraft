@@ -86,7 +86,7 @@ impl<'de> Deserialize<'de> for Library {
                 let mut library = Library::default();
                 for _ in 0..MAX_SIZES {
                     let Some(row) = seq.next_element::<serde_json::Value>()? else { return Ok(library) };
-                    if let Ok(size) = serde_json::from_value::<Size>(row)
+                    if let Ok(size) = solidcraft_geom::path_de::from_value::<Size>(row)
                         && size.validate().is_ok()
                         && library.find(&size.name).is_none()
                     {

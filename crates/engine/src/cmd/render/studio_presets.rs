@@ -120,7 +120,7 @@ fn candidate(s: &Session, input: &PresetParams, command: &str) -> Result<Candida
         lighting = prepared;
         projection = details;
     }
-    let reflectance: [f64; 3] = serde_json::from_value(source["ground"].clone()).map_err(|e| bad(command, e.to_string()))?;
+    let reflectance: [f64; 3] = solidcraft_geom::path_de::from_value(source["ground"].clone()).map_err(|e| bad(command, e.to_string()))?;
     panels.push(StagePanel {
         id: "studio_ground".into(),
         center_mm: [center.x, center.y, bounds.min.z - 0.1],
@@ -205,12 +205,12 @@ fn reply(command: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 pub(super) fn resolve(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.preset.resolve";
-    let input: PresetParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: PresetParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     reply(command, candidate(s, &input, command)?.report)
 }
 pub(super) fn apply(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.preset.apply";
-    let input: PresetParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: PresetParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if input.expected_revision.is_none() || !input.replace_lighting_and_environment {
         return Err(bad(command, "resolve first, then supply expected_revision and explicit lighting/environment/exposure replacement consent"));
     }
@@ -228,7 +228,7 @@ pub(super) fn apply(s: &mut Session, params: &Value) -> Result<Value> {
 
 pub(super) fn quality(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.quality.prepare";
-    let input: QualityParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: QualityParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if !matches!(input.variant.as_str(), "fixed_samples_png" | "cpu_progressive_png") || !input.acknowledge_omissions {
         return Err(bad(
             command,

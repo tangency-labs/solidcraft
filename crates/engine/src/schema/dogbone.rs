@@ -23,7 +23,7 @@ impl<'de> Deserialize<'de> for AlongDir {
 }
 
 /// Cut dogbone reliefs into inside corners. Give `edges`, `faces`, or both.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DogboneParams {
     /// The inside corner edges to relieve: a point on each, or `{body, index}`.

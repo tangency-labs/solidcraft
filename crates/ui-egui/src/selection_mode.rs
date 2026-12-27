@@ -213,7 +213,7 @@ pub(crate) fn prepare(app: &mut SolveApp) {
 /// A preference saved as `pick_mode`, or an older "select bodies" (`pick_bodies`) as Bodies.
 pub(crate) fn from_prefs(v: &serde_json::Value) -> Option<PickMode> {
     match v.get("pick_mode") {
-        Some(m) => serde_json::from_value(m.clone()).ok(),
+        Some(m) => solidcraft_geom::path_de::from_value(m.clone()).ok(),
         None => v.get("pick_bodies").and_then(serde_json::Value::as_bool).map(|b| if b { PickMode::Bodies } else { PickMode::Faces }),
     }
 }

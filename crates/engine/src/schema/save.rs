@@ -55,7 +55,7 @@ fn compression_schema(_: &mut SchemaGenerator) -> Schema {
 /// it again. With no `path`, the design's current file is written; a design that has none yet
 /// needs a `path`. A name that opens as another kind of file (`.step`, `.stl`, `.dxf` and the
 /// like) is refused: `file.export` writes those. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SaveParams {
     /// The design file to write. Default: the design's current file. A blank value counts as
@@ -123,7 +123,7 @@ pub struct SaveParams {
 /// design's own. A name that opens as another kind of file (`.step`, `.stl`, `.dxf` and the like)
 /// is refused: `file.export` writes those. A design with no name of its own, or one borrowed from
 /// the file it was saved as before, takes the new file's name. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct SaveAsParams {
     // Optional in the type and required in the schema (`path_required`).
@@ -188,7 +188,7 @@ pub struct SaveAsParams {
 }
 
 /// What a signed save put in the file.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SignedSave {
     /// The signature scheme: `gpg` for an OpenPGP record made by GnuPG.
     pub method: String,
@@ -200,7 +200,7 @@ pub struct SignedSave {
 }
 
 /// What `file.save` and `file.save_as` return.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SaveResult {
     /// The file written.
     pub path: String,
@@ -248,7 +248,7 @@ pub struct SaveResult {
 }
 
 /// A file a save's `also_export` wrote beside the design, or failed to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct AlsoExported {
     /// The format: `stl`, `3mf` or `step`.
     pub format: String,
@@ -266,7 +266,7 @@ pub struct AlsoExported {
 /// source. The open design, its file and its linked files are not changed, and the design stays
 /// on its own file. A link whose history can't come in (its file is missing, say) keeps the
 /// bodies it last read and is named in `not_included`. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PackageParams {
     // Optional in the type and required in the schema (`path_required`).
@@ -337,12 +337,12 @@ pub struct PackageResult {
 }
 
 /// Save every open design that has unsaved changes and a writable file.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SaveAllParams {}
 
 /// A dirty open design skipped by `file.save_all`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SaveAllSkipped {
     /// The design's id (`document_id`).
     pub document_id: String,
@@ -360,7 +360,7 @@ pub struct SaveAllSkipped {
 }
 
 /// What `file.save_all` returns.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SaveAllResult {
     /// Files written, in tab order.
     pub saved: Vec<SaveResult>,

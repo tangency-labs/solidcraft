@@ -35,7 +35,7 @@ pub fn unit_scale(unit: &str) -> Option<f64> {
     UNITS.iter().find(|(u, _)| u.eq_ignore_ascii_case(unit)).map(|(_, k)| *k)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct PointCloud {
     #[serde(deserialize_with = "read_numbered_cloud_id")]
     pub id: ObjectId,
@@ -115,7 +115,7 @@ pub enum Source<'a> {
 
 /// The axis a point cloud file has up. Many scanners and phone scanning apps write Y up, so
 /// such a scan, read as it is, lies on its back in a Z-up design (#8609).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub enum Up {
     /// The file's Z is up, as the design's is: the points are as the file has them.
@@ -203,7 +203,7 @@ impl PointFilter<'_> {
 }
 
 /// How a cloud's points are coloured.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorBy {
     /// The file's colour of each point ([`PLAIN`] when it has none).

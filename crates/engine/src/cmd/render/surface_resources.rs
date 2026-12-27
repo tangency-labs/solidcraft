@@ -20,7 +20,7 @@ pub(super) const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new()
 pub(super) const REMOVE_CONTRACT: TypedContract<RemoveParams> = TypedContract::new();
 
 fn id(value: &str, command: &str) -> Result<HdrId> {
-    serde_json::from_value(json!(value)).map_err(|e| bad(command, e.to_string()))
+    solidcraft_geom::path_de::from_value(json!(value)).map_err(|e| bad(command, e.to_string()))
 }
 fn capture(
     input: Option<&TextureFile>,
@@ -47,7 +47,7 @@ fn capture(
 
 pub(super) fn import(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.surface.import";
-    let input: ImportParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: ImportParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
     if !matches!(setup.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
         return Err(bad(command, "imported surface maps require an explicit CPU raytrace or GPU path setup"));
@@ -153,7 +153,7 @@ fn users(s: &Session, id: HdrId) -> Vec<String> {
 }
 pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.texture.list";
-    let _: ListParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let _: ListParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let resources = s
         .doc
         .render
@@ -174,7 +174,7 @@ pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
 }
 pub(super) fn remove(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.texture.remove";
-    let input: RemoveParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: RemoveParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let id = id(&input.sha256, command)?;
     let users = users(s, id);
     if !users.is_empty() {

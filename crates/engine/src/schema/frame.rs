@@ -66,7 +66,7 @@ impl<'de> Deserialize<'de> for ProfileParam {
         if frame::size_with_dimensions(&v) {
             return Err(D::Error::custom(keyed(frame::SIZE_ALONE)));
         }
-        serde_json::from_value::<ProfileSpec>(v).map(ProfileParam).map_err(|e| D::Error::custom(keyed(e)))
+        solidcraft_geom::path_de::from_value::<ProfileSpec>(v).map(ProfileParam).map_err(|e| D::Error::custom(keyed(e)))
     }
 }
 
@@ -147,7 +147,7 @@ pub struct AnchorParam(pub Anchor);
 
 impl<'de> Deserialize<'de> for AnchorParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value::<Anchor>(Value::deserialize(d)?).map(AnchorParam).map_err(|_| {
+        solidcraft_geom::path_de::from_value::<Anchor>(Value::deserialize(d)?).map(AnchorParam).map_err(|_| {
             D::Error::custom(whole(
                 "`anchor` must be origin, center, centroid, top_left, top, top_right, left, right, bottom_left, bottom or bottom_right",
             ))
@@ -177,7 +177,7 @@ pub struct UpParam(pub UpAxis);
 
 impl<'de> Deserialize<'de> for UpParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value::<UpAxis>(Value::deserialize(d)?).map(UpParam).map_err(|_| D::Error::custom(whole(UP_MESSAGE)))
+        solidcraft_geom::path_de::from_value::<UpAxis>(Value::deserialize(d)?).map(UpParam).map_err(|_| D::Error::custom(whole(UP_MESSAGE)))
     }
 }
 
@@ -223,7 +223,7 @@ impl JsonSchema for FamilyParam {
 }
 
 /// List the built-in profiles and the standard steel sizes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ProfileListParams {
     /// List only this family's sizes. Default: every family.
@@ -324,7 +324,7 @@ fn profile_required(schema: &mut Schema) {
 
 /// Work out a built-in profile's section: its area, centroid and second moments, about axes
 /// through the centroid, parallel to the profile's x and y.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = profile_required)]
 pub struct ProfilePropertiesParams {
     // Optional in the type and required in the schema (`profile_required`).
@@ -431,7 +431,7 @@ impl JsonSchema for RemovedMembers {
 /// Take tubes out of a Frame Member, as one undo step: a pair goes from its `pairs`, a sketch
 /// line from its `lines` (the line stays in its sketch). Taking out its last tube deletes the
 /// Frame Member. Returns the edited feature, or `{deleted}` with the deleted feature's name.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = members_required)]
 pub struct RemoveMemberParams {
     // Required in the schema (`members_required`), optional in the type.
@@ -478,7 +478,7 @@ pub fn trim_members(v: Option<&Value>) -> Result<Vec<MemberRef>, String> {
             .iter()
             .map(|m| match m {
                 Value::String(line) => Some(MemberRef { feature: None, line: line.clone() }),
-                Value::Object(_) => serde_json::from_value(m.clone()).ok(),
+                Value::Object(_) => solidcraft_geom::path_de::from_value(m.clone()).ok(),
                 _ => None,
             })
             .collect::<Option<_>>()
@@ -518,7 +518,7 @@ pub const TRIM_KIND: &str = "`kind` must be auto, none, mitre or butt";
 
 /// `kind` as `frame.multi_trim` reads it (`coped_butt` is not taken: Coped is the frame's).
 pub fn trim_kind(v: &Value) -> Option<CornerType> {
-    serde_json::from_value(v.clone()).ok().filter(|k| *k != CornerType::CopedButt)
+    solidcraft_geom::path_de::from_value(v.clone()).ok().filter(|k| *k != CornerType::CopedButt)
 }
 
 /// `kind`, read by [`trim_kind`].
@@ -547,7 +547,7 @@ impl JsonSchema for TrimKind {
 /// Set, change or remove one corner override of a Frame Member, as one undo step: the corner, crossing or overlap
 /// `members` meet at finished its own way. Replaces the override of the same members, or adds one. Returns the
 /// edited feature as `frame.member` does.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = trim_required)]
 pub struct MultiTrimParams {
     // `feature` and `members` are required in the schema (`trim_required`), optional in the type.
@@ -635,7 +635,7 @@ impl JsonSchema for Radians {
 
 /// Draw a built-in profile into a sketch as lines and arcs, placed by its anchor and turned about
 /// it. A tube's inside is drawn too, so the wall is one profile. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = profile_required)]
 pub struct ProfileInsertParams {
     // Optional in the type and required in the schema (`profile_required`).
@@ -662,7 +662,7 @@ pub struct ProfileInsertParams {
 }
 
 /// The ids of what a sketch edit added, stable and never reused.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct CreatedIds {
     /// The points added.
     pub points: Vec<String>,
@@ -678,7 +678,7 @@ pub struct CreatedIds {
 }
 
 /// The sketch's solve after an edit.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, solidcraft_derive::DeserializePath, JsonSchema)]
 pub struct SketchSolve {
     /// Whether the constraints solved, keeping the sketch's orientation.
     pub solved: bool,
@@ -717,7 +717,7 @@ pub struct CornerParam(pub CornerType);
 
 impl<'de> Deserialize<'de> for CornerParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde_json::from_value::<CornerType>(Value::deserialize(d)?)
+        solidcraft_geom::path_de::from_value::<CornerType>(Value::deserialize(d)?)
             .map(CornerParam)
             .map_err(|_| D::Error::custom(whole("`corner` must be auto, none, mitre or butt")))
     }
@@ -758,7 +758,7 @@ pub fn corner_entry(v: &Value) -> Option<(CornerOverride, Option<bool>)> {
     };
     let mut v = v.clone();
     v.as_object_mut()?.remove("gap");
-    let entry: CornerOverride = serde_json::from_value(v).ok()?;
+    let entry: CornerOverride = solidcraft_geom::path_de::from_value(v).ok()?;
     Some((CornerOverride { gap, ..entry }, flip))
 }
 
@@ -1041,7 +1041,7 @@ fn member_locate_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// One group's explicit lines and independent placement, in the feature's shared section.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MemberGroupParams {
     /// The frame sketch's line ids, each once; a group must list its lines.
@@ -1093,7 +1093,7 @@ impl<'de> Deserialize<'de> for MemberGroups {
                 if group.get("lines").is_none_or(Value::is_null) {
                     return Err(D::Error::custom(whole(format!("group {}: `lines` must list 1…{MAX_MEMBERS} curve ids", k + 1))));
                 }
-                serde_path_to_error::deserialize(group).map_err(|e| D::Error::custom(whole(format!("group {}: {}", k + 1, parse_issue(&e).message))))
+                super::path_de::deserialize_value(group).map_err(|e| D::Error::custom(whole(format!("group {}: {}", k + 1, parse_issue(&e).message))))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(MemberGroups)
@@ -1140,7 +1140,7 @@ impl JsonSchema for Participants {
 }
 
 /// One member between two points: from `a` to `b`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MemberPairParam {
     /// The pair's id (`pair<N>`, below `next_pair`) as the feature has it, which Edit Feature
@@ -1163,7 +1163,7 @@ impl<'de> Deserialize<'de> for MemberPairs {
         let fail = || D::Error::custom(whole(format!("`pairs` must list one pair of points or more, at most {MAX_MEMBERS}: [{{a, b}}]")));
         match Value::deserialize(d)? {
             Value::Array(a) if !a.is_empty() && a.len() <= MAX_MEMBERS => {
-                serde_json::from_value(Value::Array(a)).map(MemberPairs).map_err(|e| D::Error::custom(whole(format!("`pairs`: {e}"))))
+                solidcraft_geom::path_de::from_value(Value::Array(a)).map(MemberPairs).map_err(|e| D::Error::custom(whole(format!("`pairs`: {e}"))))
             }
             _ => Err(fail()),
         }
@@ -1245,7 +1245,7 @@ fn member_required(schema: &mut Schema) {
 /// is a built-in `profile` or the profiles of a `profile_sketch`, one of them. Each member keeps
 /// its name when other lines or pairs are added or deleted. Returns the feature and the bodies it
 /// made.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = member_required)]
 pub struct FrameMemberKeys {
     // `sketch` or `pairs` is required in the schema (`member_required`).
@@ -1403,7 +1403,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
                 }
             }
         }
-        serde_path_to_error::deserialize(&value).map(FrameMemberParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(FrameMemberParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1436,7 +1436,7 @@ pub enum Members {
 }
 
 /// A profile side of a target member.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Right,
@@ -1487,7 +1487,7 @@ pub enum Targets {
 }
 
 /// The end to move.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum End {
     Auto,
@@ -1496,7 +1496,7 @@ pub enum End {
 }
 
 /// Trim or extend frame members to member sides, planes, planar faces, points, straight lines, faces or bodies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TrimParams {
     /// Members to rebuild, by body name or {feature, line}. Between 1 and 1000 members.
@@ -1515,7 +1515,7 @@ pub struct TrimParams {
 
 /// Which end of the original ordered member path a cope treats: required, never chosen by
 /// proximity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CopeEnd {
     Start,
@@ -1552,7 +1552,7 @@ impl JsonSchema for SeamAngle {
 }
 
 /// `frame.cope`: cut a round-tube member's end to fit the outside of its mating members.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CopeParams {
     pub member: String,
@@ -1566,7 +1566,7 @@ pub struct CopeParams {
 }
 
 /// `frame.export_cope_dxf`: a retained cope as a 1:1 DXF template of the tube's outside.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CopeDxfParams {
     pub member: String,

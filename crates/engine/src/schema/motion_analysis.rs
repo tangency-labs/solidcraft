@@ -40,7 +40,7 @@ const MAX_POINT_MM: f64 = 1e7;
 /// and acceleration (finite differences between samples), and optionally the path of a point of
 /// a part. The study plays as `motion.play` plays it, contact sets included. The design is not
 /// changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = plot_keys)]
 pub struct PlotParams {
     // Required in the schema (`plot_keys`), optional in the type: left out, the handler refuses
@@ -85,7 +85,7 @@ fn plot_keys(schema: &mut Schema) {
 /// other along it, with the steps where they overlap. Contact sets don't stop it. Parts are
 /// tested at the samples only: one that passes wholly through another between two samples is
 /// missed. The design is not changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = study_required)]
 pub struct InterferenceParams {
     #[serde(default, deserialize_with = "some_study", skip_serializing_if = "Option::is_none")]

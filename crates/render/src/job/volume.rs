@@ -2,9 +2,9 @@
 //! scalar extinction and RGB scattering albedo. Not a density grid, atmosphere,
 //! spectral model, surface subsurface response, or measured material property.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct HomogeneousVolume {
     pub min_mm: [f64; 3],

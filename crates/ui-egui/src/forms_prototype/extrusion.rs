@@ -236,7 +236,8 @@ fn stale(app: &mut SolveApp) {
     app.set_status(tr!(app, "forms.prototype.changed_during_fit").to_owned(), true);
 }
 fn displacement(parameters: &serde_json::Value) -> Result<Vec3, String> {
-    let args: solidcraft_engine::schema::forms_prototype::ExtrudeDrag = serde_json::from_value(parameters.clone()).map_err(|e| e.to_string())?;
+    let args: solidcraft_engine::schema::forms_prototype::ExtrudeDrag =
+        solidcraft_geom::path_de::from_value(parameters.clone()).map_err(|e| e.to_string())?;
     Ok(Vec3::new(args.displacement[0], args.displacement[1], args.displacement[2]))
 }
 fn feedback(gesture: &mut Gesture, enabled: bool) {

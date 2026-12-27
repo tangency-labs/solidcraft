@@ -3,7 +3,6 @@
 use solidcraft_geom::MeshGeom;
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::Value;
 // For the test modules below, which take it with `use super::*`.
 #[cfg(test)]
@@ -407,7 +406,7 @@ fn apply_settings(s: &mut Session, params: &Value) -> Result<Value> {
     typed_reply("render.settings.apply", CameraApplied { name, camera: RenderCamera(camera), param_warnings: Vec::new() })
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct GetSettings {
     name: Option<String>,
@@ -438,7 +437,7 @@ fn setup_fields(cmd: &str, setup: &RenderSetup) -> Result<SetupFields> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct SetSettings {
     name: String,

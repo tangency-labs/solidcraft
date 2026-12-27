@@ -29,7 +29,7 @@ use super::types::{AngleExpr, LengthExpr, Point2, Point3, SketchRef, not_blank_p
 use crate::params;
 
 /// Create a reference line in the active sketch: infinite, or a segment of a given length.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConstructionLineParams {
     /// The construction method.
@@ -66,7 +66,7 @@ pub struct ConstructionLineParams {
     pub sketch: Option<SketchRef>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructionMethod {
     Free,
@@ -83,7 +83,7 @@ pub enum ConstructionMethod {
 
 /// `sketch.crosshairs`: a fixed horizontal and vertical construction line through the sketch's
 /// origin (#22234).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CrosshairsParams {
     /// The sketch (default: the one being edited).
@@ -107,7 +107,7 @@ pub struct ConstructionLineResult {
 /// way along the same path. Its points, and the constraints on them and on the curve, stay. Takes
 /// fit point, control point and closed splines; refused for a projected spline and for one an
 /// offset uses or makes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplineReverseParams {
     /// The spline's curve id.
@@ -124,7 +124,7 @@ pub struct SplineReverseParams {
 /// and closed splines; refused for a closed spline's closing point, for an end joined to other
 /// geometry or held by a constraint, when fewer than 2 points would be left (3 on a closed
 /// spline), and for a projected, offset or patterned spline.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplineRemovePointParams {
     /// The spline's curve id.
@@ -172,7 +172,7 @@ fn spline_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
 }
 
 /// Expose an editable control point spline’s polygon as construction segments.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplineControlPolygonParams {
     /// The spline's curve id.
@@ -185,7 +185,7 @@ pub struct SplineControlPolygonParams {
 }
 
 /// Give a fit point spline a tangent handle at each fit point, where the curve already runs.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplineHandlesParams {
     /// The spline's curve id.
@@ -213,7 +213,7 @@ pub struct SplineHandlesResult {
 
 /// Remove a fit point spline's tangent handles: the curve runs through its fit points as if the
 /// handles had never been moved.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplineResetHandlesParams {
     /// The spline's curve id.
@@ -255,7 +255,7 @@ pub struct SplineReverseResult {
 /// neighbours; or make it the spline's new first or last point with `end`. The curve still runs
 /// through the new point and all its old ones, and the constraints on those stay. Refused for a
 /// control point spline, and for an `end` joined to other geometry.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = insert_point_required)]
 pub struct SplineInsertPointParams {
     /// The spline's curve id.
@@ -621,7 +621,7 @@ impl JsonSchema for SplinePoints {
 
 /// Make a line through a midpoint: the line's middle is `mid` and one end is `end`, the other is
 /// the mirror image, held by a midpoint constraint.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = midpoint_required)]
 pub struct MidpointLineParams {
     // Optional in the type and required in the schema (`midpoint_required`): left out, the handler
@@ -681,7 +681,7 @@ impl JsonSchema for ArcEnd {
 
 /// Draw an arc that leaves the end of a line, arc or spline tangent to it, and ends at `end`,
 /// held by a tangent constraint.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = arc_tangent_required)]
 pub struct ArcTangentParams {
     /// Where the arc starts: the end point of a drawn line, arc or spline, by id (`l1.end`).
@@ -727,7 +727,7 @@ impl JsonSchema for Diameter {
 
 /// Draw a circle tangent to two curves, with a radius or a diameter, near a point; the radius is
 /// held by a dimension.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = two_tangent_required)]
 pub struct TwoTangentCircleKeys {
     /// The radius: a number in mm or a length expression. Wins over `diameter`.
@@ -770,7 +770,7 @@ impl<'de> Deserialize<'de> for TwoTangentCircleParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "diameter" } else { "radius" });
         }
-        serde_path_to_error::deserialize(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -786,7 +786,7 @@ impl JsonSchema for TwoTangentCircleParams {
 }
 
 /// Draw a circle tangent to three curves, near a point, held by three tangent constraints.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = three_tangent_required)]
 pub struct ThreeTangentCircleParams {
     /// Which of the solutions: the circle whose centre is nearest this point, [x, y] in mm.
@@ -810,7 +810,7 @@ fn three_tangent_required(schema: &mut Schema) {
 
 /// Draw a slot from its centre and the centre of one end arc; the other end is the mirror
 /// image. Four tangent constraints and an equal one hold it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = slot_center_required)]
 pub struct SlotCenterPointParams {
     /// The slot's centre, [x, y] in mm. A coordinate typed as an expression over the design's
@@ -844,7 +844,7 @@ fn slot_center_required(schema: &mut Schema) {
 
 /// Draw a slot along an arc through three points on its centre arc. Returns `centre_arc`: the
 /// construction arc along the slot's middle.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = arc_slot_three_required)]
 pub struct ArcSlotThreePointParams {
     /// The centre arc's start, [x, y] in mm.
@@ -897,7 +897,7 @@ impl JsonSchema for Sweep {
 
 /// Draw a slot along an arc from its centre, the start of its centre arc and its end or sweep.
 /// Returns `centre_arc`: the construction arc along the slot's middle.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = arc_slot_center_required)]
 pub struct ArcSlotCenterKeys {
     /// The centre of the arcs, [x, y] in mm.
@@ -946,7 +946,7 @@ impl<'de> Deserialize<'de> for ArcSlotCenterParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("sweep")) {
             keys.remove("end");
         }
-        serde_path_to_error::deserialize(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1043,7 +1043,7 @@ fn axes_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> 
 /// Draw an ellipse from its centre, the end of its major axis and its minor radius or a point on
 /// its minor side. By default it also gets its major and minor axes as construction lines, held
 /// by midpoint, perpendicular and point-on-curve constraints.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = ellipse_required)]
 pub struct EllipseKeys {
     /// The ellipse's centre, [x, y] in mm. A coordinate typed as an expression holds it where
@@ -1098,7 +1098,7 @@ impl<'de> Deserialize<'de> for EllipseParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "minor" } else { "minor_radius" });
         }
-        serde_path_to_error::deserialize(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1144,7 +1144,7 @@ impl JsonSchema for Rho {
 }
 
 /// Draw a conic curve from its two ends and the apex where the tangents there meet.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = conic_required)]
 pub struct ConicParams {
     /// The conic's start: a point.
@@ -1177,7 +1177,7 @@ fn conic_required(schema: &mut Schema) {
 }
 
 /// Draw a fit point spline: a cubic spline through points, optionally closed (periodic).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct FitPointSplineParams {
     /// The points the spline passes through.
@@ -1236,7 +1236,7 @@ impl JsonSchema for ContourPoints {
 
 /// Fit one spline to a contour of many points within a tolerance (#20048), passing through as
 /// few of the points as the tolerance needs.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct ToleranceSplineParams {
     /// The contour's points, in order along it.
@@ -1284,7 +1284,7 @@ pub struct ToleranceSplineResult {
 
 /// Draw a control point spline (`sketch.spline.control_point`) of a degree from 1 to 9, a cubic
 /// by default, shaped by its control points (#12323).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct ControlPointDegreeSplineParams {
     /// The control points.
@@ -1312,7 +1312,7 @@ pub struct ControlPointDegreeSplineParams {
 
 /// Draw a control point spline of degree 5 (`sketch.spline.control_point_5`), shaped by its
 /// control points.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct ControlPointSplineParams {
     /// The control points.
@@ -1340,7 +1340,7 @@ fn points_required(schema: &mut Schema) {
 
 /// Draw a control point spline with its own knots and weights (`sketch.spline.control_knots`): the
 /// clamped B-spline of `degree` over its points, with exactly the knots it is given (#19524).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = knots_required)]
 pub struct ControlKnotsSplineParams {
     /// The control points.
@@ -1373,7 +1373,7 @@ fn knots_required(schema: &mut Schema) {
 
 /// Join the end points of two curves with a blend curve: a tangent spline (g1), or one Bézier that
 /// also matches the curves' curvature and more (g2 to g4).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = blend_required)]
 pub struct BlendCurveParams {
     /// The end point of the first curve, by id (`l1.end`).
@@ -1402,7 +1402,7 @@ fn blend_required(schema: &mut Schema) {
 }
 
 /// Make lines centerlines (an axis: not in profiles), or ordinary lines again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = curves_required)]
 pub struct CenterlineParams {
     /// The lines, by id.
@@ -1419,7 +1419,7 @@ pub struct CenterlineParams {
 
 /// Make lines infinite lines (construction geometry drawn across the whole view through the
 /// line's two points), or ordinary lines again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = curves_required)]
 pub struct InfiniteLineParams {
     /// The lines, by id.
@@ -1670,7 +1670,7 @@ fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 
 /// What a text is, as `sketch.text` and `sketch.edit_text` read it (`null` is as left out for
 /// each).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TextKeys {
     /// The words, at most 1000 characters, `\n` breaking lines; not blank. Not with
@@ -1763,7 +1763,7 @@ fn read_text_keys<E: serde::de::Error>(value: &Value) -> Result<TextKeys, E> {
     if given("text") && given("text_expression") {
         return Err(E::custom(whole("give `text` or `text_expression`, not both")));
     }
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// Make text in the sketch being edited: outlines that stay linked to their words and style, so a
@@ -1887,7 +1887,7 @@ impl<'de> Deserialize<'de> for EditTextParams {
                 }
                 let edits = edits
                     .iter()
-                    .map(|e| serde_path_to_error::deserialize::<_, TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
+                    .map(|e| super::path_de::deserialize_value::<TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(EditTextParams { edits: Some(edits), single: None, live })
             }

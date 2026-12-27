@@ -300,8 +300,8 @@ pub(super) fn submit_deferred(app: &mut SolveApp, pending: PendingFinal) -> Resu
         }
         "render.result.regrade" => {
             let reply = app.run(id, pending.params)?;
-            let job =
-                serde_json::from_value(reply["job"].clone()).map_err(|error| tr!("render.error_regrade_identity", error = &error.to_string()))?;
+            let job = solidcraft_geom::path_de::from_value(reply["job"].clone())
+                .map_err(|error| tr!("render.error_regrade_identity", error = &error.to_string()))?;
             app.render_workspace.view.job = Some(job);
         }
 
@@ -313,7 +313,7 @@ pub(super) fn submit_deferred(app: &mut SolveApp, pending: PendingFinal) -> Resu
 /// The explicit Render click follows its newly minted real-session job. The
 /// asynchronous preparation path reuses this after the same command post-hooks.
 pub(super) fn follow_started(app: &mut SolveApp, reply: &serde_json::Value) -> Result<(), String> {
-    let job = serde_json::from_value(reply["job"].clone()).map_err(|e| tr!("render.error_job_identity", error = &e.to_string()))?;
+    let job = solidcraft_geom::path_de::from_value(reply["job"].clone()).map_err(|e| tr!("render.error_job_identity", error = &e.to_string()))?;
     app.render_workspace.view.job = Some(job);
     app.render_workspace.view.job_shot = Some(app.render_workspace.view.name.clone());
     // An explicit UI Render action must show the image being computed. Otherwise

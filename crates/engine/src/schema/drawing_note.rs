@@ -45,7 +45,7 @@ impl<'de> Deserialize<'de> for ContentParam {
         match Value::deserialize(d)? {
             Value::String(text) => Ok(ContentParam(Content(vec![Part::Text(text)]))),
             parts => {
-                let content: Content = serde_json::from_value(parts).map_err(D::Error::custom)?;
+                let content: Content = solidcraft_geom::path_de::from_value(parts).map_err(D::Error::custom)?;
                 // Refused when given; a drawing saved with one still opens, and the field reads unknown.
                 match solidcraft_doc::drawing::fields::unknown_field(&content) {
                     Some(why) => Err(D::Error::custom(why)),
@@ -85,7 +85,7 @@ fn align_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What a note belongs to.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AnchorParam {
     /// A sheet, by id or name.
@@ -111,7 +111,7 @@ pub enum AnchorParam {
 }
 
 /// Another leader of a note on a view, picked as its anchor's edge, corner or centre annotation is.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BranchParam {
     /// Its leader ends on the edge's middle.
@@ -123,7 +123,7 @@ pub enum BranchParam {
 }
 
 /// What `drawing.note.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
@@ -155,7 +155,7 @@ pub struct AddParams {
 }
 
 /// What `drawing.note.inspect` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
@@ -163,7 +163,7 @@ pub struct InspectParams {
 }
 
 /// What `drawing.note.edit` takes: the note, and what to change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
@@ -173,7 +173,7 @@ pub struct EditParams {
 
 /// What `drawing.note.edit` changes, each only when given. What a note belongs to isn't one of them:
 /// to point at something else, add a new one.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteSet {
@@ -201,7 +201,7 @@ pub struct NoteSet {
 }
 
 /// The branches an edit takes out and adds, as a dimension set's targets edit does.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct BranchesSet {
@@ -212,7 +212,7 @@ pub struct BranchesSet {
 }
 
 /// What `drawing.note.delete` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DeleteParams {

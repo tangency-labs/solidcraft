@@ -184,7 +184,7 @@ fn coil_reference_frame(app: &SolveApp, value: &Value) -> Option<(Vec3, Vec3)> {
     match &reference {
         AxisRef::Line { origin, .. } => {
             let origin = s.doc.eval_point(origin).ok()?;
-            let direction = serde_json::from_value::<solidcraft_engine::schema::AxisDir>(value.get("dir")?.clone()).ok()?;
+            let direction = solidcraft_geom::path_de::from_value::<solidcraft_engine::schema::AxisDir>(value.get("dir")?.clone()).ok()?;
             Some((origin, direction.0))
         }
         // A dialog pick of a placement's edge: the marker stands where a fresh pick of it would.
@@ -206,7 +206,7 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let axis = || {
         d.extra
             .get("axis")
-            .and_then(|v| serde_json::from_value::<solidcraft_engine::schema::AxisDir>(v.get("dir").unwrap_or(v).clone()).ok())
+            .and_then(|v| solidcraft_geom::path_de::from_value::<solidcraft_engine::schema::AxisDir>(v.get("dir").unwrap_or(v).clone()).ok())
             .map(|a| a.0)
             .unwrap_or(Vec3::Z)
     };

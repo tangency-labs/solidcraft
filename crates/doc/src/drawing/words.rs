@@ -305,7 +305,7 @@ pub(super) fn readable(v: &Value) -> bool {
 /// Takes [`FIELD`] out of a drawing's JSON, for [`take_back`] once the rest is read.
 pub(super) fn taken(v: &mut Value) -> serde_json::Result<Asides> {
     match v.as_object_mut().and_then(|top| top.remove(FIELD)) {
-        Some(asides) => serde_json::from_value(asides),
+        Some(asides) => crate::json_budget::from_value_bounded(asides),
         None => Ok(Asides::new()),
     }
 }

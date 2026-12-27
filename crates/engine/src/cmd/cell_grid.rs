@@ -85,7 +85,7 @@ fn size_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<solidcraft
 fn keyword<T: serde::de::DeserializeOwned>(p: &Value, key: &str, cmd: &str, default: T, allowed: &str) -> Result<T> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(default),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, format!("`{key}` must be {allowed}"))),
+        Some(v) => solidcraft_geom::path_de::from_value(v.clone()).map_err(|_| bad(cmd, format!("`{key}` must be {allowed}"))),
     }
 }
 

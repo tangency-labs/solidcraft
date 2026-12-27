@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::ids::MaterialName;
 
 /// A physical material.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Material {
@@ -18,7 +18,7 @@ pub struct Material {
 }
 
 /// One engineering property, the conditions it holds at, and where it comes from.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct MaterialProperty {
@@ -29,7 +29,7 @@ pub struct MaterialProperty {
 }
 
 /// An engineering property.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Property {
@@ -71,7 +71,7 @@ pub enum Property {
 }
 
 /// How stiffness depends on direction.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "symmetry", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Elasticity {
@@ -106,7 +106,7 @@ pub enum MaterialAxes {
 }
 
 /// The conditions a property was measured at.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Conditions {

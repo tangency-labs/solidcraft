@@ -424,7 +424,7 @@ impl Session {
 
 pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.create";
-    let params: RouteCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteCreateParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     Bends::given(&params.anchors, None, cmd)?;
     let od = radius(params.od, cmd, "`od`")?;
     let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
@@ -495,7 +495,7 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 
 pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.edit";
-    let params: RouteEditParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteEditParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
     // What the edit replaces, read before the params are moved: an acceptance answers the
@@ -567,7 +567,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 /// installation on the route, for later solves to follow.
 pub(super) fn accept(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.accept";
-    let params: RouteAcceptParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteAcceptParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
     let (solved, placed) = solidcraft_doc::installation_now(&s.doc, &s.doc.cable_routes[index])?;
@@ -587,7 +587,7 @@ pub(super) fn accept(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.delete";
-    let params: RouteDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteDeleteParams = solidcraft_geom::path_de::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
     let id = s.doc.cable_routes[index].id;

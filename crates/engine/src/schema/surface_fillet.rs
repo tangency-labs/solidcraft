@@ -14,7 +14,7 @@ use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common}
 
 /// One of the two faces to round between: a surface body (of any number of faces) or a solid
 /// body, and a point on the face. At most one of the two may be a solid.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FilletFace {
     /// The body, by name: a surface body (one face or several, such as a stitched or
@@ -55,7 +55,7 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 /// one piece: a surface cut into several pieces is refused with `trim` first or none, and with a
 /// solid under any `trim`. A surface that ends inside the other without cutting it through (a
 /// wall standing on a larger floor) is refused by the trim. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
     /// One of the two faces. Its body keeps the result with `trim` both or first (when it is a
@@ -231,7 +231,7 @@ impl<'de> Deserialize<'de> for ChamferReferenceParam {
 /// `angle` is refused, naming the seam (`distance` alone, or `reference` first or second, builds
 /// it); seams that touch at a point count as one seam here. Each surface must be kept in
 /// one piece, as for `surface.fillet`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceChamferParams {
     /// One of the two faces (not necessarily the reference surface: see `reference`). Its body keeps

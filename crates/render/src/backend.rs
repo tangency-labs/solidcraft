@@ -51,7 +51,7 @@ macro_rules! render_id {
 render_id!(BackendId);
 render_id!(ExecutorId);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderMode {
     Quick,
@@ -59,14 +59,14 @@ pub enum RenderMode {
     Final,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderOperation {
     Viewport,
     Image,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderFormat {
     Png,
@@ -74,7 +74,7 @@ pub enum RenderFormat {
 }
 
 /// Features callers can require. Listing a variant does not advertise support for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderFeature {
     Hdri,
@@ -83,7 +83,7 @@ pub enum RenderFeature {
     Progressive,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Availability {
     Available,
@@ -91,7 +91,7 @@ pub enum Availability {
 }
 
 /// A supported combination, rather than the Cartesian product of independent feature flags.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct RenderProfile {
     pub mode: RenderMode,
@@ -102,7 +102,7 @@ pub struct RenderProfile {
 }
 
 /// Admission policy for the new resolver. Existing snapshot entry points retain their limits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct RenderLimits {
     pub max_dimension: u64,
@@ -158,7 +158,7 @@ impl RenderLimits {
 }
 
 /// Estimated pixel-buffer cost, excluding scene/texture/geometry and codec-internal memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct ScratchLayout {
     pub sample_scale: u64,
@@ -193,7 +193,7 @@ impl ScratchLayout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutorDescriptor {
     pub id: ExecutorId,
@@ -210,7 +210,7 @@ impl ExecutorDescriptor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct BackendDescriptor {
     pub id: BackendId,
@@ -220,14 +220,14 @@ pub struct BackendDescriptor {
 }
 
 /// Only strict resolution exists. Unknown JSON policies fail rather than imply a fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderPolicy {
     #[default]
     Strict,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct RenderRequest {
     /// Omitted means the integrated backend, never "whichever engine happens to be available".

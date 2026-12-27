@@ -4,7 +4,7 @@
 //! a contract refuses unknown keys.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 fn patch() -> Value {
@@ -30,7 +30,7 @@ fn reflectance() -> [f64; 3] {
 /// Fit one ground panel under the visible product, a little below its lowest point, and save
 /// it with a render setup in one undo step. The setup must render with the CPU raytracer or the
 /// GPU path tracer. The product's clearance from the panel is checked again on every render.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroundParams {
     /// The render setup, saved or new.
@@ -63,7 +63,7 @@ pub struct GroundParams {
 /// facing the setup's camera, and save it with the render setup in one undo step. The setup
 /// must render with the CPU raytracer or the GPU path tracer. World +Z is up. This is a finite
 /// background, not an infinite floor or a smooth CAD face.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BackdropParams {
     /// The render setup, saved or new.
@@ -87,7 +87,7 @@ pub struct BackdropParams {
 }
 
 /// The backdrop's shape.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropKind {
     /// A floor and a flat wall.
@@ -98,7 +98,7 @@ pub enum BackdropKind {
 
 /// Remove the stage from a render setup in one undo step. The design's geometry and the
 /// setup's lighting stay as they are.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClearParams {
     /// The saved render setup. A name that no setup has is refused.

@@ -18,7 +18,7 @@
 use cad_geom::loop_lines::{LoopCorner, StraightRun, circle_marks, facing, foot, loop_circle, parallel, same_way, straight_runs};
 use cad_geom::vec_geom::reading_way;
 use cad_values::{Seg2, Vec2};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 
 use super::require;
@@ -29,7 +29,7 @@ use crate::sheet_surface_convert::SheetPart;
 use crate::{Result, SurfaceSheet};
 
 /// A place on a sheet metal body's flat pattern, in the flat's own millimetres.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FlatRef {
     /// A straight edge of the flat's outline or of a cut-out that isn't round: a point on it, and

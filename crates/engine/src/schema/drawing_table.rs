@@ -32,7 +32,7 @@ impl JsonSchema for TableIdParam {
 }
 
 /// What a table lists: `revision`, or `parts_list`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KindParam {
     Revision,
@@ -41,7 +41,7 @@ pub enum KindParam {
 
 /// The view a parts list lists, as `assembly.bom` takes it: each left out stays as it is, or is the
 /// default on a new list.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ListSet {
@@ -74,7 +74,7 @@ pub struct ListSet {
 }
 
 /// What a table reads like and where it sits: each left out stays as it is.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TableSet {
@@ -109,7 +109,7 @@ pub struct TableSet {
 }
 
 /// What `drawing.table.add` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
@@ -122,7 +122,7 @@ pub struct AddParams {
 }
 
 /// What `drawing.revision_table` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RevisionTableParams {
@@ -136,7 +136,7 @@ pub struct RevisionTableParams {
 }
 
 /// What `drawing.table.edit` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
@@ -145,7 +145,7 @@ pub struct EditParams {
 }
 
 /// What `drawing.table.delete` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DeleteParams {
@@ -175,7 +175,7 @@ pub struct DeleteResult {
 }
 
 /// What `drawing.table.inspect` takes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
@@ -240,7 +240,7 @@ pub struct InspectResult {
 
 /// What `drawing.parts_list.renumber` takes: the list, and the renumber as `assembly.bom.renumber`
 /// takes it, but in item-number order unless `order` says otherwise.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RenumberParams {

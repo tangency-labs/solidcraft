@@ -26,7 +26,7 @@ use super::types::StringList;
 /// work such as machining. The board is also given each side's printed look, as an image on the
 /// face (`Top print`, `Bottom print`): solder mask, copper under it, bare copper in the chosen
 /// finish and the print. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct InsertGerberParams {
     /// A board's files as one: a zip, a folder, or any file in the board's folder. Each file's
@@ -103,7 +103,7 @@ pub struct InsertGerberParams {
 }
 
 /// A board's image layers, each optional: a Gerber file's path (or text, in `layers_text`).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Layers {
     /// The top copper layer.
@@ -178,7 +178,7 @@ fn origin_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Look at a board's files before inserting them: which file is which layer, and what the job
 /// file says. Nothing changes.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GerberFilesParams {
     /// A zip, a folder, or any file in the board's folder.
@@ -262,7 +262,7 @@ pub struct BoardImportResult {
 /// What `file.insert_gerber` returns for a KiCad board: the component the board was read into, and
 /// its link to the board file (as `doc.open` makes it when the board is opened as a design of its
 /// own).
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 pub struct KicadInserted {
     /// The board file read: the path the import was given.
     pub path: String,

@@ -4,7 +4,6 @@ use crate::schema::render_jobs::{
 };
 use crate::schema::render_start::{Checked, Denoising, GpuChecked, IndirectClamp, RenderChecked, RenderStarted, RuntimeChecked};
 use crate::{Result, Session, params::bad, render_jobs::job_error};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::render_resources::{CpuHdrEnvironment, GpuHdrEnvironment};
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
@@ -371,7 +370,7 @@ fn capture_environment_cached(
     source.capture(resources, command)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 struct Start {
     aging: solidcraft_doc::render_aging::SavedAgingStack,
@@ -393,7 +392,7 @@ struct Start {
     replace: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 struct EnvironmentRequest {
     path: String,
@@ -409,13 +408,13 @@ impl Default for EnvironmentRequest {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 enum ExperimentalExecutor {
     WavefrontV2,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 struct ProgressiveStart {
     experimental_executor: Option<ExperimentalExecutor>,
@@ -1621,7 +1620,7 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
     })
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct Regrade {
     job: Option<JobId>,
@@ -1700,7 +1699,7 @@ pub(super) fn status(s: &mut Session, params: &Value) -> Result<Value> {
     super::typed_reply(cmd, RenderProgress::Job(Box::new(JobProgressReply { state, queue: s.render_queue_state() })))
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct Pin {
     job: Option<JobId>,
@@ -1713,7 +1712,7 @@ pub(super) fn pin(s: &mut Session, params: &Value) -> Result<Value> {
     super::typed_reply(cmd, ResultPinned { frame, param_warnings: Vec::new() })
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct ResultJob {
     job: Option<JobId>,
@@ -1756,7 +1755,7 @@ pub(super) fn cancel(s: &mut Session, params: &Value) -> Result<Value> {
     super::typed_reply(cmd, RenderCancelled::Job(Box::new(job_state(cmd, &status)?)))
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct Export {
     #[serde(default)]

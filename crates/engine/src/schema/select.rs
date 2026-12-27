@@ -22,7 +22,7 @@ use super::check::whole;
 use crate::Sel;
 
 /// A face or edge picked by an index or a point only, which the handler completes.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, solidcraft_derive::DeserializePath)]
 pub struct PartialPick {
     pub body: String,
     pub index: Option<usize>,
@@ -46,10 +46,10 @@ pub enum SelectItem {
 pub fn read_item(value: Value) -> Result<SelectItem, String> {
     let kind = value.get("type").and_then(Value::as_str);
     if !matches!(kind, Some("face" | "edge")) || (value.get("index").is_some() && value.get("point").is_some()) {
-        return serde_json::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
+        return solidcraft_geom::path_de::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
     }
     let face = kind == Some("face");
-    serde_json::from_value(value).map(|pick| SelectItem::Pick { face, pick }).map_err(|e| e.to_string())
+    solidcraft_geom::path_de::from_value(value).map(|pick| SelectItem::Pick { face, pick }).map_err(|e| e.to_string())
 }
 
 impl<'de> Deserialize<'de> for SelectItem {
@@ -112,7 +112,7 @@ impl JsonSchema for SelectItem {
 /// Make what is selected the given items, or add them to it. Nothing changes when an item is
 /// refused. A body, face or edge must exist in the design; a body or occurrence that isn't there
 /// is refused. At most 10,000 items. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectSetParams {
     /// What to select. Default: none (the selection is cleared, or left as it is with `add`).
@@ -140,7 +140,7 @@ pub struct SelectSetResult {
 /// take the appearance from and defaults to the selected face when the call doesn't name another
 /// body. A call with neither and no selection is refused, as is a body or face that isn't there and
 /// more than 10,000 matches. What it selects is `select.set`'s own reply. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SameLookParams {
@@ -161,7 +161,7 @@ pub struct SameLookParams {
 /// and parallel means within a hundredth of a degree, either way along. `edge` is an edge index of
 /// `body`; both default to the selected edge, so the command runs with no parameters. A curved
 /// edge or a mesh body is refused. What it selects is `select.set`'s own reply. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ParallelEdgesParams {
@@ -179,7 +179,7 @@ pub struct ParallelEdgesParams {
 /// display mesh, and tangent edges (within a degree) are never selected. `body` names one body;
 /// without it every shown solid body is searched. Mesh bodies are left out. What it selects is
 /// `select.set`'s own reply. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SharpEdgesParams {
@@ -248,7 +248,7 @@ pub enum EdgeConvexity {
 /// then the face with the lowest index. The loop follows the face, so a vertex where three or more
 /// edges meet does not make the choice ambiguous. A mesh body has no edge loops and is refused.
 /// Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EdgeLoopParams {
@@ -282,7 +282,7 @@ pub struct EdgeLoopResult {
 /// balloons, notes and tables on one of its sheets; placed images require explicit selection.
 /// Otherwise it selects every shown body. It replaces the selection; refused when that
 /// would be more than 10,000 items. Not an undo step. Ctrl+A (Cmd+A).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectAllParams {
     /// With a drawing open and the model not focused: the sheet, by its id or its one name.
@@ -292,7 +292,7 @@ pub struct SelectAllParams {
 }
 
 /// `select.clear` takes no parameters: it deselects everything. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectClearParams {}
 
@@ -312,12 +312,12 @@ pub struct SelectClearResult {
 /// faces or edges of it is not swapped for the other bodies: the invert stays inside it. Other
 /// selected items, such as features or sketch curves, stay selected. Refused when nothing of
 /// those three kinds is selected, or when the result would exceed 10,000 items. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectInvertParams {}
 
 /// How fine the window lets a click pick: the three words `select.filter` takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SelectMode {
     /// A whole body.
@@ -353,7 +353,7 @@ fn select_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SelectMode>, D:
 /// `select.filter`: the pick granularity the window uses. `mode` is optional in the type, so the
 /// check leaves its refusal to the handler, and required in the schema, because the handler refuses a
 /// call without it. The headless engine only echoes the mode; the window keeps it as its own state.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = mode_required)]
 pub struct SelectFilterParams {
     /// How fine a click picks: a whole body, one of its faces, or one placed component.
@@ -382,7 +382,7 @@ pub struct SelectFilterResult {
 /// edge of an island the set leaves out), from the topology, not from geometry. Both rims of a
 /// tube are kept. A body's free edges are all selected. With `add`, an edge already selected
 /// stays as it was picked. A mesh body has no edge topology and is refused. Not an undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct BoundaryParams {

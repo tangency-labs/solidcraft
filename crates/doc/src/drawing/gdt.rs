@@ -52,7 +52,7 @@ pub const MAX_DATUM_FEATURES: usize = 1_000;
 const LETTERS: &str = "ABCDEFGHJKLMNPRSTUVWXYZ";
 
 /// What a frame controls, or what a datum feature is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Controls {
     /// An edge of the view's model: the surface a face seen edge-on shows as. Its leader ends `along`
@@ -165,7 +165,7 @@ pub fn is_diameter(kind: &DimensionKind) -> bool {
 }
 
 /// One feature control frame on a view.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct FeatureFrame {
     #[serde(with = "crate::ids")]
@@ -219,7 +219,7 @@ impl FeatureFrame {
 }
 
 /// One datum feature on a view: its boxed letters, with a leader to the filled triangle on what it is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct DatumFeature {
     #[serde(with = "crate::ids")]

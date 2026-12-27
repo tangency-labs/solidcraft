@@ -127,7 +127,7 @@ fn body_schema(_: &mut SchemaGenerator) -> Schema {
 /// The control net of the B-spline surface a face lies on: its control points, weights, knots
 /// and degrees, which points are one point, and whether an edit of the net would take the face.
 /// Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ControlNetParams {
     /// The body (needed with `{"index": k}`; else it narrows a point or a name to its faces).
@@ -218,7 +218,7 @@ fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 }
 
 /// The control nets of faces, drawn over the model; `faces` unless `clear`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectNetParams {
     /// Points on faces, each picking the nearest face of a visible body (1 to 100).
@@ -429,7 +429,7 @@ fn tolerance_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The findings on a face's control net that hints are made from: nearly coincident control
 /// points, uneven creases and knots that can be removed within the tolerance. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NetCheckParams {
     /// The body (needed with `{"index": k}`; else it narrows a point or a name to its faces).

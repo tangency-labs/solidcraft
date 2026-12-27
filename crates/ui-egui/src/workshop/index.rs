@@ -8,7 +8,6 @@
 //! refused with the Workshop's reason.
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::link::{Kind, Link, Target};
@@ -64,7 +63,7 @@ pub enum Refusal {
     LibraryContents(String),
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath)]
 pub struct Index {
     pub format: String,
     pub issuer: String,
@@ -81,7 +80,7 @@ pub struct Index {
     pub revoked: Vec<Revoked>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath)]
 pub struct Item {
     pub id: String,
     pub kind: String,
@@ -102,7 +101,7 @@ pub struct Item {
     pub versions: Vec<Version>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, solidcraft_derive::DeserializePath)]
 pub struct Author {
     #[serde(default)]
     pub handle: String,
@@ -110,7 +109,7 @@ pub struct Author {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath)]
 pub struct Version {
     pub version: String,
     #[serde(default)]
@@ -121,7 +120,7 @@ pub struct Version {
     pub files: Vec<File>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath)]
 pub struct File {
     pub name: String,
     pub role: String,
@@ -130,7 +129,7 @@ pub struct File {
     pub url: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath)]
 pub struct Delisted {
     pub id: String,
     #[serde(default)]
@@ -139,7 +138,7 @@ pub struct Delisted {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::DeserializePath)]
 pub struct Revoked {
     pub id: String,
     #[serde(default)]

@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-geom = { workspace = true }
+solidcraft-derive = { workspace = true }
 thiserror = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-kernel-api = { workspace = true }

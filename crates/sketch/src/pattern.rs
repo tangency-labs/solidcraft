@@ -2,13 +2,13 @@
 
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 
 use crate::{ConstraintKind, Curve, CurveKind, Sketch, SketchError};
 
 /// Placement relative to the original, along a pattern direction's oriented line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum PatternAlignment {
     Left,
@@ -31,7 +31,7 @@ impl PatternAlignment {
 }
 
 /// What a rectangular pattern direction is given, the rest worked out (#8523).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum PatternDistance {
     /// The count and the spacing between neighbours.
@@ -95,7 +95,7 @@ impl PatternDistance {
 /// (#23878), as a solid Rectangular Pattern's direction is. The pattern's `count` and `spacing`
 /// always hold what the direction came to, so everything that reads them sees the copies as
 /// placed.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SketchPatternRow {
     /// What the direction is given: the rest is worked out.
     #[serde(default, skip_serializing_if = "PatternDistance::is_default")]
@@ -150,7 +150,7 @@ impl SketchPatternRow {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SketchPatternKind {
     Circular {
@@ -232,7 +232,7 @@ impl SketchPatternKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct PatternInstance {
     pub index: [usize; 2],
     pub curves: Vec<String>,
@@ -241,7 +241,7 @@ pub struct PatternInstance {
     pub constraints: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct SketchPattern {
     pub id: String,
     pub entities: Vec<String>,

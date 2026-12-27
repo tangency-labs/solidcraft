@@ -2,12 +2,12 @@
 //! production budget; pilot radiance is discarded, never stopped into the final
 //! mean. Error thresholds guide allocation, not a certified convergence bound.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Maximum independent pilot samples per pixel supported by adaptive allocation.
 pub const MAX_PILOT_SAMPLES: u32 = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct AdaptiveSampling {
     pub pilot_samples: u32,

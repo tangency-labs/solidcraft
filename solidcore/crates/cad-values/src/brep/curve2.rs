@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Budget, Result, knots, numbers, require};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Curve2 {
     Spline {
         knots: Vec<f64>,
@@ -19,7 +19,41 @@ pub enum Curve2 {
     },
 }
 
+impl<'de> Deserialize<'de> for Curve2 {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let reader = crate::tagged::TaggedReader::deserialize_from(deserializer)?;
+        Self::deserialize_tagged(reader).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Curve2 {
+    #[inline(never)]
+    fn deserialize_tagged(
+        mut r: crate::tagged::TaggedReader,
+    ) -> std::result::Result<Self, crate::tagged::TaggedError> {
+        let tag = r.take_tag("kind")?;
+        match tag.as_str() {
+            "spline" => {
+                let knots = r.req("knots")?;
+                let points = r.req("points")?;
+                r.deny_unknown(&["knots", "points"])?;
+                Ok(Self::Spline { knots, points })
+            }
+            "rational_spline" => {
+                let knots = r.req("knots")?;
+                let homogeneous = r.req("homogeneous")?;
+                r.deny_unknown(&["knots", "homogeneous"])?;
+                Ok(Self::RationalSpline { knots, homogeneous })
+            }
+            other => Err(crate::tagged::TaggedReader::unknown_variant(
+                other,
+                &["spline", "rational_spline"],
+            )),
+        }
+    }
+
     /// The active parameter interval `[knots[degree], knots[count]]`.
     pub fn interval(&self) -> Option<[f64; 2]> {
         let (k, count) = match self {

@@ -1,13 +1,13 @@
 //! Contract and reply of `shaft_spline.insert` (`cmd/shaft_spline.rs`).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::features::FeatureResult;
 use super::types::{AngleExpr, FeatureCommon, LengthExpr, NumberExpr, Point3, feature_common};
 
 /// The kind of teeth.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineKindParam {
     /// Involute teeth, as a rack with a rounded tip cuts them: `module`, `pressure_angle`, `addendum`,
@@ -23,7 +23,7 @@ pub enum SplineKindParam {
 }
 
 /// Which part the command makes.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineMakeParam {
     /// The splined shaft only.
@@ -35,7 +35,7 @@ pub enum SplineMakeParam {
 }
 
 /// How the corners at the tips of a straight-sided or serrated shaft are finished.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TipCornerParam {
     /// Left sharp.
@@ -47,7 +47,7 @@ pub enum TipCornerParam {
 }
 
 /// The master spline, which lets the hub go on one way only.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MasterSplineParam {
     /// No master spline: the hub goes on in as many positions as there are teeth.
@@ -64,7 +64,7 @@ pub enum MasterSplineParam {
 /// from z = 0 to `length`, and the hub is the same length around it. Angle 0 (the tooth on +X for a shaft along
 /// Z) comes from the world axes. Each number is a number or an expression: lengths in the design's unit, angles
 /// in degrees.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ShaftSplineParams {
     /// The kind of teeth: involute, straight or serration.

@@ -1410,7 +1410,7 @@ fn add_mesh(
 }
 
 /// What [`add_usd_exact`] replies, as far as `file.insert_mesh` passes it on.
-#[derive(serde::Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 struct ExactInserted {
     path: String,
     feature: u64,
@@ -3415,7 +3415,7 @@ pub(super) fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &st
 }
 
 /// What `sketch.insert_dxf` and `sketch.insert_svg` reply, as far as `doc.open` passes it on.
-#[derive(serde::Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 struct DrawingInserted {
     sketch: u64,
     #[serde(default)]
@@ -3427,7 +3427,7 @@ struct DrawingInserted {
 }
 
 /// What `pointcloud.insert` replies, as far as `doc.open` passes it on.
-#[derive(serde::Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 struct CloudInserted {
     cloud: solidcraft_doc::ids::ObjectId,
     points: usize,
@@ -3438,7 +3438,7 @@ struct CloudInserted {
 }
 
 /// What an import (`add_step`, `add_mesh`) replies, as far as `doc.open` passes it on.
-#[derive(serde::Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 struct ImportedFile {
     bodies: Vec<String>,
     warnings: Vec<String>,

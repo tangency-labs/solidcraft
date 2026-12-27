@@ -85,7 +85,7 @@ pub fn cross2(a: Vec3, v: Vec3) -> Vec3 {
 }
 
 /// A rotation as a unit quaternion `w + xi + yj + zk`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Quat {
     pub w: f64,
     pub x: f64,

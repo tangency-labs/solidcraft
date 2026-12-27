@@ -170,7 +170,7 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
     if items.is_empty()
         && let Some(p) = d.extra.get("plane")
     {
-        let v = |k: &str| p.get(k).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(Vec3::from);
+        let v = |k: &str| p.get(k).and_then(|v| solidcraft_geom::path_de::from_value::<[f64; 3]>(v.clone()).ok()).map(Vec3::from);
         return v("normal").and_then(|n| Plane::from_normal(v("origin").unwrap_or(Vec3::ZERO), n)).ok_or_else(|| tr!("section.refs_tip").into());
     }
     // Only the viewport can reuse the previous cut. Save and Apply require complete picks.

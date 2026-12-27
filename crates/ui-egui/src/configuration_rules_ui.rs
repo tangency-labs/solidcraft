@@ -326,7 +326,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                                 "trace" => {
                                     let matched = entry["matched"].as_bool() == Some(true);
                                     let result = if matched {
-                                        serde_json::from_value::<RuleEffect>(entry["effect"].clone())
+                                        solidcraft_geom::path_de::from_value::<RuleEffect>(entry["effect"].clone())
                                             .ok()
                                             .map(|effect| effect_summary(&effect, &features))
                                             .unwrap_or_default()

@@ -1,10 +1,10 @@
 //! Typed contracts for the `storage.*` commands: the data a plugin keeps in a design.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 /// Read a plugin's data in the open design. A plugin reads its own and leaves `plugin` out.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageGetParams {
     /// The plugin id. Required outside a plugin's run; inside one, only the plugin's own id.
@@ -44,7 +44,7 @@ pub struct StorageData {
 }
 
 /// Replace the calling plugin's main document: one undoable edit.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageSetParams {
     /// Any JSON, at most 16 MiB written out.
@@ -52,7 +52,7 @@ pub struct StorageSetParams {
 }
 
 /// Change the calling plugin's main document with an RFC 7396 merge patch: one undoable edit.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StoragePatchParams {
     /// The merge patch: objects merge key by key, `null` removes a key, anything else replaces.
@@ -70,7 +70,7 @@ pub struct StorageWritten {
 }
 
 /// Delete one of the calling plugin's files: one undoable edit.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageDeleteBlobParams {
     pub name: String,
@@ -85,7 +85,7 @@ pub struct BlobDeleted {
 }
 
 /// List the plugins that keep data in the open design (takes nothing).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageListParams {}
 

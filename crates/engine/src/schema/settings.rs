@@ -202,7 +202,7 @@ fn path_or_profile_required(schema: &mut Schema) {
 }
 
 /// `settings.profile.list`: no parameters. The app answers it; without an app the call does nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ProfileListParams {}
 
@@ -217,7 +217,7 @@ pub struct ProfileListResult {
 
 /// `settings.profile.save`: keep the current input and interface settings under a name, and make
 /// that profile the active one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = name_required)]
 pub struct ProfileSaveParams {
     // Optional in the type and required in the schema (`name_required`).
@@ -238,7 +238,7 @@ pub struct ProfileSaveResult {
 }
 
 /// `settings.profile.apply`: switch to a profile, changing every setting it holds at once.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = name_required)]
 pub struct ProfileApplyParams {
     // Optional in the type and required in the schema (`name_required`).
@@ -260,7 +260,7 @@ pub struct ProfileApplyResult {
 }
 
 /// `settings.profile.rename`: call a profile something else.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = names_required)]
 pub struct ProfileRenameParams {
     // Both are optional in the type and required in the schema (`names_required`), so that the
@@ -289,7 +289,7 @@ pub struct ProfileRenameResult {
 }
 
 /// `settings.profile.delete`: remove a profile.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = name_required)]
 pub struct ProfileDeleteParams {
     // Optional in the type and required in the schema (`name_required`).
@@ -311,7 +311,7 @@ pub struct ProfileDeleteResult {
 }
 
 /// `settings.profile.export`: a profile's document, written to a file when one is given.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = name_required)]
 pub struct ProfileExportParams {
     // Optional in the type and required in the schema (`name_required`).
@@ -341,7 +341,7 @@ pub struct ProfileExportResult {
 
 /// `settings.profile.import`: add a profile from a file or a document, without switching to it.
 /// One of `path` or `profile` is needed; the handler refuses giving both, in its own words.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_or_profile_required)]
 pub struct ProfileImportParams {
     /// The file to read the profile from. Give this or `profile`.

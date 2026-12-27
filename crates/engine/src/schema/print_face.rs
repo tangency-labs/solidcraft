@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/print_face.rs`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::types::{Point3, StringList};
 
@@ -11,7 +11,7 @@ use super::types::{Point3, StringList};
 /// `file.save_mesh`), lays the body on its print face: turned so the face points down and lies at
 /// Z = 0, the centre of mass over the origin. A body has one print face at most; marking another
 /// replaces it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PrintFaceParams {
     /// The body, by name. Solid bodies only: a mesh body can't have a print face yet.
@@ -40,7 +40,7 @@ pub struct PrintFaceResult {
 
 /// Say whether bodies have a print face (`body.print_face`), without changing anything.
 /// Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PrintFacesParams {
     /// The bodies to check: a name or a list of names. Default: every body of the design.

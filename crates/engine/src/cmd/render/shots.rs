@@ -15,7 +15,7 @@ fn change(s: &mut Session, params: &Value, operation: ShotOperation) -> Result<V
         ShotOperation::Rename => "render.shot.rename",
         ShotOperation::Remove => "render.shot.remove",
     };
-    let input: ShotParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: ShotParams = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if input.expected_revision != s.revision {
         return Err(bad(command, "saved shot changed after review; refresh before editing"));
     }

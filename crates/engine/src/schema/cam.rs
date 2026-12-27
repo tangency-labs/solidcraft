@@ -1,10 +1,10 @@
 //! Contracts and result types for crates/engine-cam (`solid.cam`): parametric multi-stage radial lift cams (#24700).
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Radial follower lift law for one angular stage.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CamLiftLaw {
     /// Constant lift (zero velocity and acceleration).
@@ -18,7 +18,7 @@ pub enum CamLiftLaw {
 }
 
 /// Origin plane on which the cam profile sketch is placed.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum CamPlane {
     /// World XY plane (axis along +Z).
@@ -31,7 +31,7 @@ pub enum CamPlane {
 }
 
 /// One ordered angular stage of a parametric radial lift cam.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CamStageParam {
     /// Motion law for this stage (`dwell`, `linear`, `harmonic`, `cycloidal`).
@@ -48,7 +48,7 @@ pub struct CamStageParam {
 }
 
 /// Parameters for `solid.cam`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CamParams {
     /// Base circle radius `R0` of the cam surface at zero lift (mm, `> 0`, `<= 10000`).

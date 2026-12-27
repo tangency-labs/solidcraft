@@ -16,7 +16,7 @@ pub enum TabWindowTarget {
 }
 
 /// The supported level of a new pop-out.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TabNewWindowLevel {
     #[default]
@@ -32,7 +32,7 @@ pub enum TabWindowDisplay {
 }
 
 /// Move a view to another window of its design.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabViewMoveToWindowParams {
     /// The open view's id, as reported by `tab.view.list`.
@@ -66,14 +66,14 @@ pub struct TabViewMoveToWindowParams {
 }
 
 /// A request naming a window of the active design. The main window has id 0.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowIdParams {
     pub window: u32,
 }
 
 /// Show or hide a design window's chrome for presentation.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowCleanParams {
     /// The target window. Defaults to the last focused window.
@@ -85,7 +85,7 @@ pub struct TabWindowCleanParams {
 }
 
 /// Select a pop-out. With no id, use the current or last focused pop-out.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowOptionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +93,7 @@ pub struct TabWindowOptionParams {
 }
 
 /// Update one or more of a pop-out's options.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowSetOptionsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,7 +123,7 @@ pub enum TabWindowOptionsReply {
 }
 
 /// List the windows of the active design.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowListParams {}
 
@@ -201,7 +201,7 @@ pub enum TabWindowCloseReply {
 }
 
 /// Set a native view window's display name.
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowRenameParams {
     pub window: u32,
@@ -209,7 +209,7 @@ pub struct TabWindowRenameParams {
 }
 
 /// Move a native view window to a numbered display.
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabWindowDisplayParams {
     pub window: u32,

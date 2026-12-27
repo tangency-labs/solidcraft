@@ -359,7 +359,7 @@ impl std::fmt::Display for Undrawn {
 
 /// What a click on the model picks while no dialog or tool takes the pick: the window's selection
 /// mode (#4255, `select.mode`). The selection filter narrows it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum PickMode {
     /// Faces, edges and vertices.
@@ -1604,7 +1604,7 @@ impl ComputedCommands {
             return Err(EngineError::Other("expected a Form Insert Loop transaction".into()));
         }
         if let Some(seams) = step.reply.get("loop_seams") {
-            return serde_json::from_value(seams.clone()).map_err(|error| EngineError::Other(error.to_string()));
+            return solidcraft_geom::path_de::from_value(seams.clone()).map_err(|error| EngineError::Other(error.to_string()));
         }
         let before = self.source.forms_prototype.as_ref().and_then(|form| form.hierarchy.as_ref());
         let after = self.computed.forms_prototype.as_ref().and_then(|form| form.hierarchy.as_ref());
@@ -2387,7 +2387,7 @@ pub enum ThicknessMethod {
 }
 
 /// A way of shading the model's faces to judge their shape (view state, not part of the design).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SurfaceAnalysis {
     /// Reflected stripes: `stripes` across the view.
@@ -8244,7 +8244,7 @@ impl Session {
                     && let Some(expected) = step.params.get("expected_design").filter(|expected| !expected.is_null())
                 {
                     let expected: craft_plugin::DesignToken =
-                        serde_json::from_value(expected.clone()).map_err(|error| params::bad(&step.id, error.to_string()))?;
+                        solidcraft_geom::path_de::from_value(expected.clone()).map_err(|error| params::bad(&step.id, error.to_string()))?;
                     let actual = self.design_token();
                     if expected != actual {
                         return Err(craft_plugin::HostError::StaleRevision { expected, actual }.into());

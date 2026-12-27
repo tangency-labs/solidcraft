@@ -4,13 +4,13 @@
 //! the views, makes the change and fills in what it did.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Longest view name, in characters.
 pub const MAX_NAME: usize = solidcraft_views::MAX_NAME;
 
 /// What a view shows of its design.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TabViewKind {
     Model,
@@ -20,7 +20,7 @@ pub enum TabViewKind {
 }
 
 /// How the window lays its Model views out side by side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TabViewLayout {
     /// One view at a time.
@@ -34,7 +34,7 @@ pub enum TabViewLayout {
 }
 
 /// Which side of the active view another view is shown on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TabViewEdge {
     Left,
@@ -44,7 +44,7 @@ pub enum TabViewEdge {
 }
 
 /// The destination of a view within the window showing the design.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TabViewPlacement {
     /// An empty cell, numbered from zero in reading order.
@@ -94,7 +94,7 @@ impl From<solidcraft_views::Placement> for TabViewPlacement {
 }
 
 /// `tab.view.layout`: show Model, Sheet and Render views of the design together.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewLayoutParams {
     /// How to lay them out. `single` shows one view at a time again.
@@ -105,7 +105,7 @@ pub struct TabViewLayoutParams {
 }
 
 /// `tab.view.equal_sizes` and `tab.view.reset_cameras` act on the tiles in one window.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabViewWindowParams {
     /// The target window. Defaults to the last focused window.
@@ -114,7 +114,7 @@ pub struct TabViewWindowParams {
 }
 
 /// Which camera components are linked across the visible Model views.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TabViewLinkMode {
     Off,
@@ -135,7 +135,7 @@ impl From<TabViewLinkMode> for solidcraft_views::CameraLinkMode {
 }
 
 /// `tab.view.link`: choose which camera components the visible Model views share.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabViewLinkParams {
     /// The target window. Defaults to the last focused window.
@@ -145,7 +145,7 @@ pub struct TabViewLinkParams {
 }
 
 /// `tab.view.beside`: show another view beside the active one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewBesideParams {
     /// The Model view to show (`tab.view.list`). Default: a new view that starts as a copy of the
@@ -164,7 +164,7 @@ pub struct TabViewBesideParams {
 }
 
 /// `tab.view.open`: open a view of the shown design and make it the active one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewOpenParams {
     /// What the view shows. Default: the kind of the view that is active now.
@@ -185,7 +185,7 @@ pub struct TabViewOpenParams {
 }
 
 /// `tab.view.close`, `tab.view.duplicate`: act on one view.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewIdParams {
     /// The view's id (`tab.view.list`). Default: the active view.
@@ -194,7 +194,7 @@ pub struct TabViewIdParams {
 }
 
 /// `tab.view.close_others` or `tab.view.close_right`: close views in one window's strip.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabViewCloseGroupParams {
     /// The view to leave open. Defaults to the active view in the chosen window.
@@ -206,7 +206,7 @@ pub struct TabViewCloseGroupParams {
 }
 
 /// `tab.view.activate`: show one view, by id or by place.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewActivateParams {
     /// The view's id (`tab.view.list`). Give this or `index`.
@@ -221,7 +221,7 @@ pub struct TabViewActivateParams {
 }
 
 /// `tab.view.rename`: give a view a new name.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewRenameParams {
     /// The view's id (`tab.view.list`). Default: the active view.
@@ -234,7 +234,7 @@ pub struct TabViewRenameParams {
 }
 
 /// `tab.view.move`: move a view to another place among the views of its design.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewMoveParams {
     /// Its place now, 0 first.
@@ -244,12 +244,12 @@ pub struct TabViewMoveParams {
 }
 
 /// `tab.view.reopen` and `tab.view.list` take no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewNoParams {}
 
 /// `tab.view.collapse`: fold the sub-tabs of the shown design into its tab, or show them again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabViewCollapseParams {
     /// True folds the views into the design's tab (its name and how many views it has), false
@@ -330,7 +330,7 @@ pub struct TabViewReply {
 }
 
 /// Set visibility of the orientation compass in one 3D view.
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewCompassParams {
     pub view: u64,

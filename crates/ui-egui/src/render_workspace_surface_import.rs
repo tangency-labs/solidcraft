@@ -92,8 +92,8 @@ pub(super) fn request(app: &mut SolveApp, view: &super::View) -> Result<Value, S
         .get(target.ordinal)
         .filter(|body| body["name"].as_str() == Some(target.name.as_str()))
         .ok_or_else(|| tr!(app, "render.material_revalidate_needed").to_string())?;
-    let min: Vec3 = serde_json::from_value(body["bounds"]["min"].clone()).map_err(|e| e.to_string())?;
-    let max: Vec3 = serde_json::from_value(body["bounds"]["max"].clone()).map_err(|e| e.to_string())?;
+    let min: Vec3 = solidcraft_geom::path_de::from_value(body["bounds"]["min"].clone()).map_err(|e| e.to_string())?;
+    let max: Vec3 = solidcraft_geom::path_de::from_value(body["bounds"]["max"].clone()).map_err(|e| e.to_string())?;
     let center = (min + max) * 0.5;
     let [width, height] = input.repeat_mm;
     let (sin, cos) = view.mapping_angle_deg.to_radians().det_sin_cos();

@@ -16,7 +16,7 @@ pub use binding::BoundaryBinding;
 
 /// A normalized parameter on one exact support edge. Unlike a whole-wire
 /// arc-length fraction, this stays on the same corner when a face changes aspect.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryCoordinate {
     pub curve: usize,

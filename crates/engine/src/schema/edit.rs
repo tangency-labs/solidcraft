@@ -13,7 +13,7 @@ use super::types::{not_blank_pattern, present};
 use crate::PickMode;
 
 /// Assistant visibility is UI-owned and takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AssistantParams {}
 
@@ -22,12 +22,12 @@ pub struct AssistantParams {}
 pub struct AssistantResult {}
 
 /// Reset the connected app's saved application bar. No design or parameters are needed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppBarResetParams {}
 
 /// Validate access to the app-owned editor. Only an interactive start toggles its tray.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppBarCustomizeParams {}
 
@@ -43,7 +43,7 @@ pub struct AppBarResetResult {
 }
 
 /// Command search is UI-owned and takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PaletteParams {}
 
@@ -52,7 +52,7 @@ pub struct PaletteParams {}
 pub struct PaletteResult {}
 
 /// `ui.toggle_visibility` takes nothing: it acts on the app's selection.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToggleVisibilityParams {}
 
@@ -61,7 +61,7 @@ pub struct ToggleVisibilityParams {}
 pub struct ToggleVisibilityResult {}
 
 /// `ui.dialog_ok` takes nothing: it runs OK in the app's open dialog.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DialogOkParams {}
 
@@ -70,7 +70,7 @@ pub struct DialogOkParams {}
 pub struct DialogOkResult {}
 
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RepeatParams {}
 
@@ -80,7 +80,7 @@ pub struct RepeatParams {}
 pub struct RepeatResult {}
 
 /// Display-only timeline playback requests. The connected UI owns the animation clock.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackAction {
     #[default]
@@ -89,7 +89,7 @@ pub enum PlaybackAction {
     Stop,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelinePlayParams {
     /// Omit to toggle; explicit play/stop requests are idempotent.
@@ -104,7 +104,7 @@ pub struct TimelinePlayResult {
 }
 
 /// `edit.undo` takes no parameters: it takes back the last step of the undo history.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UndoParams {}
 
@@ -124,7 +124,7 @@ pub struct UndoResult {
 }
 
 /// `edit.redo` takes no parameters: it does again the last step undone.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RedoParams {}
 
@@ -146,7 +146,7 @@ pub struct RedoResult {
 /// to with `edit.restore_checkpoint`. Ordinary user checkpoints keep the last 16 (oldest dropped
 /// first); `internal: true` takes a temporary internal checkpoint that does not count toward or
 /// evict the 16 user slots.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckpointParams {
     /// True to take an internal temporary checkpoint that does not count toward or evict the
@@ -194,7 +194,7 @@ impl JsonSchema for CheckpointId {
 /// Go back to a checkpoint, undo history included; or, with `forget`, drop it without going
 /// back. Going back uses it up and every later checkpoint with it: take a new one to go back
 /// again, or give `keep`. Forgetting drops only this one.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RestoreCheckpointParams {
     /// The checkpoint, by the id `edit.checkpoint` returned.
@@ -566,7 +566,7 @@ impl JsonSchema for SetFields {
 
 /// `timeline.compute_all` takes no parameters: it throws away every cached result and computes
 /// the whole timeline again.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineComputeAllParams {}
 
@@ -589,7 +589,7 @@ pub struct TimelineComputeAllResult {
 /// component, it goes alone. Later
 /// features that fail without a deleted one stay and are named in `failing`. Give at least one of
 /// `feature`, `features` and `groups`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = delete_needs_a_target)]
 pub struct TimelineDeleteParams {
     /// One feature, by id or name. `null` is refused.
@@ -677,7 +677,7 @@ pub struct FailingFeature {
 
 /// Rename a feature; references to it (a sketch used by an extrude, a body name in a later
 /// feature) follow. A construction plane's name may not be an origin plane's.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = feature_and_name_required)]
 pub struct TimelineRenameParams {
     // Optional in the type and required in the schema (`feature_and_name_required`).
@@ -705,7 +705,7 @@ pub struct TimelineRenameResult {
 
 /// The keys `timeline.rollback` and `timeline.roll_to` share, for one handler reads both. A call
 /// gives one of them, not both; a `null` `position` is not given, as the handler reads it.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkerKeys {
     /// Put the marker right after this feature, by id or name. Not with `position`; `null` is
@@ -735,7 +735,7 @@ macro_rules! marker_params {
                 if given("feature") && given("position") {
                     return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
                 }
-                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
+                super::path_de::deserialize_value(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -766,7 +766,7 @@ marker_params!(
 
 /// `timeline.step_back` and `timeline.step_forward` take no parameters: the marker steps one
 /// feature from where it is now.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineStepParams {}
 
@@ -784,7 +784,7 @@ pub struct TimelineMarkerResult {
 
 /// What would go with a feature if it were deleted, and which later features would fail
 /// without it. Nothing is changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = feature_required)]
 pub struct TimelineDependentsParams {
     // Optional in the type and required in the schema (`feature_required`).
@@ -809,7 +809,7 @@ pub struct TimelineDependentsResult {
 /// Suppress features (and the joints of the folders given), or bring them back, as one undo
 /// step. A suppressed feature is skipped when the design is built. Give at least one of
 /// `feature`, `features` and `groups`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = suppress_needs_a_target)]
 pub struct TimelineSuppressParams {
     /// One feature, by id or name. `null` is read as absent.
@@ -888,7 +888,7 @@ pub enum SuppressChanged {
 /// Change a feature's fields: `set` is merged into the feature's definition as
 /// `timeline.inspect` returns it, and the design is rebuilt. The feature's type can't change. When the edited feature fails to build, the call returns
 /// that build error.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = feature_and_set_required)]
 pub struct TimelineEditParams {
     // Optional in the type and required in the schema (`feature_and_set_required`).
@@ -925,7 +925,7 @@ pub struct TimelineEditResult {
 }
 
 /// Target blend type for `solid.convert_blend`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendTarget {
     Fillet,
@@ -935,7 +935,7 @@ pub enum BlendTarget {
 /// Convert a Fillet feature to a Chamfer, or a Chamfer feature to a Fillet, in place on the
 /// timeline (#31985). Keeps the feature's position, id, name, edges, body, `tangent_chain`, and
 /// size expression(s). Features that do not map one-to-one are refused with the reason.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConvertBlendParams {
     /// The Fillet or Chamfer feature, by id or name.
@@ -974,7 +974,7 @@ pub struct ConvertBlendResult {
 /// Describe a timeline folder (`group`), a feature (`feature`), or several features at one state
 /// of the design (`features`): a feature's definition, the fields `timeline.edit` changes with
 /// their values, and its named inputs. Nothing is changed.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = inspect_needs_a_target)]
 pub struct InspectKeys {
     /// A timeline folder, by id. When the key is given (`null` too, which is refused),
@@ -1011,7 +1011,7 @@ impl<'de> Deserialize<'de> for TimelineInspectParams {
                 o.remove("feature");
             }
         }
-        serde_path_to_error::deserialize(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1517,7 +1517,7 @@ impl JsonSchema for CommandParams {
 /// or at the top level. Features that are all in one folder get theirs inside that folder. The
 /// features and joints leave any other folder they were in. Each folder must hold one unbroken
 /// run of features, so the features given must be next to each other in the history. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineGroupParams {
     /// Features to put in the folder, by id or name. Default: none.
@@ -1562,7 +1562,7 @@ pub struct TimelineGroupMade {
 
 /// The keys `timeline.ungroup` reads. `groups` is read first: when it is given, `group` is not
 /// read at all.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = ungroup_needs_a_folder)]
 pub struct UngroupKeys {
     /// One folder to remove, by id. Ignored when `groups` is given; `null` is refused.
@@ -1588,7 +1588,7 @@ impl<'de> Deserialize<'de> for TimelineUngroupParams {
         {
             o.remove("group");
         }
-        serde_path_to_error::deserialize(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1618,7 +1618,7 @@ pub struct TimelineUngrouped {
 }
 
 /// Rename a timeline folder (the one that holds features and joints).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = group_and_name_required)]
 pub struct TimelineRenameGroupParams {
     // Optional in the type and required in the schema (`group_and_name_required`).
@@ -1653,7 +1653,7 @@ pub struct TimelineGroupRenamed {
 /// moved to the top level from the middle of a folder go right after that folder; refused when a
 /// feature that worked would fail there, or when an active one would end up behind the history
 /// marker. Give at least one of `features`, `joints` and `groups`. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_needs_an_item)]
 pub struct TimelineMoveToGroupParams {
     /// Features to move, by id or name. Default: none.
@@ -1696,7 +1696,7 @@ pub struct TimelineMovedToGroup {
 /// folder, together, as one block and one undo step. The block keeps the order its features had.
 /// Give at least one of `features` and `groups`. Refused when a feature that worked would fail,
 /// unless `allow_errors` is true.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_many_needs_an_item)]
 pub struct TimelineMoveManyParams {
     /// Features to move, by id or name. Default: none.
@@ -1779,7 +1779,7 @@ pub struct BrokenFeature {
 /// Move one feature to another place in the timeline. Refused when a feature that worked would
 /// fail, unless `allow_errors` is true. A feature in a timeline folder must stay next to the
 /// others of its folder.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = feature_and_place_required)]
 pub struct TimelineReorderParams {
     // Optional in the type and required in the schema (`feature_and_place_required`).
@@ -1844,7 +1844,7 @@ pub struct TimelineReordered {
 /// Move several features together to one place in the timeline, as one block that keeps the
 /// order the features have there. Refused when a feature that worked would fail, unless
 /// `allow_errors` is true.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = features_and_place_required)]
 pub struct TimelineReorderManyParams {
     // Optional in the type and required in the schema (`features_and_place_required`).
@@ -1901,7 +1901,7 @@ pub struct TimelineReorderedMany {
 /// timeline, its name and its folder. The feature's type can't change. Only the commands that
 /// make features are taken. When the edited feature fails to build, the call returns that error
 /// and the design is left as it was.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = feature_and_command_required)]
 pub struct TimelineRedefineParams {
     // Optional in the type and required in the schema (`feature_and_command_required`).
@@ -1963,7 +1963,7 @@ pub struct TimelineRedefined {
 /// and vertices; the face's whole body; the feature that made it; the innermost placement or the
 /// top-level component holding it; or sketch geometry only. A window setting: the design, its
 /// history and the selection are untouched.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectModeParams {
     /// The selection mode.
@@ -1990,7 +1990,7 @@ fn pick_mode_schema(_: &mut SchemaGenerator) -> Schema {
 /// `select.dimensions_on_click`: whether a plain click on a face also shows the dimensions that
 /// made it, to drag or type (#6642). A window setting: the design, its history and the selection
 /// are untouched.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DimensionsOnClickParams {
     /// True shows the dimensions on a face click, false only selects; omitted switches between the two.

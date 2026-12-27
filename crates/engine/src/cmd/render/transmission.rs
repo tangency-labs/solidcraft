@@ -6,7 +6,7 @@ use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_render::{ProductScene, transmission::Transmission};
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
-#[derive(Default, Deserialize)]
+#[derive(Default, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Raytrace {
     #[serde(deserialize_with = "bounded_dielectrics")]
@@ -36,7 +36,7 @@ fn bounded_dielectrics<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::R
     d.deserialize_seq(Inputs)
 }
 
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Override {
     #[serde(default)]

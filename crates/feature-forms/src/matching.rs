@@ -7,7 +7,7 @@ use super::{
 };
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::SurfaceJet;
 use std::collections::BTreeSet;
@@ -59,7 +59,7 @@ pub fn evaluated_vertices(cage: &Cage, order: usize, levels: usize) -> Result<Ve
     Ok(vertices)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tolerances {
     pub position_mm: f64,
@@ -71,7 +71,7 @@ impl Default for Tolerances {
         Self { position_mm: 0.001, tangent_deg: 0.1, curvature_relative: 0.01 }
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub edge: [usize; 2],

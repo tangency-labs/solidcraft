@@ -2862,7 +2862,7 @@ fn has_frame(c: &Value) -> bool {
 /// the message the handler refuses it with.
 pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_viewport::Camera, bool), String> {
     solidcraft_viewport::stated_frame(c)?;
-    let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
+    let cam: solidcraft_viewport::Camera = solidcraft_geom::path_de::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() {
         return Err(camera_problem(&cam));
     }
@@ -2874,7 +2874,7 @@ pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_vi
 /// handler refuses it with.
 pub(crate) fn saved_view_form(c: &Value) -> std::result::Result<solidcraft_doc::NamedView, String> {
     solidcraft_viewport::stated_frame(c)?;
-    let v: solidcraft_doc::NamedView = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
+    let v: solidcraft_doc::NamedView = solidcraft_geom::path_de::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     let values = [v.target.x, v.target.y, v.target.z, v.yaw, v.pitch, v.distance, v.fov, v.roll];
     if !(values.iter().all(|x| x.is_finite()) && v.distance > 0.0) {
         return Err("the camera must be finite with a positive distance".into());
@@ -2903,7 +2903,7 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
         Some(value) => value.as_f64().filter(|r| r.is_finite()).ok_or("camera `roll` must be a finite number in radians")?,
         None => 0.0,
     };
-    let v: solidcraft_doc::NamedView = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
+    let v: solidcraft_doc::NamedView = solidcraft_geom::path_de::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     // Past a pole the same view has other angles; the orbit would snap it back (#6032).
     if !(v.pitch.abs() <= std::f64::consts::FRAC_PI_2 + 1e-9) {
         return Err("camera `pitch` must be within ±π/2 radians (±90°)".into());
@@ -2943,7 +2943,7 @@ fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera
     }
     let point = |key: &str| -> std::result::Result<cad_values::Vec3, String> {
         let v = c.get(key).ok_or_else(|| format!("camera `{key}` is required with `eye`"))?;
-        serde_json::from_value::<cad_values::Vec3>(v.clone())
+        solidcraft_geom::path_de::from_value::<cad_values::Vec3>(v.clone())
             .ok()
             .filter(|p| p.is_finite())
             .ok_or_else(|| format!("camera `{key}` must be a point [x, y, z] of finite numbers in mm"))
@@ -2955,7 +2955,7 @@ fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera
     };
     let up = match c.get("up") {
         Some(up) => Some(
-            serde_json::from_value::<cad_values::Vec3>(up.clone())
+            solidcraft_geom::path_de::from_value::<cad_values::Vec3>(up.clone())
                 .ok()
                 .filter(|u| u.is_finite())
                 .ok_or("camera `up` with `eye` must be a world direction [x, y, z]")?,
@@ -3095,7 +3095,7 @@ fn plane_size(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(bad(cmd, "`extent` must be [x0, y0, x1, y1] or null")),
         Some(Value::Null) => None,
         Some(v) => {
-            let e: [f64; 4] = serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`extent` must be [x0, y0, x1, y1] or null"))?;
+            let e: [f64; 4] = solidcraft_geom::path_de::from_value(v.clone()).map_err(|_| bad(cmd, "`extent` must be [x0, y0, x1, y1] or null"))?;
             if !e.iter().all(|x| x.is_finite() && x.abs() <= MAX_PLANE_EXTENT) || e[2] - e[0] < 1e-3 || e[3] - e[1] < 1e-3 {
                 return Err(bad(cmd, "`extent` must be finite, within 10 km of the plane's origin, with x1 > x0 and y1 > y0"));
             }
@@ -3825,7 +3825,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
         None => replace_body_names(&mut v, renames, false, 0),
     };
     if changed {
-        f.kind = serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))?;
+        f.kind = solidcraft_geom::path_de::from_value(v).map_err(|e| bad(cmd, e.to_string()))?;
     }
     Ok(())
 }

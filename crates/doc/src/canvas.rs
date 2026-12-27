@@ -17,7 +17,7 @@ pub const MAX_CANVAS_BYTES: usize = 16 << 20;
 /// Four corners of a placed canvas or decal (bottom-left, bottom-right, top-right, top-left).
 pub type CanvasCorners = [Vec3; 4];
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct Canvas {
     #[serde(deserialize_with = "read_numbered_canvas_id")]
     pub id: ObjectId,
@@ -75,7 +75,7 @@ pub struct Canvas {
 /// Sketch points a canvas's corners follow: its bottom-left and bottom-right corners, and its
 /// top-left corner when the image may stretch; without it the height follows the image's shape.
 /// The points are those of the solved sketch, so the image moves as the sketch solves.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializeDoc)]
 pub struct CanvasAnchor {
     /// The sketch's feature id.
     pub sketch: u64,

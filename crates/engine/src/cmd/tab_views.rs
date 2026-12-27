@@ -152,7 +152,7 @@ fn move_to_display(_session: &mut Session, p: &Value) -> Result<Value> {
 
 fn parse<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
     let p = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
-    serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_geom::path_de::from_value(p).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The reply a command sends.

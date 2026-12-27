@@ -4,12 +4,12 @@
 //! an agent can start only a program the user chose.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::types::StringList;
 
 /// Send the open design, or some of its bodies, to an app the user added under Send to App.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SendToAppParams {
     /// The app, by its id or name from `file.apps`. A program path is refused: only an app the
@@ -98,7 +98,7 @@ pub struct SendToAppResult {
 }
 
 /// `file.apps` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppsParams {}
 

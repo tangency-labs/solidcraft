@@ -57,7 +57,7 @@ impl LineEnds {
 /// A centre line as it is saved: `a` and `b` at the top level for a line through points, as every
 /// release has written them, or `between` for a line between edges, which a release before it sets
 /// aside and keeps.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 struct Stored {
     #[serde(with = "crate::ids")]

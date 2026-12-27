@@ -122,7 +122,7 @@ pub fn from_value_bounded_typed<T: de::DeserializeOwned>(value: &Value, _budget:
     solidcraft_geom::path_de::from_value_ref(value)
 }
 
-/// Drop-in replacement for `serde_json::from_value` routed through [`from_value_bounded_typed`].
+/// Drop-in replacement for `crate::json_budget::from_value_bounded` routed through [`from_value_bounded_typed`].
 pub fn from_value_bounded<T: de::DeserializeOwned>(value: Value) -> std::result::Result<T, serde_json::Error> {
     from_value_bounded_typed(&value, MAX_VALUE_MEMORY_BYTES)
 }

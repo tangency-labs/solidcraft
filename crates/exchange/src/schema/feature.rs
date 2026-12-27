@@ -6,7 +6,7 @@ use super::geometry::{Direction, Frame, Mm, Point, Point2, Quantity, Radians, Tr
 use super::ids::{BodyName, FeatureId};
 
 /// One modelling feature of the timeline (sketches and construction geometry are not listed).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Feature {
@@ -27,7 +27,7 @@ pub struct Feature {
 }
 
 /// A numeric input of a feature.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[non_exhaustive]
 pub struct Input {
     pub label: String,
@@ -35,7 +35,7 @@ pub struct Input {
 }
 
 /// What a join, cut or intersect does to the bodies it meets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Operation {
@@ -48,7 +48,7 @@ pub enum Operation {
 
 /// The kinds of feature analysis tools reason about, with their key dimensions; any other kind
 /// is [`FeatureKind::Other`] (its inputs are still in [`Feature::inputs`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FeatureKind {
@@ -153,7 +153,7 @@ pub struct Sketch {
 }
 
 /// A closed profile: its outer loop and holes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Profile {
@@ -166,7 +166,7 @@ pub struct Profile {
 }
 
 /// A curve of a profile loop. A loop of arcs about one centre that closes is one circle.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SketchCurve {

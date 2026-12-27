@@ -65,7 +65,7 @@ fn living_hinge(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = feature_sketch(s, p, cmd)?;
     let clip = match p.get("clip").filter(|v| !v.is_null()) {
         None => HingeClip::RunOut,
-        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`clip` must be run_out, shorten or whole"))?,
+        Some(v) => solidcraft_geom::path_de::from_value(v.clone()).map_err(|_| bad(cmd, "`clip` must be run_out, shorten or whole"))?,
     };
     let slot_width = optional_expr(p, "slot_width", cmd)?;
     let width = match &slot_width {

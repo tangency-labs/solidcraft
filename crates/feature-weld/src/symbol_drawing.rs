@@ -10,7 +10,7 @@
 //! ISO intermittent clear spacing is derived from stored centre pitch, never confused
 //! with it; unsupported combinations return errors.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
@@ -32,7 +32,7 @@ fn require(ok: bool, message: &'static str) -> Result<()> {
 }
 
 /// Semantic side of the joint, independent of the line's page position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Arrow,
@@ -41,7 +41,7 @@ pub enum Side {
 
 /// The elementary shapes supported here. Preparation angles and root openings are later work.
 /// A groove welded from both sides (double V, double bevel) is its single shape on each side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Fillet,
@@ -157,7 +157,7 @@ impl Kind {
 }
 
 /// A dimension's meaning is retained when changing the rendering convention.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(tag = "kind", content = "mm", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Size {
     Leg(f64),
@@ -198,7 +198,7 @@ impl Size {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum Contour {
     /// Straight-face mark: ISO flush; AWS flat for fillets, flush for grooves.
@@ -213,7 +213,7 @@ pub enum Contour {
 
 /// Centre-to-centre pitch, never the clear gap between elements. Supports single-sided
 /// intermittent fillets or matching two-sided chain fillets, never a staggered arrangement.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
     /// Number of elements when specified. An omitted ISO count covers the joint length.
@@ -222,7 +222,7 @@ pub struct Intermittent {
     pub pitch_mm: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct WeldSide {
     pub kind: Kind,
@@ -297,7 +297,7 @@ impl WeldSide {
 
 /// No model, source path or sheet attachment is needed for an ordinary manual note.
 /// With neither elementary symbol, a non-empty tail gives the details elsewhere.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct Weld {
     pub arrow_side: Option<WeldSide>,
@@ -424,7 +424,7 @@ impl Weld {
 }
 
 /// Page position of the identification (dashed) line in ISO system A.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentificationLine {
     Above,
@@ -435,7 +435,7 @@ pub enum IdentificationLine {
 /// lettering heights: close beside it.
 const IDENTIFICATION_GAP: f64 = 0.6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub enum Convention {
     #[serde(rename = "iso2553_2019_a")]

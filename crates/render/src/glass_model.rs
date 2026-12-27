@@ -11,7 +11,7 @@
 //! https://graphics.stanford.edu/papers/veach_thesis/thesis.pdf.
 use crate::transmission;
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_geom::Vec3Geom;
 use solidcraft_viewport::surface::unit_direction;
 use std::f64::consts::{PI, TAU};
@@ -25,20 +25,20 @@ pub const D_LINE_NM: f64 = 587.5618;
 pub const F_LINE_NM: f64 = 486.1327;
 pub const C_LINE_NM: f64 = 656.2725;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct Dispersion {
     pub abbe_number: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct ThinFilm {
     pub ior: f64,
     pub thickness_nm: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 pub struct GlassModel {
     pub roughness: f64,

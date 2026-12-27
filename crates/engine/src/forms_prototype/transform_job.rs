@@ -192,7 +192,7 @@ impl FormTransformJob {
             stop.within(|| {
                 let _scope = crate::crash::Scope::enter();
                 schema::run_detached_checked(source.param_check, given, id, || {
-                    let targets = serde_json::from_value(given.clone()).map_err(|e| error(e.to_string()))?;
+                    let targets = solidcraft_geom::path_de::from_value(given.clone()).map_err(|e| error(e.to_string()))?;
                     form.require_editable()?;
                     form.apply_transform_targets(&targets, space)?;
                     if let Some(tolerance) = derived_edit_tolerance

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use solidcraft_engine::panels::*;
 
@@ -23,7 +23,7 @@ pub struct PanelLayoutPreferences {
 }
 
 /// Fields a newer build adds are ignored, never a reason to set every saved layout aside.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub(super) struct PreferenceRecord {
     pub version: u32,
     pub selected: WorkspaceId,
@@ -42,7 +42,7 @@ pub(super) struct PreferenceRecord {
 }
 
 /// One stored layout that could not be restored, byte for byte.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UnreadEntry {
     /// `builtin`, `user`, `remembered` or `native`.
@@ -221,7 +221,7 @@ pub(crate) fn panel_layout_matches(app: &crate::SolveApp, snapshot: &PanelLayout
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum LegacyPanelRole {
     Browser,
@@ -232,7 +232,7 @@ pub enum LegacyPanelRole {
 
 /// Only placement inputs are retained. Tree, chat and tool content stay owned by
 /// their existing preferences. Explicit bindings avoid guessed product kind IDs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 pub struct LegacyPanelPlacements {
     browser_width: f32,
@@ -350,14 +350,15 @@ fn bounded_record(value: &Value) -> PanelResult<()> {
 /// do not read are left out, and an invalid selection becomes a registered workspace.
 fn lenient_fields(object: &mut serde_json::Map<String, Value>, defaults: &commands::CatalogueState) {
     if object.get("legacy").is_some_and(|legacy| {
-        !legacy.is_null() && !serde_json::from_value::<LegacyPanelPlacements>(legacy.clone()).is_ok_and(|legacy| legacy.validate().is_ok())
+        !legacy.is_null()
+            && !solidcraft_geom::path_de::from_value::<LegacyPanelPlacements>(legacy.clone()).is_ok_and(|legacy| legacy.validate().is_ok())
     }) {
         log::warn!("saved panel layouts: the legacy placement snapshot does not read and is left out");
         object.remove("legacy");
     }
     if let Some(unread) = object.get_mut("unread") {
         match unread.as_array_mut() {
-            Some(entries) => entries.retain(|entry| serde_json::from_value::<UnreadEntry>(entry.clone()).is_ok()),
+            Some(entries) => entries.retain(|entry| solidcraft_geom::path_de::from_value::<UnreadEntry>(entry.clone()).is_ok()),
             None => *unread = Value::Array(Vec::new()),
         }
     }
@@ -403,7 +404,8 @@ impl PreferenceRecord {
                 lenient_fields(object, defaults);
             }
         }
-        let mut record: Self = serde_json::from_value(fields).map_err(|_| error(Rule::Schema, "invalid application panel preferences"))?;
+        let mut record: Self =
+            solidcraft_geom::path_de::from_value(fields).map_err(|_| error(Rule::Schema, "invalid application panel preferences"))?;
         record.catalogue = catalogue;
         // Explicit JSON null is rejected source data, not an absent sidecar.
         record.rejected = value.get("rejected").cloned();

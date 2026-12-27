@@ -20,7 +20,7 @@ use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, Search};
 /// that pair up within `gap` are sewn (each sewn edge carries its own gap as its tolerance; the
 /// body's and the other edges' stay), and with `patch_holes` the loops of free edges left (missing
 /// faces) are patched and sewn in. One undoable feature; refused, with why, when nothing applies.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RepairParams {
     /// The part (body name).
@@ -150,7 +150,7 @@ pub struct RepairResult {
 
 /// Remove a body's history (#18698): the features that built only this body go, and a base
 /// feature holds its B-rep as it is. Features that also build other bodies stay. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RemoveHistoryParams {
@@ -253,7 +253,7 @@ impl JsonSchema for DesignUnits {
 /// meaning: a unit-less parameter holding a bare number that lengths read is written with the
 /// old unit (`10` becomes `10 mm`) when that keeps those lengths where they were. One undo
 /// step; the same units again changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DocumentUnitsParams {
     /// The design's new units: mm, cm, m, in or ft.
@@ -281,7 +281,7 @@ pub struct DocumentUnitsResult {
 /// export (STEP) also proves any unchecked face first. The design is evaluated again under the
 /// new setting. One undo step; the same setting again
 /// changes nothing.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DocumentCertifyGeometryParams {
     /// Whether the design proves its geometry's bounds.
@@ -685,7 +685,7 @@ pub enum EntryKey {
 }
 
 /// Make a group in a Browser folder, of the items given or empty. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserGroupParams {
     /// The folder: bodies, sketches, construction, welds, weld_symbols or components. Needed unless `parent` gives it.
@@ -725,7 +725,7 @@ pub struct BrowserGroupMade {
 
 /// Remove a group: its items and child groups go up to the group that holds it, or the folder,
 /// in the place the group had. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = group_required)]
 pub struct BrowserUngroupParams {
     // Required in the schema (`group_required`), optional in the type: left out, the handler
@@ -747,7 +747,7 @@ pub struct BrowserUngrouped {
 }
 
 /// Rename a Browser group. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = group_and_name_required)]
 pub struct BrowserRenameGroupParams {
     #[serde(default, deserialize_with = "some_group", skip_serializing_if = "Option::is_none")]
@@ -773,7 +773,7 @@ pub struct BrowserGroupRenamed {
 
 /// Move items and groups in a Browser folder: into a group or to the folder's top level, before
 /// an item or group or at the end. A group can't go into itself or past 8 levels. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = folder_and_items_required)]
 pub struct BrowserMoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -810,7 +810,7 @@ pub struct BrowserMoved {
 
 /// Set the display order of a Browser folder. An item that sits in a group belongs to the
 /// group's list only. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = folder_required)]
 pub struct BrowserOrderParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1148,7 +1148,7 @@ fn some_visible<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Visible>, D::E
 
 /// `browser.isolate`: no parameters isolates the selection; `clear: true` ends the Isolate in
 /// effect instead, as the viewport's status pill does (#8120).
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserIsolateParams {
     /// End the Isolate in effect, as `browser.unisolate` does.
@@ -1158,7 +1158,7 @@ pub struct BrowserIsolateParams {
 
 /// `browser.swap_visibility`: the app's Origin preference, for a design that keeps no Origin
 /// choice of its own.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserSwapParams {
     /// Whether the design's Origin folder shows while the design keeps no choice of its own
@@ -1169,14 +1169,14 @@ pub struct BrowserSwapParams {
 
 /// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
 /// parameters: an empty object.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserToggleParams {}
 
 /// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `routes`,
 /// `features`, `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
 /// change; the camera is not. With `isolate`, everything else is hidden; `unisolate` undoes that.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = visible_required)]
 pub struct BrowserVisibilityParams {
     // Required in the schema (`visible_required`), optional in the type, as `group` above.
@@ -1413,7 +1413,7 @@ fn percent_required(schema: &mut Schema) {
 /// those of the placements above it and its appearance's opacity multiply; 100 clears the
 /// target's own. Renders and exports don't use it. Saved with the design and undone like any
 /// other change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = percent_required)]
 pub struct BrowserOpacityParams {
     // Required in the schema (`percent_required`), optional in the type, as `visible` above.
@@ -1455,7 +1455,7 @@ pub enum Isolated {
 
 /// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
 /// cursor. The app fills it in when the command is started by its key or from command search.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ShowHiddenAtParams {
     /// Where the ray starts, in mm.
@@ -1511,7 +1511,7 @@ pub struct BrowserVisibilityResult {
 /// it, is drawn see-through; a click on its faces goes through to an enabled part behind it,
 /// while its edges and vertices stay pickable. It still counts in mass, the bill of materials
 /// and joints. Saved with the design and undone like any other change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OccurrenceEnableParams {
     /// The placements, each by its occurrence ids from the design down.
@@ -1606,7 +1606,7 @@ impl JsonSchema for FoldGroup {
 /// them, the row itself staying open (`browser.collapse_all`). Display only: not saved with the
 /// design and not an undo step. Give `path` or `component`, not both; and `folder` or `group`,
 /// not both.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
     /// A placement and its descendants, by occurrence ids (1 to 64).
@@ -1656,7 +1656,7 @@ pub struct BrowserFoldResult {
 
 /// Rename a body, or several bodies with one name (numbered after the first); the features that
 /// use them follow. A placed copy's name means the body it shows. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = body_or_bodies_and_name_required)]
 pub struct BodyRenameParams {
     // `name` and one of `body` or `bodies` are required in the schema
@@ -1810,7 +1810,7 @@ impl JsonSchema for ViewCamera {
 
 /// Keep the camera as a named view of the design. One undo step. A view of the same name is
 /// replaced.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct ViewSaveParams {
     // Optional in the type and required in the schema (`camera_required`): left out, the handler
@@ -1844,7 +1844,7 @@ pub struct ViewSaved {
 
 /// Make the camera the design's Home view: Home goes to it instead of framing the model from the
 /// iso view (#19972). One undo step. A Home view set before is replaced.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct ViewSetHomeParams {
     // Optional in the type and required in the schema (`camera_required`), as in `view.save`.
@@ -1857,7 +1857,7 @@ pub struct ViewSetHomeParams {
 
 /// `view.reset_home` takes no parameters: Home frames the model from the iso view again. One undo
 /// step; refused when the design has no Home view of its own.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewResetHomeParams {}
 
@@ -1873,7 +1873,7 @@ pub struct ViewHome {
 }
 
 /// Rename a named view. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = view_and_name_required)]
 pub struct ViewRenameParams {
     // Required in the schema (`view_and_name_required`), optional in the type, as `group` above.
@@ -1904,7 +1904,7 @@ pub struct ViewRenamed {
 }
 
 /// Delete a named view. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = view_required)]
 pub struct ViewDeleteParams {
     // Required in the schema (`view_required`), optional in the type.
@@ -1926,7 +1926,7 @@ pub struct ViewDeleted {
 
 /// Set the size a construction plane is drawn at. Display only: the plane itself does not
 /// change.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneSizeParams {
     /// The construction plane, by name.
@@ -1949,7 +1949,7 @@ pub struct PlaneSized {
 }
 
 /// `view.list` takes no parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewListParams {}
 
@@ -2050,7 +2050,7 @@ pub fn apply_camera_schema() -> Value {
 /// Move the viewport (and the MCP screenshot) to a standard view, a named view or a camera. View
 /// state only: not saved with the design and not an undo step. Give `view` or `camera`, not both.
 /// (A `view` that is not text is read as absent when a `camera` is given, as the handler does.)
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewApplyKeys {
     /// A standard view: front, back, top, bottom, left, right, iso or home (the model framed
@@ -2081,7 +2081,7 @@ impl<'de> Deserialize<'de> for ViewApplyParams {
         } else if let Some(keys) = value.as_object_mut() {
             keys.remove("view");
         }
-        serde_path_to_error::deserialize(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -2143,7 +2143,7 @@ impl<'de> Deserialize<'de> for FrameCamera {
 /// Home and the orbit follow the design's frame; geometry doesn't move. Saved with the design; one
 /// undo step. The viewport turns to the face that was set (Home after a reset). Give `set` or
 /// `reset: true`, not both.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewFrameParams {
     /// The face the view becomes: front or top. Needs `camera`. Refused while the view is midway
@@ -2286,7 +2286,7 @@ impl JsonSchema for AuthorPath {
 /// Move a sketch to another plane, keeping its geometry and its dimension names: an origin or
 /// construction plane, an explicit plane, or a planar face of the model. A face it follows is
 /// refused where the sketch's own geometry would depend on later features. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
 pub struct RedefineSketchParams {
     // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
@@ -2329,7 +2329,7 @@ pub enum SketchFlip {
 }
 
 /// The in-plane axis a half turn is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::DeserializePath, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FlipAxis {
     X,
@@ -2381,7 +2381,7 @@ pub struct RenamedBody {
 }
 
 /// Search the Browser by name, as its search field does. Give `text`, `kinds` or both. Read-only.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::DeserializePath, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FindParams {
     /// What the names hold. Default: every name of the `kinds` given.

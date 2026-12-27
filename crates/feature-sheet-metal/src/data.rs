@@ -15,7 +15,7 @@ pub use solidcraft_math::{Rigid2, Rigid3};
 
 /// A sheet metal part's surfaces: the panels and the joints between them. The material lies on
 /// the side of the sheet that a chart's `u × v` points to, `thickness` deep.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Sheet {
     pub thickness: f64,
     /// Where the neutral surface lies through the thickness, as a fraction of it from the
@@ -35,7 +35,7 @@ pub struct Sheet {
 /// a panel it reaches (the chart the development places: a roll's neutral one), and it is cut
 /// from every piece of the flat it reaches, bends' zones included. What it leaves of a zone bends
 /// where it still joins both panels, and is a tab of the one panel it joins otherwise.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Cut {
     pub panel: usize,
     pub region: Region2,
@@ -46,7 +46,7 @@ pub struct Cut {
 /// them first. It is centered where the two zones' center lines cross, `size` across: a round,
 /// or the four-sided relief whose sides run along the two bends, `size` apart. A notch or a tear
 /// is the bends' own ends (see [`Relief`]), and cuts nothing more.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Corner {
     /// The two bend joints.
     pub joints: [usize; 2],
@@ -55,7 +55,7 @@ pub struct Corner {
 }
 
 /// The shape of a corner's relief (see [`Corner`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum CornerRelief {
     Notch,
     Tear,
@@ -67,7 +67,7 @@ pub enum CornerRelief {
 /// on the panel keeps its place on the surface, and the surface's flow (its parameter lines)
 /// carries to the flat exactly. An empty region is a panel with no material of its own, which
 /// still carries the joints on it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Panel {
     pub name: String,
     pub surface: Surface,
@@ -79,7 +79,7 @@ pub struct Panel {
 /// through its neutral surface, as a bend does, so a roll and a bend of one radius give the same
 /// flat. The parameters run so that the material lies on the side their `u x v` points to. Each
 /// kind's flat has a closed form; a free-form surface's has none, and is no panel's.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum Surface {
     /// A planar panel: its parameters are its plane's coordinates.
     #[default]
@@ -95,7 +95,7 @@ pub enum Surface {
 /// Where a joint lies on one of its panels: a straight line in the panel's parameters, through
 /// `origin` along the unit `dir`. The two anchors of a joint are the same line on the sheet,
 /// with the same origin and direction, and the `a` panel's material lies on the left of it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Anchor {
     pub panel: usize,
     pub origin: Vec2,
@@ -103,7 +103,7 @@ pub struct Anchor {
 }
 
 /// Two panels meeting along a line.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Joint {
     pub a: Anchor,
     pub b: Anchor,
@@ -111,7 +111,7 @@ pub struct Joint {
 }
 
 /// What a joint is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum JointKind {
     /// The sheet runs on from one panel to the other round a bend.
     Bend(Bend),
@@ -127,7 +127,7 @@ pub enum JointKind {
 /// panels' surfaces. At every point of the edge each panel is cut back from it, square to it on
 /// its own surface, by as much as its lap asks there: so a rip between two planes, round a
 /// roll's rim or along a curve across a cone is the one operation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Rip {
     /// The edge on each panel `(a, b)`, in its parameters: the same points of it, in order from
     /// the joint's start (its anchors' origin) to its end. Two make a straight edge.
@@ -157,7 +157,7 @@ pub struct ConvertedEdge {
 
 /// How a rip parts its panels: what each is cut back from the edge, given how far the sheet
 /// turns there and how thick it is.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum Lap {
     /// Each panel's metal kept `gap / 2` off the surface halfway between the two, through its
     /// whole thickness: a mitered corner, or a slit `gap` wide through a flat panel.
@@ -171,7 +171,7 @@ pub enum Lap {
 }
 
 /// A bend between two panels.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct Bend {
     /// How far the sheet turns, in radians, more than 0 and at most a half turn.
     pub angle: f64,
@@ -213,7 +213,7 @@ fn keeps_no_overhang(keeps: &[[bool; 2]; 2]) -> bool {
 
 /// What is cut at one end of a bend's zone, from both its panels alike. Reliefs are the bend's,
 /// never drawn on its panels: they move with its radius, its thickness and its ends.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum Relief {
     /// Nothing: past the end each panel keeps or trims its material as its tail says, so a kept
     /// tail is torn from the bend along the end.
@@ -248,7 +248,7 @@ pub enum Relief {
 }
 
 /// The line the anchors mark.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum Datum {
     /// The virtual sharp, where the two panels' surfaces would meet if the bend had no radius.
     /// Changing the radius moves neither panel. A half turn has no sharp.
@@ -261,14 +261,14 @@ pub enum Datum {
 /// The bend zone along its joint, in lengths along the anchors from their origin: where its
 /// edge on the `a` side starts and ends (`near`), and where its edge on the `b` side does
 /// (`far`). A square end has the same length in both; a torn end does not.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 pub struct ZoneEnds {
     pub near: (f64, f64),
     pub far: (f64, f64),
 }
 
 /// What a panel keeps beyond the bend zone's ends, between its anchor and its tangent line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 pub enum Tail {
     /// The panel's own outline: a base that runs on beside a shorter flange keeps its edge.
     Keep,

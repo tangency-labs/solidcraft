@@ -74,7 +74,7 @@ use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
@@ -102,7 +102,7 @@ const MAX_HOLES: usize = 10_000;
 const MAX_LENGTH_MM: f64 = 1e9;
 
 /// One hole, by persistent ids.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, solidcraft_derive::DeserializeDoc)]
 #[serde(deny_unknown_fields)]
 pub struct HoleRef {
     /// The Hole feature's id.
@@ -223,7 +223,7 @@ pub struct TextStyle {
 }
 
 /// Where a callout writes how many holes it describes, when more than one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, solidcraft_derive::DeserializePath)]
 #[serde(rename_all = "snake_case")]
 pub enum CountPlace {
     /// Before the first line, `2× ⌀6 THRU` (ISO 129-1).

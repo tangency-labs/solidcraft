@@ -25,7 +25,7 @@ const NUMBER_WITHOUT_UNIT: &str = "sheet.personal_rules.number_without_unit";
 /// A personal rule: a rule's name and values. Every length carries its unit, so the rule gives
 /// the same sheet in a millimetre or an inch design; `Thickness` and other expressions are kept
 /// as written.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, solidcraft_derive::DeserializePath)]
 struct Rule {
     name: String,
     thickness: String,
@@ -317,7 +317,7 @@ impl<'de> Deserialize<'de> for Library {
                 let mut library = Library::default();
                 for _ in 0..MAX_RULES {
                     let Some(row) = seq.next_element::<serde_json::Value>()? else { return Ok(library) };
-                    if let Ok(rule) = serde_json::from_value::<Rule>(row)
+                    if let Ok(rule) = solidcraft_geom::path_de::from_value::<Rule>(row)
                         && rule.validate().is_ok()
                         && library.find(&rule.name).is_none()
                     {

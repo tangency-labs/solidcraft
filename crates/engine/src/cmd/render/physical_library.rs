@@ -3,7 +3,6 @@
 use crate::schema::TypedContract;
 use crate::schema::render_library::{PhysicalPlan, PhysicalPrepareParams, PlannedCommand, PlannedMaterial};
 use crate::{Result, Session, params::bad};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::{
     physical_material::{PropertyData, ValidatedCard},
@@ -82,7 +81,7 @@ fn summary(profile: &Value, card: &Value) -> Value {
         "projection":{"status":"reference_only","native_projection_status":card["native_projection_status"],"physical_assignment":false,"render_optics":false},
         "property_count":profile["properties"].as_array().map_or(0,Vec::len)})
 }
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(default, deny_unknown_fields)]
 struct Query {
     kind: String,
@@ -99,7 +98,7 @@ impl Default for Query {
 }
 pub(super) fn list(params: &Value) -> Result<Value> {
     let command = "render.library.list";
-    let input: Query = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: Query = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if input.kind != "physical_profiles"
         || input.query.len() > 256
         || input.query.chars().any(char::is_control)
@@ -179,7 +178,7 @@ pub(super) fn associations(id: &str) -> Result<Value> {
     Ok(json!({"specifications":selected,"candidate_profiles":references,"auto_assign":false,"unknown_is_zero":false}))
 }
 pub(super) const PREPARE_CONTRACT: TypedContract<PhysicalPrepareParams> = TypedContract::new();
-#[derive(Deserialize)]
+#[derive(solidcraft_derive::DeserializePath)]
 #[serde(deny_unknown_fields)]
 struct Prepare {
     id: String,
@@ -188,7 +187,7 @@ struct Prepare {
 }
 pub(super) fn prepare(_s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.physical.prepare";
-    let input: Prepare = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let input: Prepare = solidcraft_geom::path_de::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if !input.acknowledge_reference
         || input.name.trim() != input.name
         || input.name.is_empty()
