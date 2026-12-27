@@ -722,6 +722,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   or, failing every face of the vertex's faces, by the plane of a cap of an edge at the vertex (the
   step wall of a round tangent to an open face, between a ring's bore and outside: each wall's
   offset ends on an arc of that plane, `a_quarter_ring_with_a_rounded_open_end_shells`).
+  At a corner of a thickened sheet's rim, where nothing else closes the gap, it is the section by
+  the plane of the corner and the gap's two ends, the plane of the cap made there (`rim_corner_bridge`,
+  a curved sheet that runs on past the end of the one it joins).
   It is straight where a proved bound puts the whole segment within the gap's tolerance of the
   face's extended surface and of the holding face's, one tolerance for both, so that the two
   faces close the gap alike. The first try asks only the face itself, and takes the segment that
