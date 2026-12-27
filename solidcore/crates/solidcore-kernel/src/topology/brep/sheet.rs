@@ -541,14 +541,7 @@ pub fn merged_faces(k: &mut Kernel, b: &Brep) -> Result<Merged> {
             .as_ref()
             .ok_or_else(|| SolidError::topology(OP_MERGED, TopologyFailure::EdgeWithoutCurve))?;
         let middle = curve.evaluate_point(k, record.interval.mid())?;
-        let mut on = Vec::new();
-        for eu in crate::topology::edge::edgeuses(&c, ce, None, None)? {
-            if let Some(f) = crate::topology::edgeuse::p1::face(&c, eu)? {
-                if !on.contains(&f) {
-                    on.push(f);
-                }
-            }
-        }
+        let on = crate::topology::edge::faces(&c, ce, None)?;
         copied_edges.push((oe, ce, middle, on));
     }
     let mut copied_faces = Vec::new();

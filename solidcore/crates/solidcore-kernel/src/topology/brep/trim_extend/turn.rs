@@ -35,7 +35,7 @@ use crate::surface::cylinder_circle::Cylinder;
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::analytic_of;
 use crate::surface::surface::Surface;
-use crate::topology::brep::side_extend::faces_of;
+use crate::topology::edge;
 use crate::topology::face::p2 as fp2;
 use crate::topology::{Brep, EdgeId, FaceId};
 
@@ -158,7 +158,7 @@ fn joined_faces(k: &Kernel, b: &Brep, f: FaceId, on: &Cylinder) -> Result<Vec<Fa
     while let Some(&g) = found.get(next) {
         next += 1;
         for u in loops_of(k, b, g)?.iter().flatten() {
-            for h in faces_of(b, u.edge)? {
+            for h in edge::faces(b, u.edge, None)? {
                 if found.contains(&h) || other.contains(&h) {
                     continue;
                 }

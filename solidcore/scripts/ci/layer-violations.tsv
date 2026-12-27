@@ -229,8 +229,7 @@ crates/solidcore-kernel/src/surface/surface_cache/face_context.rs	topology	1
 crates/solidcore-kernel/src/surface/surface_cache/face_context.rs	topology::face::p2	1
 crates/solidcore-kernel/src/surface/surface_cache/face_context.rs	topology::face::p4	1
 crates/solidcore-kernel/src/sweep/section_blend.rs	query::api_queries	2
-crates/solidcore-kernel/src/sweep/section_blend.rs	topology	6
+crates/solidcore-kernel/src/sweep/section_blend.rs	topology	4
 crates/solidcore-kernel/src/sweep/section_blend.rs	topology::edge	2
 crates/solidcore-kernel/src/sweep/section_blend.rs	topology::edgeuse	1
-crates/solidcore-kernel/src/sweep/section_blend.rs	topology::edgeuse::p1	1
 crates/solidcore-kernel/src/sweep/section_blend.rs	topology::face::p2	3
