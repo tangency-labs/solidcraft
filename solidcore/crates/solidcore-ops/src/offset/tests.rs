@@ -10325,6 +10325,114 @@ fn a_ball_offsets_as_a_sheet() {
     assert_eq!(offset_sheet(&s, -10.0), Err(Error::Empty));
 }
 
+/// The faces of the solid `b` through `points` as one sheet, thickened by `t` along the solid's
+/// outward normals: a sound closed solid of the volume `want`, with `counts` faces, edges and
+/// vertices.
+#[track_caller]
+fn sheet_thickens(b: &Body, points: &[[f64; 3]], t: f64, want: f64, counts: [usize; 3]) {
+    let o = order(b);
+    let kept: Vec<usize> = points.iter().map(|&p| through(b, &o, p)).collect();
+    let others: Vec<usize> = (0..o.faces.len()).filter(|i| !kept.contains(i)).collect();
+    let sheet = crate::trim::remove_faces(b, &o, &others).unwrap();
+    thicken(&sheet, t, false).unwrap_or_else(|e| panic!("by {t}: {e:?}"));
+    let report = sheet.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "by {t}: {}", report.text);
+    assert!(sheet.is_manifold_solid().unwrap(), "by {t}");
+    let v = volume(&sheet);
+    assert!(rel(v, want) < 1e-9, "by {t}: {v} not {want}");
+    assert_eq!(sheet.counts().unwrap(), counts, "by {t}");
+}
+
+/// solidcraft#41784: a 50 x 50 floor with a wall 10 high on a part of one side, thickened to
+/// both sides. Away from the corner between them the triangles that close the wall's ends bound
+/// the solid; into the corner they lie in the floor's material, and the solid was left open.
+///
+/// The volume is the two slabs, with the square `t` x `t` along the crease added outside and
+/// counted once inside. Inside, the floor's side runs on into the wall's back, and the wall
+/// stands on the floor's new top. Outside each end of the wall has its triangle.
+#[test]
+fn a_wall_on_a_part_of_a_floors_side_thickens_to_both_sides() {
+    all_fixes();
+    let floor = make_box([0.0, 0.0, -10.0], [50.0, 50.0, 10.0]).unwrap();
+    for ([from, to], inside, outside) in [
+        ([10.0, 40.0], [12, 28, 18], [14, 30, 18]),
+        ([0.0, 20.0], [10, 23, 15], [11, 24, 15]),
+    ] {
+        let length = to - from;
+        let post = make_box([50.0, from, -10.0], [10.0, length, 20.0]).unwrap();
+        let b = crate::boolean::union_copies(&floor, &post)
+            .unwrap()
+            .unwrap();
+        let points = [[25.0, 25.0, 0.0], [50.0, 0.5 * (from + to), 5.0]];
+        for t in [0.5, 2.0] {
+            let slabs = t * (2500.0 + 10.0 * length);
+            sheet_thickens(&b, &points, t, slabs - t * t * length, inside);
+            sheet_thickens(&b, &points, -t, slabs + t * t * length, outside);
+        }
+    }
+}
+
+/// solidcraft#41784: the same where the floor runs on into a round past the wall's end: a floor
+/// 50 x 50 with a round of radius 10 over 0.4 radians tangent to its side x = 50, and a wall
+/// 10 high along its side y = 0, which ends where the round starts.
+#[test]
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn a_wall_that_ends_where_the_floor_bends_thickens_to_both_sides() {
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    all_fixes();
+    let on_round = |a: f64| [50.0 + 10.0 * det::sin(a), 10.0 - 10.0 * det::cos(a)];
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    };
+    let end = on_round(0.4);
+    let section = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line([0.0, -10.0], [end[0], -10.0]),
+                line([end[0], -10.0], end),
+                Seg2::Arc {
+                    center: Vec2::new(50.0, 10.0),
+                    radius: 10.0,
+                    start: 0.4 - 0.5 * PI,
+                    sweep: -0.4,
+                },
+                line([50.0, 0.0], [0.0, 0.0]),
+                line([0.0, 0.0], [0.0, -10.0]),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    // its normal is -y, so the block runs from y = 0 to y = 50
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let floor =
+        extrude_planar_regions(&upright, std::slice::from_ref(&section), -50.0, 0.0).unwrap();
+    let post = make_box([0.0, -10.0, -10.0], [50.0, 10.0, 20.0]).unwrap();
+    let b = crate::boolean::union_copies(&floor, &post)
+        .unwrap()
+        .unwrap();
+    let round = on_round(0.2);
+    let points = [
+        [25.0, 25.0, 0.0],
+        [round[0], 25.0, round[1]],
+        [25.0, 0.0, 5.0],
+    ];
+    for t in [0.5, 2.0] {
+        // a ring of 0.4 radians, 50 wide, between the radii 10 and `r`
+        let ring = |r: f64| 0.2 * (100.0 - r * r).abs() * 50.0;
+        let slabs = t * (2500.0 + 500.0);
+        let inside = slabs + ring(10.0 - t) - t * t * 50.0;
+        let outside = slabs + ring(10.0 + t) + t * t * 50.0;
+        sheet_thickens(&b, &points, t, inside, [12, 27, 17]);
+        sheet_thickens(&b, &points, -t, outside, [13, 28, 17]);
+    }
+}
+
 /// A Y of three walls meeting along one edge (a sheet, not manifold there): thickened, its
 /// result is no closed manifold solid. Refused by the plain call's topology test as `NotSolid`,
 /// the sheet as it came in.
