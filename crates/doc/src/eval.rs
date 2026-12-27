@@ -28,7 +28,7 @@ use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
-use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
+use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles, find_profiles_without_closing_lines};
 
 use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
@@ -851,6 +851,13 @@ impl ModelBody {
             list.truncate(EDGES_KEPT);
         }
         found
+    }
+
+    /// Edge `index`'s midpoint and length on its exact curve, never on the polyline
+    /// [`ModelBody::edge_measures`] falls back on: `None` where the kernel gives no exact curve or no
+    /// measure.
+    pub fn exact_edge_measure(&self, index: usize) -> Option<(Vec3, f64)> {
+        exact_mid_and_length(&self.body, index)
     }
 
     /// A box around the body without meshing it ([`Body::outline_bounds`]), worked out once.
@@ -2528,6 +2535,7 @@ impl GrownFaces {
     pub fn notice(&self) -> String {
         let n = self.faces.len();
         let why = match (self.growth, n) {
+            (kernel::Growth::Continued, _) => "the rest of the same curved face",
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
             (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
@@ -5338,6 +5346,12 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
 /// Mirror among them copies.
 fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
+    copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }))
+}
+
+/// Whether copying `features` copies a feature `wanted` holds for, also one that a copied Pattern
+/// or Mirror among them copies.
+fn copies_kind(doc: &Document, features: &[FeatureId], wanted: impl Fn(&FeatureKind) -> bool) -> bool {
     let mut left = features.to_vec();
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = left.pop() {
@@ -5345,7 +5359,7 @@ fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
             continue;
         }
         match doc.feature(id.0).map(|f| &f.kind) {
-            Some(FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) => return true,
+            Some(kind) if wanted(kind) => return true,
             Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => left.extend(features.iter().copied()),
             _ => {}
         }
@@ -5389,6 +5403,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Copies of a fillet or chamfer rebuild once on open: development builds before this one
         // skipped a copy whose edges did not match (#27935), and that cached result is not this one.
         "patterned-blend-nearest-edges-27935".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, bodies, join: false, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+        && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Rib { new_body: true, .. }))
+    {
+        // Copies of a separate rib or web saved before #38232 could overlap each other: they
+        // rebuild once.
+        "separate-rib-copies-apart-38232".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
@@ -8640,7 +8662,8 @@ impl EvalKey {
 }
 
 /// What the naming depth adds to a feature's keys: nothing up to the limit, past which the bodies
-/// it makes name their faces by position. Every body before it counts, so features it reads
+/// it makes take no name from geometry, and one without an exact history names its faces by
+/// position. Every body before it counts, so features it reads
 /// nothing of put it past the limit: a result named one way is not kept where the design
 /// evaluated afresh names it the other, and the references to it find other faces or none (#20956).
 fn depth_digest(st: &ModelState) -> u64 {
@@ -24318,7 +24341,14 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     // private sketch so Extrude and other consumers still exclude construction geometry.
     // Only when the sketch has no closed profile without it: a sketch that already has
     // profiles keeps its saved profile numbers, so existing designs revolve as before.
-    if ss.profiles.is_empty()
+    // Profiles that a construction line or centerline closes don't count as such: they are
+    // offered to every feature, and with them an outline that another helper line closes would
+    // be turned as well.
+    let helpers: std::collections::HashSet<&str> =
+        ss.sketch.curves.iter().filter(|c| c.construction || c.centerline).map(|c| c.id.as_str()).collect();
+    let by_helper = |p: &Profile| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()).any(|id| helpers.contains(id.as_str()));
+    let none_drawn = ss.profiles.iter().all(by_helper);
+    if none_drawn
         && let AxisRef::SketchLine { curve, sketch: owner } = axis
         && owner.is_none_or(|owner| owner == sketch.0)
         && let Some(line) = ss.sketch.curves.iter_mut().find(|c| c.id == *curve)
@@ -24328,7 +24358,10 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     {
         line.centerline = false;
         line.construction = false;
-        ss.profiles = find_profiles(&ss.sketch);
+        let by_axis = find_profiles_without_closing_lines(&ss.sketch);
+        if !by_axis.is_empty() {
+            ss.profiles = by_axis;
+        }
     }
 }
 
@@ -35096,6 +35129,10 @@ fn replay_planned(
             } else {
                 Vec::new()
             };
+            // The copies stay bodies of their own, so no two may hold the same material. Copies the
+            // pattern joins are united whole.
+            let separate = *new_body && !matches!(f.kind, FeatureKind::Pattern { join: true, .. });
+            let mut earlier = Vec::new();
             let mut why_buried = None;
             for placement in placements {
                 if *new_body && !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
@@ -35121,7 +35158,16 @@ fn replay_planned(
                         None
                     };
                     // Each copy's faces are named as the rib's, with the instance.
-                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None });
+                    let copy = Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None };
+                    copies.push(if separate {
+                        let bounds = more::exact_box(&copy.body);
+                        let beside = more::rib_copy_beside(copy.clone(), &bounds, &earlier)?;
+                        // A copy cut by this one is not a copy of the same instance.
+                        earlier.push((bounds, copy.uncopied()));
+                        beside
+                    } else {
+                        copy
+                    });
                 }
             }
             // With the original buried too there is no wall anywhere: refused.
