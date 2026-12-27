@@ -1,0 +1,1 @@
+offset: two tori about one axis cross in the exact circles their surfaces meet in, stored as circles, where the crossing was a curve fitted to them (#29892)
