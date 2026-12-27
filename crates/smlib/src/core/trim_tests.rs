@@ -422,3 +422,33 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     }
     assert_eq!(plate_faces.len(), 7);
 }
+
+/// A call out of the fuel its caller gave it is stopped work, told from a refusal by its type, for
+/// the calls of every family of refusals; with fuel enough it answers. A plain failure of the
+/// kernel stays the text it was, and a call made inside another is no stop.
+#[test]
+fn a_call_out_of_fuel_is_stopped_not_refused() {
+    use solidcore_ops::Error as Ops;
+    use solidcore_ops::fuel::{Fuel, within};
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = within(Fuel::Limit(0), || super::trim::face_points(&b)).unwrap_err();
+    assert!(matches!(e, Error::Refused(Ops::OutOfFuel { op: "face_internal_points", limit: 0, .. })), "{e:?}");
+    assert!(e.is_stopped());
+    assert_eq!(within(Fuel::Limit(1 << 20), || super::trim::face_points(&b)).unwrap().len(), 6);
+
+    let spent = || Ops::OutOfFuel { op: "copy", spent: 11, limit: 10 };
+    for kind in [super::call::error, super::blend::refused] {
+        for detail in [None, Some("copy: gave up".to_owned())] {
+            assert_eq!(kind("smlib_copy", spent(), detail), Error::Refused(spent()));
+        }
+        assert_eq!(kind("smlib_copy", Ops::Cancelled, None), Error::Cancelled("smlib_copy"));
+        let changed = kind("smlib_copy", Ops::ChangedMeanwhile, None);
+        assert_eq!(changed, Error::Solidcore(format!("smlib_copy: {}", Ops::ChangedMeanwhile)));
+        assert!(!changed.is_stopped() && !kind("smlib_copy", Ops::Reentered, None).is_stopped());
+    }
+    assert!(Error::Cancelled("smlib_copy").is_stopped());
+    assert!(Error::RefusedWithDiagnostic { refusal: spent(), diagnostic: String::new() }.is_stopped());
+    for e in [Error::Argument, Error::NotSolid, Error::Status(1001), Error::Refused(Ops::NoRoom), Error::Refused(Ops::Reentered)] {
+        assert!(!e.is_stopped(), "{e:?}");
+    }
+}

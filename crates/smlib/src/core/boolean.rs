@@ -90,7 +90,7 @@ pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option
     match retry {
         ok @ Ok(Some(_)) => ok,
         ok @ Ok(None) if op == BooleanOp::Intersect => ok,
-        Err(e @ Error::Cancelled(_)) => Err(e),
+        Err(e) if e.is_stopped() => Err(e),
         _ => first,
     }
 }
@@ -144,7 +144,7 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
     let tb = super::history::tag(sb, 1)?;
     match call::ops_on("SmApiBoolean", &operands(&[sa, sb]), || ops::union_copies(&ta, &tb)) {
         ok @ Ok(Some(_)) => ok,
-        Err(e @ Error::Cancelled(_)) => Err(e),
+        Err(e) if e.is_stopped() => Err(e),
         _ => first,
     }
 }
@@ -185,7 +185,7 @@ pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
             let fresh = copies(bodies)?;
             match union_one_by_one(fresh) {
                 Ok(b) => Ok(b),
-                Err(e @ Error::Cancelled(_)) => Err(e),
+                Err(e) if e.is_stopped() => Err(e),
                 Err(_) => Err(first),
             }
         }
@@ -252,7 +252,7 @@ pub(crate) fn union_all_tagged(bodies: &[&Body]) -> Result<Body> {
             let fresh = tag_all()?;
             match union_one_by_one(fresh) {
                 Ok(b) => Ok(b),
-                Err(e @ Error::Cancelled(_)) => Err(e),
+                Err(e) if e.is_stopped() => Err(e),
                 Err(_) => Err(first),
             }
         }

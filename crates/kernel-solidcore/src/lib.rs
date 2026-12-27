@@ -1084,14 +1084,10 @@ impl<T: Cause + ?Sized> Cause for &T {
 }
 
 /// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
-/// than an answer about the input; a call made inside another stays a failure
-/// ([`crate::body::ops_stopped`]).
+/// than an answer about the input ([`solidcraft_smlib::Error::is_stopped`]); a call made inside
+/// another stays a failure, as for [`crate::body::ops_stopped`].
 pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
-    match e {
-        solidcraft_smlib::Error::Cancelled(_) => true,
-        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
-        _ => false,
-    }
+    e.is_stopped()
 }
 
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught

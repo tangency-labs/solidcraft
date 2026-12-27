@@ -224,6 +224,14 @@ impl Error {
         }
     }
 
+    /// Whether the work was stopped (cancelled, or out of the fuel its caller gave it) rather than
+    /// answered: it says nothing of the input. A call made inside another
+    /// ([`solidcore_ops::Error::Reentered`]) is a failure, no stop.
+    pub fn is_stopped(&self) -> bool {
+        use solidcore_ops::Error as Ops;
+        matches!(self, Error::Cancelled(_)) || self.stands_for(|e| matches!(e, Ops::Cancelled | Ops::OutOfFuel { .. }))
+    }
+
     /// A kernel failure with no type yet ([`solidcore_ops::Error::is_generic_kernel_failure`]).
     pub fn is_generic_kernel_failure(&self) -> bool {
         self.stands_for(solidcore_ops::Error::is_generic_kernel_failure)

@@ -376,7 +376,7 @@ pub(crate) fn would_keep(what: &str, body: &Body, operands: &[&Body]) -> Result<
         };
         match &check {
             Ok(c) => know(o, |k| k.check = Some(c.clone())),
-            Err(solidcraft_smlib::Error::Cancelled(_)) => return check.map(|_| false).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+            Err(e) if crate::smlib_stopped(e) => return Err(crate::smlib_error(format!("{what}: check"), e)),
             Err(_) => {}
         }
         checks.push(check);
@@ -909,15 +909,14 @@ fn smlib_edge_of(order: Option<&solidcraft_smlib::history::Order>, e: usize) -> 
 /// of it: `Ok(Some(true))` when the curve fails one ([`CURVE_SHAPE_TESTS`]), `Ok(None)` when it
 /// passes them all, `Err` when the verdict cannot be had — the record's edge order cannot be
 /// proven ([`smlib_record_ordered`] failing, [`smlib_edge_of`] `None`), or the local check
-/// failed. A cancellation comes out as `Err(Some(..))` so it reaches the caller as one
-/// ([`solidcraft_smlib::Error::Cancelled`]); any other failure is `Err(None)`, a refusal rather
-/// than a pass.
+/// failed. Stopped work comes out as `Err(Some(..))` so it reaches the caller as that
+/// ([`crate::smlib_stopped`]); any other failure is `Err(None)`, a refusal rather than a pass.
 fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Option<bool>, Option<solidcraft_smlib::Error>> {
     let (brep, order) = crate::native::smlib_record_ordered(body.record()).map_err(|_| None)?;
     let at = smlib_edge_of(order.as_ref(), e).ok_or(None)?;
     match brep.check_local(&[], &[at], CheckLevel::All) {
         Ok(check) => Ok(has_curve_shape_failure(&check.text).then_some(true)),
-        Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(Some(e)),
+        Err(e) if crate::smlib_stopped(&e) => Err(Some(e)),
         Err(_) => Err(None),
     }
 }
@@ -956,7 +955,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
             // a clean result edge has nothing to waive
             Ok(None) | Ok(Some(false)) => continue,
             Ok(Some(true)) => {}
-            Err(Some(cancelled)) => return Err(cancelled),
+            Err(Some(stopped)) => return Err(stopped),
             Err(None) => return Ok(false),
         }
         // The curve is the operands' own only where its history says an operand edge made it, and
@@ -968,7 +967,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
             match edge_fails_curve_shape_test(operand, *edge) {
                 Ok(Some(true)) => carried = true,
                 Ok(None) | Ok(Some(false)) => {}
-                Err(Some(cancelled)) => return Err(cancelled),
+                Err(Some(stopped)) => return Err(stopped),
                 Err(None) => return Ok(false),
             }
         }

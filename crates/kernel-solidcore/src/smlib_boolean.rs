@@ -457,7 +457,7 @@ mod smlib {
                     match (retry_a, retry_b) {
                         (Ok(ra), Ok(rb)) => match ra.boolean_tagged(&rb, kind) {
                             ok @ Ok(Some(_)) => ok,
-                            Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(e),
+                            Err(e) if crate::smlib_stopped(&e) => Err(e),
                             _ => first,
                         },
                         _ => first,
