@@ -1022,14 +1022,7 @@ pub fn trim_faces_by_curves(
     points: &[[f64; 3]],
     tolerance: f64,
 ) -> Result<Body> {
-    let curves = chains
-        .iter()
-        .map(|(_, c)| c.len())
-        .fold(0usize, usize::saturating_add);
-    if chains.is_empty()
-        || chains.iter().any(|(_, c)| c.is_empty())
-        || curves > MAX_CURVES
-        || !tolerance_ok(tolerance)
+    if !face_chains_ok(chains, tolerance)
         || points.is_empty()
         || points.len() > MAX_PICKS
         || points.iter().flatten().any(|x| !x.is_finite())
@@ -1041,6 +1034,38 @@ pub fn trim_faces_by_curves(
     })??;
     let lines: HashSet<EdgeId> = lines.into_iter().collect();
     keep_picked(Body::new(cut), &lines, points, pick_tolerance)
+}
+
+/// A copy of `body` with each face cut along its own `chains`, as [`trim_faces_by_curves`] cuts
+/// it, and every piece kept: its history says which face each piece is of, so a caller that takes
+/// some away goes by the face, not by a point another sheet of the body may hold too.
+///
+/// # Errors
+/// As [`trim_faces_by_curves`], but for its points.
+pub fn split_faces_by_curves(
+    body: &Body,
+    chains: &[(usize, Vec<Curve>)],
+    tolerance: f64,
+) -> Result<Body> {
+    if !face_chains_ok(chains, tolerance) {
+        return Err(Error::Argument);
+    }
+    let (cut, ..) = run_on("split_faces_by_curves", &[("brep", body)], |k| {
+        cut_faces(k, body, chains, tolerance)
+    })??;
+    Ok(Body::new(cut))
+}
+
+/// Whether `chains`, each for a face, and `tolerance` are such as [`cut_faces`] takes.
+fn face_chains_ok(chains: &[(usize, Vec<Curve>)], tolerance: f64) -> bool {
+    let curves = chains
+        .iter()
+        .map(|(_, c)| c.len())
+        .fold(0usize, usize::saturating_add);
+    !chains.is_empty()
+        && chains.iter().all(|(_, c)| !c.is_empty())
+        && curves <= MAX_CURVES
+        && tolerance_ok(tolerance)
 }
 
 /// [`trim_faces_by_curves`]'s cut ([`DroppedCut`]), its lines found as [`cut_dropped`]'s are.

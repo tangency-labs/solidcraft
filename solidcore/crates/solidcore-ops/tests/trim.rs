@@ -17,9 +17,9 @@ use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCo
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
     edge_cut_lands, remove_faces, split_edges, split_edges_at, split_face_by_curves,
-    trim_by_dropped_curves, trim_faces_by_curves, trim_sheet, trim_sheet_by_solid, CutAt, CutMade,
-    EdgeCut, Lands, Region, SolidKeep, MAX_PICKS, SHEET_ON_THE_SOLID_BOUNDARY,
-    SOLID_PICK_ON_THE_BOUNDARY,
+    split_faces_by_curves, trim_by_dropped_curves, trim_faces_by_curves, trim_sheet,
+    trim_sheet_by_solid, CutAt, CutMade, EdgeCut, Lands, Region, SolidKeep, MAX_PICKS,
+    SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY,
 };
 use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
 use solidcore_record::brep::{Brep as Record, Surface};
@@ -1013,6 +1013,25 @@ fn chains_named_for_a_face_cut_that_face_in_every_piece_they_can() {
         trim_faces_by_curves(&floor, &[(1, across(4.0))], &[[2.0, 5.0, 0.0]], TOL).err(),
         Some(Error::Argument)
     );
+}
+
+/// Every piece kept: the 10 square floor cut across at x = 4 and x = 8 is three pieces, 100 in all,
+/// each a piece of the one face there was. A chain with no curve is refused.
+#[test]
+fn faces_split_by_curves_keep_every_piece() {
+    let floor = planar_faces(&polygon(&[
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ]))
+    .unwrap();
+    let across = |x: f64| (0, vec![line([x, 0.0, 0.0], [x, 10.0, 0.0])]);
+    let split = split_faces_by_curves(&floor, &[across(4.0), across(8.0)], TOL).unwrap();
+    assert_eq!(split.counts().unwrap()[0], 3);
+    assert!(rel(area(&split), 100.0) < 1e-9, "{}", area(&split));
+    let empty = split_faces_by_curves(&floor, &[(0, vec![])], TOL);
+    assert_eq!(empty.err(), Some(Error::Argument));
 }
 
 /// What a dropped-curve trim refuses: a curve that bounds nothing (an open line that stops

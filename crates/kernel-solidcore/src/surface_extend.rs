@@ -2070,7 +2070,9 @@ fn was_stopped(_e: &KernelError) -> bool {
 /// or at the gap its edges need. Joined there, the extension has no far edge that would tell a
 /// target it runs past from one it ends at. So with the sheet [`Crossed::Kept`] that length, and any
 /// as near it as [`CLOSING`] says, is too long, and the search goes on between the longest that missed
-/// and it.
+/// and it. Nor is a cut that keeps part of the far edge taken at any length: the plane through a
+/// point is never narrower than the extension, so there the extension never ends at it. Where some of the
+/// extension meets the target and no length ends at it all along, that is said ([`never_all_along`]).
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode, crossed: Crossed) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
@@ -2081,7 +2083,9 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     let mut shortened = false;
     // the length at which the extension closes on the sheet itself, once the kernel names it
     let mut closes: Option<f64> = None;
-    let attempt = |length: f64| -> Attempted<Option<(Body, BTreeSet<usize>)>> {
+    // what the lengths that did not end at the target did, and whether one failed otherwise
+    let (mut across, mut partly, mut other) = (None, false, false);
+    let mut attempt = |length: f64| -> Attempted<Option<(Body, BTreeSet<usize>)>> {
         if closes.is_some_and(|turn| turn - length <= CLOSING * turn.max(2.0 * body.size())) {
             return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
         }
@@ -2093,7 +2097,15 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             }
         })?;
         let cut = match cut_back(body, &long, &grown, tool, crossed) {
-            Ok(cut) => cut,
+            Ok(Ok(cut)) => cut,
+            Ok(Err(not)) => {
+                partly |= matches!(not, NotCut::Partly { cut: true, .. } | NotCut::Across { cut: true, .. });
+                if let NotCut::Across { .. } = not {
+                    across = Some(not.error());
+                }
+                missed.get_or_insert(not.error());
+                return Ok(None);
+            }
             Err(e @ KernelError::Invalid(_)) => {
                 missed.get_or_insert(e);
                 return Ok(None);
@@ -2101,12 +2113,27 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             Err(e) => return Err(e.into()),
         };
         // short of the longest, a cut that keeps part of the far edge may only be too short
-        if (shortened || length < longest) && keeps_far_edge(body, &long, &grown_in(&long, &grown)?, &cut, far_tolerance(body.size(), length))? {
+        if (crossed == Crossed::Kept || shortened || length < longest)
+            && keeps_far_edge(body, &long, &grown_in(&long, &grown)?, &cut, far_tolerance(body.size(), length))?
+        {
+            partly = true;
             return Ok(None);
         }
         Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
     };
-    let out = match searched(first, longest, "target", attempt)? {
+    let found = searched(first, longest, "target", |length| attempt(length).inspect_err(|r| other |= !too_long(r)));
+    if crossed == Crossed::Kept && !other && !matches!(found, Ok(Reach::Cut(_))) {
+        if partly && (closes.is_some() || across.is_none()) {
+            return Err(never_all_along(tool));
+        }
+        // where it closes round on the sheet first, that is the reason, and `found` says it
+        if closes.is_none()
+            && let Some(across) = across
+        {
+            return Err(across);
+        }
+    }
+    let out = match found? {
         Reach::Cut(cut) => cut,
         Reach::Missed => {
             return Err(
@@ -2140,13 +2167,12 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
 /// were is kept ([`parts_crossed`]) and the extension alone is cut ([`cut_off`]), no line left across
 /// a face; where what is kept past the crossing holds on to the extension there (the tool crosses
 /// the picked edge itself, or meets the extension nowhere past it), it is refused.
-fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool, crossed: Crossed) -> Result<Body> {
+fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool, crossed: Crossed) -> Result<std::result::Result<Body, NotCut>> {
     let origin = face_origins(long)?;
     let grows = |f: &usize| origin.get(*f).is_some_and(|o| grown.contains(o));
     let faces: Vec<usize> = connected_faces(long.record()).into_iter().filter(|s| s.iter().any(grows)).flatten().collect();
     let listed: BTreeSet<usize> = faces.iter().copied().collect();
-    let missed = || KernelError::Invalid("the target never meets the extension: it doesn't cross the faces grown past the picked edges".into());
-    let (split, map, made) = crate::splitface::split_counted_if_crossed(long, &faces, tool)?.ok_or_else(missed)?;
+    let Some((split, map, made)) = crate::splitface::split_counted_if_crossed(long, &faces, tool)? else { return Ok(Err(NotCut::Missed)) };
     let uncut: BTreeSet<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();
     let (region, count) = crate::splitface::regions(&split, tool)?;
     let mut wanted = vec![false; count];
@@ -2185,30 +2211,74 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool, crossed
     let (off, on) = (body.size().max(1e-6) * 1e-3, split.size().max(1e-6) * 1e-9);
     for &f in faces.iter().filter(|f| grows(f)) {
         let was = origin.get(f).copied().unwrap_or(f);
-        let not_cut = || {
-            KernelError::Invalid(if parts.is_empty() {
-                format!("the target doesn't cut the extension of face {was} off: it misses it, or crosses only part of it")
-            } else {
-                format!("the target crosses the surface itself, and the extension of face {was} doesn't end at it past the picked edge")
-            })
-        };
+        let not_cut = |cut: bool| if parts.is_empty() { NotCut::Partly { was, cut } } else { NotCut::Across { was, cut } };
         if map.iter().zip(&kept).all(|(of, k)| *of != f || *k) {
-            return Err(not_cut());
+            return Ok(Err(not_cut(false)));
         }
         for p in added_corners(body, long.record(), f, was, off)? {
             let reached = split.faces_within(p, on)?.iter().any(|(piece, _)| map.get(*piece) == Some(&f) && kept.get(*piece) == Some(&true));
             if reached {
-                return Err(not_cut());
+                return Ok(Err(not_cut(true)));
             }
         }
     }
     if !parts.is_empty() {
-        return cut_off(body, long, &split, &map, &kept, &parts, reach);
+        let out = cut_off(long, &split, &map, &kept, reach)?;
+        holds_whole(body, &out, off)?;
+        return Ok(Ok(out));
     }
     let dropped: Vec<usize> = kept.iter().enumerate().filter(|(_, k)| !**k).map(|(i, _)| i).collect();
     // The split's lines are the cut back, which the pieces kept do not keep.
     let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(&split, &dropped)? };
-    Ok(crate::record::after(trimmed, &split, &crate::record::counts(&[long])))
+    if crossed == Crossed::Kept {
+        holds_whole(body, &trimmed, off)?;
+    }
+    Ok(Ok(crate::record::after(trimmed, &split, &crate::record::counts(&[long]))))
+}
+
+/// Why an extension of one length is not cut at the target ([`cut_back`]): another length may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotCut {
+    /// The target crosses none of the faces grown.
+    Missed,
+    /// It leaves some of the far end of the face that was `was` standing, or cuts nothing off it
+    /// (`cut`: whether it cuts something off).
+    Partly { was: usize, cut: bool },
+    /// The same, with the target crossing the sheet as it was, which is kept.
+    Across { was: usize, cut: bool },
+}
+
+impl NotCut {
+    fn error(self) -> KernelError {
+        KernelError::Invalid(match self {
+            NotCut::Missed => "the target never meets the extension: it doesn't cross the faces grown past the picked edges".into(),
+            NotCut::Partly { was, .. } => format!("the target doesn't cut the extension of face {was} off: it misses it, or crosses only part of it"),
+            NotCut::Across { was, .. } => {
+                format!("the target crosses the surface itself, and the extension of face {was} doesn't end at it past the picked edge")
+            }
+        })
+    }
+}
+
+/// The refusal of an extension ([`Crossed::Kept`]) that meets its target `tool` with some of its new
+/// edge, where no length ends there all along (a cone's narrow end never gets as far from the edge
+/// as its wide one).
+fn never_all_along(tool: &SplitTool) -> KernelError {
+    let target = if let SplitTool::Plane(_) = tool { "the plane through the point" } else { "its target" };
+    KernelError::Invalid(format!(
+        "the extension never ends at {target} all along the edge: part of it never gets that far. Extend it by a distance instead"
+    ))
+}
+
+/// That `out`, an extension of `body` cut back, holds the sheet as it was: every corner of it and a
+/// point inside each of its faces, within `reach`.
+fn holds_whole(body: &Body, out: &Body, reach: f64) -> Result<()> {
+    let corners = body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
+    let held: Vec<Vec3> = corners.chain(crate::surface_untrim::face_points(body)?).collect();
+    if out.face_distances_near_each(&held, reach, |near| near.iter().any(|(_, d)| *d <= reach))?.contains(&false) {
+        return Err(failed("cut back", "the result has lost a part of the surface"));
+    }
+    Ok(())
 }
 
 /// The piece of face `f` that holds `p`: the nearest within `reach` of the faces of `split` that
@@ -2222,30 +2292,18 @@ fn piece_holding(split: &Body, map: &[usize], f: usize, p: Vec3, reach: f64) -> 
 
 /// Of the faces `cut` of an extension of `body` (`origin` naming the face of `body` each is), those
 /// that `tool` parts as they were before they grew too, each with a point inside every part. Empty
-/// where it crosses none of them. A part whose inside lies on a plane itself, within the bodies'
-/// tolerance, is no part of its own: a sliver where the plane runs along the face's edge.
+/// where it parts none of them.
 fn parts_crossed(body: &Body, origin: &[usize], cut: &[usize], tool: &SplitTool) -> Result<Vec<(usize, Vec3)>> {
     if cut.is_empty() {
         return Ok(Vec::new());
     }
     let was = |f: usize| origin.get(f).copied().ok_or_else(|| failed("cut back", format!("face {f} comes from no face")));
     let were = cut.iter().map(|f| was(*f)).collect::<Result<Vec<_>>>()?;
-    let (split, map) = match crate::splitface::split_if_crossed(body, &were, tool) {
-        Ok(Some(split)) => split,
-        // it crosses none of them, or ends inside them and parts nothing
-        Ok(None) | Err(KernelError::Invalid(_)) => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let a3 = |p: Vec3| [p.x, p.y, p.z];
-    let tol = on_tolerance(body, &split);
-    let beside = |p: &Vec3| match tool {
-        SplitTool::Plane(plane) => solidcore_ops::cylinder_wall::height_along(a3(*p), a3(plane.origin), a3(plane.normal())).abs() > tol,
-        _ => true,
-    };
+    let Some((split, map)) = crate::splitface::split_if_parted(body, &were, tool)? else { return Ok(Vec::new()) };
     let insides = crate::surface_untrim::face_points(&split)?;
     let mut out = Vec::new();
     for (f, was) in cut.iter().zip(&were) {
-        let parts: Vec<Vec3> = insides.iter().zip(&map).filter(|(p, of)| *of == was && beside(*p)).map(|(p, _)| *p).collect();
+        let parts: Vec<Vec3> = insides.iter().zip(&map).filter(|(_, of)| *of == was).map(|(p, _)| *p).collect();
         if parts.len() > 1 {
             out.extend(parts.into_iter().map(|p| (*f, p)));
         }
@@ -2253,45 +2311,54 @@ fn parts_crossed(body: &Body, origin: &[usize], cut: &[usize], tool: &SplitTool)
     Ok(out)
 }
 
-/// `long` (`body` extended) cut only along the lines of `split` (`long` cut all along a tool, `map`
-/// the face of `long` each piece is of) that part a piece `kept` from one that is not, with what
-/// lies past them dropped: where the tool crosses `body` itself no line is left. The history is over
-/// `[long]`.
+/// `long` cut only along the lines of `split` (`long` cut all along a tool, `map` the face of `long`
+/// each piece is of) that part a piece `kept` from one that is not, with what lies past them
+/// dropped: where the tool crosses pieces that are kept no line is left. A piece is found again by
+/// its own face and its inside, within `reach`, so another sheet of the body it lies on makes no
+/// difference. The history is over `[long]`.
 ///
 /// # Errors
-/// [`KernelError::Failed`] where the result doesn't hold, within `reach`, every corner of `body` and
-/// the points `parts` inside it (each with its face of `long`), or still holds the inside of a piece
-/// not kept: the sheet is never given back smaller than it was.
-fn cut_off(body: &Body, long: &Body, split: &Body, map: &[usize], kept: &[bool], parts: &[(usize, Vec3)], reach: f64) -> Result<Body> {
+/// [`KernelError::Failed`] where a piece cut so holds one that is kept and one that is not, or
+/// neither.
+fn cut_off(long: &Body, split: &Body, map: &[usize], kept: &[bool], reach: f64) -> Result<Body> {
     const WHAT: &str = "cutting the extension off";
-    let mut lines: BTreeMap<usize, Vec<solidcraft_smlib::sweeps::Curve>> = BTreeMap::new();
+    // Each face's lines, those that meet at a corner run together.
+    let mut runs: Vec<(usize, BTreeSet<u32>, Vec<solidcraft_smlib::sweeps::Curve>)> = Vec::new();
     for edge in &split.record().edges {
         let [a, b] = edge.uses.as_slice() else { continue };
         let (a, b) = (a.face as usize, b.face as usize);
         let (Some(f), Some(g)) = (map.get(a), map.get(b)) else { continue };
-        if f == g && kept.get(a) != kept.get(b) {
-            lines.entry(*f).or_default().push(crate::smlib_sweeps::edge_curve(edge.parameters(), edge.interval)?);
+        if f != g || kept.get(a) == kept.get(b) {
+            continue;
+        }
+        let mut run = (*f, BTreeSet::from(edge.vertices), vec![crate::smlib_sweeps::edge_curve(edge.parameters(), edge.interval)?]);
+        let (met, apart): (Vec<_>, Vec<_>) = runs.into_iter().partition(|r| r.0 == run.0 && !r.1.is_disjoint(&run.1));
+        for (_, corners, curves) in met {
+            run.1.extend(corners);
+            run.2.extend(curves);
+        }
+        runs = apart;
+        runs.push(run);
+    }
+    let chains: Vec<(usize, Vec<_>)> = runs.into_iter().map(|(f, _, curves)| (f, curves)).collect();
+    let (cut, of) = crate::surface_trim::split_faces_by_curves("extend", long, &chains, |e| failed(WHAT, e))?;
+    let mut stays: Vec<Option<bool>> = vec![None; of.len()];
+    for ((p, f), keep) in crate::surface_untrim::face_points(split)?.into_iter().zip(map).zip(kept) {
+        let piece = piece_holding(&cut, &of, *f, p, reach)?;
+        if let Some(stays) = stays.get_mut(piece) {
+            if stays.is_some_and(|s| s != *keep) {
+                return Err(failed(WHAT, "a piece of the extension is on both sides of the target"));
+            }
+            *stays = Some(*keep);
         }
     }
-    let chains: Vec<(usize, Vec<_>)> = lines.into_iter().collect();
-    // A point in each shell of the sheet as it was: each is one region of what is kept.
-    let whole = crate::surface_untrim::face_points(body)?;
-    let keep: Vec<Vec3> = connected_faces(body.record()).iter().filter_map(|shell| whole.get(*shell.first()?).copied()).collect();
-    let mut out = crate::surface_trim::trim_faces_by_curves("extend", long, &chains, &keep, |e| failed(WHAT, e))?.with_split_lines(None);
+    if stays.contains(&None) {
+        return Err(failed(WHAT, "a piece of the extension is none the target makes"));
+    }
+    let dropped: Vec<usize> = stays.iter().enumerate().filter(|(_, s)| **s == Some(false)).map(|(i, _)| i).collect();
     // The cut is where the extension ends, not a line the sheet was split along on purpose.
-    out.regularization_protected = false;
-    let on = |points: &[Vec3], reach: f64| out.face_distances_near_each(points, reach, |near| near.iter().any(|(_, d)| *d <= reach));
-    let corners = body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
-    let held: Vec<Vec3> = corners.chain(whole).chain(parts.iter().map(|(_, p)| *p)).collect();
-    if on(&held, reach)?.contains(&false) {
-        return Err(failed(WHAT, "the result has lost a part of the surface"));
-    }
-    let insides = crate::surface_untrim::face_points(split)?;
-    let dropped: Vec<Vec3> = insides.into_iter().zip(kept).filter(|(_, k)| !**k).map(|(p, _)| p).collect();
-    if on(&dropped, on_tolerance(body, long))?.contains(&true) {
-        return Err(failed(WHAT, "the result still holds what lies past the target"));
-    }
-    Ok(out)
+    let trimmed = crate::surfaces::faces_taken_away(&cut, &dropped)?;
+    Ok(crate::record::after(trimmed, &cut, &crate::record::counts(&[long])))
 }
 
 /// The corners of face `f` of `long` (`body` extended) farther than `off` from face `was` of

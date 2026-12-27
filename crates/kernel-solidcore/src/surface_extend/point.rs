@@ -434,6 +434,28 @@ mod tests {
     fn on_round(deg: f64, z: f64) -> Vec3 {
         Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z)
     }
+    /// What an extension is refused with where a part of it never gets as far as the plane.
+    const NEVER_THERE: &str = "never ends at the plane through the point all along the edge";
+    /// `out` is a refusal in the user's words, with `why` in them.
+    fn refused(out: Result<Body>, why: &str, what: &str) {
+        match out {
+            Err(KernelError::Invalid(m)) => assert!(m.contains(why), "{what}: {m}"),
+            Err(e) => panic!("{what}: not a refusal: {e:?}"),
+            Ok(out) => panic!("{what}: built, {}", area(&out)),
+        }
+    }
+    /// The open chains of straight walls through `chains`' points, 20 high, one body.
+    fn walls(chains: &[&[(f64, f64)]]) -> Body {
+        let p = |(x, y): (f64, f64)| Vec2::new(x, y);
+        let chains: Vec<Vec<Seg2>> =
+            chains.iter().map(|c| c.iter().zip(c.iter().skip(1)).map(|(a, b)| Seg2::Line { a: p(*a), b: p(*b) }).collect()).collect();
+        crate::extrude_sheet(&Plane::XY, &chains, 0.0, 20.0).unwrap()
+    }
+    /// The flat sheet inside `corners`, with `holes` in it.
+    fn flat(corners: &[(f64, f64)], holes: Vec<Loop2>) -> Body {
+        let outer = Loop2::polygon(&corners.iter().map(|(x, y)| Vec2::new(*x, *y)).collect::<Vec<_>>());
+        patch_region(&Plane::XY, &Region2 { outer, holes }).unwrap()
+    }
     /// Whether `out` reaches `p`.
     fn holds(out: &Body, p: Vec3) -> bool {
         !out.faces_within(p, 1e-6).unwrap().is_empty()
@@ -527,18 +549,105 @@ mod tests {
         assert!(holds(&out, on_round(0.0, 5.0)));
     }
 
+    /// A C of three flat walls, 20 high: lips of 20 and 30 on a back of 10, 1200. The short lip up to
+    /// x = 25 grows by 5 x 20: 1300. The plane x = 25 crosses the long lip, which stays 30 long.
+    #[test]
+    fn the_other_lip_of_a_c_stays_whole() {
+        let c = walls(&[&[(20.0, 0.0), (0.0, 0.0), (0.0, 10.0), (30.0, 10.0)]]);
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            let out = up_to(&c, &[Vec3::new(20.0, 0.0, 10.0)], Vec3::new(25.0, 0.0, 5.0), mode, 0.0).unwrap();
+            assert!(rel(area(&out), 1300.0) < 1e-9, "{mode:?}: {}", area(&out));
+            assert_eq!(out.face_count(), 3, "{mode:?}");
+        }
+    }
+
+    /// That C with a long lip of 40, and in the same body a sheet facing the short lip, in its plane,
+    /// from x = 22 to `end`. The lip goes up to x = 22, where the facing sheet starts: 20 x (22 + 10 + 40) =
+    /// 1440 and the facing sheet, whole. What is cut off the lip lay on the facing sheet, wholly
+    /// or past its other end. With an upper lip of 15 the plane crosses nothing drawn: 940 and the same.
+    #[test]
+    fn a_gap_closes_up_to_a_sheet_facing_the_edge() {
+        for end in [22.5, 26.0, 40.0] {
+            for (lip, want) in [(40.0, 1440.0), (15.0, 940.0)] {
+                let both = walls(&[&[(20.0, 0.0), (0.0, 0.0), (0.0, 10.0), (lip, 10.0)], &[(22.0, 0.0), (end, 0.0)]]);
+                for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
+                    let what = format!("to {end}, lip {lip}, {mode:?}");
+                    let out = up_to(&both, &[Vec3::new(20.0, 0.0, 10.0)], Vec3::new(22.0, 0.0, 5.0), mode, 0.0);
+                    let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let want = want + 20.0 * (end - 22.0);
+                    assert!(rel(area(&out), want) < 1e-9, "{what}: {} for {want}", area(&out));
+                    assert_eq!(out.face_count(), 4, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A flat comb: a back of 50 x 5 with three teeth 5 wide, up to y = 10, 10 and 20, 375. The two short
+    /// ones up to y = 15 grow by 5 x 5 each: 425, the long one whole. Both cuts are on the one face.
+    #[test]
+    fn two_teeth_of_a_comb_go_up_past_a_third() {
+        let corners = [
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 20.0),
+            (45.0, 20.0),
+            (45.0, 5.0),
+            (30.0, 5.0),
+            (30.0, 10.0),
+            (25.0, 10.0),
+            (25.0, 5.0),
+            (5.0, 5.0),
+            (5.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let out = up_to(
+            &flat(&corners, vec![]),
+            &[Vec3::new(2.5, 10.0, 0.0), Vec3::new(27.5, 10.0, 0.0)],
+            Vec3::new(2.0, 15.0, 0.0),
+            ExtendMode::Natural,
+            0.0,
+        )
+        .unwrap();
+        assert!(rel(area(&out), 425.0) < 1e-9, "{}", area(&out));
+        assert_eq!((out.face_count(), out.edge_count()), (1, 12));
+    }
+
+    /// A disc of radius 10 has one edge all round. Up to (15, 0, 0) it goes on every way, and the plane
+    /// x = 15 is met on one side only: refused, not a disc of over a metre with a bit cut off.
+    #[test]
+    fn a_disc_never_ends_at_a_plane() {
+        let rim = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI };
+        let disc = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs: vec![rim] }, holes: vec![] }).unwrap();
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
+            let out = up_to(&disc, &[Vec3::new(10.0, 0.0, 0.0)], Vec3::new(15.0, 0.0, 0.0), mode, 0.0);
+            refused(out, NEVER_THERE, &format!("{mode:?}"));
+        }
+    }
+
+    /// An arc of 350° up to 9.9° further would leave a gap of 0.017 mm to its own start: refused, as
+    /// closing round on itself.
+    #[test]
+    fn a_point_that_leaves_no_gap_to_a_full_turn_is_refused() {
+        let out = up_to(&round(350.0), &[on_round(350.0, 5.0)], on_round(359.9, 5.0), ExtendMode::Natural, 0.0);
+        refused(out, "a full turn", "350 + 9.9");
+    }
+
     /// A flat U: 20 x 5 at the foot, a left leg to y = 10 and a right one to y = 20, both 5 wide, 200. The
     /// left leg up to a point at y = 15 grows by 5 x 5; the plane y = 15 crosses the right leg, which
-    /// stays. One face still, of eight edges.
+    /// stays. One face still, of eight edges. The same with a hole of radius 1 in the right leg, which
+    /// the plane goes through the middle of: less π.
     #[test]
     fn the_other_leg_of_a_u_stays_whole() {
         let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (15.0, 20.0), (15.0, 5.0), (5.0, 5.0), (5.0, 10.0), (0.0, 10.0)];
-        let outer = Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y)));
-        let u = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
-        for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
-            let out = up_to(&u, &[Vec3::new(2.5, 10.0, 0.0)], Vec3::new(2.0, 15.0, 0.0), mode, 0.0).unwrap();
-            assert!(rel(area(&out), 225.0) < 1e-9, "{mode:?}: {}", area(&out));
-            assert_eq!((out.face_count(), out.edge_count()), (1, 8), "{mode:?}");
+        let hole = Seg2::Arc { center: Vec2::new(17.5, 15.0), radius: 1.0, start: 0.0, sweep: -2.0 * PI };
+        for (holes, want) in [(vec![], 225.0), (vec![Loop2 { segs: vec![hole] }], 225.0 - PI)] {
+            let (n, u) = (holes.len(), flat(&corners, holes));
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
+                let out = up_to(&u, &[Vec3::new(2.5, 10.0, 0.0)], Vec3::new(2.0, 15.0, 0.0), mode, 0.0).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "{mode:?}: {} for {want}", area(&out));
+                assert_eq!(out.face_count(), 1, "{mode:?}");
+                assert!(n > 0 || out.edge_count() == 8, "{mode:?}: {} edges", out.edge_count());
+            }
         }
     }
 
@@ -561,7 +670,7 @@ mod tests {
         let s = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
         assert!(rel(area(&s), 400.0 - 12.5 * PI) < 1e-9, "{}", area(&s));
         let e = up_to(&s, &[Vec3::new(15.0, 10.0, 0.0)], Vec3::new(17.0, 10.0, 0.0), ExtendMode::Natural, 0.0);
-        assert!(e.is_err(), "{}", area(&e.unwrap()));
+        refused(e, "the target crosses the surface itself", "the notch");
     }
 
     /// A quarter of a cone about z, radius 20 at the foot and 8 at the top, 20 along its side (12 in,
@@ -571,7 +680,8 @@ mod tests {
     /// 19.25, c = 6.584: 578.77 in all.
     ///
     /// 45° further, c = 13.61: the narrow end never gets that far from the edge's own plane, so the
-    /// plane cuts only the wide end of whatever is built. No new edge from foot to top lies on it: refused, and
+    /// plane cuts only the wide end of whatever is built. That is so from asin(8 / 19.25) = 24.6° on.
+    /// No new edge from foot to top lies on it: refused, and
     /// not the whole cone but for the bit beyond the plane (1543.57). Nor where only 30° are left open
     /// and the point is 26° further (c = 8.44).
     #[test]
@@ -590,13 +700,11 @@ mod tests {
         let out = up_to(&cone, &[on(90.0)], on(110.0), ExtendMode::Natural, 0.0).unwrap();
         assert!(rel(area(&out), want) < 1e-5, "{} vs {want}", area(&out));
         for deg in [125.0, 135.0, 150.0] {
-            let e = up_to(&cone, &[on(90.0)], on(deg), ExtendMode::Natural, 0.0);
-            assert!(e.is_err(), "{deg}: {}", area(&e.unwrap()));
+            refused(up_to(&cone, &[on(90.0)], on(deg), ExtendMode::Natural, 0.0), NEVER_THERE, &format!("{deg}"));
         }
         let line = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(8.0, 16.0) }];
         let open = crate::revolve_sheet(&xz, &[line], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, 330f64.to_radians()).unwrap();
-        let e = up_to(&open, &[on(330.0)], on(356.0), ExtendMode::Natural, 0.0);
-        assert!(e.is_err(), "{}", area(&e.unwrap()));
+        refused(up_to(&open, &[on(330.0)], on(356.0), ExtendMode::Natural, 0.0), NEVER_THERE, "330 + 26");
     }
 
     /// The same cone, three quarters of the turn. The plane up to 290° crosses it again
