@@ -1035,6 +1035,23 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A concave round's End on two flats.** An inside corner's edge whose walls' feet were chamfered
+  ends on the two chamfers' flats, and its round leaves one wall onto one flat and the other wall
+  onto the other. The End caps the round with one flat, extended, which rises towards the other
+  wall and leaves the space between the two flats open there. Both flats run on under the round
+  until they meet, so the End is the further of the two everywhere: what the one flat's cap lacks
+  is the round's section kept between the two flats, on the side of the line they meet in where
+  the other is the further one. With flats of different sizes the edge ends on one of them, and a
+  short edge of the other's wall leads backwards to where their line starts; the open corner
+  beside that short edge is taken in, so that the line runs on unbroken. Where the line reaches the
+  first flat's wall only past the round's contact, the other flat is the End under the whole
+  round, and that wall runs on down to it as far as the line. The piece is planned from the planes
+  before the rounds and joined on after them, where its middle is open air and nothing of its
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
+  rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
+  and so do flats whose line does not run up into the part (an end under an overhang,
+  `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
+  `solidcore-ops/tests/blend.rs`).
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
@@ -1215,8 +1232,15 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
-straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
-`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
+each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner too
+(#41649). Tests: `tangent_rollover.rs`
+`a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
+`a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
+the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
+beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
+`a_foot_round_as_wide_as_its_floor_is_cut_off_by_the_front_along_the_wall_s_arcs`.
 Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
 ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
 `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.
