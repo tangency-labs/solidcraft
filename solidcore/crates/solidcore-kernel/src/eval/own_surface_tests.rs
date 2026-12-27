@@ -334,6 +334,39 @@ fn a_side_farther_off_a_knot_than_its_edge_allows_stays_where_it_is() {
     assert!((last - 5_000.000_05).abs() < 1e-9, "{last}");
 }
 
+/// S(u, v) = (100 u, v, 0) with a knot at u = 1/2, up to u = 1/2 + 5e-9. On the knot, that side and
+/// the ends of the two beside it move by 5e-7 mm. The side's own edge, of tolerance 2e-5 mm, allows
+/// 1e-5. Edges beside it of 2e-5 mm do too; one of 1e-7 mm allows 5e-8, and the side stays where it
+/// is and nothing moves.
+#[test]
+fn a_side_goes_onto_a_knot_only_as_far_as_the_edges_beside_it_allow() {
+    let past = 0.500_000_005_f64;
+    let flat = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 50.0, 100.0]
+            .iter()
+            .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect(),
+    };
+    // the loop: along v = 0, up the side near the knot, back along v = 1, down u = 0
+    let of = box_loop([[0.0, past], [0.0, 1.0]]);
+    for (low, top, end) in [
+        (2e-5, 2e-5, 0.5),
+        (1e-7, 1e-7, past),
+        (1e-7, 2e-5, past),
+        (2e-5, 1e-7, past),
+    ] {
+        let mut edges = uses(&of);
+        edges[0].tolerance = low;
+        edges[2].tolerance = top;
+        let made = own_surface(&flat, &edges).unwrap().unwrap();
+        assert_eq!(made.domain, [[0.0, end], [0.0, 1.0]], "{low} {top}");
+        let want = if end == past { 0.0 } else { 5e-7 };
+        assert!((made.moved - want).abs() < 1e-12, "{}", made.moved);
+    }
+}
+
 /// An outline with a step holds a third value; one that leaves the surface's range (a face over
 /// a closed surface's start) is no box of it.
 #[test]
