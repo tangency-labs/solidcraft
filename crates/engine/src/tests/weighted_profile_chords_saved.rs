@@ -119,6 +119,54 @@ fn picks_on_a_weighted_profiles_chord_walls_saved_by_0_69_stay() {
     }
 }
 
+/// The same saved design while its imported solid has equal weights for a time, and a notch in its
+/// straight side, and the sketch Projected is edited then, which saves its curve without weights:
+/// with the weights as they were and the notch suppressed, every pick on a chord wall is found again
+/// and every body is the saved one, as 0.74.0 gives them after the same steps.
+#[test]
+fn picks_on_chord_walls_come_back_when_the_weights_were_equal_for_a_time() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/weighted-profile-chord-picks-0.69.2.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    let read_from = |s: &mut Session, text: &str| {
+        let import = s.doc_mut().features.iter_mut().find_map(|f| match &mut f.kind {
+            solidcraft_doc::FeatureKind::Import { step, .. } => Some(step),
+            _ => None,
+        });
+        *import.unwrap() = text.into();
+        run(s, "timeline.compute_all", json!({}));
+    };
+    let weighted = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Import { step, .. } => Some(step.to_string()),
+        _ => None,
+    });
+    let weighted = weighted.unwrap();
+    // The curved wall's two rows of control points, and its edges.
+    let (wall, edge) = ("((1.0,1.0),(2.5,2.5),(2.0,2.0),(1.0,1.0))", "(1.0,2.5,2.0,1.0)");
+    assert!(weighted.contains(wall) && weighted.contains(edge));
+    let equal = weighted.replace(wall, "((1.0,1.0),(1.0,1.0),(1.0,1.0),(1.0,1.0))").replace(edge, "(1.0,1.0,1.0,1.0)");
+
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    let notch = json!({"length": 4, "width": 2, "height": 10, "center": [30, 0, 5], "operation": "cut", "targets": ["weighted"], "name": "Notch"});
+    run(&mut s, "solid.box", notch);
+    run(&mut s, "timeline.roll_to", json!({}));
+    read_from(&mut s, &equal);
+    run(&mut s, "sketch.edit", json!({"sketch": "Projected"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 3], "radius": 1, "construction": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Sketch { sketch, .. } if f.name == "Projected" => sketch.curves.iter().find(|c| c.id == "s1").cloned(),
+        _ => None,
+    });
+    let saved = saved.unwrap();
+    assert!(matches!(saved.kind, solidcraft_sketch::CurveKind::Spline { nurbs: None, .. }) && saved.chords, "{saved:?}");
+
+    read_from(&mut s, &weighted);
+    run(&mut s, "timeline.suppress", json!({"feature": "Notch"}));
+    is(&mut s, "weighted again", &SAVED);
+}
+
 /// In the same saved design, the same face projected now is the exact curve: one curved wall, and
 /// the volume of the solid it is projected from (which 4000 chords come within 1e-6 of). Copies of
 /// the saved curve, pasted, patterned and mirrored, are drawn as the saved one is.

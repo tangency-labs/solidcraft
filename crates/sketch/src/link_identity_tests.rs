@@ -1076,6 +1076,60 @@ fn a_projected_spline_in_chords_stays_so_when_its_link_is_read_again() {
     assert_eq!(splines, [true, true]);
 }
 
+/// #34064 (review): a projected spline drawn in chords stays so while its source gives it no weights,
+/// or makes the edge a conic, and is then in the same 24 chords again once the weights are back:
+/// the sketch may have been saved in between. The link is rebuilt each time: a notch splits the
+/// straight edge as the weights go, and an edge that becomes a conic is known by its name.
+#[test]
+fn a_projected_spline_in_chords_stays_so_while_it_has_no_weights() {
+    let (left, right) = (Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0));
+    let spline = |weights: Option<[f64; 4]>| LinkGeom::Spline {
+        pts: vec![left, Vec2::new(10.0, 14.0), Vec2::new(25.0, 18.0), right],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: weights.map(|w| crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: w.to_vec() }),
+    };
+    let weighted = || spline(Some([1.0, 2.0, 2.5, 1.0]));
+    let straight = LinkGeom::Line(right, left);
+    let marked = || {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &[straight.clone(), weighted()]).unwrap();
+        let s1 = sk.curve_index("s1").unwrap();
+        sk.curves[s1].chords = true;
+        (sk, link)
+    };
+    let walls = |sk: &Sketch| sk.segs(sk.curve_index("s1").unwrap());
+    let is_in_the_same_chords = |sk: &Sketch, before: &[Seg2]| {
+        let now = walls(sk);
+        assert_eq!((now.len(), before.len()), (24, 24));
+        for (n, b) in now.iter().zip(before) {
+            assert!(n.start().dist(b.start()) < 1e-12 && n.end().dist(b.end()) < 1e-12, "{n:?} against {b:?}");
+        }
+    };
+
+    let (mut sk, link) = marked();
+    let before = walls(&sk);
+    let notch = Vec2::new(20.0, 0.0);
+    let cut = [LinkGeom::Line(right, notch), LinkGeom::Line(notch, left)];
+    assert!(sk.update_link(&link, &[cut[0].clone(), cut[1].clone(), spline(None)]).unwrap());
+    let s1 = &sk.curves[sk.curve_index("s1").unwrap()];
+    assert!(matches!(s1.kind, CurveKind::Spline { nurbs: None, .. }) && s1.chords, "{s1:?}");
+    assert_eq!(walls(&sk).len(), 1, "without weights it is one exact piece, as ever");
+    sk.update_link(&link, &[cut[0].clone(), cut[1].clone(), weighted()]).unwrap();
+    is_in_the_same_chords(&sk, &before);
+
+    let (mut sk, link) = marked();
+    let names = ["F1:face:1|F1:face:2".to_string(), "F1:face:0|F1:face:1".to_string()];
+    sk.set_link_curve_edges(&link, &[straight.clone(), weighted()], &names);
+    let conic = LinkGeom::Conic { a: left, apex: Vec2::new(18.0, 20.0), b: right, rho: 0.5 };
+    assert!(sk.update_link_named(&link, &[straight.clone(), conic], &names).unwrap());
+    let s1 = &sk.curves[sk.curve_index("s1").unwrap()];
+    assert!(matches!(s1.kind, CurveKind::Conic { .. }) && s1.chords, "{s1:?}");
+    assert!(sk.update_link_named(&link, &[straight.clone(), weighted()], &names).unwrap());
+    is_in_the_same_chords(&sk, &before);
+}
+
 /// #34064 (review): a face that gains an edge beside one drawn in chords keeps that one in chords,
 /// where it was, and its new weighted edge is exact: no wall was ever named after chords of it. It
 /// stays exact when the link is rebuilt again, by a notch in the straight edge, beside the one

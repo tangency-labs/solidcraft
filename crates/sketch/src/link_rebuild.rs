@@ -3,6 +3,7 @@
 //! constraints on the old ones move to the new ones that match them (the same corner, the same
 //! circle, the same side or the piece of it that is left); only then do the old ones go.
 use cad_geom::det::DetMath;
+use cad_geom::edge_ends::same_place;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::FRAC_PI_2;
 
@@ -851,14 +852,16 @@ impl Sketch {
         let retired: BTreeMap<String, String> = curve_ids.iter().map(|(new, old)| (old.clone(), new.clone())).collect();
         let old_curves: BTreeSet<usize> = curves.iter().copied().collect();
         // Which new splines are drawn in chords, so the walls named after the chords stay (#34064).
-        // One that is an old curve is drawn as that one was. One that is no old curve may be a
-        // piece of an edge that was split, so it is in chords while an old curve in chords is not
-        // seen whole, its new curve ending where it ended. Where each is, it is another edge, exact.
+        // One that is an old curve is drawn as that one was, and keeps the mark also while it has
+        // no weights, or is no spline, as its source may give it weights again. A weighted one that
+        // is no old curve may be a piece of an edge that was split, so it is in chords while an old
+        // curve in chords is not seen whole, its new curve ending where it ended. Where each is, it
+        // is another edge, exact.
         let ends = |c: &crate::Curve| {
             let (a, b) = c.kind.ends()?;
             Some((self.points.get(a)?.pos, self.points.get(b)?.pos))
         };
-        let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+        let near = |p: Vec2, q: Vec2| same_place(p, q, TOL);
         let whole = |old: &crate::Curve| {
             let new = retired.get(&old.id).and_then(|new| self.curves.iter().skip(first_curve).find(|c| c.id == *new));
             let ((a0, a1), (b0, b1)) = (ends(old)?, ends(new?)?);
@@ -873,8 +876,10 @@ impl Sketch {
                     curve.id.clone_from(temporary);
                 }
             } else {
-                if i >= first_curve && matches!(curve.kind, CurveKind::Spline { nurbs: Some(_), .. }) {
-                    curve.chords = in_chords.get(&curve.id).copied().unwrap_or(split_in_chords);
+                if let Some(chords) = in_chords.get(&curve.id) {
+                    curve.chords = *chords;
+                } else if i >= first_curve && matches!(curve.kind, CurveKind::Spline { nurbs: Some(_), .. }) {
+                    curve.chords = split_in_chords;
                 }
                 if let Some((construction, centerline)) = curve_flags.get(&curve.id) {
                     (curve.construction, curve.centerline) = (*construction, *centerline);

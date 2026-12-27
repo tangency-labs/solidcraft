@@ -61,12 +61,7 @@ pub fn polyline_through(
         return (poly, params);
     }
     on.sort_by(|a, b| a.at.total_cmp(&b.at));
-    // Two ends within `tol` of each other are one sample of one pass. Each lies within `tol` of the
-    // curve, so the curve between them is at most 3 `tol` long, and all of it within 4 `tol`
-    // of either; between two passes by one point it runs away and comes back.
-    on.dedup_by(|a, b| {
-        a.by.dist(b.by) <= tol && seg.point_at(0.5 * (a.at + b.at)).dist(b.by) <= 4.0 * tol
-    });
+    on.dedup_by(|later, first| one_pass(seg, first, later, tol));
     // Split the segment at each pass in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
     let mut out: Vec<(Vec2, f64)> = Vec::new();
@@ -85,6 +80,21 @@ pub fn polyline_through(
     }
     sample(&rest, along, chord_tol, &mut out);
     out.into_iter().unzip()
+}
+
+/// Whether two passes, `later` further along `seg` than `first`, are one, by two ends within `tol` of
+/// each other. Each end lies within `tol` of the curve, so on one stretch the curve between them is
+/// some 3 `tol` long, and no point of it further than 4 `tol` from the first. Between two passes it
+/// runs away and comes back, though its middle may lie near too (a third branch by the same
+/// place), so all of it is read, in chords within `tol` of it.
+fn one_pass(seg: &Seg2, first: &Pass, later: &Pass, tol: f64) -> bool {
+    first.by.dist(later.by) <= tol
+        && (later.at <= first.at
+            || seg
+                .part(first.at, later.at)
+                .polyline(tol)
+                .iter()
+                .all(|p| p.dist(first.by) <= 4.0 * tol))
 }
 
 /// The parameters inside a segment, away from its ends by more than a rounding.
@@ -346,6 +356,42 @@ mod tests {
             assert!(
                 through.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
                 "{w}: {through:?} {want:?}"
+            );
+        }
+    }
+
+    /// The quartic of controls (−93.75, 468.7498875), (39.0625, −312.49998125), (0, 338.5417104…),
+    /// mirrored, with weights 1, 2, 2, 2, 1: it passes the origin at t = ¼ and ¾, and halfway
+    /// between them it is only 2·10⁻⁵ from it, though it goes 5 away in between (at ⅜ it is at
+    /// (3.206, −4.007)). Both passes are samples, also with a second end a hair from the first.
+    #[test]
+    fn passes_are_two_where_the_curve_comes_near_halfway_between_them() {
+        let ctrl = [
+            v(-93.75, 468.7498875),
+            v(39.0625, -312.49998125),
+            v(0.0, 338.54171041666666),
+            v(-39.0625, -312.49998125),
+            v(93.75, 468.7498875),
+        ];
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..5].copy_from_slice(&ctrl);
+        w[..5].copy_from_slice(&[1.0, 2.0, 2.0, 2.0, 1.0]);
+        let s = Seg2::Rational { n: 4, p, w };
+        let middle = s.point_at(0.5).len();
+        assert!((1.9e-5..2.1e-5).contains(&middle), "{middle}");
+        assert!(s.point_at(0.375).dist(v(3.206, -4.0075)) < 1e-3);
+        for ends in [vec![Vec2::ZERO], vec![Vec2::ZERO, v(4e-6, 0.0)]] {
+            let (points, at) = polyline_through(&s, &ends, 1e-3, 1e-5);
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+            let through: Vec<f64> = points
+                .iter()
+                .zip(&at)
+                .filter(|(p, _)| p.len() < 1e-5)
+                .map(|(_, t)| *t)
+                .collect();
+            assert!(
+                matches!(through[..], [a, b] if (a - 0.25).abs() < 1e-6 && (b - 0.75).abs() < 1e-6),
+                "{ends:?}: {through:?}"
             );
         }
     }

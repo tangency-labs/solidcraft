@@ -391,7 +391,8 @@ pub struct Curve {
     /// had exact pieces drew it (#34064): 24 chords a knot span, unless every span is a conic.
     /// Such a design names walls and edges by the chords (`F5:side:s1#6`), so opening it sets
     /// this on its splines (`format/pending/rational-profile-pieces.rs`); a curve made now is
-    /// never marked, but a copy is drawn as its source is.
+    /// never marked, but a copy is drawn as its source is, and a linked curve keeps the mark while
+    /// its source gives it no weights.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chords: bool,
 }
