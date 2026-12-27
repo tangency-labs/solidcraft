@@ -924,10 +924,8 @@ impl Sketch {
                         let start = (a - c).angle();
                         let sweep = ((b - c).angle() - start).rem_euclid(std::f64::consts::TAU);
                         outline.push((Shape::Round { c, r: c.dist(a), start, sweep }, a, b, Some(*forward)));
-                        let r = c.dist(a) - if *forward { offset.distance } else { -offset.distance };
-                        if r <= 1e-9 {
-                            return Err(SketchError::Invalid("the offset collapses an arc".into()));
-                        }
+                        let r = cad_geom::sketch::arc_copy_radius(c.dist(a), *forward, offset.distance)
+                            .ok_or_else(|| SketchError::Invalid("the offset collapses an arc".into()))?;
                         let a = c + (a - c).normalized().ok_or_else(bad)? * r;
                         let b = c + (b - c).normalized().ok_or_else(bad)? * r;
                         let (a, b) = if *forward { (a, b) } else { (b, a) };
@@ -975,8 +973,22 @@ impl Sketch {
                 let (Some(from), Some(to)) = (outline.get(i), outline.get(j)) else { continue };
                 // Where source `i` ends and source `j` starts, the way the chain runs.
                 let (e, s) = (if from.3 == Some(false) { from.1 } else { from.2 }, if to.3 == Some(false) { to.2 } else { to.1 });
-                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
                 let near = |p: usize, q: Vec2| self.point(p).is_some_and(|at| at.dist(q) <= 1e-6);
+                // An arc the distance used up was left out the same way (#11251): it has a copy
+                // again once its radius is larger than the distance.
+                let arc_has_room = e.dist(s) > 1e-6
+                    && self.curves.iter().any(|curve| {
+                        let CurveKind::Arc { c, a, b } = curve.kind else { return false };
+                        let ccw = near(a, e) && near(b, s);
+                        (ccw || (near(a, s) && near(b, e)))
+                            && self.point(c).is_some_and(|c| cad_geom::sketch::arc_copy_radius(c.dist(e), ccw, offset.distance).is_some())
+                    });
+                if arc_has_room {
+                    return Err(SketchError::Invalid(
+                        "an arc this offset left out has room for a copy now: delete the offset and make it again to follow the whole outline".into(),
+                    ));
+                }
+                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
                 let drawn = e.dist(s) > 1e-6
                     && self
                         .curves
@@ -1033,7 +1045,7 @@ impl Sketch {
                 // both crossings are as far from the corner and rounding chose one. The pieces
                 // overlap there: they meet where both are cut short, not where both run on and
                 // cross into a loop.
-                let cut_short = |p: Vec2| (p - x.2).dot(along(i, x, x.2)) < 0.0 && (p - y.1).dot(along(j, y, y.1)) > 0.0;
+                let cut_short = |p: Vec2| cad_geom::sketch::both_cut_short(p, (x.2, along(i, x, x.2)), (y.1, along(j, y, y.1)));
                 match found.as_slice() {
                     [p, q, ..] if (q.dist(guess) - p.dist(guess)).abs() <= 1e-9 * (1.0 + p.dist(*q)) && !cut_short(*p) && cut_short(*q) => {
                         Ok((*q, *q))

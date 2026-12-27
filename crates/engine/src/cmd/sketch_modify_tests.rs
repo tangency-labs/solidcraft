@@ -6730,6 +6730,75 @@ fn offset_leaves_out_a_short_line_its_neighbours_run_over() {
     assert_eq!(sketch(&s).curves.len(), before);
 }
 
+/// #11251: an L, 60 x 40 with 20 mm legs, its inside corner rounded with 3 mm, offset outward by
+/// more than the round's radius. The copies of the sides beside the round cross at (20 + d, 20 + d)
+/// before either gets to it, so the offset has a sharp corner there. It was refused as "the offset
+/// collapses an arc". Below 3 mm the round keeps its copy.
+#[test]
+fn offset_turns_a_fillet_it_uses_up_into_a_corner() {
+    let outline = |s: &mut Session, r: f64| {
+        run(s, "sketch.line", json!({"points": [[20, 20.0 + r], [20, 40], [0, 40], [0, 0], [60, 0], [60, 20], [20.0 + r, 20]]}));
+        run(s, "sketch.arc.center_point", json!({"center": [20.0 + r, 20.0 + r], "start": [20, 20.0 + r], "end": [20.0 + r, 20]}));
+    };
+    let corner = |s: &Session, made: &[String], at: Vec2| {
+        let sk = sketch(s);
+        let ends = made.iter().filter(|id| {
+            let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { return false };
+            [a, b].iter().any(|p| sk.point(*p).unwrap().dist(at) < 1e-9)
+        });
+        ends.count() == 2
+    };
+    // The last pick is the round itself, the curve that is left out.
+    for (d, pick) in [(3.0, "l1"), (4.0, "l1"), (6.0, "l1"), (6.0, "a1")] {
+        let mut s = new_sketch();
+        outline(&mut s, 3.0);
+        let o = run(&mut s, "sketch.offset", json!({"curves": [pick], "distance": d, "side": [50, 35], "chain": true}));
+        let made = ids(&o["curves"]);
+        assert_eq!(made.len(), 6, "{d} from {pick}: {o}");
+        for at in [(20.0 + d, 20.0 + d), (20.0 + d, 40.0 + d), (-d, 40.0 + d), (-d, -d), (60.0 + d, -d), (60.0 + d, 20.0 + d)] {
+            assert!(corner(&s, &made, Vec2::new(at.0, at.1)), "{d} from {pick}: no corner at {at:?}");
+        }
+    }
+    let mut s = new_sketch();
+    outline(&mut s, 3.0);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "side": [50, 35], "chain": true}));
+    assert_eq!(ids(&o["curves"]).len(), 7, "{o}");
+
+    // The corner follows a new distance while the round has no copy. At 2 mm it has one, and the
+    // corner would lie outside the offset: the change is refused and the offset stays.
+    let mut s = new_sketch();
+    outline(&mut s, 3.0);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 6, "side": [50, 35], "chain": true}));
+    let (made, param) = (ids(&o["curves"]), o["param"].as_str().unwrap().to_string());
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "4 mm"}));
+    assert!(corner(&s, &made, Vec2::new(24.0, 24.0)));
+    let e = s.execute("parameters.change", &json!({"name": param, "expression": "2 mm"})).unwrap_err().to_string();
+    assert!(e.contains("left out has room for a copy now"), "{e}");
+    assert!(corner(&s, &made, Vec2::new(24.0, 24.0)), "the offset is still the one made at 4 mm");
+
+    // The same round on an open chain, and the outline's outer corners rounded, offset inward.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [23, 20]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [23, 23], "start": [20, 23], "end": [23, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 23], [20, 40]]}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [50, 35], "chain": true}));
+    let made = ids(&o["curves"]);
+    assert_eq!(made.len(), 2, "{o}");
+    assert!(corner(&s, &made, Vec2::new(25.0, 25.0)), "{o}");
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[2, 0], [60, 0], [60, 20], [20, 20], [20, 40], [0, 40], [0, 2]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [2, 2], "start": [0, 2], "end": [2, 0]}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [10, 10], "chain": true}));
+    let made = ids(&o["curves"]);
+    assert_eq!(made.len(), 6, "{o}");
+    assert!(corner(&s, &made, Vec2::new(5.0, 5.0)), "{o}");
+
+    // A distance the outline has no room for stays refused, and the sketch keeps what it had.
+    let before = sketch(&s).curves.len();
+    s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": 12, "side": [10, 10], "chain": true})).unwrap_err();
+    assert_eq!(sketch(&s).curves.len(), before);
+}
+
 /// An outline with a neck: an inward offset wider than half the neck would pinch it into two,
 /// which one outline can't be. The offset is refused, and the sketch keeps what it had, where
 /// it used to be drawn as a loop back over itself (found by fuzzing). Narrower, it is made; an

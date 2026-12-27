@@ -1207,6 +1207,26 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// The radius of an arc's copy at `distance` to the left of the way it is walked (negative: to its
+/// right), for an arc of radius `radius` walked anticlockwise when `ccw`; `None` where the
+/// distance uses the radius up and there is no arc left to draw.
+pub fn arc_copy_radius(radius: f64, ccw: bool, distance: f64) -> Option<f64> {
+    let copy = if ccw {
+        radius - distance
+    } else {
+        radius + distance
+    };
+    (copy > 1e-9).then_some(copy)
+}
+
+/// Whether two pieces that cross at `at` are both cut short there: the first before its `end`,
+/// which it reaches running along `ahead`, and the second after its `start`, which it leaves
+/// running along `onward`. Pieces that would have to run on to meet are not.
+pub fn both_cut_short(at: Vec2, (end, ahead): (Vec2, Vec2), (start, onward): (Vec2, Vec2)) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    Vec2Geom::dot(at - end, ahead) < 0.0 && Vec2Geom::dot(at - start, onward) > 0.0
+}
+
 /// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
 pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2> {
     let d = hi - lo;
@@ -2033,5 +2053,28 @@ mod tests {
             v(4.0, 0.0),
             1e-7
         ));
+    }
+
+    /// A radius of 3 copied by 2 toward its centre is 1, away from it 5, and by 3 or 4 toward it
+    /// there is nothing left.
+    #[test]
+    fn an_arc_copy_has_a_radius_until_the_distance_uses_it_up() {
+        assert_eq!(arc_copy_radius(3.0, true, 2.0), Some(1.0));
+        assert_eq!(arc_copy_radius(3.0, true, -2.0), Some(5.0));
+        assert_eq!(arc_copy_radius(3.0, false, -2.0), Some(1.0));
+        assert_eq!(arc_copy_radius(3.0, true, 3.0), None);
+        assert_eq!(arc_copy_radius(3.0, false, -4.0), None);
+    }
+
+    /// A piece along +x to (5, 0) and one along +y from (3, -2) cross at (3, 0), before the first
+    /// ends and after the second starts. Ending at (2, 0), the first would have to run on.
+    #[test]
+    fn a_crossing_cuts_both_pieces_short_or_makes_one_run_on() {
+        let v = Vec2::new;
+        let (x, y) = (v(1.0, 0.0), v(0.0, 1.0));
+        let at = v(3.0, 0.0);
+        assert!(both_cut_short(at, (v(5.0, 0.0), x), (v(3.0, -2.0), y)));
+        assert!(!both_cut_short(at, (v(2.0, 0.0), x), (v(3.0, -2.0), y)));
+        assert!(!both_cut_short(at, (v(5.0, 0.0), x), (v(3.0, 1.0), y)));
     }
 }
