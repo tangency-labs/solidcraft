@@ -4179,4 +4179,20 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2, "{:?}", status(&h));
     let said = status(&h).expect("a message");
     assert!(said.0.contains("They are not in the group: "), "{said:?}");
+
+    // And a group that is there holds what was pasted into it, and nothing of what was there before.
+    let made = h.app.run("browser.group", json!({"component": 0, "folder": "bodies", "items": [], "name": "Pasted here"})).unwrap();
+    let group = made["group"].as_u64().expect("a group");
+    let release = hold_work(&mut h);
+    let before = crate::paste_job::latest(&h.app);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copied("Beta"), params, Vec::new()));
+    assert!(crate::paste_job::then_group(&mut h.app, before, json!({"component": 0, "folder": "bodies", "group": group})));
+    drop(release);
+    until_settled(&mut h);
+    let doc = &h.app.session.doc;
+    let bodies: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect();
+    let [alpha, beta, pasted] = &bodies[..] else { panic!("three bodies: {bodies:?}") };
+    assert_eq!(doc.group_of_item(0, "bodies", pasted).map(|g| g.id), Some(group), "{:?}", status(&h));
+    assert!([alpha, beta].iter().all(|name| doc.group_of_item(0, "bodies", name).is_none()));
 }
