@@ -481,7 +481,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut clouds: Vec<Value> = Vec::new();
     for k in asked(p, "point_clouds") {
         let at = super::point_cloud::index_of(s, &k, cmd)?;
-        clouds.push(at.and_then(|i| s.doc.point_clouds.get(i)).map_or(k, |c| json!(c.id)));
+        let cloud = at.and_then(|i| s.doc.point_clouds.get(i)).map_or(k, |c| json!(c.id));
+        // A cloud given twice goes once: after the first delete its id fits no cloud, and would
+        // then be read as the name of another.
+        if !clouds.contains(&cloud) {
+            clouds.push(cloud);
+        }
     }
     let before = s.model.clone();
     let before_doc = s.doc.clone();
@@ -590,6 +595,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Sel::Vertex { .. } => skip("a vertex can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
+            Sel::CutFace { .. } => skip("a cut face belongs to the Section Analysis, not to its body: hide or delete the section instead".into()),
             // In the sketch being edited, a profile stands for the curves around it, but not those it
             // shares with another region (#7107, #29415);
             // its holes are shapes of their own and stay. A letter's outline stands for its
