@@ -3001,6 +3001,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
         .filter(|p| p.is_finite())
         .collect();
     let mut double_points = Vec::new();
+    let mut looped_boundaries = HashSet::new();
     let mut crossings: Vec<_> = pairs.values().flat_map(|pair| pair.points.iter().copied()).collect();
     // A curve through a shared end must not change the tangent order there.
     if !boundary_cuts.is_empty() {
@@ -3012,6 +3013,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
     // tolerance. Keep the two hits separate down to the intersection tolerance.
     let cubic_nodes = CurveEndIndex::new(&crossings, ON_CARRIER_TOL);
     let has_crossings = |ci: usize| paired_curves.contains(&ci) || boundary_cuts.get(&ci).is_some_and(|cuts| !cuts.is_empty());
+    let unmatched_cubic = |ci: &usize| cubics.contains_key(ci) && !paired_curves.contains(ci);
     let keep_piece = |a: Vec2, b: Vec2, length: f64| {
         length.is_finite() && !cad_geom::profile::same_cut(length, MERGE_TOL, ON_CARRIER_TOL, || cubic_nodes.contains(a) && cubic_nodes.contains(b))
     };
@@ -3064,6 +3066,10 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
                         && let Some(parts) = cad_geom::profile::split_cubic_loop(seg, CROSSING_RESIDUAL)
                     {
                         double_points.push(parts[0].end());
+                        // Keep unmatched cubics intact for the retry below.
+                        if has_crossings(ci) && !unmatched_cubic(&ci) {
+                            looped_boundaries.insert(ci);
+                        }
                         ex = parts.to_vec();
                     }
                     let mut spans = Vec::with_capacity(ex.len());
@@ -3741,6 +3747,17 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
         }
     }
     let unambiguous_splits = edges.len() == edge_count && alive.iter().all(|&kept| kept);
+    // A spline can run from a lens to its own loop. Edges on no cycle
+    // would join the two components and prevent the loop from nesting
+    // inside the surrounding face. Keep the span that divides the lens.
+    if !looped_boundaries.is_empty() {
+        let bridge = bridges(n, edges.iter().zip(&alive).map(|(e, &live)| live.then_some((e.u, e.v))));
+        for ((e, live), is_bridge) in edges.iter().zip(&mut alive).zip(bridge) {
+            if is_bridge && looped_boundaries.contains(&e.curve) {
+                *live = false;
+            }
+        }
+    }
     let degree = prune_dangling_edges(n, &edges, &mut alive);
     // A split within an analytic curve is transparent to boundary identity only when its
     // other incident edges were dangling. Collapsed or overlapping edges cannot supply
@@ -3769,10 +3786,12 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
 
     // Two faces can share a third spline. They must test their common
     // boundary the same way, even if only one face uses a paired cubic.
+    // Keep that test for the separate loop as well.
+    let exact_boundary = |curve: &usize| paired_curves.contains(curve) || looped_boundaries.contains(curve);
     let mut paired_components = HashSet::new();
     if !paired_curves.is_empty() {
         for (e, &live) in edges.iter().zip(&alive) {
-            if live && paired_curves.contains(&e.curve) {
+            if live && exact_boundary(&e.curve) {
                 paired_components.insert(find(&mut comp, e.u));
             }
         }
@@ -3947,7 +3966,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
         }
         failed.extend(missing.into_iter().filter_map(|(c, n)| (n > 0).then_some(c)));
         for e in &edges {
-            if paired_curves.contains(&e.curve) && failed.contains(&find(&mut comp, e.u)) {
+            if exact_boundary(&e.curve) && failed.contains(&find(&mut comp, e.u)) {
                 unresolved.insert(e.curve);
             }
         }
@@ -4004,8 +4023,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
             for &(h, _) in &face.outer_edges {
                 if !seen.insert(h / 2)
                     && let Some(edge) = edges.get(h / 2)
-                    && cubics.contains_key(&edge.curve)
-                    && !paired_curves.contains(&edge.curve)
+                    && unmatched_cubic(&edge.curve)
                 {
                     retraced.insert(edge.curve);
                 }
@@ -4013,6 +4031,85 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
         }
     }
     Island { loops, incomplete, unresolved, crossed }
+}
+
+/// Which edges are bridges (on no cycle): an iterative depth-first search with low-links, so a
+/// long chain cannot overflow the stack. Parallel edges are told apart by their index.
+/// A missing edge keeps its index but does not participate in the search.
+pub(super) fn bridges(n: usize, edges: impl ExactSizeIterator<Item = Option<(usize, usize)>>) -> Vec<bool> {
+    let mut bridge = vec![false; edges.len()];
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (i, pair) in edges.enumerate() {
+        let Some((a, b)) = pair else { continue };
+        if a == b {
+            continue;
+        }
+        if let Some(l) = adj.get_mut(a) {
+            l.push((b, i));
+        }
+        if let Some(l) = adj.get_mut(b) {
+            l.push((a, i));
+        }
+    }
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut clock = 0usize;
+    for root in 0..n {
+        if disc.get(root).copied() != Some(usize::MAX) {
+            continue;
+        }
+        // (node, edge it was reached by, next neighbour to look at)
+        let mut stack: Vec<(usize, usize, usize)> = vec![(root, usize::MAX, 0)];
+        if let Some(d) = disc.get_mut(root) {
+            *d = clock;
+        }
+        if let Some(l) = low.get_mut(root) {
+            *l = clock;
+        }
+        clock += 1;
+        while let Some(&(v, via, k)) = stack.last() {
+            if let Some(&(w, ei)) = adj.get(v).and_then(|l| l.get(k)) {
+                if let Some(top) = stack.last_mut() {
+                    top.2 += 1;
+                }
+                if ei == via {
+                    continue;
+                }
+                match disc.get(w).copied() {
+                    Some(usize::MAX) => {
+                        if let Some(d) = disc.get_mut(w) {
+                            *d = clock;
+                        }
+                        if let Some(l) = low.get_mut(w) {
+                            *l = clock;
+                        }
+                        clock += 1;
+                        stack.push((w, ei, 0));
+                    }
+                    Some(dw) => {
+                        if let Some(l) = low.get_mut(v) {
+                            *l = (*l).min(dw);
+                        }
+                    }
+                    None => {}
+                }
+            } else {
+                stack.pop();
+                if let Some(&(p, _, _)) = stack.last() {
+                    let lv = low.get(v).copied().unwrap_or(0);
+                    if let Some(l) = low.get_mut(p) {
+                        *l = (*l).min(lv);
+                    }
+                    if lv > disc.get(p).copied().unwrap_or(0)
+                        && let Some(b) = bridge.get_mut(via)
+                    {
+                        *b = true;
+                    }
+                }
+            }
+        }
+    }
+    bridge
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via

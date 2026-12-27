@@ -400,6 +400,44 @@ fn a_default_cut_keeps_the_hole_where_a_third_spline_crosses_a_side_before_its_f
 }
 
 #[test]
+fn a_default_cut_includes_the_loop_of_a_spline_that_crosses_both_sides_of_a_lens() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let mut s = plate_with_splines(
+        300.,
+        &[
+            [[0., 0.], [6.809319288383802, -0.9640850238029302], [10.527930308541467, 2.1116243304747053], [20., 0.]],
+            [[0., 0.], [7.098352703758015, -1.0050072915568085], [11.524763995117253, 1.889398530351174], [20., 0.]],
+        ],
+    );
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [7.763198503663004, 27.621478929426964], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-40, -40], [60, -40], [60, 60], [-40, 60]], "closed": true}));
+    let points = [
+        [1.5870298671865513, 3.731054539759082],
+        [15.071617648850594, 2.000096097440771],
+        [5.838601188016696, 10.99232327294337],
+        [8.927620562643014, 0.06165825562733662],
+    ];
+    run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The part of the third spline between the two crossings still divides the lens.
+    let profiles = &s.model.state().sketches[0].profiles;
+    let at = |x, y| solidcraft_sketch::profile_at_point(profiles, cad_values::Vec2::new(x, y)).unwrap();
+    assert_ne!(at(7., 0.1), at(10., 0.46));
+    cut_material(&mut s);
+
+    // Integrate y dx along the lower spline and between the two visits of the
+    // third spline to its crossing at t = 0.271589669859568 and 0.828665495517103.
+    let outside = 100. * 100. - 10. * 27.621478929426964 + 4.572_255_955_193;
+    let island = 0.859_661_467_559;
+    check_cut_and_reopen(&s, 3_600_000., outside + island);
+    let body = &s.model.state().bodies[0].body;
+    for (x, y, want) in [(8.7, 4.8, Outside), (10., 15., Inside)] {
+        assert_eq!(body.classify_point(cad_values::Vec3::new(x, y, -1.)).unwrap(), want);
+    }
+}
+
+#[test]
 fn a_point_inside_a_self_crossing_spline_cuts_only_its_loop() {
     let mut s = plate_with_splines(
         300.,

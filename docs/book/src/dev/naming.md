@@ -156,10 +156,18 @@ best match and warns, instead of failing and taking its body and everything afte
 
 If the search cannot resolve a spline of the saved loop, `fallback_loop` stops before step 2.
 If you replace one spline, the other spline can still identify the unresolved pair.
-SolidCraft rejects the selection if `unresolved_boundary` is `true` for a selected profile
-or a piece from step 1. For `All`, `DrawnMaterial`, and `DrawnMaterialFilled`, SolidCraft
-rejects the selection if `unresolved_curves` is not empty. If the drawn curves give no
-profile, the search also includes projected curves.
+For `ProfileSel::Curves`, SolidCraft rejects the selection if `unresolved_boundary`
+is `true` for a selected profile or a piece from step 1.
+
+For `All`, `DrawnMaterial`, and `DrawnMaterialFilled`, SolidCraft first uses
+only the drawn curves. If these curves give no profile, SolidCraft also
+uses projected curves. SolidCraft rejects the selection if `unresolved_curves`
+is not empty in the first or second search.
+
+For `All`, `profile_selection_indices` gives all profile indices in the solved sketch.
+For `DrawnMaterial` and `DrawnMaterialFilled`, it gives only the indices of
+pieces in the selected regions. If projected curves cut a drawn profile,
+each list can include the indices of pieces with `unresolved_boundary` set to `true`.
 
 A line, arc or circle listed twice (the pieces a circle was cut into when the pick was saved) is
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the

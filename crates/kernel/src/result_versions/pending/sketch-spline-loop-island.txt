@@ -1,0 +1,1 @@
+sketch: include the loop of a self-crossing spline in a default cut when its tail crosses a spline pair (#31524)
