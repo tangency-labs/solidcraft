@@ -146,6 +146,7 @@ impl GripSet for Placed {
 
 #[cfg(test)]
 mod tests {
+    use super::super::grips::random::{self, CASES, Rng};
     use super::*;
     use cad_geom::det::DetMath;
 
@@ -243,42 +244,38 @@ mod tests {
         assert_eq!(grip(&zero, Grip::Scale), corner);
     }
 
-    proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
-        /// Fuzz (#32741): a symbol at any kept scale and angle, its turn or scale grip pressed
-        /// anywhere and dragged any way, keeps a scale and an angle that are numbers, and a release
-        /// the drawing takes sends a scale in its range; and a press on the sheet takes the handle
-        /// nearest it within reach, or none.
-        #[test]
-        fn any_drag_keeps_numbers_and_a_press_takes_the_nearest_handle(
-            scale in 0.01f64..100.0,
-            degrees in -720.0f64..720.0,
-            turn in proptest::bool::ANY,
-            press in (-100.0f64..100.0, -100.0f64..100.0),
-            by in (-1e6f64..1e6, -1e6f64..1e6),
-            shift in proptest::bool::ANY,
-            screen in (-400.0f32..400.0, -400.0f32..400.0),
-        ) {
-            let p = placed(scale, degrees);
-            let grip = if turn { Grip::Turn } else { Grip::Scale };
-            let held = if shift { Modifiers::SHIFT } else { NONE };
-            let moved = p.reshape(grip, Vec2::new(press.0, press.1), Vec2::new(by.0, by.1), held);
-            proptest::prop_assert!(moved.scale.is_finite() && moved.degrees.is_finite(), "{moved:?}");
+    /// Fuzz (#32741): a symbol at any kept scale and angle, its turn or scale grip pressed
+    /// anywhere and dragged any way, keeps a scale and an angle that are numbers, and a release
+    /// the drawing takes sends a scale in its range; and a press on the sheet takes the handle
+    /// nearest it within reach, or none.
+    #[test]
+    fn any_drag_keeps_numbers_and_a_press_takes_the_nearest_handle() {
+        let mut rng = Rng::new(32744);
+        let at = at();
+        for case in 0..CASES {
+            let p = placed(random::between(&mut rng, 0.01, 100.0), random::between(&mut rng, -720.0, 720.0));
+            let grip = if rng.chance(0.5) { Grip::Turn } else { Grip::Scale };
+            let press = random::point(&mut rng, 100.0);
+            let by = random::point(&mut rng, 1e6);
+            let held = if rng.chance(0.5) { Modifiers::SHIFT } else { NONE };
+            let screen = random::point(&mut rng, 400.0);
+            let screen = egui::Pos2::new(screen.x as f32, screen.y as f32);
+            let inputs = || format!("case {case}: {grip:?} of {p:?}, pressed at {press:?}, by {by:?}, {held:?}; a press at {screen:?}");
+            let moved = p.reshape(grip, press, by, held);
+            assert!(moved.scale.is_finite() && moved.degrees.is_finite(), "{moved:?}, {}", inputs());
             if let Ok(params) = moved.release()
                 && let Some(sent) = params["set"]["scale"].as_f64()
             {
-                proptest::prop_assert!((0.01..=100.0).contains(&sent), "{params}");
+                assert!((0.01..=100.0).contains(&sent), "{params}, {}", inputs());
             }
-            let at = at();
-            let screen = egui::Pos2::new(screen.0, screen.1);
             let handles: Vec<(Grip, f32)> = p.handles(at).into_iter().map(|h| (h.grip, at.screen(h.at).distance(screen))).collect();
             match crate::drawing_sheet_page::grips::grip_at(&p, at, screen) {
                 Some(taken) => {
                     let mine = handles.iter().find(|(g, _)| *g == taken).map(|(_, d)| *d).unwrap();
-                    proptest::prop_assert!(mine <= GRAB_PX, "{taken:?} taken from {mine} points");
-                    proptest::prop_assert!(handles.iter().all(|(_, d)| *d >= mine), "a nearer handle than {taken:?}");
+                    assert!(mine <= GRAB_PX, "{taken:?} taken from {mine} points, {}", inputs());
+                    assert!(handles.iter().all(|(_, d)| *d >= mine), "a nearer handle than {taken:?}, {}", inputs());
                 }
-                None => proptest::prop_assert!(handles.iter().all(|(_, d)| *d > GRAB_PX), "a handle in reach was missed"),
+                None => assert!(handles.iter().all(|(_, d)| *d > GRAB_PX), "a handle in reach was missed, {}", inputs()),
             }
         }
     }

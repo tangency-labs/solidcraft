@@ -7593,7 +7593,6 @@ dependencies = [
  "nix 0.31.3",
  "pollster 0.4.0",
  "proc-macro2",
- "proptest",
  "quote",
  "semver",
  "serde",

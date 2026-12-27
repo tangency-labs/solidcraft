@@ -313,3 +313,24 @@ fn paint_set<S: GripSet>(
     }
     refused
 }
+
+/// Random drags for the grips' tests (#32741), each test from its own fixed seed, so a failure comes
+/// again with the case number it names.
+#[cfg(test)]
+pub(super) mod random {
+    pub(in crate::drawing_sheet_page) use cad_geom::random_shapes::Rng;
+    use cad_values::Vec2;
+
+    /// How many drags each test makes.
+    pub(in crate::drawing_sheet_page) const CASES: usize = 4000;
+
+    /// A number from `low` up to `high`.
+    pub(in crate::drawing_sheet_page) fn between(rng: &mut Rng, low: f64, high: f64) -> f64 {
+        low + (high - low) * rng.unit()
+    }
+
+    /// A point at most `reach` from the middle along each axis.
+    pub(in crate::drawing_sheet_page) fn point(rng: &mut Rng, reach: f64) -> Vec2 {
+        Vec2::new(between(rng, -reach, reach), between(rng, -reach, reach))
+    }
+}

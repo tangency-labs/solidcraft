@@ -289,6 +289,7 @@ pub(super) fn flip_at(app: &mut SolveApp, at: OnScreen, sheet: Sheet, screen: Po
 
 #[cfg(test)]
 mod tests {
+    use super::super::grips::random::{self, CASES, Rng};
     use super::*;
     use solidcraft_engine::geom::Similarity2;
 
@@ -515,22 +516,17 @@ mod tests {
         grips
     }
 
-    proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
-        /// Fuzz (#32741): any grip of a full, half, offset or aligned line on a view turned any way,
-        /// pressed anywhere and dragged any way, a little or far past a sheet, leaves every point a
-        /// number, and its release answers (the line, or why the drawing would refuse it). A drag of
-        /// nothing changes nothing, unless Shift squares a full line's end or the press itself is
-        /// across from the arrows.
-        #[test]
-        fn any_drag_of_any_grip_keeps_the_line_sound(
-            kind in 0usize..4,
-            pick in 0usize..16,
-            angle in -7.0f64..7.0,
-            press in (-2e3f64..2e3, -2e3f64..2e3),
-            by in (-1e6f64..1e6, -1e6f64..1e6),
-            shift in proptest::bool::ANY,
-        ) {
+    /// Fuzz (#32741): any grip of a full, half, offset or aligned line on a view turned any way,
+    /// pressed anywhere and dragged any way, a little or far past a sheet, leaves every point a
+    /// number, and its release answers (the line, or why the drawing would refuse it). A drag of
+    /// nothing changes nothing, unless Shift squares a full line's end or the press itself is
+    /// across from the arrows.
+    #[test]
+    fn any_drag_of_any_grip_keeps_the_line_sound() {
+        let mut rng = Rng::new(32742);
+        for case in 0..CASES {
+            let (kind, pick) = (rng.below(4), rng.below(16));
+            let angle = random::between(&mut rng, -7.0, 7.0);
             let c = match kind {
                 0 => cut(SectionKind::Full, &[(-20.0, 0.0), (20.0, 0.0)], ArrowSide::Left, angle),
                 1 => cut(SectionKind::Half, &[(-20.0, 0.0), (0.0, 0.0), (0.0, -20.0)], ArrowSide::Left, angle),
@@ -539,13 +535,15 @@ mod tests {
             };
             let grips = grips_of(&c);
             let grip = grips[pick % grips.len()];
-            let press = Vec2::new(press.0, press.1);
-            let held = if shift { Modifiers::SHIFT } else { NONE };
-            let moved = c.reshape(grip, press, Vec2::new(by.0, by.1), held);
-            proptest::prop_assert!(moved.points.iter().all(|p| p.is_finite()), "{grip:?} gave {:?}", moved.points);
+            let press = random::point(&mut rng, 2e3);
+            let by = random::point(&mut rng, 1e6);
+            let shift = rng.chance(0.5);
+            let inputs = || format!("case {case}: {grip:?} of line {kind} turned {angle}, pressed at {press:?}, by {by:?}, Shift {shift}");
+            let moved = c.reshape(grip, press, by, if shift { Modifiers::SHIFT } else { NONE });
+            assert!(moved.points.iter().all(|p| p.is_finite()), "{:?}, {}", moved.points, inputs());
             let _ = moved.release();
             if !shift && !(grip == Grip::Arrow && c.across_from_arrows(press)) {
-                proptest::prop_assert_eq!(c.reshape(grip, press, Vec2::ZERO, NONE), c.clone());
+                assert_eq!(c.reshape(grip, press, Vec2::ZERO, NONE), c, "{}", inputs());
             }
         }
     }

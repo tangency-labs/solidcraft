@@ -135,6 +135,7 @@ impl GripSet for Ends {
 
 #[cfg(test)]
 mod tests {
+    use super::super::grips::random::{self, CASES, Rng};
     use super::*;
 
     /// A grip follows the pointer only along its own line, from the length it had: a move across
@@ -163,42 +164,43 @@ mod tests {
         assert_eq!(all.release(), Ok(json!({"mark": encode(7), "overshoot_mm": 5.0})));
     }
 
-    proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
-        /// Fuzz (#32741): an end of any centre mark or line, dragged any way, runs between its rim and
-        /// a sheet's length, and an end of no length keeps its length; with Shift every end of it takes
-        /// the dragged end's length, and the release leaves `end` out.
-        #[test]
-        fn an_end_stays_between_its_rim_and_a_sheet_and_shift_sets_every_end(
-            ends in proptest::collection::vec(((-1e3f64..1e3, -1e3f64..1e3), (-50.0f64..50.0, -50.0f64..50.0), 0.0f64..1e3), 1..5),
-            pick in 0usize..4,
-            by in (-1e7f64..1e7, -1e7f64..1e7),
-        ) {
-            const KEYS: [&str; 4] = ["+x", "-x", "+y", "-y"];
-            let ends: Vec<(CentreEnd, f64, f64)> = ends
-                .into_iter()
-                .zip(KEYS)
-                .map(|(((fx, fy), (dx, dy), length), key)| {
-                    let from_mm = Vec2::new(fx, fy);
-                    (CentreEnd { key, end_mm: from_mm + Vec2::new(dx, dy), from_mm }, length, length)
-                })
-                .collect();
-            let by = Vec2::new(by.0, by.1);
-            for (end, length, _) in &ends {
+    /// Fuzz (#32741): an end of any centre mark or line, dragged any way, runs between its rim and
+    /// a sheet's length, and an end of no length keeps its length; with Shift every end of it takes
+    /// the dragged end's length, and the release leaves `end` out. One end in four has no length, which
+    /// random numbers alone would never give.
+    #[test]
+    fn an_end_stays_between_its_rim_and_a_sheet_and_shift_sets_every_end() {
+        const KEYS: [&str; 4] = ["+x", "-x", "+y", "-y"];
+        let mut rng = Rng::new(32741);
+        let mut without_length = 0;
+        for case in 0..CASES {
+            let count = 1 + rng.below(KEYS.len());
+            let mut ends: Vec<(CentreEnd, f64, f64)> = Vec::new();
+            for key in KEYS.into_iter().take(count) {
+                let from_mm = random::point(&mut rng, 1e3);
+                let run = if rng.chance(0.25) { Vec2::ZERO } else { random::point(&mut rng, 50.0) };
+                let length = random::between(&mut rng, 0.0, 1e3);
+                ends.push((CentreEnd { key, end_mm: from_mm + run, from_mm }, length, length));
+            }
+            let grip = rng.below(count);
+            let by = random::point(&mut rng, 1e7);
+            let mark = Ends { object: 7, kind: ObjectKind::CentreMark, ends, dragged: None };
+            let inputs = || format!("case {case}: end {grip} by {by:?} of {:?}", mark.ends);
+            for (end, length, _) in &mark.ends {
                 let reached = reach(end, *length, by);
-                proptest::prop_assert!((0.0..=MAX_SIDE_MM).contains(&reached) || reached == *length, "{reached}");
+                assert!((0.0..=MAX_SIDE_MM).contains(&reached) || reached == *length, "{reached}, {}", inputs());
                 if end.end_mm == end.from_mm {
-                    proptest::prop_assert_eq!(reached, *length);
+                    without_length += 1;
+                    assert_eq!(reached, *length, "{}", inputs());
                 }
             }
-            let grip = pick % ends.len();
-            let mark = Ends { object: 7, kind: ObjectKind::CentreMark, ends, dragged: None };
             let all = mark.reshape(grip, Vec2::ZERO, by, Modifiers::SHIFT);
             let first = all.ends[0].2;
-            proptest::prop_assert!(all.ends.iter().all(|e| e.2 == first), "{:?}", all.ends);
+            assert!(all.ends.iter().all(|e| e.2 == first), "{:?}, {}", all.ends, inputs());
             if all.dragged.is_some() {
-                proptest::prop_assert!(all.release().unwrap().get("end").is_none());
+                assert!(all.release().unwrap().get("end").is_none(), "{}", inputs());
             }
         }
+        assert!(without_length > CASES / 4, "only {without_length} ends had no length");
     }
 }
