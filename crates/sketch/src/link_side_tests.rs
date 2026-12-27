@@ -713,16 +713,12 @@ fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grow
 
 /// A short upright line held 100 from a box's projected left edge, its row's middle on the box's
 /// middle axis (#42192's sketch): the right edge moved far in one step brought it back on the left
-/// edge's other side, end for end, which left the edge's point on the same side along the line. Held
-/// upright as a line, or by its two ends.
-#[test]
-fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_moves_far() {
-    for ((length, from, half, y, size, far), by_ends) in [
-        ((700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), false),
-        ((520.0, 75.0, 55.0, 30.0, 1.5, 980.0), false),
-        ((860.0, 120.0, 80.0, 45.0, 2.0, 1600.0), false),
-        ((700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), true),
-    ] {
+/// edge's other side, end for end, which left the edge's point on the same side along the line.
+/// The line is held upright itself, or (`by_ends`) by its two ends.
+fn upright_line_beside_a_linked_edge(by_ends: bool) {
+    for (length, from, half, y, size, far) in
+        [(700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), (520.0, 75.0, 55.0, 30.0, 1.5, 980.0), (860.0, 120.0, 80.0, 45.0, 2.0, 1600.0)]
+    {
         let v = Vec2::new;
         let right_edge = |x: f64| vec![LinkGeom::Line(v(x, -half), v(x, half))];
         let back_edge = |x: f64| vec![LinkGeom::Line(v(x, half), v(0.0, half))];
@@ -780,6 +776,16 @@ fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_move
             assert!(a.dist(v(from, y - size / 2.0)) < 1e-6 && b.dist(v(from, y + size / 2.0)) < 1e-6, "{length} at {to}: {a:?} {b:?}");
         }
     }
+}
+
+#[test]
+fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_moves_far() {
+    upright_line_beside_a_linked_edge(false);
+}
+
+#[test]
+fn a_line_held_upright_by_its_ends_keeps_its_side_when_another_edge_moves_far() {
+    upright_line_beside_a_linked_edge(true);
 }
 
 /// Added to `sk`: a level line from one linked point at (200, 0) to straight below another, at
