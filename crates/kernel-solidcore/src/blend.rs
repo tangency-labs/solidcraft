@@ -1047,7 +1047,7 @@ fn carried_on_round(
     if beside == Beside::Read {
         let lost = std::cell::Cell::new(None);
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(BossesBeside { edge: e, reach, lost: &lost }) };
-        if let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, &blend))? {
+        if let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, blend))? {
             return Ok(Some(kept));
         }
     }
