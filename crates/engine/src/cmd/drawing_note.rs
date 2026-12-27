@@ -20,7 +20,7 @@ use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
-use super::drawing_dimension::{alone_scene, status_words};
+use super::drawing_dimension::{alone_scene, centre_annotation, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::OnPaper;
 use crate::drawing_note_paper::{note_group, note_tips};
@@ -54,9 +54,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<NoteResult>)
         .params(
             "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
-             takes it; its leader ends there); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or \
-             {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
+             takes it; its leader ends there), or {centre: {view, centre: {mark}, {line}, {line_end: {line, end: a or b}} or {circle}}} (a centre \
+             annotation of the view by id; its leader ends on the mark's or circle's centre, the line's own end, or the line's middle); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
+             {corner} or {centre: a centre annotation as the anchor names one}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
         ),
@@ -75,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditResult>)
         .params(
             "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
-             as the list is now, each once], add?: [{edge} or {corner}], after those that stay}} → {note, changed: [fields]}. What it \
+             as the list is now, each once], add?: [{edge}, {corner} or {centre}], after those that stay}} → {note, changed: [fields]}. What it \
              belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(INSPECT, "Inspect Note", crate::checked!("drawing.note.inspect", inspect))
@@ -107,14 +108,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (on_view, own) = match request.anchor {
         AnchorParam::Sheet(_) => (false, 0),
         AnchorParam::View(_) => (true, 0),
-        AnchorParam::Edge { .. } | AnchorParam::Corner { .. } => (true, 1),
+        AnchorParam::Edge { .. } | AnchorParam::Corner { .. } | AnchorParam::Centre { .. } => (true, 1),
     };
     if let Some(why) = leaders_refused(on_view, request.branches.len(), own + request.branches.len()) {
         return Err(bad(ADD, why));
     }
     let record = s.drawing(ADD)?.clone();
     let anchor = anchor(s, &record, request.anchor, request.at_edge, ADD)?;
-    let branches = request.branches.iter().map(|pick| branch(s, pick, ADD)).collect::<Result<Vec<_>>>()?;
+    let branches = request.branches.iter().map(|pick| branch(s, &record, anchor.view(), pick, ADD)).collect::<Result<Vec<_>>>()?;
     let align = Some(request.align.unwrap_or(HAlign::Left));
     let mut note = Note {
         id: 0,
@@ -139,8 +140,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, ADD, id)
 }
 
-/// The anchor `param` names in `record`: a sheet, a view, or an edge or a corner of a view's model,
-/// saved by name, an edge's leader ending where `at_edge` says. A note's, and anything else placed as a note is.
+/// The anchor `param` names in `record`: a sheet, a view, an edge or a corner of a view's model,
+/// saved by name, an edge's leader ending where `at_edge` says, or a centre annotation of the view, by
+/// id. A note's, and anything else placed as a note is.
 pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge: AtEdge, cmd: &str) -> Result<Anchor> {
     let on_view = |view: u64| record.view(view).map(|_| view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))));
     Ok(match param {
@@ -155,6 +157,10 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
             view: on_view(view.resolve(s, cmd)?)?,
             point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?,
         },
+        AnchorParam::Centre { view, centre } => {
+            let view = on_view(view.resolve(s, cmd)?)?;
+            Anchor::Centre { view, on: centre_annotation(record, Some(view), &centre, cmd)? }
+        }
     })
 }
 
@@ -262,13 +268,15 @@ pub(super) fn refuse_format(note: &Note, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// `pick` as a branch, saved by name as an anchor's edge or corner is.
-fn branch(s: &Session, pick: &BranchParam, cmd: &str) -> Result<Branch> {
+/// `pick` as a branch of a note on view `view` of `record`, saved as an anchor's edge, corner or
+/// centre annotation is.
+fn branch(s: &Session, record: &Drawing, view: Option<u64>, pick: &BranchParam, cmd: &str) -> Result<Branch> {
+    let named = |why: DocError| bad(cmd, why.to_string());
     match pick {
-        BranchParam::Edge(edge) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map(Branch::Edge),
-        BranchParam::Corner(corner) => s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map(Branch::Corner),
+        BranchParam::Edge(edge) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map(Branch::Edge).map_err(named),
+        BranchParam::Corner(corner) => s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map(Branch::Corner).map_err(named),
+        BranchParam::Centre(centre) => centre_annotation(record, view, centre, cmd).map(Branch::Centre),
     }
-    .map_err(|why| bad(cmd, why.to_string()))
 }
 
 /// Note `id`'s branches after `set`: those it takes out by number as the list is now, each once,
@@ -287,7 +295,7 @@ fn new_branches(s: &Session, id: u64, set: BranchesSet) -> Result<Vec<Branch>> {
         ByNumber::Twice => bad(EDIT, "`branches.remove` names each branch once"),
         ByNumber::Count(why) => bad(EDIT, why.to_string()),
     })?;
-    let added = set.add.iter().map(|pick| branch(s, pick, EDIT)).collect::<Result<Vec<_>>>()?;
+    let added = set.add.iter().map(|pick| branch(s, record, note.anchor.view(), pick, EDIT)).collect::<Result<Vec<_>>>()?;
     if let Some(view) = note.anchor.view() {
         check_drawn(s, record, view, added.iter().flat_map(Branch::references), EDIT)?;
     }

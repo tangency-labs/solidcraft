@@ -124,12 +124,14 @@ pub mod mjcf;
 mod mutate;
 mod native_cad;
 pub use native_cad::CadmpegOptions;
+pub use native_cad::CouplingForm;
 pub use native_cad::DecalPlan;
 pub use native_cad::Hidden;
 pub use native_cad::NATIVE_CAD_EXTS;
 pub use native_cad::NativeDesign;
 pub use native_cad::OpticsPlan;
 pub use native_cad::RecordsRead;
+pub use native_cad::Simulation;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
@@ -172,6 +174,7 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+pub mod step_package;
 mod step_pmi;
 mod svg;
 mod svg_out;
@@ -244,6 +247,7 @@ pub use excellon::Drills;
 pub use excellon::read_excellon;
 pub use gerber::GerberLayer;
 pub use gerber::GerberOutline;
+pub use gerber::read_gerber_drills;
 pub use gerber::read_gerber_layer;
 pub use gerber::read_gerber_outline;
 pub use gerber_set::BOARD_EXTENSIONS;
@@ -254,6 +258,7 @@ pub use gerber_set::SetFile;
 pub use gerber_set::SetRole;
 pub use gerber_set::classify_set;
 pub use gerber_set::is_zip_path;
+pub use gerber_set::read_drill_file;
 pub use gerber_set::read_gerber_set;
 pub use gerber_set::zip_entries;
 pub use legacy_dir::APP_ID;
@@ -462,6 +467,12 @@ pub const MAX_STEP_BYTES: usize = 512 << 20;
 /// (`.igs` / `.iges`) or a format read through cadmpeg ([`is_native_cad_path`]), any case?
 pub fn is_step_path(path: &str) -> bool {
     formats::target_of(path) == Some(formats::ImportTarget::Brep)
+}
+
+/// Is this a STEP file name, plain (`.step` / `.stp`) or packed ([`step_package`]: `.stpZ`,
+/// `.stepZ`, `.step.gz`, `.stp.gz`), any case?
+pub fn is_step_file_path(path: &str) -> bool {
+    formats::import_for_path(path).is_some_and(|f| f.id == "step")
 }
 
 /// Is this an IGES file name (`.igs` / `.iges`, any case)?
@@ -1825,7 +1836,9 @@ pub fn obj(meshes: &[(String, Mesh)]) -> String {
 /// name.
 ///
 /// Only the colour of the body travels: the colours of single faces and the transparency of a
-/// body are left out, as a face colour needs material groups inside one object.
+/// body are left out, as a face colour needs material groups inside one object. A body without a
+/// colour beside ones that have one is written in the default grey: OBJ keeps the last material
+/// until another is named, so without its own it would show in the colour of the body before it.
 ///
 /// Positions and normals are each written once per distinct value, so a face's vertices are
 /// shared while the normals keep edges between faces sharp. Names are written as they are (OBJ
@@ -1835,14 +1848,22 @@ pub fn obj_files(bodies: &[ObjBody<'_>], mtl_name: &str) -> ObjFiles {
     obj_files_checked(bodies, &[], mtl_name)
 }
 
+/// The material of the bodies without a colour. No body's own has this name: [`safe_name`] writes
+/// no hyphen.
+const OBJ_NO_COLOR: &str = "no-colour";
+
 /// [`obj_files`], using each body's optional topology check when known from its B-rep.
 fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str) -> ObjFiles {
     let materials = material_names(bodies);
     let mut obj = String::from("# SolidCraft OBJ export (mm)\n");
     let mut mtl = String::new();
-    if materials.iter().any(|m| m.is_some()) {
+    let colored = materials.iter().any(|m| m.is_some());
+    if colored {
         obj += &format!("mtllib {mtl_name}\n");
         mtl = String::from("# SolidCraft material library\n");
+        if materials.iter().any(|m| m.is_none()) {
+            mtl += &format!("newmtl {OBJ_NO_COLOR}\nKd {}\n", kd(GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0)));
+        }
     }
     let mut warnings = Vec::new();
     let (mut vbase, mut nbase) = (1usize, 1usize);
@@ -1852,6 +1873,8 @@ fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: 
         if let (Some(material), Some(color)) = (materials.get(i).and_then(|m| m.as_deref()), b.color) {
             obj += &format!("usemtl {material}\n");
             mtl += &format!("newmtl {material}\nKd {}\n", kd(color));
+        } else if colored {
+            obj += &format!("usemtl {OBJ_NO_COLOR}\n");
         }
         let (text, vb, nb, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase);
         if let Some(note) = note {
@@ -2040,10 +2063,19 @@ const NAMED_MESHES: usize = 3;
 /// to write: the error names them, the first [`NAMED_MESHES`] and a count of the rest, and says
 /// how to make them solids.
 fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
-    let (meshes, exact): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = sel.iter().copied().partition(|b| b.body.is_mesh());
+    let named: Vec<(&solidcraft_doc::ModelBody, &str)> = sel.iter().map(|b| (*b, b.name.as_str())).collect();
+    exact_bodies_named(&named, format)
+}
+
+/// [`exact_bodies`] of bodies each named as the export names it: a body chosen where a component
+/// is placed is named by its world name, once for each placement (#31156).
+fn exact_bodies_named<'a>(sel: &[(&'a solidcraft_doc::ModelBody, &str)], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
+    let (meshes, exact): (Vec<(&solidcraft_doc::ModelBody, &str)>, Vec<(&solidcraft_doc::ModelBody, &str)>) =
+        sel.iter().copied().partition(|(b, _)| b.body.is_mesh());
+    let exact: Vec<&solidcraft_doc::ModelBody> = exact.into_iter().map(|(b, _)| b).collect();
     if exact.is_empty() && !meshes.is_empty() {
         let n = meshes.len();
-        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|b| format!("`{}`", b.name)).collect();
+        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|(_, name)| format!("`{name}`")).collect();
         let what = if n == 1 {
             format!("{} is a mesh: convert it to a solid with Convert Mesh first, or export it as STL, OBJ or 3MF", names.concat())
         } else {
@@ -2059,9 +2091,58 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     }
     let notes = meshes
         .iter()
-        .map(|b| format!("{}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it", b.name))
+        .map(|(_, name)| format!("{name}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it"))
         .collect();
     Ok((exact, notes))
+}
+
+/// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
+/// Bodies whose edges went down to 0.0002 mm came out of OpenCascade's mesher with open edges
+/// where the same bodies' 3MF was closed (#37033). A thousandth of a millimetre leaves a margin
+/// over those, and is finer than printing or machining makes a detail on purpose.
+const TINY_EDGE: f64 = 1e-3;
+
+/// A warning, led by the body's `name`, when `body` has edges shorter than [`TINY_EDGE`]: how
+/// many, the shortest, and what may go wrong with them. They are written as they are, exact, but
+/// a program that meshes the STEP file itself (a slicer) may leave gaps beside them. `None` for
+/// a body without any. An edge whose length cannot be measured is not counted.
+fn tiny_edges_note(name: &str, body: &solidcraft_kernel::Body) -> Option<String> {
+    // The straight line between an edge's ends is never longer than the edge, so only an edge
+    // whose ends are this close needs its curve measured.
+    let ends = body.edge_ends(TINY_EDGE).ok()?;
+    let near = ends.iter().enumerate().filter(|(_, [a, b])| a.dist(*b) < TINY_EDGE);
+    let lengths = near.filter_map(|(index, _)| {
+        let edge = body.edge_exact(index)?;
+        solidcraft_kernel::curves::arc_length(edge.parameters(), Some(edge.interval)).ok()
+    });
+    let tiny: Vec<f64> = lengths.filter(|length| *length < TINY_EDGE).collect();
+    let shortest = tiny.iter().copied().reduce(f64::min)?;
+    let count = match tiny.len() {
+        1 => "1 edge is".to_string(),
+        n => format!("{n} edges are"),
+    };
+    Some(format!(
+        "{name}: {count} shorter than {TINY_EDGE} mm (the shortest is {shortest:.2e} mm): a slicer or another program that meshes the STEP file may leave gaps there; for 3D printing, export the body as 3MF"
+    ))
+}
+
+/// [`tiny_edges_note`] of each body the products below `start` hold, `start`'s own included, in
+/// product order: the bodies the writer puts in the file. A component no occurrence places is a
+/// product nothing leads to, and gets none. A body in more than one product (a component with
+/// posed arrangements) gets one.
+fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: usize) -> Vec<String> {
+    let mut reached = std::collections::BTreeSet::new();
+    let mut next = vec![start];
+    while let Some(at) = next.pop() {
+        if let Some(product) = products.get(at)
+            && reached.insert(at)
+        {
+            next.extend(product.children.iter().map(|(child, _, _)| *child));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let bodies = reached.iter().filter_map(|at| products.get(*at)).flat_map(|p| &p.bodies);
+    bodies.filter(|b| seen.insert(std::ptr::from_ref(b.body))).filter_map(|b| tiny_edges_note(&b.name, b.body)).collect()
 }
 
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
@@ -2075,9 +2156,10 @@ pub fn export_step_products(
     edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
-    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let (bodies, mut notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
@@ -2149,10 +2231,11 @@ fn export_step_bodies(
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
-    let (bodies, notes) = exact_bodies(selected, "STEP")?;
+    let (bodies, mut notes) = exact_bodies(selected, "STEP")?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
     let exported: Vec<_> = bodies
         .iter()
         .zip(&exchange)
@@ -3107,30 +3190,14 @@ pub fn step_assembly_from(
             children: Vec::new(),
         });
     }
-    let framed: Vec<Option<solidcraft_kernel::Body>> = local
-        .bodies
-        .iter()
-        .map(|b| {
-            if b.body.is_mesh() {
-                return Ok(None);
-            }
-            let base = b.exchange_body()?;
-            match doc.model_body_offset(b) {
-                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
-                _ => match base {
-                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
-                    std::borrow::Cow::Borrowed(_) => Ok(None),
-                },
-            }
-        })
-        .collect::<std::result::Result<_, _>>()?;
+    let framed = framed_bodies(doc, local)?;
     let owners = doc.model_body_components(local);
     // Check ownership before skipping meshes.
     if root == StepAssemblyRoot::Component && owners.contains(&0) {
         return Err(IoError::Invalid("`structure: component` needs a design with no bodies at the root".into()));
     }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
-    let (_, notes) = exact_bodies(&all, "STEP")?;
+    let (_, mut notes) = exact_bodies(&all, "STEP")?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
         if b.body.is_mesh() {
             continue;
@@ -3162,8 +3229,207 @@ pub fn step_assembly_from(
             _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
         },
     };
+    notes.extend(tiny_edges_in_products(&products, start));
     let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
     Ok((solidcraft_kernel::step_export_products(&products, start, &header)?.into_bytes(), notes))
+}
+
+/// Each body of the model before placing occurrences as a STEP assembly writes it, where that is
+/// not the body itself: a closed surface body as a surface ([`solidcraft_doc::ModelBody::exchange_body`]),
+/// and a body in its component's frame. Mesh bodies are none: the export leaves them out.
+fn framed_bodies(doc: &Document, local: &ModelState) -> Result<Vec<Option<solidcraft_kernel::Body>>> {
+    let framed = local
+        .bodies
+        .iter()
+        .map(|b| {
+            if b.body.is_mesh() {
+                return Ok(None);
+            }
+            let base = b.exchange_body()?;
+            match doc.model_body_offset(b) {
+                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
+                _ => match base {
+                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
+                    std::borrow::Cow::Borrowed(_) => Ok(None),
+                },
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, solidcraft_kernel::KernelError>>()?;
+    Ok(framed)
+}
+
+/// A body chosen for a STEP export where it is placed: the occurrence ids from the design down
+/// to the placement (empty for the design's own bodies), and the body's index in the model
+/// before placing occurrences.
+pub type ChosenBody = (Vec<u64>, usize);
+
+/// STEP assembly of the bodies `chosen` in a design with components (#31156): as
+/// [`step_assembly`], with only the chosen bodies, and only the occurrences that hold one at
+/// some depth, each with the name `options` gives it ([`StepAssemblyOptions`]). Placements that keep the same bodies
+/// and children share one product, as every placement of a component shares one in
+/// [`step_assembly`]; a placement that keeps other bodies of its component than another one
+/// does gets a product of its own, with the component's name. Each occurrence is placed where
+/// the world shows it ([`Document::posed_local`]).
+///
+/// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
+/// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
+/// Nothing chosen is [`IoError::Empty`], as for a STEP of bodies.
+pub fn step_assembly_of(
+    doc: &Document,
+    local: &ModelState,
+    name: &str,
+    chosen: &std::collections::HashMap<ChosenBody, String>,
+    options: StepAssemblyOptions,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let _span = solidcraft_profile::span("io", "step_assembly_of");
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    // (by world name, so the notes come in one order whatever the map's)
+    let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> =
+        chosen.iter().filter_map(|((_, i), world)| Some((local.bodies.get(*i)?, world.as_str()))).collect();
+    picked.sort_by(|a, b| a.1.cmp(b.1));
+    if picked.is_empty() {
+        return Err(IoError::Empty);
+    }
+    let (_, notes) = exact_bodies_named(&picked, "STEP")?;
+    let framed = framed_bodies(doc, local)?;
+    let owners = doc.model_body_components(local);
+    let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
+    for o in doc.active_occurrences() {
+        children.entry(o.parent).or_default().push(o);
+    }
+    let names: std::collections::HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+    let mut chosen_tree = ChosenTree {
+        doc,
+        local,
+        framed: &framed,
+        owners: &owners,
+        chosen,
+        children: &children,
+        names: &names,
+        products: vec![ExportProduct {
+            name: doc.name.clone(),
+            part_number: doc.metadata.part_number().unwrap_or_default().into(),
+            revision: doc.metadata.revision().unwrap_or_default().into(),
+            bodies: Vec::new(),
+            children: Vec::new(),
+        }],
+        made: std::collections::HashMap::new(),
+        placements: 0,
+        instance_suffix: options.instance_suffix,
+    };
+    let (bodies, inner) = chosen_tree.content(0, &mut Vec::new(), 0)?;
+    let mut products = chosen_tree.products;
+    if let Some(root) = products.first_mut() {
+        root.bodies = bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
+        root.children = inner;
+    }
+    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+}
+
+/// A body of the model before placing occurrences as the STEP writer takes it: in its
+/// component's frame ([`step_assembly`]). Mesh bodies are none: the export leaves them out.
+fn chosen_tree_body<'a>(local: &'a ModelState, framed: &'a [Option<solidcraft_kernel::Body>], i: usize) -> Option<solidcraft_kernel::ExportBody<'a>> {
+    let b = local.bodies.get(i)?;
+    if b.body.is_mesh() {
+        return None;
+    }
+    let body = framed.get(i).and_then(Option::as_ref).unwrap_or(&b.body);
+    Some(solidcraft_kernel::ExportBody { name: b.name.clone(), body, color: b.body.color() })
+}
+
+/// A product's chosen bodies (indices in the model before placing) and its children, as
+/// [`solidcraft_kernel::ExportProduct::children`] lists them.
+type ChosenContent = (Vec<usize>, Vec<(usize, solidcraft_doc::Mat, String)>);
+
+/// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
+struct ChosenTree<'d, 'a> {
+    doc: &'d Document,
+    local: &'a ModelState,
+    framed: &'a [Option<solidcraft_kernel::Body>],
+    owners: &'d [u64],
+    chosen: &'d std::collections::HashMap<ChosenBody, String>,
+    /// The active occurrences placed in each component.
+    children: &'d std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
+    names: &'d std::collections::HashMap<u64, &'d str>,
+    products: Vec<solidcraft_kernel::ExportProduct<'a>>,
+    /// The product made for each component with the same content, so placements that keep the
+    /// same bodies and children share it. A child's placement is keyed by its bits.
+    made: std::collections::HashMap<(u64, Vec<usize>, Vec<(usize, [u64; 16], String)>), usize>,
+    /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
+    placements: usize,
+    /// Whether exported occurrence names keep their `:n` instance suffix.
+    instance_suffix: bool,
+}
+
+impl<'a> ChosenTree<'_, 'a> {
+    /// What the placement `path` of `component` keeps: its chosen bodies, and each occurrence in
+    /// it that keeps something, with the product made for that occurrence's component there.
+    fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
+        let bodies: Vec<usize> = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
+            .map(|(i, _)| i)
+            .collect();
+        let mut inner = Vec::new();
+        // (a leaf at the deepest placement the design allows is written: only deeper is refused)
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Err(IoError::Invalid("the design's components are placed too deep to write as a STEP assembly".into()));
+        }
+        let occurrences: Vec<&solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
+        for o in occurrences {
+            // An occurrence that leads back to itself places nothing more.
+            if path.contains(&o.id) {
+                continue;
+            }
+            self.placements += 1;
+            if self.placements > solidcraft_doc::MAX_PLACEMENTS {
+                return Err(IoError::Invalid("the design has more placements than a STEP assembly can hold".into()));
+            }
+            path.push(o.id);
+            let placement = step_placement(&self.doc.posed_local(path, o));
+            let kept = self.content(o.component, path, depth + 1)?;
+            path.pop();
+            if kept.0.is_empty() && kept.1.is_empty() {
+                continue;
+            }
+            let child = self.product(o.component, kept);
+            inner.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+        }
+        Ok((bodies, inner))
+    }
+
+    /// The product for `component` keeping `content`: one already made with the same content,
+    /// else a new one with the component's name.
+    fn product(&mut self, component: u64, (bodies, children): ChosenContent) -> usize {
+        let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
+        let key = (component, bodies.clone(), key_children);
+        if let Some(made) = self.made.get(&key) {
+            return *made;
+        }
+        let at = self.products.len();
+        let name = self.names.get(&component).map(|n| n.to_string()).unwrap_or_default();
+        // The component's part number and revision, as the whole design's export writes them.
+        let meta = self.doc.components.iter().find(|c| c.id == component).map(|c| &c.metadata);
+        let part_number = meta.and_then(|m| m.part_number()).unwrap_or_default().into();
+        let revision = meta.and_then(|m| m.revision()).unwrap_or_default().into();
+        let bodies = bodies.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
+        self.products.push(solidcraft_kernel::ExportProduct { name, part_number, revision, bodies, children });
+        self.made.insert(key, at);
+        at
+    }
+}
+
+/// A placement's numbers as bits, so two placements that are the same number for number are
+/// one key.
+fn mat_bits(m: &solidcraft_doc::Mat) -> [u64; 16] {
+    let mut bits = [0; 16];
+    for (slot, x) in bits.iter_mut().zip(m.iter().flatten()) {
+        *slot = x.to_bits();
+    }
+    bits
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
@@ -4090,6 +4356,17 @@ mod tests {
         assert!(files.obj.contains("\nusemtl Body1\n"), "{}", files.obj);
         assert!(files.mtl.contains("\nnewmtl Body1\n"), "{}", files.mtl);
         assert!(files.mtl.contains("Kd 0.816 0.188 0.188"), "{}", files.mtl);
+        assert!(!files.mtl.contains("no-colour"), "every body has a colour of its own: {}", files.mtl);
+        // A material holds until the next `usemtl`: a body without a colour names one too, or it
+        // would show in the red of the body before it. Without any colour there is no library.
+        let mesh = m.state().bodies[0].mesh();
+        let body = |name, color| ObjBody { name, mesh: &mesh, color };
+        let files = obj_files(&[body("Red", Some([1.0, 0.0, 0.0])), body("Bare", None), body("Plain", None)], "part.mtl");
+        let used: Vec<&str> = files.obj.lines().filter(|l| l.starts_with("o ") || l.starts_with("usemtl ")).collect();
+        assert_eq!(used, ["o Red", "usemtl Red", "o Bare", "usemtl no-colour", "o Plain", "usemtl no-colour"]);
+        assert_eq!(files.mtl, "# SolidCraft material library\nnewmtl no-colour\nKd 0.690 0.729 0.776\nnewmtl Red\nKd 1.000 0.000 0.000\n");
+        let files = obj_files(&[body("Bare", None)], "part.mtl");
+        assert!(files.mtl.is_empty() && !files.obj.contains("usemtl") && !files.obj.contains("mtllib"), "{}", files.obj);
         // The export that writes one file names no material library it cannot write.
         let o = String::from_utf8(export(&st, &[], Format::OBJ, "part").unwrap()).unwrap();
         assert!(!o.contains("mtllib"), "{o}");
@@ -4395,6 +4672,151 @@ mod tests {
         assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
     }
 
+    /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
+    /// counts the edges and gives the shortest (#37033): a slicer may mesh the file with gaps
+    /// there. Ordinary bodies get none, those with a pole or a seam included, and
+    /// a 3MF export never gives this one.
+    #[test]
+    fn step_exports_warn_about_tiny_edges() {
+        let every_step = |doc: &Document, st: &ModelState| {
+            let meta = Metadata::default();
+            let flat = export_with_parts_noted(st, &[], &[], Format::STEP, "t", &meta, MeshQuality::Standard, None).unwrap().1;
+            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, Ap242Edition::default()).unwrap().1;
+            let products = export_step_products(st, &[], "t", &meta, Ap242Edition::default()).unwrap().1;
+            let assembly = step_assembly(doc, st, "t").unwrap().1;
+            [flat, named, products, assembly]
+        };
+        let (mut doc, mut m) = model();
+        for notes in every_step(&doc, &m.state()) {
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        // A plate 0.0002 mm thick: its four upright edges are that long, the other eight 10 and 20 mm.
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::new(50.0, 0.0, 0.0)),
+            length: "10".into(),
+            width: "20".into(),
+            height: "0.0002".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(plate, None).unwrap();
+        m.evaluate(&doc);
+        let st = m.state();
+        assert_eq!(st.bodies.len(), 2);
+        let name = &st.bodies[1].name;
+        for notes in every_step(&doc, &st) {
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with(&format!("{name}: 4 edges are shorter than 0.001 mm (the shortest is 2.00e-4 mm)")), "{notes:?}");
+        }
+        let (_, notes) = export_with_parts_noted(&st, &[], &[], Format::THREE_MF, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert!(!notes.iter().any(|n| n.contains("shorter than")), "{notes:?}");
+
+        use solidcraft_kernel::{BoolOp, boolean, cylinder, sphere};
+        let ball = sphere(Vec3::ZERO, 5.0).unwrap();
+        let rod = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 20.0).unwrap();
+        let both = boolean(&ball, &rod, BoolOp::Union).unwrap().unwrap();
+        for (case, body) in [("ball", ball), ("rod", rod), ("ball on a rod", both)] {
+            assert_eq!(tiny_edges_note(case, &body), None);
+        }
+    }
+
+    /// A STEP assembly warns about tiny edges only on the bodies in the file: a body of a placed
+    /// component gets one warning however often the component is placed, and none once no
+    /// occurrence places it, when the file doesn't have it.
+    #[test]
+    fn a_step_assembly_warns_about_tiny_edges_only_on_placed_bodies() {
+        let (mut doc, _) = model();
+        let arm = doc.add_component(Some("Arm"), 0).unwrap();
+        let shifted = solidcraft_doc::rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        doc.add_occurrence(arm, 0, shifted).unwrap();
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "10".into(),
+            width: "20".into(),
+            height: "0.0002".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(plate, None).unwrap();
+        let feature = doc.feature_mut(id).unwrap();
+        feature.component = arm;
+        feature.body_names = vec!["Foil".into()];
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let st = m.state();
+        let export = |doc: &Document| {
+            let (bytes, notes) = step_assembly(doc, &st, "t").unwrap();
+            (String::from_utf8(bytes).unwrap().matches("MANIFOLD_SOLID_BREP(").count(), notes)
+        };
+        let (solids, notes) = export(&doc);
+        assert_eq!(solids, 2);
+        assert!(matches!(notes.as_slice(), [note] if note.starts_with("Foil: 4 edges are shorter than")), "{notes:?}");
+        doc.occurrences.clear();
+        assert_eq!(export(&doc), (1, Vec::new()));
+    }
+
+    /// An IGES string holds ASCII only (#39408): the export says which body names it changed, and
+    /// bodies whose names differ keep names that differ, a plain name before a changed one.
+    #[test]
+    fn iges_names_the_bodies_it_renames_and_keeps_different_names_different() {
+        let (_, m) = model();
+        let written = |names: &[&str]| {
+            let mut st = (*m.state()).clone();
+            let body = st.bodies[0].clone();
+            st.bodies = names
+                .iter()
+                .map(|name| {
+                    let mut b = body.clone();
+                    b.name = (*name).to_string();
+                    b
+                })
+                .collect();
+            let (bytes, notes) =
+                export_with_parts_noted(&st, &[], &[], Format::IGES, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+            assert!(bytes.is_ascii(), "{names:?}");
+            // Each name property (406 form 15) in the file, its string as written.
+            let data: String = String::from_utf8(bytes).unwrap().lines().filter(|l| l.as_bytes()[72] == b'P').map(|l| l[..64].trim_end()).collect();
+            let in_file: Vec<String> =
+                data.split(';').filter_map(|e| e.strip_prefix("406,1,")).map(|n| n.split_once('H').unwrap().1.to_string()).collect();
+            (in_file, notes)
+        };
+
+        let (names, notes) = written(&["Gehäuse", "底板", "盖板"]);
+        assert_eq!(names, ["Geh_use", "__", "__ (2)"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        for part in ["3 body names", "`Gehäuse` as `Geh_use`", "`底板` as `__`", "`盖板` as `__ (2)`"] {
+            assert!(notes[0].contains(part), "{part}: {notes:?}");
+        }
+
+        // A body that has the plain name keeps it, wherever it stands, and so does one that has
+        // the numbered name.
+        let (names, notes) = written(&["底板", "__ (2)", "__", "Lid"]);
+        assert_eq!(names, ["__ (3)", "__ (2)", "__", "Lid"]);
+        assert!(matches!(notes.as_slice(), [note] if note.contains("1 body name ") && note.contains("`底板` as `__ (3)`")), "{notes:?}");
+
+        // Bodies that share a name still share it, and plain names are written without a note.
+        assert_eq!(written(&["底板", "盖板", "底板"]).0, ["__", "__ (2)", "__"]);
+        assert_eq!(written(&["Plate", "Plate", "Lid"]), (["Plate", "Plate", "Lid"].map(String::from).to_vec(), Vec::new()));
+
+        // The engine lists a body as left out of the file by the `: skipped: ` in its note, so a
+        // renamed body whose own name holds those words must not read as one, in any note.
+        let (names, notes) = written(&["ä: skipped: a", "ö: skipped: skipped: b", "ü", "é", "底: skipped: c"]);
+        assert_eq!(names[0], "_: skipped: a");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.iter().all(|n| !n.contains(": skipped: ")), "{notes:?}");
+
+        // The first note stays short, and every renamed body is named once.
+        let many = ["一", "二", "三", "四", "五"];
+        let (names, notes) = written(&many);
+        assert_eq!(names, ["_", "_ (2)", "_ (3)", "_ (4)", "_ (5)"]);
+        assert!(notes[0].contains("5 body names") && notes[0].contains("and 2 more"), "{notes:?}");
+        for name in many {
+            assert_eq!(notes.iter().filter(|n| n.contains(&format!("`{name}`"))).count(), 1, "{name}: {notes:?}");
+        }
+    }
+
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
     /// rest (#25828): a few hundred mesh bodies made a message of thousands of characters.
     #[test]
@@ -4496,6 +4918,7 @@ mod tests {
                 faced: true,
                 stays_surface: true,
                 whole_curves: true,
+                omit_construction: false,
             },
             Some("Ball"),
         )
@@ -5459,7 +5882,7 @@ mod tests {
 
         let (obj_bytes, notes) = export_with_parts_noted(&st, &[], &[], Format::OBJ, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
         assert_no_defect_notes(&notes, "standard-obj");
-        let (raw_objs, raw_notes) = read_obj(&obj_bytes, "t").unwrap();
+        let (raw_objs, raw_notes) = read_obj(&obj_bytes, "t", &mut |_| Err(String::new())).unwrap();
         assert!(raw_notes.is_empty(), "{raw_notes:?}");
         assert_eq!(raw_objs.len(), 1);
         assert_mesh_closed(&raw_objs[0].positions, &raw_objs[0].triangles, false, "standard-obj-raw");
@@ -5639,7 +6062,7 @@ mod tests {
         });
         assert_eq!(obj_meshes, 1);
         assert_no_defect_notes(&obj_notes, "pat-6-obj");
-        let (objs, _) = read_obj(&obj_bytes, "t").unwrap();
+        let (objs, _) = read_obj(&obj_bytes, "t", &mut |_| Err(String::new())).unwrap();
         assert_eq!(objs.len(), 6);
         for o in &objs {
             assert_eq!(o.triangles.len(), solo_tris);
@@ -6092,3 +6515,64 @@ mod tests {
 pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
 /// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
 pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");
+
+/// The bracket's file with two drawing views of its Body ([`with_drawing_views`]).
+#[cfg(any(test, feature = "test-support"))]
+pub fn bracket_with_drawing_views() -> Vec<u8> {
+    with_drawing_views(BRACKET_FCSTD, "Bracket")
+}
+
+/// The FreeCAD file `bytes` with two drawing views of its object `of` added, one placed by a
+/// projection group's item.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
+    let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
+    let declared: String = views.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+    let data: String = views
+        .iter()
+        .map(|(_, n)| {
+            format!(
+                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
+            )
+        })
+        .collect();
+    let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
+    with_document_xml(bytes, |xml| {
+        // Each list says how many objects it holds.
+        let counted = |xml: String, list: &str| {
+            let at = xml.find(list).unwrap() + list.len();
+            let end = at + xml[at..].find('"').unwrap();
+            let count = xml[at..end].parse::<usize>().unwrap() + views.len();
+            format!("{}{count}{}", &xml[..at], &xml[end..])
+        };
+        counted(counted(xml, r#"<Objects Count=""#), r#"<ObjectData Count=""#)
+            // The dependencies are listed in the objects' order, before the first of them.
+            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
+            .replace("</Objects>", &format!("{declared}</Objects>"))
+            .replace("</ObjectData>", &format!("{data}</ObjectData>"))
+    })
+}
+
+/// The FreeCAD file `bytes` with its Document.xml changed by `edit`.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_document_xml(bytes: &[u8], edit: impl FnOnce(String) -> String) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut document = String::new();
+    source.by_name("Document.xml").unwrap().read_to_string(&mut document).unwrap();
+    let document = edit(document);
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(document.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}

@@ -86,6 +86,9 @@ pub struct EdgeBeside {
     pub past: f64,
     /// How far the point is from the farther end of the edge; `None` for a closed edge.
     pub to_end: Option<f64>,
+    /// The outward normals of the edge's two faces where it is nearest the point. `None` for an edge
+    /// of one face, or where a face has no normal.
+    pub normals: Option<[Vec3; 2]>,
 }
 
 /// An edge to blend, by the edge it is a copy of (`blend_edges_along`).
@@ -119,6 +122,10 @@ pub struct PieceSides {
     /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
     /// on the other, `None` where it can't be told.
     pub sides: Vec<Vec<Option<bool>>>,
+    /// The edges that lie along the tool between a face asked about and one that was not, in
+    /// ascending order: there the tool ran along an edge the body already had (a cylinder's seam)
+    /// and cut nothing.
+    pub along: Vec<usize>,
 }
 
 /// The face and edge picks of one kernel ([`crate::OpKind::Query`]).
