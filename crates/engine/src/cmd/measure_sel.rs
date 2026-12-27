@@ -1075,6 +1075,24 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
     found.map_err(|e| e.to_string())
 }
 
+/// The kernel's search for the closest points of two curved shapes can stop at a pair that is only
+/// nearest round about (#23814). Where the display mesh comes nearer than its answer `found` (mm),
+/// this looks from the mesh's closest points `near`: the place on `b` nearest to the one on `a`, then
+/// the place on `a` nearest to that. Both lie on the exact shapes, so a gap between them smaller than
+/// `found` proves that `found` is not the least. `None` where `found` stands.
+fn nearer_from_mesh(st: &solidcraft_doc::ModelState, a: &Item, b: &Item, near: (Vec3, Vec3), found: f64) -> Option<(Vec3, Vec3)> {
+    // Closer than this (mm) the two agree.
+    const AGREE: f64 = 1e-6;
+    if near.0.dist(near.1) >= found - AGREE {
+        return None;
+    }
+    let at =
+        |p: Vec3| Item { geo: Geo::Points(vec![p]), dir: None, json: json!({}), shape: Shape::Point(p), slot: None, exact: Some(Exact::Point(p)) };
+    let on_b = exact_closest(st, &at(near.0), b).ok()??.to;
+    let on_a = exact_closest(st, a, &at(on_b)).ok()??.from;
+    (on_a.dist(on_b) < found - AGREE).then_some((on_a, on_b))
+}
+
 /// The farthest point of a whole B-rep body from a vertex, a construction point or a point cloud's
 /// point, on the body's exact edges and faces (#34560), from the first item to the second. `None`
 /// for any other pair, for a mesh body, whose triangles are its geometry, and where the kernel's
@@ -1358,7 +1376,14 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
         match exact_closest(&world, a, b) {
-            Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
+            Ok(Some(e)) => match near.and_then(|near| nearer_from_mesh(&world, a, b, near, e.distance)) {
+                Some((p, q)) => {
+                    out.set_closest(p.dist(q), p, q);
+                    out.closest_exact = Some(false);
+                    out.closest_note = Some("approximate: a nearer place than the exact search found, read from the display mesh".into());
+                }
+                None => out.set_closest(e.distance, e.from, e.to),
+            },
             Ok(None) => {}
             Err(e) => {
                 if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
