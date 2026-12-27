@@ -1,0 +1,1 @@
+exchange: a cone of a STEP file is read as a cylinder or a plane only where it differs from it by a rounding (1e-6 mm), not by up to the accuracy the file states (#42542)
