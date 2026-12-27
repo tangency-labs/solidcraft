@@ -17,7 +17,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
@@ -1206,6 +1206,11 @@ struct Pieces {
 
 impl Pieces {
     fn of(r: &Brep, rounds: &[usize]) -> Pieces {
+        Pieces::parted(r, rounds, &[])
+    }
+
+    /// [`Pieces::of`], with the faces also taken apart along the edges `cut` marks.
+    fn parted(r: &Brep, rounds: &[usize], cut: &[bool]) -> Pieces {
         let n = r.faces.len();
         let mut is_round = vec![false; n];
         for &f in rounds {
@@ -1215,10 +1220,10 @@ impl Pieces {
         }
         let mut up: Vec<usize> = (0..n).collect();
         let kept = |f: usize| f < n && !is_round.get(f).copied().unwrap_or(true);
-        for edge in &r.edges {
+        for (e, edge) in r.edges.iter().enumerate() {
             let [u, v] = edge.uses.as_slice() else { continue };
             let (u, v) = (u.face as usize, v.face as usize);
-            if u == v || !kept(u) || !kept(v) {
+            if u == v || !kept(u) || !kept(v) || cut.get(e) == Some(&true) {
                 continue;
             }
             join(&mut up, u, v);
@@ -2171,7 +2176,20 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             };
         }
     }
-    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+    let made = imp::thicken(body, thickness, symmetric);
+    if let Ok(wall) = &made
+        && loses_a_face(body, wall)
+    {
+        return match thicken_run_by_run(body, thickness, symmetric) {
+            Ok(Some(whole)) => Ok(whole),
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Ok(None) | Err(_) => Err(failed(
+                "thicken: the wall would come out without some of the sheet's faces, where a fold ends and the sheet runs on flat: \
+                 Unstitch the sheet, thicken its faces on their own and combine them",
+            )),
+        };
+    }
+    made.or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
         // too is built face by face. Its answer isn't this refusal, so this one isn't final.
@@ -2179,8 +2197,95 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
-        flat_walls(body, thickness, symmetric).ok_or(refused)
+        if let Some(walls) = flat_walls(body, thickness, symmetric) {
+            return Ok(walls);
+        }
+        match thicken_run_by_run(body, thickness, symmetric) {
+            Ok(Some(whole)) => Ok(whole),
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Ok(None) | Err(_) => Err(refused),
+        }
     })
+}
+
+/// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither
+/// the face nor its offset (#41938). One of the two may go where a tight bend closes up on its
+/// inside; both are gone only where the wall leaves a part of the sheet out. A wall without
+/// history says nothing.
+fn loses_a_face(sheet: &Body, wall: &Body) -> bool {
+    let Some(history) = wall.history() else { return false };
+    let mut kept = vec![false; sheet.face_count()];
+    for origin in history.faces.iter().flat_map(|f| &f.origins) {
+        if let FaceOrigin::Face { operand: 0, face } | FaceOrigin::Offset { operand: 0, face } = *origin
+            && let Some(slot) = kept.get_mut(face)
+        {
+            *slot = true;
+        }
+    }
+    kept.contains(&false)
+}
+
+/// [`thicken`] of a sheet in the runs its smooth seams part it into, united (#41938): where a fold
+/// ends and the sheet runs on flat past it, the moved sheet comes apart, and the wall lacks what is
+/// past the end or doesn't close. Both walls along a smooth seam end on the surface square to the
+/// sheet there, so the runs' walls meet on it whole and are together the sheet's wall. Cut first
+/// only at the seams that run into the end of a fold, then at every smooth seam. `None` where no
+/// fold ends at a smooth seam, or the runs don't unite into one solid that has every face.
+fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool) -> Result<Option<Body>> {
+    if !body.is_surface() {
+        return Ok(None);
+    }
+    let smooth = smooth_seams(body)?;
+    let at_fold_ends = seams_at_fold_ends(body.record(), &smooth);
+    if !at_fold_ends.contains(&true) {
+        return Ok(None);
+    }
+    let mut tried = 1;
+    for seams in [at_fold_ends, smooth] {
+        let runs = Pieces::parted(body.record(), &[], &seams);
+        if runs.count <= tried || runs.count > MOST_RUNS {
+            continue;
+        }
+        tried = runs.count;
+        match thicken_sheet_by_sheet(body, &runs, thickness, symmetric) {
+            Ok(whole) if !whole.is_surface() && whole.material_region_count() == 1 && !loses_a_face(body, &whole) => return Ok(Some(whole)),
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// By edge of `body`: whether it is a seam two faces share smoothly, all along it.
+fn smooth_seams(body: &Body) -> Result<Vec<bool>> {
+    let r = body.record();
+    let shared: Vec<usize> =
+        r.edges.iter().enumerate().filter(|(_, e)| matches!(e.uses.as_slice(), [u, v] if u.face != v.face)).map(|(e, _)| e).collect();
+    let form = body.ops_body().ok_or_else(|| failed("thicken: the sheet has no kernel form"))?;
+    let (ops, order) = &*form;
+    let found = solidcore_ops::tangent::edges_smooth_ordered(ops, order, &shared, SMOOTH_SEAM)
+        .map_err(|e| crate::body::ops_failure("thicken: the sheet's smooth seams", e))?;
+    let mut smooth = vec![false; r.edges.len()];
+    for (e, found) in shared.into_iter().zip(found) {
+        if let Some(slot) = smooth.get_mut(e) {
+            *slot = found == Some(true);
+        }
+    }
+    Ok(smooth)
+}
+
+/// Those of the `smooth` seams that run into the end of a fold: a corner where just one of the
+/// seams there is sharp, so the fold does not go on past it. A round face's own seam is no fold.
+fn seams_at_fold_ends(r: &Brep, smooth: &[bool]) -> Vec<bool> {
+    let is_smooth = |e: usize| smooth.get(e).copied().unwrap_or(false);
+    let mut folds: BTreeMap<u32, usize> = BTreeMap::new();
+    let two_faces = |edge: &b::Edge| matches!(edge.uses.as_slice(), [u, v] if u.face != v.face);
+    for (_, edge) in r.edges.iter().enumerate().filter(|(e, edge)| two_faces(edge) && !is_smooth(*e)) {
+        for v in edge.vertices {
+            *folds.entry(v).or_default() += 1;
+        }
+    }
+    r.edges.iter().enumerate().map(|(e, edge)| is_smooth(e) && edge.vertices.iter().any(|v| folds.get(v) == Some(&1))).collect()
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
@@ -2464,6 +2569,13 @@ fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body
     }
     Ok(crate::validation::would_keep("SMLib thicken", &whole, &[body])?.then_some(whole))
 }
+
+/// How far from flat two faces may meet at a smooth seam, in radians: as at a fillet's edge.
+const SMOOTH_SEAM: f64 = 1e-4;
+
+/// The most runs a sheet is thickened in one by one ([`thicken_run_by_run`]): each costs a wall and
+/// a union, on a sheet that was refused or came out short.
+const MOST_RUNS: usize = 64;
 
 /// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
@@ -8857,6 +8969,73 @@ mod tests {
         let t = thicken(&s, 3.0, true).unwrap();
         let v = measure(&t).unwrap().volume;
         assert!(!t.is_surface() && rel(v, 38550.0) < 1e-9 && t.validity().is_empty(), "{v}");
+    }
+
+    /// `sheet` thickened by `thickness` is one valid solid of `volume` that has both skins of
+    /// every face.
+    fn check_whole_wall(what: &str, sheet: &Body, thickness: f64, symmetric: bool, volume: f64) {
+        let case = format!("{what}, thickness={thickness}, symmetric={symmetric}");
+        let wall = thicken(sheet, thickness, symmetric).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let got = measure(&wall).unwrap().volume;
+        assert!(rel(got, volume) < 1e-9, "{case}: {got} vs {volume}");
+        assert!(!wall.is_surface() && wall.validity().is_empty(), "{case}: {:?}", wall.validity());
+        assert_eq!(wall.material_region_count(), 1, "{case}");
+        let origins: BTreeSet<FaceOrigin> = wall.history().unwrap().faces.iter().flat_map(|f| f.origins.clone()).collect();
+        for face in 0..sheet.face_count() {
+            for skin in [FaceOrigin::Face { operand: 0, face }, FaceOrigin::Offset { operand: 0, face }] {
+                assert!(origins.contains(&skin), "{case}: no {skin:?}");
+            }
+        }
+    }
+
+    /// Two 50 × 50 floors side by side, the second with 20 high walls on its two long free edges
+    /// (#41938): the folds end where the first floor starts, and it was left out of the wall.
+    ///
+    /// The sheet is 2·2500 + 2·1000 = 7000 mm². A wall centred on a square fold neither gains nor
+    /// loses there: 7000·t. On one side, each of the two folds, 50 long, gains or loses a square
+    /// of side t: 7000·t ± 100·t².
+    #[test]
+    fn thicken_a_floor_that_runs_on_past_its_walls() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let sheets = |turned: bool| {
+            // Each with its normal up or into the trough, or all of them the other way.
+            let face = |origin, a, b, w, h| if turned { open_rectangle(origin, b, a, h, w) } else { open_rectangle(origin, a, b, w, h) };
+            let parts = [
+                face(Vec3::ZERO, x, y, 50.0, 50.0),
+                face(x * 50.0, x, y, 50.0, 50.0),
+                face(x * 50.0, z, x, 20.0, 50.0),
+                face(x * 50.0 + y * 50.0, x, z, 50.0, 20.0),
+            ];
+            stitch(&parts.iter().collect::<Vec<_>>(), 1e-3).unwrap()
+        };
+        for turned in [false, true] {
+            let sheet = sheets(turned);
+            // The side the normals point to: into the trough, or out of it.
+            let into = if turned { -1.0 } else { 1.0 };
+            for t in [2.0, 6.0] {
+                check_whole_wall("centred", &sheet, t, true, 7000.0 * t);
+                check_whole_wall("into the trough", &sheet, t * into, false, 7000.0 * t - 100.0 * t * t);
+                check_whole_wall("out of the trough", &sheet, -t * into, false, 7000.0 * t + 100.0 * t * t);
+            }
+        }
+    }
+
+    /// A round that runs on past a wall (#41938): a floor 40 wide that turns up at one side
+    /// through a quarter round of radius 8, 60 long, with a 20 high wall on its other side for the
+    /// first 30 only. Centred, every strip counts its area times t: 60·(40 + 4π) + 30·20.
+    #[test]
+    fn thicken_a_round_that_runs_on_past_a_wall() {
+        let across = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let floor = line([0.0, 0.0], [40.0, 0.0]);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let round = Seg2::Arc { center: Vec2::new(40.0, 8.0), radius: 8.0, start: -quarter, sweep: quarter };
+        let walled = extrude_sheet(&across, &[vec![line([0.0, 20.0], [0.0, 0.0]), floor, round]], 0.0, 30.0).unwrap();
+        let plain = extrude_sheet(&across, &[vec![floor, round]], 30.0, 60.0).unwrap();
+        let sheet = stitch(&[&walled, &plain], 1e-3).unwrap();
+        for t in [2.0, -2.0] {
+            check_whole_wall("round past a wall", &sheet, t, true, t.abs() * (60.0 * (40.0 + 4.0 * std::f64::consts::PI) + 600.0));
+        }
     }
 
     #[test]
