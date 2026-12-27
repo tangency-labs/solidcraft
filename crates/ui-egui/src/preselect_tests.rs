@@ -4014,7 +4014,7 @@ fn fair_surface_dialog_defaults_picks_and_edit_values() {
         keep_edges: false,
         tolerance: "0.2 mm".into(),
     };
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[], &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
         crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()
     } else {
@@ -4031,7 +4031,7 @@ fn unstitch_edges_survive_edit_feature() {
     use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
     let app = app_with(json!([]));
     let feature = FeatureKind::Unstitch { body: BodyName::from("Sheet"), faces: vec![], edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))] };
-    let (kind, mut inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let (kind, mut inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[], &[]).unwrap();
     let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
     let cmds = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap();
     assert_eq!(cmds[0].0, "surface.unstitch");
@@ -4120,7 +4120,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         edges: vec![Position(point)],
         order: Continuity::G3,
     };
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[], &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
         crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()
     } else {
@@ -4216,7 +4216,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     let a = FaceAt { body: BodyName::from("A"), point: Position(Vec3::new(5.0, 5.0, 10.0)) };
     let b = FaceAt { body: BodyName::from("B"), point: Position(Vec3::new(20.0, 5.0, 5.0)) };
     let edit = |feature: &FeatureKind| {
-        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, feature, &IDENTITY, &[]).unwrap();
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, feature, &IDENTITY, &[], &[]).unwrap();
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
     };
@@ -4331,7 +4331,7 @@ fn surface_fillet_dialog_picks_a_hold_line() {
         section: Default::default(),
         picks_on_bodies: true,
     };
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, &IDENTITY, &[], &[]).unwrap();
     let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
     assert_eq!(inputs[2].items, vec![crate::selection::curve_pick(&curve, sketch, None)]);
     let (_, p) = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0);
@@ -4359,7 +4359,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         keep_edges: true,
         tolerance: String::new().into(),
     };
-    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &fair, &IDENTITY, &[]).unwrap();
+    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &fair, &IDENTITY, &[], &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
     let matched = FeatureKind::SurfaceMatch {
         body: BodyName::from("Target"),
@@ -4368,7 +4368,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         edges: vec![edge],
         order: Continuity::G2,
     };
-    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
+    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[], &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
     assert!(matches!(inputs[2].items.as_slice(), [Sel::Edge { body, .. }] if body == "Target"), "{:?}", inputs[2].items);
 }
@@ -9711,7 +9711,7 @@ fn split_face_dialog_keeps_a_sketch_split_and_its_loops() {
     ]));
     let commands_for = |name: &str| {
         let feature = app.session.doc.find_feature(name).unwrap().kind.clone();
-        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &solidcraft_engine::doc::IDENTITY, &[]).unwrap();
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &solidcraft_engine::doc::IDENTITY, &[], &[]).unwrap();
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0)
     };
@@ -9837,7 +9837,7 @@ fn split_face_edit_restores_named_targets_and_refuses_a_missing_face() {
     let feature = app.session.doc.feature(cut).unwrap();
     let mut names = feature.face_names.clone();
     names[0] = "missing face".into();
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature.kind, &solidcraft_engine::doc::IDENTITY, &names).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature.kind, &solidcraft_engine::doc::IDENTITY, &names, &[]).unwrap();
     let Kind::Surface(kind) = kind else { panic!("expected a surface dialog") };
     assert_eq!(inputs[0].items.len(), 1);
     assert!(crate::dialogs_surface::commands(&app, &kind, &inputs, &extra).is_err());

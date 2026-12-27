@@ -228,3 +228,157 @@ fn editing_a_patch_after_another_loop_was_deleted_keeps_its_loop() {
     let area = shape(&mut h).1[0].1.as_f64().unwrap();
     assert!((area - 100.0).abs() < 1e-9, "{area}");
 }
+
+/// Sheet, 20 by 10, in Part, with the root active.
+fn sheet_in_a_part() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h
+}
+
+fn move_part(h: &mut Harness, mut to: Value) {
+    to["occurrence"] = json!("Part:1");
+    to["space"] = json!("world");
+    h.app.run("occurrence.move", to).unwrap();
+}
+
+/// The sheet's four edges, picked where it stands with its corner at `x`; the last with a continuity of its own.
+fn fill_at(x: f64) -> Value {
+    let edges = [[x + 10.0, 0.0, 0.0], [x + 20.0, 5.0, 0.0], [x + 10.0, 10.0, 0.0], [x, 5.0, 0.0]];
+    let own = json!({"all": "g0", "edges": [{"edge": edges[3], "g": "g0"}]});
+    json!({"edges": edges, "body": "Sheet", "continuity": own, "body_name": "Fill", "name": "Fill"})
+}
+
+fn saved(h: &Harness, id: u64) -> FeatureKind {
+    h.app.session.doc.feature(id).unwrap().kind.clone()
+}
+
+fn fill_lies(h: &Harness, low: [f64; 2], high: [f64; 2], what: &str) {
+    let bounds = h.app.session.model.state().body("Fill").unwrap().body.exact_bounds().unwrap();
+    let off = [bounds.min.x - low[0], bounds.min.y - low[1], bounds.max.x - high[0], bounds.max.y - high[1]];
+    assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {bounds:?}, not {low:?} to {high:?}");
+}
+
+/// OK on the form of feature `id` as it opens, after `change`.
+fn edit_and_confirm(h: &mut Harness, id: u64, what: &str, change: impl FnOnce(&mut Vec<Sel>)) {
+    h.app.edit_feature(id);
+    let mut d = h.app.dialog.take().unwrap_or_else(|| panic!("{what}: no dialog"));
+    assert_eq!(d.inputs[0].items.len(), 4, "{what}");
+    change(&mut d.inputs[0].items);
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{what}: {e}"));
+}
+
+/// Edit Feature of a patch made in the root on the edges of a sheet in a moved part, OK without a
+/// change: the form placed the saved picks by the part a second time, and the patch was refused.
+/// The part is where the patch was made, then moved on and turned; the patch goes on following it.
+#[test]
+fn editing_a_patch_on_a_moved_parts_sheet_keeps_it_on_the_sheet() {
+    let mut h = sheet_in_a_part();
+    move_part(&mut h, json!({"translate": [100, 0, 0]}));
+    let id = h.app.run("surface.patch", fill_at(100.0)).unwrap()["feature"].as_u64().unwrap();
+    let made = saved(&h, id);
+    edit_and_confirm(&mut h, id, "not moved since", |_| {});
+    assert_eq!(saved(&h, id), made);
+    fill_lies(&h, [100.0, 0.0], [120.0, 10.0], "not moved since");
+    let turn = json!({"axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]});
+    for (to, low, high) in [
+        (json!({"translate": [-70, 7, 0]}), [30.0, 7.0], [50.0, 17.0]),
+        (json!({"translate": [-30, -7, 0]}), [0.0, 0.0], [20.0, 10.0]),
+        (turn, [-10.0, 0.0], [0.0, 20.0]),
+    ] {
+        let what = to.to_string();
+        move_part(&mut h, to);
+        fill_lies(&h, low, high, &what);
+        edit_and_confirm(&mut h, id, &what, |_| {});
+        fill_lies(&h, low, high, &what);
+        assert_eq!(saved(&h, id), made, "{what}");
+    }
+}
+
+/// The same for a patch made before the part moved, which stays where the sheet is modelled: OK
+/// without a change leaves it there. Its edges show on the sheet; picked anew, it goes there.
+#[test]
+fn editing_a_patch_made_before_the_part_moved_leaves_it_in_place() {
+    let mut h = sheet_in_a_part();
+    let id = h.app.run("surface.patch", fill_at(0.0)).unwrap()["feature"].as_u64().unwrap();
+    let made = saved(&h, id);
+    move_part(&mut h, json!({"translate": [100, 0, 0]}));
+    fill_lies(&h, [0.0, 0.0], [20.0, 10.0], "moved");
+    edit_and_confirm(&mut h, id, "no change", |picks| {
+        assert!(picks.iter().all(|x| matches!(x, Sel::Edge { point, .. } if point.x >= 100.0)), "{picks:?}");
+    });
+    assert_eq!(saved(&h, id), made);
+    fill_lies(&h, [0.0, 0.0], [20.0, 10.0], "no change");
+    edit_and_confirm(&mut h, id, "picked anew", |picks| picks.rotate_left(1));
+    fill_lies(&h, [100.0, 0.0], [120.0, 10.0], "picked anew");
+}
+
+/// The same for a patch in a component of its own that has moved with the sheet left behind: its
+/// saved points are in that component, and the form sends them where they are shown.
+#[test]
+fn editing_a_patch_in_a_moved_component_leaves_it_in_place() {
+    let mut h = sheet_in_a_part();
+    h.app.run("component.create", json!({"name": "Cover", "grounded": false})).unwrap();
+    let id = h.app.run("surface.patch", fill_at(0.0)).unwrap()["feature"].as_u64().unwrap();
+    let made = saved(&h, id);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Cover:1", "space": "world", "translate": [100, 0, 0]})).unwrap();
+    edit_and_confirm(&mut h, id, "no change", |_| {});
+    assert_eq!(saved(&h, id), made);
+    // The body is in its component's frame, which has moved.
+    fill_lies(&h, [0.0, 0.0], [20.0, 10.0], "no change");
+}
+
+/// An edge whose own continuity was given at another point of it than the loop's pick, after a
+/// parameter has moved both: OK without a change keeps the patch, on the edges where they are.
+#[test]
+fn editing_a_patch_after_a_parameter_change_keeps_an_edges_own_continuity() {
+    for all in ["g0", "g1"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "C", "expression": "3 mm"})).unwrap();
+        // A flat sheet at height C with a hole, which the patch fills.
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": "C", "name": "Level"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "Level", "name": "R"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": "R", "profiles": [{"point": [2, 2]}], "body_name": "Sheet"})).unwrap();
+        let edges = json!([[20, 10, 3], [30, 15, 3], [20, 20, 3], [10, 15, 3]]);
+        let own = json!({"all": all, "edges": [{"edge": [30, 12, 3], "g": "g0"}]});
+        let params = json!({"edges": edges, "body": "Sheet", "continuity": own, "body_name": "Fill", "name": "Fill"});
+        let id = h.app.run("surface.patch", params).unwrap()["feature"].as_u64().unwrap();
+        let made = saved(&h, id);
+        h.app.run("parameters.change", json!({"name": "C", "expression": "8 mm"})).unwrap();
+        edit_and_confirm(&mut h, id, all, |_| {});
+        assert_eq!(saved(&h, id), made, "{all}");
+        let low = h.app.session.model.state().body("Fill").unwrap().body.exact_bounds().unwrap().min.z;
+        assert!((low - 8.0).abs() < 1e-6, "{all}: {low}");
+    }
+}
+
+/// A patch on Second, which a Stitch put in before the patch has joined into First: the form finds
+/// its edges on First, and OK puts it there.
+#[test]
+fn editing_a_patch_whose_body_was_stitched_into_another_moves_it_there() {
+    let mut h = Harness::new();
+    for (body, x) in [("First", 0), ("Second", 20)] {
+        h.app.run("sketch.create", json!({"plane": "XY", "name": body})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": body, "body_name": body})).unwrap();
+    }
+    let edges = json!([[30, 0, 0], [40, 5, 0], [30, 10, 0], [20, 5, 0]]);
+    let id = h.app.run("surface.patch", json!({"edges": edges, "body": "Second", "body_name": "Fill"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 4})).unwrap();
+    h.app.run("surface.stitch", json!({"bodies": ["First", "Second"], "allow_open": true})).unwrap();
+    h.app.run("timeline.roll_to", json!({})).unwrap();
+    edit_and_confirm(&mut h, id, "stitched", |_| {});
+    let FeatureKind::Patch { body, .. } = saved(&h, id) else { panic!("a patch") };
+    assert_eq!(body.map(|b| b.0), Some("First".to_string()));
+    fill_lies(&h, [20.0, 0.0], [40.0, 10.0], "stitched");
+}

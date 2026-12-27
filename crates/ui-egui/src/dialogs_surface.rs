@@ -213,13 +213,15 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `edges`: the edges of the loop that meet theirs with a continuity
             /// of their own; `loops`: the 3D loops of the patch being edited, each with its sketch and
             /// the curves that stand for it among the picks (`patch_3d_loops`); `lost`: its sketch and the
-            /// picks it opened with, when the sketch no longer has one of those loops.
+            /// picks it opened with, when the sketch no longer has one of those loops; `saved`: the
+            /// points to send back while the picks are the ones it opened with ([`SavedPatch`]).
             Patch {
                 continuity: Continuity,
                 crown: f64,
                 edges: Vec<PatchEdge>,
                 loops: Vec<(u64, usize, Vec<String>)>,
                 lost: Option<(u64, Vec<Sel>)>,
+                saved: Option<Box<SavedPatch>>,
             },
             RefinedWeld,
             Unstitch,
@@ -423,6 +425,18 @@ pub struct PatchEdge {
     pub body: String,
     pub point: Vec3,
     pub g: Continuity,
+}
+
+/// The picks of the patch being edited. The form shows its edges where they are now, but sends the
+/// body and points they were saved with while the picks are left as they are: the command then keeps
+/// the edges the patch has, and where it reads them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPatch {
+    /// The edges and the points to pass through, as the form shows them.
+    shown: [Vec<Sel>; 2],
+    /// The same as they were saved, placed as the command takes them.
+    points: [Vec<Vec3>; 2],
+    body: Option<String>,
 }
 
 /// A Surface Loft section as the edited feature stores it, where its picks alone would not send it
@@ -826,7 +840,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, crown: 0.0, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, crown: 0.0, edges: Vec::new(), loops: Vec::new(), lost: None },
+        "surface.patch" => Surf::Patch { continuity: Continuity::G0, crown: 0.0, edges: Vec::new(), loops: Vec::new(), lost: None, saved: None },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -1828,7 +1842,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, crown, edges: own, loops: kept, lost } => {
+        Surf::Patch { continuity, crown, edges: own, loops: kept, lost, saved } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             // Left as it opened, it would be saved without the loop that is gone.
@@ -1851,29 +1865,46 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             } else if let Some((sk, loops)) = patch_3d_loops(app, picks, kept)? {
                 json!({"sketch": sk, "profiles_3d": loops})
             } else {
-                let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
-                let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
+                let through = items(inputs, 1);
+                let saved = saved.as_ref().filter(|saved| saved.shown[0] == picks && saved.shown[1] == through);
+                let edge_points = saved.map_or_else(|| picks.edge_points(), |saved| saved.points[0].clone());
+                let edges: Vec<Value> = edge_points.iter().copied().map(pt).collect();
+                let body = match saved {
+                    Some(saved) => saved.body.clone(),
+                    None => picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None }),
+                };
                 let mut p = json!({"edges": edges, "body": body});
                 // The edges with a continuity of their own go as `{all, edges}`, the rest as one word.
+                let picked = || picks.iter().filter(|x| matches!(x, Sel::Edge { .. }));
                 let own: Vec<Value> = own
                     .iter()
-                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x)))
-                    .map(|e| json!({"edge": pt(e.point), "g": e.g.as_str()}))
+                    .filter_map(|e| {
+                        edge_points.get(picked().position(|x| patch_edge_holds(e, x))?).map(|at| json!({"edge": pt(*at), "g": e.g.as_str()}))
+                    })
                     .collect();
                 if !own.is_empty() {
                     p["continuity"] = json!({"all": continuity.as_str(), "edges": own});
+                } else if let Some(kept) = extra.get("continuity") {
+                    // Sent as it is kept, unless the row was changed since.
+                    let kept: Option<solidcraft_engine::doc::PatchContinuity> = serde_json::from_value(kept.clone()).ok();
+                    if kept.is_none_or(|kept| kept.all != *continuity) {
+                        p["continuity"] = json!(continuity.as_str());
+                    }
                 } else if *continuity != Continuity::G0 {
                     p["continuity"] = json!(continuity.as_str());
                 }
-                let points: Vec<Value> = items(inputs, 1)
-                    .iter()
-                    .filter_map(|x| match x {
-                        Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(pt(*point)),
-                        _ => None,
-                    })
-                    .collect();
+                let points: Vec<Vec3> = match saved {
+                    Some(saved) => saved.points[1].clone(),
+                    None => through
+                        .iter()
+                        .filter_map(|x| match x {
+                            Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(*point),
+                            _ => None,
+                        })
+                        .collect(),
+                };
                 if !points.is_empty() {
-                    p["points"] = json!(points);
+                    p["points"] = json!(points.into_iter().map(pt).collect::<Vec<_>>());
                 }
                 p
             };
@@ -2358,7 +2389,14 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
 
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+/// `face_names`, `edge_names`: the names the feature keeps of its picks.
+pub fn for_feature(
+    app: &SolveApp,
+    kind: &FeatureKind,
+    frame: &Mat,
+    face_names: &[String],
+    edge_names: &[String],
+) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
@@ -2596,8 +2634,21 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, edges, crown, continuity, points, .. } => {
-            let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, body, edges, crown, continuity, points, shown_pick } => {
+            // Each edge the patch follows by its name, where it is now; without one, the edge at the
+            // saved point: where the sheet was shown with `shown_pick`, else where it is modelled.
+            let in_world = |p: &solidcraft_engine::doc::Position| solidcraft_engine::doc::apply_point(frame, p.0);
+            let on = body.as_ref().map(|b| b.as_ref());
+            let edge_picks: Vec<Option<Sel>> = edges
+                .iter()
+                .enumerate()
+                .map(|(k, p)| {
+                    let at = if *shown_pick { in_world(p) } else { p.0 };
+                    let named = edge_names.get(k).and_then(|name| crate::dialogs::followed_edge_refill(s, on, name, at, *shown_pick));
+                    named.or_else(|| if *shown_pick { crate::dialogs::edge_sel_shown(s, at) } else { edge(p) })
+                })
+                .collect();
+            let mut sels: Vec<Sel> = edge_picks.iter().flatten().cloned().collect();
             let mut loops = Vec::new();
             let mut loop_gone = None;
             if let Some(sk) = sketch {
@@ -2618,20 +2669,32 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             // An edge with a continuity of its own comes back on the pick it was made from. What
             // the dialog does not show is kept as it was: an edge continuity whose
             // edge is not among the picks any more, and points that are not on a face any more.
-            let through: Vec<Sel> = points.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect();
+            let through: Vec<Sel> = points
+                .iter()
+                .filter_map(|p| if *shown_pick { crate::dialogs::face_sel_shown(s, in_world(p)) } else { crate::dialogs::face_sel(s, p.0) })
+                .collect();
             let mut extra = Map::new();
             let mut own = Vec::new();
             let mut lost = false;
             for e in &continuity.edges {
-                let picked = sels.iter().find_map(|x| match x {
-                    Sel::Edge { body, point, .. } if *point == e.edge.0 => Some(body),
-                    _ => None,
-                });
+                let picked = edges.iter().position(|p| p.0 == e.edge.0).and_then(|k| edge_picks.get(k)?.as_ref());
                 match picked {
-                    Some(body) => own.push(PatchEdge { body: body.clone(), point: e.edge.0, g: e.g }),
-                    None => lost = true,
+                    Some(Sel::Edge { body, point, .. }) => own.push(PatchEdge { body: body.clone(), point: *point, g: e.g }),
+                    _ => lost = true,
                 }
             }
+            // A body that is gone (stitched into another since) is not sent again: the body its edges
+            // are found on now is.
+            let st = s.model.state();
+            let there = on.is_none_or(|name| st.bodies.iter().any(|b| b.name == name || b.split_from.as_deref() == Some(name)));
+            let saved = (there && !edges.is_empty() && sels.len() == edges.len()).then(|| {
+                let world = |points: &[solidcraft_engine::doc::Position]| points.iter().map(in_world).collect();
+                Box::new(SavedPatch {
+                    shown: [sels.clone(), through.clone()],
+                    points: [world(edges), world(points)],
+                    body: body.as_ref().map(|b| b.0.clone()),
+                })
+            });
             if lost {
                 let mut moved = continuity.clone();
                 for e in &mut moved.edges {
@@ -2643,8 +2706,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
-            let k =
-                Surf::Patch { continuity: continuity.all, crown: *crown, edges: own, loops, lost: loop_gone.map(|sketch| (sketch, sels.clone())) };
+            let lost = loop_gone.map(|sketch| (sketch, sels.clone()));
+            let k = Surf::Patch { continuity: continuity.all, crown: *crown, edges: own, loops, lost, saved };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;
