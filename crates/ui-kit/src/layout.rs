@@ -39,6 +39,14 @@ pub fn settings_form<R>(ui: &mut Ui, label_width: f32, add: impl FnOnce(&mut Ui)
         .inner
 }
 
+/// [`settings_form`] whose label column is as wide as the widest of `labels`, and at least the
+/// standard one, so none of them is cut off. Tokens: `form_label_width, font_label, space_4`.
+pub fn fitted_form<R>(ui: &mut Ui, labels: &[&str], add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get();
+    let widest = labels.iter().map(|text| super::ContentWidth::label(ui, text)).fold(0.0, f32::max);
+    settings_form(ui, (widest + t.space_4).max(t.form_label_width), add)
+}
+
 /// Mark a form without global state: children inherit this tag through their UI stack.
 /// Inherited form styling and label-column identity. Tokens: `space_4/8, form_gap_y, control_height, font_label, accent, selected_bg, dialog_rule, control_fill/border/radius, text`.
 pub fn scope<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
