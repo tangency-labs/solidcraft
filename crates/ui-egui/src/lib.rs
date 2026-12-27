@@ -6216,6 +6216,15 @@ impl SolveApp {
     const FIT_WAITS: u32 = 120;
 
     pub fn fit_view(&mut self) {
+        self.fit_view_on(viewport::view_bounds);
+    }
+
+    /// [`Self::fit_view`] as Fit frames it: without what the section hides.
+    pub fn fit_shown(&mut self) {
+        self.fit_view_on(viewport::fit_bounds);
+    }
+
+    fn fit_view_on(&mut self, bounds: fn(&Self) -> solidcraft_engine::geom::Aabb3) {
         if self.session.forms_prototype.is_some() {
             forms_prototype::fit(self);
             return;
@@ -6245,13 +6254,13 @@ impl SolveApp {
         self.viewport.orbit_free = None;
         // Fit frames the model afresh, as `animate_to` does: a CATIA middle click's centre goes.
         navigation::set_centred_pivot(self, None);
-        let bounds = viewport::view_bounds(self);
+        let bounds = bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
         let shared = self.preferences.navigation.navigator_fit;
         self.pending_fit = Some((self.cam, bounds, false, shared));
         self.fit_waits = 0;
-        self.cam = if shared { self.navigator_fitted(self.cam) } else { self.fitted(self.cam) };
+        self.cam = shared.then(|| self.navigator_fitted_bounds(self.cam, &bounds)).flatten().unwrap_or_else(|| self.fitted_to(self.cam, &bounds));
     }
 
     /// Frame `bounds` at once, keeping the view direction (programmatic use).
@@ -6265,13 +6274,17 @@ impl SolveApp {
     }
 
     /// `cam` moved to frame the whole model.
-    pub fn fitted(&self, mut cam: Camera) -> Camera {
-        let b = viewport::view_bounds(self);
+    pub fn fitted(&self, cam: Camera) -> Camera {
+        self.fitted_to(cam, &viewport::view_bounds(self))
+    }
+
+    /// `cam` moved to frame `b`, or to the empty design's own distance when there is nothing.
+    fn fitted_to(&self, mut cam: Camera, b: &solidcraft_engine::geom::Aabb3) -> Camera {
         if b.is_empty() {
             cam.target = cad_values::Vec3::ZERO;
             cam.distance = 150.0;
         } else {
-            cam = self.fitted_bounds(cam, &b);
+            cam = self.fitted_bounds(cam, b);
         }
         cam
     }
@@ -6463,8 +6476,9 @@ impl SolveApp {
             return;
         }
         self.pending_fit = None;
-        let request = Some((self.cam, viewport::view_bounds(self), true, false));
-        let to = self.fitted(self.cam);
+        let bounds = viewport::fit_bounds(self);
+        let request = Some((self.cam, bounds, true, false));
+        let to = self.fitted_to(self.cam, &bounds);
         self.animate_to(to);
         self.pending_fit = request;
     }
@@ -6559,8 +6573,9 @@ impl SolveApp {
                     to = self.fitted_bounds(to, &bounds);
                 }
                 None => {
-                    self.pending_fit = Some((to, viewport::view_bounds(self), true, false));
-                    to = self.fitted(to);
+                    let bounds = viewport::fit_bounds(self);
+                    self.pending_fit = Some((to, bounds, true, false));
+                    to = self.fitted_to(to, &bounds);
                 }
             }
         }

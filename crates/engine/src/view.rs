@@ -3,6 +3,7 @@
 //! content.
 
 use cad_geom::det::DetMath;
+use cad_geom::half_space_bounds::{HalfSpace, crossing, kept_bounds, kept_box, kept_corners};
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -326,7 +327,15 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 /// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
 /// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, true, |body| body.mesh_bounds(), true)
+    bounds_by(s, true, |body| body.mesh_bounds(), true, &[])
+}
+
+/// What Fit frames: [`bounds`] without what `section` (its cuts: [`crate::section_cuts`]) hides.
+/// All of it when the section leaves nothing to see, so that Fit always finds the model.
+pub fn fit_bounds(s: &Session, section: &[SectionPlane]) -> Result<Aabb3> {
+    let cuts: Vec<HalfSpace> = section.iter().map(SectionPlane::clip).collect();
+    let kept = bounds_by(s, true, |body| body.mesh_bounds(), true, &cuts)?;
+    if kept.is_empty() { bounds(s) } else { Ok(kept) }
 }
 
 /// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
@@ -334,7 +343,7 @@ pub fn bounds(s: &Session) -> Result<Aabb3> {
 /// the bodies must not move the lights' aim. Render draws a body at 0% display opacity as its
 /// appearance says, so it counts here.
 pub fn product_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, true, |body| body.mesh_bounds(), false)
+    bounds_by(s, true, |body| body.mesh_bounds(), false, &[])
 }
 
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
@@ -350,12 +359,13 @@ pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::
 /// ([`solidcraft_kernel::Body::outline_bounds`]), which a face curving out past all of its edges
 /// can exceed. Frames a design whose bodies are still being meshed.
 pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
+    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true, &[])
 }
 
 /// `modelling`: the bounds of the modelling view's picture, which draws saved routes and leaves
-/// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither.
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool) -> Result<Aabb3> {
+/// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither. Of bodies
+/// and point clouds only what `cuts` keep counts: sketches and routes are drawn over a section, whole.
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool, cuts: &[HalfSpace]) -> Result<Aabb3> {
     let st = s.world_state()?;
     let visible: Vec<&solidcraft_doc::ModelBody> =
         st.bodies.iter().filter(|x| s.body_visible(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
@@ -364,15 +374,17 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     let mut b = Aabb3::EMPTY;
     for body in visible {
-        b = b.union(&of(body));
+        b = b.union(&kept_body(body, &of(body), cuts));
     }
     for ss in st.sketches.iter().filter(|x| sketch_shown(s, x.feature)) {
         b = b.union(&sketch_bounds(ss));
     }
     for c in shown_point_clouds(s) {
+        let mut cloud = Aabb3::EMPTY;
         for p in c.world_corners().into_iter().flatten() {
-            b.add(p);
+            cloud.add(p);
         }
+        b = b.union(&kept_box(cuts, &cloud));
     }
     // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
     // broken anchor is not drawn, and stays out.
@@ -384,6 +396,29 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
         }
     }
     Ok(b)
+}
+
+/// The box of what `cuts` keep of a body whose own box is `whole`: of its display mesh, and of the
+/// corners the cuts make inside its material.
+fn kept_body(body: &solidcraft_doc::ModelBody, whole: &Aabb3, cuts: &[HalfSpace]) -> Aabb3 {
+    let across = match crossing(cuts, whole) {
+        None => return Aabb3::EMPTY,
+        Some(across) if across.is_empty() => return *whole,
+        Some(across) => across,
+    };
+    let mesh = body.mesh();
+    let mut b = kept_bounds(&across, mesh.triangle_indices().iter().filter_map(|t| mesh.tri(t)));
+    if mesh.triangle_count() == 0 {
+        b = kept_bounds(&across, mesh.edges.iter().flat_map(|e| e.windows(2)));
+    }
+    if body.is_closed() {
+        for p in kept_corners(&across, whole) {
+            if matches!(body.body.classify_point(p), Ok(solidcraft_kernel::PointClass::Inside)) {
+                b.add(p);
+            }
+        }
+    }
+    b
 }
 
 /// World bounds of a sketch's visible geometry, shared by Home/Fit and scratch previews.
@@ -2333,6 +2368,45 @@ mod tests {
         let (scene, tracked) = capture(&s);
         assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
         assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Fit under a Section Analysis frames what the section leaves of the bodies: the kept end of a
+    /// bar for one plane, what every plane keeps for several and for a slice, a core that reaches no
+    /// face of the block, and the whole model when nothing is left. A shown sketch is drawn over
+    /// the section, so it counts whole.
+    #[test]
+    fn fit_bounds_leave_out_what_the_section_hides() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 200, "width": 20, "height": 20, "corner": [0, 0, 0]})).unwrap();
+        let fit = |s: &Session| {
+            let b = fit_bounds(s, &s.section_cuts()).unwrap();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        let near = |got: [f64; 6], want: [f64; 6]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}, not {want:?}");
+        let whole = [0.0, 0.0, 0.0, 200.0, 20.0, 20.0];
+        near(fit(&s), whole);
+        let cut = |s: &mut Session, origin: [f64; 3], normal: [f64; 3], add: bool| {
+            s.execute("inspect.section", &json!({"plane": {"origin": origin, "normal": normal}, "add": add})).unwrap();
+        };
+        cut(&mut s, [30.0, 0.0, 0.0], [1.0, 0.0, 0.0], false);
+        near(fit(&s), [0.0, 0.0, 0.0, 30.0, 20.0, 20.0]);
+        cut(&mut s, [0.0, 5.0, 0.0], [0.0, -1.0, 0.0], true);
+        near(fit(&s), [0.0, 5.0, 0.0, 30.0, 20.0, 20.0]);
+        let all = bounds(&s).unwrap();
+        near([all.min.x, all.min.y, all.min.z, all.max.x, all.max.y, all.max.z], whole);
+        // Beyond both ends of the bar: nothing is left, and Fit frames the whole of it.
+        cut(&mut s, [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0], false);
+        near(fit(&s), whole);
+        // Three slabs crossing inside the bar keep a cube that touches none of its faces.
+        let slab = |n: Vec3, at: f64| [(n, at + 1.0), (-n, 1.0 - at)].map(|(normal, d)| SectionPlane { id: 1, origin: normal * d, normal });
+        let core = [slab(Vec3::X, 100.0), slab(Vec3::Y, 10.0), slab(Vec3::Z, 10.0)];
+        let b = fit_bounds(&s, core.as_flattened()).unwrap();
+        near([b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z], [99.0, 9.0, 9.0, 101.0, 11.0, 11.0]);
+        cut(&mut s, [30.0, 0.0, 0.0], [1.0, 0.0, 0.0], false);
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [80, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        near(fit(&s), [0.0, 0.0, 0.0, 80.0, 20.0, 20.0]);
     }
 
     /// Home and Fit frame the healthy routes the view draws too: a route reaching past the

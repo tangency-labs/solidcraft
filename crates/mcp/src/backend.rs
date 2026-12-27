@@ -229,6 +229,8 @@ pub struct Headless {
     pub session: Session,
     /// Orientation for renders; the camera is refitted to the model every time.
     pub view: StandardView,
+    /// Whether Fit was asked for since `view` was: renders then frame what a section leaves.
+    pub(crate) fit_shown: bool,
     /// Application layout persists across calls, outside Session/document undo.
     pub panels: solidcraft_engine::panels::PanelResult<solidcraft_engine::panels::commands::InMemoryPanelBackend>,
     /// The design as the last step's `delta` left it ([`Backend::step_state`]): the next one
@@ -252,7 +254,13 @@ impl Headless {
             }
             Err(e) => session.log.push(format!("image host unavailable: {e}")),
         }
-        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(), last_step: None }
+        Headless {
+            session,
+            view: StandardView::Iso,
+            fit_shown: false,
+            panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(),
+            last_step: None,
+        }
     }
     pub fn with_panels(mut self, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend) -> Self {
         self.panels = Ok(panels);
@@ -325,6 +333,24 @@ fn script_params(script: &Value, step: &Value) -> Result<Value, String> {
     Ok(if params.is_null() { json!({}) } else { params })
 }
 
+/// The camera `view.apply` chose, else the standard `view` framing the model, or with `fit_shown`
+/// what a section leaves of it.
+pub(crate) fn render_camera(s: &Session, view: StandardView, fit_shown: bool) -> Result<solidcraft_viewport::Camera, String> {
+    if let Some(cam) = s.camera {
+        return Ok(cam);
+    }
+    let mut cam = solidcraft_engine::view::home_camera(s).map_err(|e| e.to_string())?;
+    cam.set_view(view);
+    let cuts = s.section_cuts();
+    if fit_shown && !cuts.is_empty() {
+        let b = solidcraft_engine::view::fit_bounds(s, &cuts).map_err(|e| e.to_string())?;
+        if !b.is_empty() {
+            cam.fit(&solidcraft_engine::render::view_bounds(&b));
+        }
+    }
+    Ok(cam)
+}
+
 fn dim(p: &Value, k: &str, default: f64) -> u32 {
     p.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(default).clamp(16.0, 4096.0) as u32
 }
@@ -362,14 +388,16 @@ impl Headless {
                 match v {
                     // Fit keeps the orientation, also of a camera `view.apply` chose.
                     "fit" => {
-                        let b = solidcraft_engine::view::bounds(s).map_err(|e| e.to_string())?;
-                        if let Some(c) = s.camera.as_mut() {
-                            c.fit(&solidcraft_engine::render::view_bounds(&b));
+                        let b = solidcraft_engine::view::fit_bounds(s, &s.section_cuts()).map_err(|e| e.to_string())?;
+                        match s.camera.as_mut() {
+                            Some(c) => c.fit(&solidcraft_engine::render::view_bounds(&b)),
+                            None => self.fit_shown = true,
                         }
                     }
                     _ => {
                         self.view = StandardView::parse(v).ok_or_else(|| format!("unknown view `{v}`"))?;
                         s.camera = None;
+                        self.fit_shown = false;
                     }
                 }
                 Ok(json!({"view": self.view}))
@@ -381,15 +409,7 @@ impl Headless {
                     None => false,
                 };
                 let (w, h) = (dim(&p, "width", 1280.0), dim(&p, "height", 800.0));
-                // The camera `view.apply` chose, else the standard view framing the model.
-                let cam = match s.camera {
-                    Some(cam) => cam,
-                    None => {
-                        let mut cam = solidcraft_engine::view::home_camera(s).map_err(|e| e.to_string())?;
-                        cam.set_view(self.view);
-                        cam
-                    }
-                };
+                let cam = render_camera(s, self.view, self.fit_shown)?;
                 // The grid and the axes are drawn unless the request leaves them out.
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
                 let guides =
@@ -533,6 +553,7 @@ impl Backend for Headless {
     fn save_camera(&mut self) -> Option<Value> {
         Some(json!({
             "view": self.view,
+            "fit_shown": self.fit_shown,
             "camera": self.session.camera,
         }))
     }
@@ -541,6 +562,7 @@ impl Backend for Headless {
         if let Ok(view) = serde_json::from_value(saved["view"].clone()) {
             self.view = view;
         }
+        self.fit_shown = saved["fit_shown"].as_bool().unwrap_or(false);
         self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
 }

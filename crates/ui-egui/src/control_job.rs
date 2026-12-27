@@ -3347,7 +3347,7 @@ fn answered_on(
 fn apply_background_plugin_view(session: &mut solidcraft_engine::Session, cam: &mut solidcraft_viewport::Camera, reply: &Value, view_fov: f64) {
     let Some(kind) = reply.get("view").and_then(|view| view.get("kind")).and_then(Value::as_str) else { return };
     match kind {
-        "fit" => crate::control::fit_background_camera(session, cam, view_fov),
+        "fit" => crate::control::fit_background_shown(session, cam, view_fov),
         "home" => match solidcraft_engine::view::home_view(session) {
             Some(home) => *cam = home,
             None => {

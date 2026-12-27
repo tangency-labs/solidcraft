@@ -2092,7 +2092,7 @@ fn ui_view(app: &mut SolveApp, ctx: &egui::Context, q: params::View) -> Outcome 
     }
     app.cancel_view_animation();
     match v {
-        "fit" => app.fit_view(),
+        "fit" => app.fit_shown(),
         // The design's own Home view as it was set (#19972), else the iso view fitted.
         "home" => match solidcraft_engine::view::home_view(&app.session) {
             Some(home) => app.cam = home,
@@ -2689,7 +2689,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     app.viewport.orbit_free = None;
     app.cam = cam;
     match fit {
-        Some(None) => app.fit_view(),
+        Some(None) => app.fit_shown(),
         Some(Some(b)) => app.fit_bounds(b),
         None => {}
     }
@@ -2814,7 +2814,16 @@ pub(crate) fn post_background_saved(app: &mut SolveApp, events: Vec<BackgroundSa
 
 /// Frame `cam` on `session`'s bounds for a background design tab (no viewport layout needed).
 pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &mut Camera, fov: f64) {
-    let bounds = solidcraft_engine::view::bounds(session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
+    frame_background(solidcraft_engine::view::bounds(session), cam, fov);
+}
+
+/// [`fit_background_camera`] as Fit frames it: without what the section hides.
+pub(crate) fn fit_background_shown(session: &solidcraft_engine::Session, cam: &mut Camera, fov: f64) {
+    frame_background(solidcraft_engine::view::fit_bounds(session, &session.section_cuts()), cam, fov);
+}
+
+fn frame_background(bounds: solidcraft_engine::Result<solidcraft_engine::geom::Aabb3>, cam: &mut Camera, fov: f64) {
+    let bounds = bounds.unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
     if bounds.is_empty() {
         cam.target = cad_values::Vec3::ZERO;
         cam.distance = 150.0;
@@ -2990,7 +2999,7 @@ fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg
         return err(format!("unknown view `{v}`"));
     }
     match v {
-        "fit" => fit_background_camera(session, cam, bg.view_fov),
+        "fit" => fit_background_shown(session, cam, bg.view_fov),
         "home" => match solidcraft_engine::view::home_view(session) {
             Some(home) => *cam = home,
             None => {
@@ -3188,7 +3197,7 @@ fn execute_background(
                 }
             }
             if id == "view.fit" {
-                fit_background_camera(session, cam, bg.view_fov);
+                fit_background_shown(session, cam, bg.view_fov);
             } else if id == "view.home" {
                 match solidcraft_engine::view::home_view(session) {
                     Some(home) => *cam = home,

@@ -3971,6 +3971,39 @@ fn screenshot_fit_frames_the_model_from_the_cameras_direction() {
     assert_eq!(shot(&mut s, 60.0, true), far_fitted, "fit depends on how far the camera was");
 }
 
+/// Fit with no camera chosen frames what a section leaves (#41111), in the direction asked; a
+/// standard view alone frames the whole model again, as Home does.
+#[test]
+fn headless_fit_frames_what_the_section_leaves() {
+    use crate::Backend;
+    let mut b = plain_headless();
+    let command = |b: &mut Headless, id: &str, params: Value| b.call("engine.execute", json!({"command": id, "params": params})).unwrap();
+    let distance = |b: &mut Headless, views: &[&str]| {
+        for view in views {
+            b.call("ui.view", json!({"view": view})).unwrap();
+        }
+        crate::backend::render_camera(&b.session, b.view, b.fit_shown).unwrap().distance
+    };
+    command(&mut b, "solid.box", json!({"length": 200, "width": 20, "height": 20, "corner": [0, 0, 0]}));
+    let whole = distance(&mut b, &["top", "fit"]);
+    command(&mut b, "inspect.section", json!({"plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}));
+    let kept = distance(&mut b, &["top", "fit"]);
+    assert!(kept < 0.5 * whole, "{kept} of {whole}");
+    assert_eq!(distance(&mut b, &["top"]), whole);
+    assert_eq!(distance(&mut b, &["fit"]), kept);
+    assert_eq!(distance(&mut b, &["home"]), whole);
+    // A picture taken in between, which turns the view and fits, leaves both as they were.
+    let saved = b.save_camera();
+    assert_eq!(distance(&mut b, &["top", "fit"]), kept);
+    b.restore_camera(saved);
+    assert_eq!(distance(&mut b, &[]), whole);
+    assert_eq!(distance(&mut b, &["fit"]), kept);
+    let saved = b.save_camera();
+    assert_eq!(distance(&mut b, &["home"]), whole);
+    b.restore_camera(saved);
+    assert_eq!(distance(&mut b, &[]), kept);
+}
+
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and
 /// `axes: false` leave it and the origin's axes out of the render. An axis hidden with
 /// `browser.visibility` stays out whatever `axes` says.

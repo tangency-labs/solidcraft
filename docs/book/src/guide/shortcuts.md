@@ -48,7 +48,7 @@ if that happens; recording is cancelled if the app loses focus.
 | Ctrl+3 | Left View | Ctrl+4 | Right View |
 | Ctrl+5 | Top View | Ctrl+6 | Bottom View |
 | Ctrl+7 | Isometric View | Home | Home View |
-| End | Fit: frame the selection, or everything shown; with a drawing open, the sheet | | |
+| End | Fit: frame the selection, or everything shown (of a model cut by Section Analysis, what the cut leaves); with a drawing open, the sheet | | |
 | Ctrl+Alt+O | Open View in New Window | Ctrl+Alt+W | Move View to Window (next window) |
 
 L, R and C start their tool family (lines, rectangles, circles) in the variant you used last, as
