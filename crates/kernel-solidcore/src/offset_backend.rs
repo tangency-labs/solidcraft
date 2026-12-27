@@ -420,8 +420,26 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let attempt = |t: f64| {
-        let first = by(t, ShellRules::Usual);
+    // Before that, one that left a hair of an offset closing to a point, and is refused for the pole
+    // the hair makes there, is made once more with it carried on (#40953): once, and not for the
+    // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
+    // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
+    // certified run too.
+    let attempt = |t: f64, further: bool| {
+        let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
+        let mut first = by(t, ShellRules::Usual);
+        let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
+        if further && pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+                return first;
+            }
+            let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+            first = solidcore_ops::session::settling_by(first, || once(t, ShellRules::ClosingHairs), stands).map_err(|refusal| {
+                let (error, failure) = *refusal;
+                Box::new((crate::failure::remember(error, code), failure))
+            });
+        }
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
             return first;
@@ -436,7 +454,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match attempt(thickness) {
+    let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -465,13 +483,13 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
+                    gap_refusal(thickness, &f, first, |t| attempt(t, false).is_ok())
                 }
                 Some(f) if shell_may_be_thinner(&f) => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                    thinner_shell_hint(thickness, &f, first, |t| attempt(t, false).is_ok())
                 }
                 _ => first,
             };
@@ -716,6 +734,27 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
+    offset_picked(b, (&sb, order), picked, at, distance)
+}
+
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, where a point could
+/// name another face that lies there too (#41893). `None` where that order is not known.
+pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<(Body, Vec<usize>)>> {
+    const NAME: &str = "offset faces";
+    if let Some(&face) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{NAME}: no face {face}")));
+    }
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let Some(numbers) = order.as_ref() else { return Ok(None) };
+    let input = crate::offset::with_same_surface(b, faces);
+    let smlib = in_smlib_order(NAME, &input, numbers)?;
+    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(Some)
+}
+
+/// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its
+/// numbering, and `at` the points that picked the faces, where points did.
+fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
+    const NAME: &str = "offset faces";
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
     let apart = solidcore_ops::boolean::kept_so_far();
@@ -733,7 +772,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
             return Ok((moved, picked.input));
         }
     };
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         one_meant(&settled)?;
