@@ -11,10 +11,6 @@
 mod airfoil;
 pub mod at_work;
 pub mod blend;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[allow(dead_code)]
-#[path = "../build.rs"]
-mod build_script;
 pub mod catalog;
 mod design;
 pub mod design_lock;
@@ -382,6 +378,22 @@ pub fn source_commit() -> &'static str {
 /// The commit [`set_source_commit`] recorded, if the program set one.
 pub fn source_commit_set() -> Option<&'static str> {
     SOURCE_COMMIT.get().copied()
+}
+
+static EVALUATION_SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Records the digest of the source that computes models, for [`evaluation_source`] and the model
+/// and import caches' key. Each program stamps it in its own build script and calls this when it
+/// starts, so an edit to a modelling crate or the root manifest rebuilds the program, not this
+/// crate and every crate above it. The first call wins.
+pub fn set_evaluation_source(source: &'static str) {
+    let _ = EVALUATION_SOURCE.set(source);
+}
+
+/// The evaluation source digest recorded by [`set_evaluation_source`]: `"unknown"` when no
+/// program set one (a test, an example, or a build whose source could not be hashed).
+pub fn evaluation_source() -> &'static str {
+    EVALUATION_SOURCE.get().copied().unwrap_or("unknown")
 }
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.

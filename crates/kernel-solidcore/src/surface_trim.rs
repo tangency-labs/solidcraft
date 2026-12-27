@@ -361,17 +361,6 @@ pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], tar
     Ok(met.into_iter().map(|m| (m.face, m.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())).collect())
 }
 
-/// Whether `out`, `original` extended past some of its edges and stopped at `target`, runs on behind
-/// the target, told from the edges it left ([`solidcore_ops::stop::runs_behind`]:
-/// sampled along each edge that lies on the target).
-pub(crate) fn runs_behind(out: &Body, original: &Body, target: &Body) -> Result<bool> {
-    const NAME: &str = "which side of the body the extension stops on";
-    let no_form = || KernelError::Failed(format!("{NAME}: a body has no solidcore form"));
-    let (form, before, tool) =
-        (out.ops_body().ok_or_else(no_form)?, original.ops_body().ok_or_else(no_form)?, target.ops_body().ok_or_else(no_form)?);
-    stopped(NAME, || solidcore_ops::stop::runs_behind(&form.0, &before.0, &tool.0, &tool.1))
-}
-
 /// Whether `target` cuts strictly into the interior of a face of `surface`
 /// ([`solidcore_ops::stop::crosses_body_interior`]): `false` when `target` is a mesh, lies apart
 /// from `surface`, or only touches `surface` along its existing edges.
@@ -2960,8 +2949,8 @@ mod tests {
 
     /// Work cancelled or out of fuel in a stop, or in a check after one, is told as stopped, never
     /// as a failure of the extension (#36283's review); a refusal and a caught panic keep their
-    /// kinds. The square 0…10 extended to a wall x 13…20: ended at the wall it is neither behind the
-    /// wall nor through it, ended at x = 30 it runs through. Cancelled, neither check answers.
+    /// kinds. The square 0…10 extended to a wall x 13…20: ended at the wall it is not
+    /// through it, ended at x = 30 it is. Cancelled, neither the stop nor the check answers.
     #[test]
     fn a_stop_that_is_cancelled_or_out_of_fuel_is_told_as_stopped() {
         for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "imprint", spent: 10, limit: 5 }] {
@@ -2975,13 +2964,14 @@ mod tests {
 
         let [was, at_wall, through] = [10.0, 13.0, 30.0].map(|x| rect(&Plane::XY, 0.0, 0.0, x, 10.0));
         let wall = crate::box_solid(Vec3::new(13.0, -5.0, -5.0), Vec3::new(20.0, 15.0, 5.0)).unwrap();
-        assert_eq!(runs_behind(&at_wall, &was, &wall), Ok(false));
         assert_eq!(crosses_body_interior(&at_wall, &wall), Ok(false));
         assert_eq!(crosses_body_interior(&through, &wall), Ok(true));
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
-        let (behind, crosses) = stop.within(|| (runs_behind(&at_wall, &was, &wall), crosses_body_interior(&through, &wall)));
-        assert!(matches!(behind, Err(KernelError::Stopped(_))), "{behind:?}");
+        let inside = [Vec3::new(5.0, 5.0, 0.0)];
+        assert_eq!(stop_extension(&through, &was, &inside, &wall).map(|b| b.face_count()), Ok(1));
+        let (kept, crosses) = stop.within(|| (stop_extension(&through, &was, &inside, &wall), crosses_body_interior(&through, &wall)));
+        assert!(matches!(kept, Err(KernelError::Stopped(_))), "{:?}", kept.err());
         assert!(matches!(crosses, Err(KernelError::Stopped(_))), "{crosses:?}");
     }
 }
