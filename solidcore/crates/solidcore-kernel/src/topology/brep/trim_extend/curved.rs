@@ -25,8 +25,9 @@
 //! - A corner of the grown trim that comes out at a seam of the surface, as near to it as the
 //!   geodesics are good to, is on the seam (`end_on_seams`): the face ends there, or closes
 //!   where its other side is there already. The face constructor takes an edge on a seam or clear
-//!   of it, not one a hair off. How near is the kernel's own measure, not the body's tolerance:
-//!   on a body of a loose one an edge asked to end short of the seam ends short of it.
+//!   of it, not one a hair off. How near short of it is the kernel's own measure, not the body's
+//!   tolerance: on a body of a loose one an edge asked to end short of the seam ends short of it.
+//!   Past it, it is the tolerance.
 //! - The surface is continued past each side of its parameter box the grown trim's new curves
 //!   cross, as `how` says, by the kernel's one entry for that ([`Surface::extended_sides`]: a
 //!   side the surface closes across or that is a point is left, a cone, sphere or torus is
