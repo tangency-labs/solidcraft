@@ -717,8 +717,8 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 /// A face's surface as a schema surface, and whether the record's natural normal is opposite
 /// STEP's surface normal (an extruded circle or revolved circle read as a cylinder or torus,
 /// whose natural normals point away from their axes); `ext` bounds swept surfaces' profiles,
-/// and a cone that stays within a rounding ([`CONE_ROUNDING`]) of its limit plane, or
-/// of its cylinder, over `ext` is read as that — the cylinder reading only when
+/// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane, or
+/// within a rounding of its cylinder, over `ext` is read as that — the cylinder reading only when
 /// `cone_simplification` is set: a file read from STEP sets it, a record read back does not
 /// (#33823).
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64, cone_simplification: bool) -> R<(BSurface, bool)> {
@@ -918,8 +918,8 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
 
 /// `composed` says the mapped surface is an OFFSET_SURFACE's basis, composed on top of it: a
 /// cone basis is not simplified to its cylinder here, for the composed surface — not the basis —
-/// is what must stay within a rounding of its cylinder, and the Offset branch tests the composed
-/// cone. `cone_simplification` says the reading simplifies a cone within a rounding of its cylinder to that
+/// is what must stay within `tol` of its cylinder, and the Offset branch tests the composed cone.
+/// `cone_simplification` says the reading simplifies a cone within `tol` of its cylinder to that
 /// cylinder at all: a file read from STEP does, a record read back keeps its stored surface
 /// (#33823).
 fn map_surface_in(
@@ -947,7 +947,7 @@ fn map_surface_in(
             }
             // A cone an offset composes on is not simplified here: the offset shifts the cone's
             // reference radius by d / cos a, so the composed surface — not this cone — is what
-            // must stay within a rounding of its cylinder. The Offset branch tests the composed cone.
+            // must stay within tol of its cylinder. The Offset branch tests the composed cone.
             if !composed
                 && cone_simplification
                 && let Some(cyl) = round_cone(position, *radius, *semi_angle, ext, tol, reversed)
@@ -1002,7 +1002,7 @@ fn map_surface_in(
             } else {
                 *reversed = rev;
                 let moved = offset(b, d, tol)?;
-                // The composed surface is what must stay within a rounding of its cylinder, not the
+                // The composed surface is what must stay within tol of its cylinder, not the
                 // basis: the offset shifted a cone's reference radius by d / cos a, which the
                 // basis cone's taper over the face cannot see. An offset that is itself an
                 // offset's basis is not simplified here either — an offset above it composes on
@@ -1021,49 +1021,14 @@ fn map_surface_in(
     })
 }
 
-/// The most a cone's own shape may differ from the plane or cylinder it is read as, in mm: a
-/// rounding of the writer's. Not the file's uncertainty, which is often 0.01 mm or more: a taper
-/// that small is still the part's shape (a pin of 1 mm radius at 0.107° over 20 mm lost 3.6 % of
-/// its volume, #42542).
-const CONE_ROUNDING: f64 = 1e-6;
-
-/// The cotangent of a semi-angle that is a right angle but for the rounding of a writer with
-/// seven decimals (`1.5707963` is 2.7e-8 short of one): a plane however wide the face, which
-/// loses at most 1e-4 mm of height at 1000 mm from the axis, and never more than the file's
-/// accuracy.
-const RIGHT_ANGLE_ROUNDING: f64 = 1e-7;
-
-/// How far the cone's own surface lies from its plane over the face `ext` bounds, `cot` being its
-/// semi-angle's cotangent: `(rho - radius) cot a` over the face's distances `rho` from the axis,
-/// down to the axis itself where the loops wind round it or none are given. The boundary's own
-/// heights are not the cone's: they hold how far the file's edges miss it.
-fn cone_climb(ext: &Extent, o: Vec3, k: Vec3, radius: f64, cot: f64) -> f64 {
-    let flat = |p: Vec3| (p - o) - k * (p - o).dot(k);
-    let widest = ext.points.iter().map(|p| (flat(*p).len() - radius).abs()).fold(0.0, f64::max);
-    let turn: f64 = ext
-        .walks
-        .iter()
-        .flat_map(|walk| walk.windows(2))
-        .filter_map(|w| match w {
-            [p, q] => Some((flat(*p), flat(*q))),
-            _ => None,
-        })
-        .map(|(p, q)| det::atan2(p.cross(q).dot(k), p.dot(q)))
-        .sum();
-    let holds_axis = ext.walks.is_empty() || turn.abs() >= PI;
-    if holds_axis { widest.max(radius.abs()) * cot.abs() } else { widest * cot.abs() }
-}
-
 /// A cone written for a plane (a semi-angle a whisker short of 90°, as exporters write one) as
 /// that plane: the plane through the placement's origin across its axis, the cone's limit as
 /// its angle opens to 90°. The cone's height above it is `(rho - radius) cot a` at parameter
 /// radius `rho`, monotone in `rho` away from the apex: over the face it stays within the
 /// heights of the boundary — each boundary curve's support bounding them between its samples —
-/// and, should the face hold the axis, the apex's (`radius cot a`). `None` unless those heights
-/// are within `tol`, which covers how far the file's edges miss the surface, and the cone's own
-/// distance from the plane over the face is a rounding: within [`CONE_ROUNDING`], or of a semi-angle within
-/// [`RIGHT_ANGLE_ROUNDING`] of a right one. STEP's normal there is `-rho tan a` along the axis, so
-/// the record's (the axis) is opposite STEP's where `rho tan a > 0`.
+/// and, should the face hold the axis, the apex's (`radius cot a`). `None` unless that deviation
+/// is within `tol`. STEP's normal there is `-rho tan a` along the axis, so the record's (the
+/// axis) is opposite STEP's where `rho tan a > 0`.
 fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
     let cot = det::cos(semi_angle) / det::sin(semi_angle);
@@ -1082,13 +1047,18 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
         deviation = deviation.max(support_bound(c, *interval, &o, &k, 0));
     }
     let (_, h) = widest?;
-    if !(deviation <= tol) || !(cot.abs() <= RIGHT_ANGLE_ROUNDING || cone_climb(ext, o, k, radius, cot) <= CONE_ROUNDING) {
+    if !(deviation <= tol) {
         return None;
     }
     // The parameter radius at the widest boundary point (it keeps one sign off the apex).
     *reversed ^= (radius + h * det::tan(semi_angle)) * det::tan(semi_angle) > 0.0;
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
 }
+
+/// The most a cone may differ from the cylinder it is read as, in mm: a rounding of the writer's.
+/// Not the file's uncertainty, which is often 0.01 mm or more: a taper that small is still the
+/// part's shape (a pin of 1 mm radius at 0.107° over 20 mm lost 3.6 % of its volume, #42542).
+const CONE_ROUNDING: f64 = 1e-6;
 
 /// A cone written as the cylinder it is but for a rounding (a semi-angle a rounding
 /// error from zero, as a writer that rounds an axis-aligned face does) as that cylinder: the
@@ -1100,8 +1070,9 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
 /// axis is a cap running to the apex, where the deviation is `radius` however small the angle,
 /// so such a cap is kept as the cone it is (its pole seam needs the apex, which a cylinder has
 /// none of). `None` unless the deviation is within `tol` and [`CONE_ROUNDING`]. STEP's normal
-/// there is `radius + v tan a` along the radial, the cylinder's along the same radial, so the
-/// record's is opposite STEP's where `radius + v tan a < 0`. Only the reading of a file simplifies: a record read back keeps
+/// there is `radius + v tan a`
+/// along the radial, the cylinder's along the same radial, so the record's is opposite STEP's
+/// where `radius + v tan a < 0`. Only the reading of a file simplifies: a record read back keeps
 /// the cone it is stored as (#33823).
 fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
