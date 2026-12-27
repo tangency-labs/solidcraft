@@ -5221,7 +5221,7 @@ fn plan_face_split(
                 if !shape.inside.is_empty() && turned_over(&tris, &pos, |i| nodes.get(i).and_then(|q| eval(q[0], q[1])?.1)) {
                     let anew = Purpose::Mesh(Shape { inside: &[], ..shape });
                     let mut named = stats.clone();
-                    if let Ok(face @ Planned::Face(_)) = plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, may_split) {
+                    if let Ok(face @ Planned::Face(_)) = plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, &mut Halving::No) {
                         *stats = named;
                         return Ok(face);
                     }
