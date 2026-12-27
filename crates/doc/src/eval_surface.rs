@@ -246,7 +246,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
-                append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
+                append_warning(warning, crate::stitch_text::stitch_open(&name, open));
                 note_shared_edges(&sewn, distance, warning)?;
                 let names: Vec<&str> = idx.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
                 if let (Some(gaps), Some(said)) = (gaps_left_open(&sewn, distance, &names)?, warning.as_mut()) {

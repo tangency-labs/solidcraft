@@ -1,23 +1,26 @@
 //! What Trim and Stitch say of what they leave open between two surfaces where they were to meet, a
 //! narrow gap or a side that runs on past the other, and the same read back from a feature's stored
-//! text for the interface's translations.
+//! text for the interface's translations. A body's name is written as `stitch_text::quoted` writes it, so it is
+//! read back whole whatever it holds.
 
-use crate::stitch_text::point;
+use std::borrow::Cow;
+
+use crate::stitch_text::{outside_names, point, point_to, quoted, unquoted};
 use cad_values::Vec3;
 
-const ONE: &str = "The side of `";
-const BOTH: &str = "The sides of `";
-const NEAR: &str = "` near ";
-const AND: &str = " and of `";
+const ONE: &str = "The side of ";
+const BOTH: &str = "The sides of ";
+const NEAR: &str = " near ";
+const AND: &str = " and of ";
 const STOPS: &str = " stops up to ";
 const STOP: &str = " stop up to ";
-const SHORT_OF: &str = " mm short of `";
-const ONE_END: &str = "`: the gap between them is left open.";
+const SHORT_OF: &str = " mm short of ";
+const ONE_END: &str = ": the gap between them is left open.";
 const BOTH_END: &str = " mm short of each other: the gap between them is left open.";
 const MORE_ONE: &str = "1 more such gap is left open.";
 const MORE: &str = " more such gaps are left open.";
-const PAST_ONE: [&str; 4] = [" edge of `", "` runs on past `", "`, near ", ": it is left open there."];
-const PAST: [&str; 4] = [" edges of `", "` run on past `", "`, the first near ", ": they are left open there."];
+const PAST_ONE: [&str; 4] = [" edge of ", " runs on past ", ", near ", ": it is left open there."];
+const PAST: [&str; 4] = [" edges of ", " run on past ", ", the first near ", ": they are left open there."];
 
 /// How many gaps are told one by one; the rest are counted.
 const TOLD: usize = 3;
@@ -50,7 +53,7 @@ pub(crate) struct Past<'a> {
 pub(crate) fn runs_past(past: &[Past<'_>]) -> Option<String> {
     let said = past.iter().map(|p| {
         let [of, on_past, near, end] = if p.count == 1 { PAST_ONE } else { PAST };
-        format!("{}{of}{}{on_past}{}{near}{}{end}", p.count, p.body, p.base, point(p.at))
+        format!("{}{of}{}{on_past}{}{near}{}{end}", p.count, quoted(p.body), quoted(p.base), point(p.at))
     });
     (!past.is_empty()).then(|| said.collect::<Vec<_>>().join(" "))
 }
@@ -67,7 +70,7 @@ pub(crate) fn left_open(gaps: &[Gap<'_>]) -> Option<String> {
 }
 
 fn sentence(gap: &Gap<'_>) -> String {
-    let Gap { body, other, .. } = gap;
+    let (body, other) = (quoted(gap.body), quoted(gap.other));
     let (at, width) = (point(gap.at), millimetres(gap.width));
     match gap.other_at {
         None => format!("{ONE}{body}{NEAR}{at}{STOPS}{width}{SHORT_OF}{other}{ONE_END}"),
@@ -81,20 +84,20 @@ fn millimetres(width: f64) -> String {
 }
 
 /// Which sentence a text holds ([`left_open_parts`]); numbers and points as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftOpenText<'a> {
     /// One surface's side stops short of another.
-    One { body: &'a str, at: &'a str, width: &'a str, other: &'a str },
+    One { body: Cow<'a, str>, at: &'a str, width: &'a str, other: Cow<'a, str> },
     /// Two surfaces' sides stop short of each other.
-    Both { body: &'a str, at: &'a str, other: &'a str, other_at: &'a str, width: &'a str },
+    Both { body: Cow<'a, str>, at: &'a str, other: Cow<'a, str>, other_at: &'a str, width: &'a str },
     /// How many more gaps there are.
     More(&'a str),
     /// Edges of one surface run on past another: how many, and a point on the first.
-    Past { count: usize, body: &'a str, base: &'a str, at: &'a str },
+    Past { count: usize, body: Cow<'a, str>, base: Cow<'a, str>, at: &'a str },
 }
 
 /// A sentence of this module found in a text ([`left_open_parts`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOpenParts<'a> {
     /// The text before the sentence.
     pub before: &'a str,
@@ -120,54 +123,51 @@ fn is_number(n: &str) -> bool {
 }
 
 /// The name at the start of `text`, the point it is near, and what follows `end` after the point.
-/// A name can hold the words that come after it, so it runs to the first ones a point follows.
-fn named<'a>(text: &'a str, end: &str) -> Option<(&'a str, &'a str, &'a str)> {
-    text.match_indices(NEAR).find_map(|(i, words)| {
-        let name = text.get(..i)?;
-        let (at, rest) = text.get(i + words.len()..)?.split_once(end)?;
-        is_point(at).then_some((name, at, rest))
-    })
+fn named<'a>(text: &'a str, end: &str) -> Option<(Cow<'a, str>, &'a str, &'a str)> {
+    let (name, rest) = unquoted(text)?;
+    let (at, rest) = point_to(rest.strip_prefix(NEAR)?, end).filter(|(at, _)| is_point(at))?;
+    Some((name, at, rest))
 }
 
 fn one(text: &str) -> Option<LeftOpenParts<'_>> {
-    let (before, rest) = text.split_once(ONE)?;
-    let (body, at, rest) = named(rest, STOPS)?;
-    let (width, rest) = rest.split_once(SHORT_OF)?;
-    let (other, after) = rest.split_once(ONE_END)?;
-    is_number(width).then_some(LeftOpenParts { before, said: LeftOpenText::One { body, at, width, other }, after })
+    outside_names(text, ONE).find_map(|(before, rest)| {
+        let (body, at, rest) = named(rest, STOPS)?;
+        let (width, rest) = rest.split_once(SHORT_OF).filter(|(width, _)| is_number(width))?;
+        let (other, rest) = unquoted(rest)?;
+        let after = rest.strip_prefix(ONE_END)?;
+        Some(LeftOpenParts { before, said: LeftOpenText::One { body, at, width, other }, after })
+    })
 }
 
 fn both(text: &str) -> Option<LeftOpenParts<'_>> {
-    let (before, rest) = text.split_once(BOTH)?;
-    let (body, at, rest) = named(rest, AND)?;
-    let (other, other_at, rest) = named(rest, STOP)?;
-    let (width, after) = rest.split_once(BOTH_END)?;
-    is_number(width).then_some(LeftOpenParts { before, said: LeftOpenText::Both { body, at, other, other_at, width }, after })
+    outside_names(text, BOTH).find_map(|(before, rest)| {
+        let (body, at, rest) = named(rest, AND)?;
+        let (other, other_at, rest) = named(rest, STOP)?;
+        let (width, after) = rest.split_once(BOTH_END).filter(|(width, _)| is_number(width))?;
+        Some(LeftOpenParts { before, said: LeftOpenText::Both { body, at, other, other_at, width }, after })
+    })
 }
 
 fn more(text: &str) -> Option<LeftOpenParts<'_>> {
-    if let Some((before, after)) = text.split_once(MORE_ONE).filter(|(b, _)| !b.ends_with(|c: char| c.is_ascii_digit())) {
-        return Some(LeftOpenParts { before, said: LeftOpenText::More("1"), after });
-    }
-    let (head, after) = text.split_once(MORE)?;
-    let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
-    let count = head.get(before.len()..).filter(|c| !c.is_empty())?;
-    Some(LeftOpenParts { before, said: LeftOpenText::More(count), after })
+    let one = outside_names(text, MORE_ONE)
+        .find(|(before, _)| !before.ends_with(|c: char| c.is_ascii_digit()))
+        .map(|(before, after)| LeftOpenParts { before, said: LeftOpenText::More("1"), after });
+    let several = outside_names(text, MORE).find_map(|(head, after)| {
+        let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
+        let count = head.get(before.len()..).filter(|c| !c.is_empty())?;
+        Some(LeftOpenParts { before, said: LeftOpenText::More(count), after })
+    });
+    [one, several].into_iter().flatten().min_by_key(|p| p.before.len())
 }
 
-/// As [`named`], a name can hold the words that follow it: the first are taken that the rest of the
-/// sentence follows.
 fn past<'a>(text: &'a str, [of, on_past, near, end]: [&str; 4]) -> Option<LeftOpenParts<'a>> {
-    text.match_indices(of).find_map(|(i, _)| {
-        let head = text.get(..i)?;
+    outside_names(text, of).find_map(|(head, rest)| {
         let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
         let count = head.get(before.len()..)?.parse().ok().filter(|n| *n > 0)?;
-        let (body, rest) = text.get(i + of.len()..)?.split_once(on_past)?;
-        rest.match_indices(near).find_map(|(j, _)| {
-            let base = rest.get(..j)?;
-            let (at, after) = rest.get(j + near.len()..)?.split_once(end)?;
-            is_point(at).then_some(LeftOpenParts { before, said: LeftOpenText::Past { count, body, base, at }, after })
-        })
+        let (body, rest) = unquoted(rest)?;
+        let (base, rest) = unquoted(rest.strip_prefix(on_past)?)?;
+        let (at, after) = point_to(rest.strip_prefix(near)?, end).filter(|(at, _)| is_point(at))?;
+        Some(LeftOpenParts { before, said: LeftOpenText::Past { count, body, base, at }, after })
     })
 }
 
@@ -193,15 +193,15 @@ mod tests {
             gap("E", "B", None, 1.0),
         ];
         let at = "(3.000, 0.000, 10.000)";
-        let first = LeftOpenText::One { body: "Sheet A", at, width: "3", other: "B" };
-        let second = LeftOpenText::Both { body: "B", at, other: "Sheet A", other_at: "(0.000, 3.000, 10.000)", width: "0.0578" };
-        let third = LeftOpenText::One { body: "C", at, width: "12", other: "B" };
+        let first = LeftOpenText::One { body: "Sheet A".into(), at, width: "3", other: "B".into() };
+        let second = LeftOpenText::Both { body: "B".into(), at, other: "Sheet A".into(), other_at: "(0.000, 3.000, 10.000)", width: "0.0578" };
+        let third = LeftOpenText::One { body: "C".into(), at, width: "12", other: "B".into() };
         for (count, last) in [(5, "2"), (4, "1")] {
             let text = format!("before; {}; after", left_open(&gaps[..count]).unwrap());
             let mut rest = text.as_str();
-            for (before, said) in [("before; ", first), (" ", second), (" ", third), (" ", LeftOpenText::More(last))] {
+            for (before, said) in [("before; ", &first), (" ", &second), (" ", &third), (" ", &LeftOpenText::More(last))] {
                 let found = left_open_parts(rest).unwrap_or_else(|| panic!("{rest}"));
-                assert_eq!((found.before, found.said), (before, said));
+                assert_eq!((found.before, &found.said), (before, said));
                 rest = found.after;
             }
             assert_eq!(rest, "; after");
@@ -210,18 +210,44 @@ mod tests {
         assert_eq!(left_open(&[]), None);
     }
 
-    /// A surface's name can hold the words that follow it in the sentence: it is read whole.
+    /// A name can hold backticks, the words that follow it in a sentence and whole sentences: each
+    /// name is read whole, as any of the two in each sentence, and nothing is read out of one.
     #[test]
-    fn a_name_that_holds_the_words_after_it_is_read_whole() {
-        let at = "(3.000, 0.000, 10.000)";
-        let there = Some(Vec3::new(0.0, 3.0, 10.0));
-        for (a, b) in [("A` near B", "C"), ("A", "B` near C"), ("A` near (1, 2)", "B` near C` near D")] {
-            let text = left_open(&[gap(a, b, None, 3.0), gap(a, b, there, 2.0)]).unwrap();
-            let first = left_open_parts(&text).unwrap_or_else(|| panic!("{text}"));
-            assert_eq!(first.said, LeftOpenText::One { body: a, at, width: "3", other: b }, "{text}");
-            let second = left_open_parts(first.after).unwrap_or_else(|| panic!("{text}"));
-            let said = LeftOpenText::Both { body: a, at, other: b, other_at: "(0.000, 3.000, 10.000)", width: "2" };
-            assert_eq!((second.before, second.said, second.after), (" ", said, ""), "{text}");
+    fn a_name_that_holds_the_words_around_it_is_read_whole() {
+        let (at, there) = ("(3.000, 0.000, 10.000)", Vec3::new(0.0, 3.0, 10.0));
+        let whole = [left_open(&[gap("X", "Y", Some(there), 1.0)]).unwrap(), format!("2{MORE}"), MORE_ONE.to_string()];
+        let words = [
+            "A",
+            "`",
+            "A` near B",
+            "A` near (1, 2)",
+            "A` near (1, 2, 3) stops up to 2 mm short of `B",
+            "Wall` runs on past `Inset",
+            "Wall` run on past `Inset`, the first near (1, 2, 3): they are left open there.",
+            "Stitch result `A` remains open (boundary edges: 1).",
+        ];
+        let names: Vec<&str> = words.into_iter().chain(whole.iter().map(String::as_str)).collect();
+        for &a in &names {
+            for &b in &names {
+                let past = |count| Past { count, body: a, base: b, at: Vec3::new(3.0, 0.0, 10.0) };
+                let gaps = left_open(&[gap(a, b, None, 3.0), gap(a, b, Some(there), 2.0)]).unwrap();
+                let text = format!("{gaps} {}", runs_past(&[past(1), past(12)]).unwrap());
+                let (body, other) = (Cow::Borrowed(a), Cow::Borrowed(b));
+                let mut rest = text.as_str();
+                for (before, said) in [
+                    ("", LeftOpenText::One { body: body.clone(), at, width: "3", other: other.clone() }),
+                    (" ", LeftOpenText::Both { body: body.clone(), at, other: other.clone(), other_at: "(0.000, 3.000, 10.000)", width: "2" }),
+                    (" ", LeftOpenText::Past { count: 1, body: body.clone(), base: other.clone(), at }),
+                    (" ", LeftOpenText::Past { count: 12, body: body.clone(), base: other.clone(), at }),
+                ] {
+                    let found = left_open_parts(rest).unwrap_or_else(|| panic!("{rest}"));
+                    assert_eq!((found.before, found.said), (before, said), "{text}");
+                    rest = found.after;
+                }
+                assert_eq!(rest, "", "{text}");
+            }
+            let other = format!("Body {} is thin", quoted(a));
+            assert_eq!(left_open_parts(&other), None, "{other}");
         }
     }
 
@@ -244,7 +270,7 @@ mod tests {
             let mut rest = left_open_parts(&text).unwrap().after;
             for (before, count) in [("; ", 1), (" ", 12)] {
                 let found = left_open_parts(rest).unwrap_or_else(|| panic!("{rest}"));
-                let said = LeftOpenText::Past { count, body: "Wall", base, at: written };
+                let said = LeftOpenText::Past { count, body: "Wall".into(), base: base.into(), at: written };
                 assert_eq!((found.before, found.said), (before, said), "{text}");
                 rest = found.after;
             }
