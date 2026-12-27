@@ -1428,7 +1428,11 @@ mod tests {
         let cut = SplitTool::Plane(Plane::new(Vec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::Z).unwrap());
         let near = Vec3::new(50.0, 2.0, 0.0);
         let kept = trim_keep(&sheet, &cut, TrimKeep::Regions(&[near])).unwrap();
-        assert_eq!(kept.face_count(), 1);
+        assert_eq!((kept.face_count(), kept.edge_count(), kept.vertex_count(), kept.shell_count()), (1, 4, 4, 1));
+        assert!(kept.planar_face(0).is_some());
+        let bounds = kept.exact_bounds().unwrap();
+        assert!(bounds.min.dist(Vec3::new(0.0, 1.0, 0.0)) < 1e-6, "{bounds:?}");
+        assert!(bounds.max.dist(Vec3::new(100.0, 100.0, 0.0)) < 1e-6, "{bounds:?}");
         assert!((area(&kept) - 9_900.0).abs() < 1e-6);
 
         // Both coordinates are finite, but the diagonal distance to the sheet exceeds f64::MAX.
