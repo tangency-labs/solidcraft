@@ -449,6 +449,12 @@ impl JointValue {
     }
 }
 
+impl<'de> Deserialize<'de> for JointValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::read(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
 impl JsonSchema for JointValue {
     fn schema_name() -> Cow<'static, str> {
         "JointValue".into()

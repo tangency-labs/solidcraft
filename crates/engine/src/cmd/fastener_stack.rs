@@ -62,13 +62,15 @@ pub(crate) struct Opts {
     pub engagement: f64,
     /// `washer_thickness_mm`: washers under the head that are not placed in the model, in mm.
     pub washer: f64,
+    /// `offset`: how far the part is moved out of its hole (mm, negative into it). Not read here: the caller sets it.
+    pub offset: f64,
     /// `through_bolt`: with no tapped layer, size for a nut and two pitches of protrusion.
     pub through_bolt: bool,
 }
 
 impl Opts {
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Self> {
-        let defaults = Self { auto: false, engagement: 1.5, washer: 0.0, through_bolt: false };
+        let defaults = Self { auto: false, engagement: 1.5, washer: 0.0, offset: 0.0, through_bolt: false };
         // The companions are read only with `auto_length`: a call without it behaves as before.
         match p.get("auto_length") {
             None | Some(Value::Null) => return Ok(defaults),
@@ -89,6 +91,7 @@ impl Opts {
             auto: flag("auto_length")?,
             engagement: amount("min_engagement_d", 1.5, true, 10.0)?,
             washer: amount("washer_thickness_mm", 0.0, false, 100.0)?,
+            offset: 0.0,
             through_bolt: flag("through_bolt")?,
         })
     }
@@ -341,7 +344,7 @@ fn engaged(fit: &Fit, d: f64, o: &Opts) -> f64 {
 /// What a fit asks of a screw: `lead` is the length from the head's top to the seat (a
 /// countersunk head sunk in its countersink), `nut` the nut's height.
 fn need(fit: &Fit, lead: f64, d: f64, pitch: f64, nut: Option<f64>, o: &Opts) -> std::result::Result<Need, String> {
-    let head = lead + o.washer;
+    let head = lead + o.washer + o.offset;
     if fit.tapped {
         // A blind tapped hole's floor, less the bottoming clearance of two pitches.
         let max = fit.floor.map(|f| f + head - BOTTOMING_PITCHES * pitch);
@@ -529,7 +532,7 @@ mod tests {
     }
 
     fn opts() -> Opts {
-        Opts { auto: true, engagement: 1.5, washer: 0.0, through_bolt: false }
+        Opts { auto: true, engagement: 1.5, washer: 0.0, offset: 0.0, through_bolt: false }
     }
 
     #[test]

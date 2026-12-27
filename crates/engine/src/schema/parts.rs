@@ -78,6 +78,10 @@ pub struct PartsInsertParams {
     /// over about its own X axis, its +X kept (default false).
     #[serde(default)]
     pub flip: Option<bool>,
+    /// With `at` or `picks`: how far each part is moved out of its face along the hole, in mm, negative into the hole.
+    /// It is its joint's offset, so an expression makes the part follow the parameters it names.
+    #[serde(default)]
+    pub offset: Option<super::joints::JointValue>,
     /// Physical material for the generated solid (default: "Steel").
     #[serde(default)]
     pub material: Option<String>,

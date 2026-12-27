@@ -1,0 +1,11 @@
+{
+  "en": {
+    "parts.offset_help": "How far the part is moved out of the face, along each hole picked; negative into the hole. A length or an expression."
+  },
+  "de": {
+    "parts.offset_help": "Wie weit das Teil entlang jeder gewählten Bohrung aus der Fläche herausgesetzt wird; negativ in die Bohrung hinein. Eine Länge oder ein Ausdruck."
+  },
+  "pl": {
+    "parts.offset_help": "Jak daleko część jest wysunięta z powierzchni, wzdłuż każdego wskazanego otworu; wartość ujemna wsuwa ją w otwór. Długość lub wyrażenie."
+  }
+}
