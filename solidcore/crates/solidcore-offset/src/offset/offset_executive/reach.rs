@@ -11477,7 +11477,13 @@ mod tests {
             }
         }
         assert!(itself.held() > 0);
-        assert_eq!(ahead.held(), itself.held());
+        // on the same inputs, bit for bit, so the reach takes each one
+        let inputs = |held: &EdgeBounds| {
+            let each = held.held.iter();
+            each.map(|(key, bound)| (*key, bound.on.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(inputs(&ahead), inputs(&itself));
         assert_eq!(reaches(&mut ahead), expected);
         assert_eq!(ahead.held(), itself.held(), "nothing was bounded again");
     }

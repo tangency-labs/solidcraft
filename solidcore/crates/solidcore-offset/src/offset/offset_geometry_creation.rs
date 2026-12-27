@@ -10356,7 +10356,8 @@ impl OffsetGeometryCreation {
         let (ext_surface2, domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
 
         // locals for surf/surf intersection
-        let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
+        let edge_tol = brep.brep_tolerance(edge)?;
+        let ssi_tol = edge_tol / 4.0;
         let mut march_tol = ssi_tol;
         if executive.refines_thread_corners() {
             let supports = [surface_of(brep, surf1)?, surface_of(brep, surf2)?];
@@ -10423,14 +10424,15 @@ impl OffsetGeometryCreation {
             && executive.refines_thread_corners()
             && !executive.refines_rounded_thread_corners()
         {
+            let within = [march_tol, edge_tol];
             if extension1.kept_sweep().is_some() {
                 let end = surface_of(brep, surf2)?;
                 extension1
-                    .offset_screw_end_section(k, &domain1, end, other, &domain2, march_tol, true)?
+                    .offset_screw_end_section(k, &domain1, end, other, &domain2, within, true)?
             } else {
                 let end = surface_of(brep, surf1)?;
                 extension2
-                    .offset_screw_end_section(k, &domain2, end, &s1, &domain1, march_tol, false)?
+                    .offset_screw_end_section(k, &domain2, end, &s1, &domain1, within, false)?
             }
         } else {
             section

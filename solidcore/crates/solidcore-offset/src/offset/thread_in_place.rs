@@ -593,7 +593,7 @@ impl<'a> Thread<'a> {
             return Ok(None);
         };
         // (as tight as the general move intersects them: a plane is met at a shallow angle)
-        let (source, net, tolerance) = if let Some(round) = self.rounds.get(&chain.end) {
+        let (source, net, lift) = if let Some(round) = self.rounds.get(&chain.end) {
             (&round.surface, &round.net, self.tolerance / 4.0)
         } else if let Some(flat) = self.flats.get(&chain.end) {
             (flat, flat, self.tolerance / 256.0)
@@ -606,7 +606,7 @@ impl<'a> Thread<'a> {
             source,
             net,
             &net.natural_uv_domain_with_nurb(k)?,
-            tolerance,
+            [lift, self.tolerance],
             true,
         )?;
         Ok(section.map(|section| (from > to, section)))

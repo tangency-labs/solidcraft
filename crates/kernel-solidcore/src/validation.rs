@@ -1197,6 +1197,8 @@ pub(crate) struct Known {
     pub(crate) gaps: Vec<(u64, Option<CheckFailure>, Result<Vec<String>>)>,
     /// The body healed for a local modifier ([`healed_once`]), the last one made.
     healed: Option<Box<Healed>>,
+    /// How often that heal was let go ([`take_healed`]): one being made meanwhile is not kept.
+    healed_let_go: u64,
     /// Lids that could not close the holes in this body's faces for a round over them
     /// ([`solidcore_ops::CarryOnOps::closing`]): the lids, and the failure. A refused
     /// fillet is run up to four times, and each would take the seconds the lids' boolean takes to
@@ -1245,7 +1247,10 @@ pub(crate) fn healed_once(body: &Body, heal: impl FnOnce() -> Result<Body>) -> R
         rigor: crate::rigor::rigor(),
         step: planned(),
     };
-    let kept = body.known.lock().ok().and_then(|k| k.healed.as_ref().filter(|h| h.under == under).map(|h| h.made.clone()));
+    let (kept, let_go) = body.known.lock().map_or((None, 0), |k| {
+        let kept = k.healed.as_ref().filter(|h| h.under == under).map(|h| h.made.clone());
+        (kept, k.healed_let_go)
+    });
     if let Some(made) = kept {
         // What the heal tells this thread: the unproved faces it took in, and a check left for
         // the feature's end.
@@ -1254,13 +1259,24 @@ pub(crate) fn healed_once(body: &Body, heal: impl FnOnce() -> Result<Body>) -> R
         return Ok(made);
     }
     let made = heal()?;
-    know(body, |k| k.healed = Some(Box::new(Healed { under, made: made.clone() })));
+    know(body, |k| {
+        if k.healed_let_go == let_go {
+            k.healed = Some(Box::new(Healed { under, made: made.clone() }));
+        }
+    });
     Ok(made)
 }
 
-/// The heal kept with `body` ([`healed_once`]), let go: it holds kernel forms of its own.
-pub(crate) fn take_healed(body: &Body) -> Option<Body> {
-    body.known.lock().ok()?.healed.take().map(|h| h.made)
+/// The heal kept with a body ([`healed_once`]), let go: it holds kernel forms of its own.
+pub(crate) fn take_healed(known: &std::sync::Mutex<Known>) -> Option<Body> {
+    let mut known = known.lock().ok()?;
+    known.healed_let_go += 1;
+    known.healed.take().map(|h| h.made)
+}
+
+/// Whether a heal is kept with a body ([`healed_once`]).
+pub(crate) fn keeps_healed(known: &std::sync::Mutex<Known>) -> bool {
+    known.lock().is_ok_and(|k| k.healed.is_some())
 }
 
 /// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,

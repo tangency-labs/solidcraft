@@ -9,6 +9,7 @@
 //! over every whole span ([`certified_lift`]), and the spans are halved until it fits.
 
 use crate::blend::fillet_section::form::{hermite_knots, hermite_points_sided};
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::{ignored, Result};
 use crate::geom::extent2d::Extent2d;
@@ -393,13 +394,14 @@ impl Meeting<'_> {
 impl Surface {
     /// Intersects this offset screw with a parameter-preserving extension of the plane or
     /// coaxial cone at its end: one curve, cut where it crosses the end's seam or bounds, each
-    /// piece with its trim on both surfaces. Each piece's deviation is the enclosed distance
-    /// of both trims' lifts from it, at most `tolerance`, on the nets the surfaces are written
-    /// as. The curve runs up the profile, whichever surface is first.
+    /// piece with its trim on both surfaces. Both trims' lifts lie within `lift` of it on the
+    /// nets the surfaces are written as. Its deviation bounds the distance to both surfaces'
+    /// definitions, the certified error of the screw's net included, and is at most `most`. The
+    /// curve runs up the profile, whichever surface is first.
     ///
     /// Returns `None` where the surfaces do not qualify, the end may be met more than once by
-    /// a helix, or a distance is not enclosed within `tolerance`. The caller can then use the
-    /// general surface intersection.
+    /// a helix, or a distance is not enclosed within `lift` and `most`. The caller can then use
+    /// the general surface intersection.
     ///
     /// # Errors
     ///
@@ -412,7 +414,7 @@ impl Surface {
         end_source: &Surface,
         end_extension: &Surface,
         end_domain: &Extent2d,
-        tolerance: f64,
+        [lift, most]: [f64; 2],
         wall_first: bool,
     ) -> Result<Option<SurfaceIntersection>> {
         let Some(mut section) = ignored(self.end_section(
@@ -421,7 +423,7 @@ impl Surface {
             end_source,
             end_extension,
             end_domain,
-            tolerance,
+            [lift, most],
         ))?
         .flatten() else {
             return Ok(None);
@@ -501,7 +503,7 @@ impl Surface {
         end_source: &Surface,
         end_extension: &Surface,
         end_domain: &Extent2d,
-        tolerance: f64,
+        [lift, most]: [f64; 2],
     ) -> Result<Option<SurfaceIntersection>> {
         let (Some(sweep), SurfaceKind::BSpline(net)) = (self.kept_sweep(), self.kind()) else {
             return Ok(None);
@@ -509,6 +511,9 @@ impl Surface {
         let Some(motion) = sweep.screw().filter(|m| m.law().is_none()) else {
             return Ok(None);
         };
+        // What the net's own distance from the definition leaves of `most` is the lifts'.
+        let net_error = Ivl::from(sweep.bound());
+        let tolerance = lift.min((Ivl::from(most) - net_error).lo);
         if !(tolerance.is_finite() && tolerance > 0.0)
             || sweep.is_label()
             || sweep.normal_offset_source().is_none()
@@ -597,8 +602,13 @@ impl Surface {
             if let Some(gap) = ignored(lift)? {
                 let ends = [onto, end_extension];
                 let made = end_pieces(k, &chart, ends, end_domain, (&curve, &trim, gap), tolerance);
-                if let Some(section) = ignored(made)? {
-                    return Ok((!section.curves_3d.is_empty()).then_some(section));
+                if let Some(mut section) = ignored(made)? {
+                    for deviation in &mut section.deviations {
+                        *deviation = (Ivl::from(*deviation) + net_error).hi;
+                    }
+                    let kept = !section.curves_3d.is_empty()
+                        && section.deviations.iter().all(|&d| d <= most);
+                    return Ok(kept.then_some(section));
                 }
             }
             if cuts == MOST_CUTS {

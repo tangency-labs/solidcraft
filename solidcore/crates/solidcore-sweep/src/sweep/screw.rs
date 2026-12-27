@@ -2789,7 +2789,8 @@ mod tests {
 
     /// A flank meets a cone or plane at its end in one explicit curve. Its stored spans lie on
     /// both surfaces, and each trim lifts onto it at its own parameter, within the enclosed
-    /// deviation; a curve moved two tolerances off its trim fails the bound.
+    /// deviation, on the flank's net and on its definition; a curve moved two tolerances off its
+    /// trim fails the bound. Where the net's own error uses the whole allowance up there is none.
     #[test]
     fn a_screw_meets_its_end_within_the_bound_of_both_trims() {
         use crate::geom::vector2d::Vec2;
@@ -2823,6 +2824,9 @@ mod tests {
             panic!("the wall is a net");
         };
         let chart = Surface::from(net.copy());
+        let sweep = wall.kept_sweep().unwrap();
+        let (origin, rate, swapped) = sweep.definition_map();
+        let within = [tolerance, 2.0 * tolerance];
 
         // the cone r = 5 - z over |z| <= 2, its seam opposite the screw's start, and z = 0
         let cone = Surface::from(Cone::new_bounded(
@@ -2860,7 +2864,7 @@ mod tests {
                         end,
                         end,
                         &end_domain,
-                        tolerance,
+                        within,
                         wall_first,
                     )
                     .unwrap()
@@ -2879,7 +2883,7 @@ mod tests {
                     .zip(on_end)
                     .zip(&section.deviations)
                 {
-                    assert!(deviation <= tolerance);
+                    assert!(sweep.bound() < deviation && deviation <= within[1]);
                     let trims = [
                         (&chart, wall_trim.as_ref().unwrap()),
                         (end, end_trim.as_ref().unwrap()),
@@ -2897,6 +2901,12 @@ mod tests {
                             let q = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
                             assert!(p.distance(q) <= deviation + 1e-12, "{p:?} is not {q:?}");
                         }
+                        // the flank itself, not its net, at the same parameter
+                        let uv = trims[0].1.evaluate_point(&k, t).unwrap();
+                        let (p0, q0) = if swapped { (uv.y, uv.x) } else { (uv.x, uv.y) };
+                        let at = Point2::new(origin[0] + rate[0] * p0, origin[1] + rate[1] * q0);
+                        let q = sweep.evaluate_definition_point(at).unwrap();
+                        assert!(p.distance(q) <= deviation + 1e-12, "{p:?} is not {q:?}");
                         least = least.min(radius_of(p));
                         most = most.max(radius_of(p));
                     }
@@ -2915,6 +2925,11 @@ mod tests {
                 // it runs the whole way between the profile's ends
                 assert!(least < 4.3 && most > 5.7, "{least} to {most}");
             }
+            let used_up = [tolerance, sweep.bound()];
+            assert!(wall
+                .offset_screw_end_section(&k, &wall_domain, end, end, &end_domain, used_up, true)
+                .unwrap()
+                .is_none());
         }
 
         // a cone beside the axis is left to the general intersection
@@ -2933,7 +2948,7 @@ mod tests {
         ));
         let domain = beside.natural_uv_domain_with_nurb(&k).unwrap();
         assert!(wall
-            .offset_screw_end_section(&k, &wall_domain, &beside, &beside, &domain, tolerance, true)
+            .offset_screw_end_section(&k, &wall_domain, &beside, &beside, &domain, within, true)
             .unwrap()
             .is_none());
     }

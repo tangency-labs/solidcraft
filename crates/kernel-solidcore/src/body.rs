@@ -568,6 +568,8 @@ pub(crate) struct HeldKernelForms {
 pub struct KernelForms {
     smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
     ops: std::sync::Weak<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
+    /// Holds the body's heal ([`crate::validation::healed_once`]), which has forms of its own.
+    known: std::sync::Weak<std::sync::Mutex<crate::validation::Known>>,
 }
 
 impl KernelForms {
@@ -579,11 +581,16 @@ impl KernelForms {
         if let Some(cell) = self.ops.upgrade() {
             cell.release();
         }
+        if let Some(known) = self.known.upgrade() {
+            drop(crate::validation::take_healed(&known));
+        }
     }
 
-    /// Whether a form is kept now.
+    /// Whether a form is kept now, the body's or its heal's.
     pub fn held(&self) -> bool {
-        self.smlib.upgrade().is_some_and(|cell| cell.holds()) || self.ops.upgrade().is_some_and(|cell| cell.holds())
+        self.smlib.upgrade().is_some_and(|cell| cell.holds())
+            || self.ops.upgrade().is_some_and(|cell| cell.holds())
+            || self.known.upgrade().is_some_and(|known| crate::validation::keeps_healed(&known))
     }
 
     /// Whether the body, with every clone of it, is gone: nothing is left to let go.
@@ -2127,7 +2134,7 @@ impl Body {
     pub fn release_kernel_form(&self) {
         self.smlib.release();
         self.ops.release();
-        drop(crate::validation::take_healed(self));
+        drop(crate::validation::take_healed(&self.known));
     }
 
     /// [`Body::release_kernel_form`], the forms handed to `out` instead of freed here: freeing
@@ -2135,7 +2142,7 @@ impl Body {
     pub fn take_kernel_form(&self, out: &mut Vec<LetGoForm>) {
         out.extend(self.smlib.take().map(|form| form as LetGoForm));
         out.extend(self.ops.take().map(|form| form as LetGoForm));
-        out.extend(crate::validation::take_healed(self).map(|healed| std::sync::Arc::new(healed) as LetGoForm));
+        out.extend(crate::validation::take_healed(&self.known).map(|healed| std::sync::Arc::new(healed) as LetGoForm));
     }
 
     /// Snapshot of which kernel forms (`smlib`, `ops`) this body currently holds, for pairing with
@@ -2174,7 +2181,11 @@ impl Body {
 
     /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
     pub fn kernel_forms(&self) -> KernelForms {
-        KernelForms { smlib: std::sync::Arc::downgrade(&self.smlib), ops: std::sync::Arc::downgrade(&self.ops) }
+        KernelForms {
+            smlib: std::sync::Arc::downgrade(&self.smlib),
+            ops: std::sync::Arc::downgrade(&self.ops),
+            known: std::sync::Arc::downgrade(&self.known),
+        }
     }
 
     /// For tests: whether the body keeps a kernel form now, made by a use ([`Body::smlib`],
@@ -5235,9 +5246,13 @@ impl Body {
         }
         let next = AtomicUsize::new(0);
         let lanes: Vec<usize> = (0..threads).collect();
+        // Making a lane's form can't be stopped, so stopped work must not start it.
+        let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
         crate::par::for_each_on_threads(&lanes, threads, |_| {
             let lane = Body { ops: std::sync::Arc::default(), ..self.clone() };
-            while let Some(&(face, near)) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+            while !stopped()
+                && let Some(&(face, near)) = missing.get(next.fetch_add(1, Ordering::Relaxed))
+            {
                 if let Ok(found) = lane.clear_point_made(face, near, reach) {
                     self.keep_clear_point(clear_ask(face, near, reach), found);
                 }

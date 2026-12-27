@@ -796,6 +796,11 @@ fn face_points_found_ahead_are_those_found_in_turn() {
         let point = |&(face, near)| b.face_point_clear_of_edges(face, near, reach).unwrap();
         asks.iter().map(|ask| point(ask).map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])).collect()
     };
+    // Stopped work asks the kernel for none of them.
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    stop.within(|| body.warm_face_points_clear_of_edges(&asks, reach));
+    assert_eq!(made(&body), 0);
     body.warm_face_points_clear_of_edges(&asks, reach);
     if solidcore_par::threads() > 1 {
         assert_eq!(made(&body), asks.len(), "each found ahead, once");
@@ -842,5 +847,16 @@ fn a_body_offset_again_is_healed_once() {
     assert!(!same(&split, &kept) && same(&healed(&body).unwrap(), &healed(&body).unwrap()));
     let last = healed(&body).unwrap();
     body.release_kernel_form();
-    assert!(!same(&healed(&body).unwrap(), &last));
+    let next = healed(&body).unwrap();
+    assert!(!same(&next, &last));
+    // So does letting them go without the body in hand, and a heal being made then is not kept.
+    let forms = body.kernel_forms();
+    forms.release();
+    assert!(!forms.held());
+    let late = crate::validation::healed_once(&body, || {
+        let made = crate::heal::heal(&body, body.split_keep());
+        forms.release();
+        made
+    });
+    assert!(!same(&late.unwrap(), &next) && !forms.held());
 }
