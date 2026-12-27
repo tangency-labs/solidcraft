@@ -27,6 +27,7 @@ mod empty_lens;
 mod extinct_branches;
 mod face;
 mod isolated;
+mod left_recess;
 mod meeting_index;
 mod merge;
 mod normal_sweep;
