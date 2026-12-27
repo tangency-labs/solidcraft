@@ -445,10 +445,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
 /// Whether the flat strip on `base` with all its rulings along `direction` lies on itself because
 /// its edge turns back by more than `tol` ([`solidcore_ops::ruled_strip::turns_back`]).
 fn turns_back(base: &CurveN<4>, direction: Vec3, tol: f64) -> Result<bool> {
-    let [t0, t1] = range(base);
-    let spans: Vec<(f64, f64)> = base.knots.windows(2).filter(|w| w[1] > w[0] && w[0] >= t0 && w[1] <= t1).map(|w| (w[0], w[1])).collect();
-    let at = |t: f64| point_tangent(base, ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)).map(|(p, tangent)| (a3(p), a3(tangent)));
-    let turn = solidcore_ops::ruled_strip::turns_back(&spans, at, a3(direction), tol);
+    let turn = solidcore_ops::ruled_strip::turns_back(&base.knots, &base.ctrl, range(base), a3(direction), tol);
     turn.ok_or_else(|| KernelError::Invalid("a strip's edge can't be evaluated".into()))
 }
 
