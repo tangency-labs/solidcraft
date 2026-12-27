@@ -4160,6 +4160,12 @@ impl Dialog {
             retain_profile_list_sketch(&self.kind, inp, &x);
             accepted = true;
             if !inp.multi {
+                // The one face a Thread holds, boxed again to add it, keeps the point it was picked
+                // at: that point says which end a Length is measured from.
+                let held = add && matches!(self.kind, Kind::Thread { .. }) && inp.items.iter().any(|y| selection::same_item(y, &x));
+                if held {
+                    break;
+                }
                 inp.items.clear();
                 inp.items.push(x);
                 break;

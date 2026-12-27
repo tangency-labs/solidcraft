@@ -853,7 +853,13 @@ fn a_flat_face_leaves_a_thread_saved_for_one_face_alone() {
     assert_eq!((d.inputs[0].tip, d.pick_refused), (Some(ONE_FACE_TIP), Some(ONE_FACE_TIP)));
     // An add box over the face already in and a flat one brings no other face either.
     let held = d.inputs[0].items.clone();
-    d.take_box(&h.app.session, held.iter().cloned().chain([flat]).collect(), true);
+    // (the box finds the face at another place, near its other end, and the pick keeps its own)
+    let boxed = held.iter().cloned().map(|sel| match sel {
+        Sel::Face { body, index, point } => Sel::Face { body, index, point: Vec3::new(point.x, point.y, if point.z > 5.0 { 1.0 } else { 9.0 }) },
+        other => other,
+    });
+    d.take_box(&h.app.session, boxed.chain([flat]).collect(), true);
+    assert_eq!(d.inputs[0].items, held, "the point of the pick");
     assert_eq!((d.inputs[0].multi, d.inputs[0].tip, d.inputs[0].items.len()), (false, Some(ONE_FACE_TIP), held.len()));
     h.app.dialog = Some(d);
     assert_eq!(thread_faces(&h), (names(&["First"]), false));
