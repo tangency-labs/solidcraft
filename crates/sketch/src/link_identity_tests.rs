@@ -4066,6 +4066,37 @@ fn a_piece_keeps_its_end_of_a_source_whose_other_end_moves_past_it() {
     }
 }
 
+/// A piece of a figure eight with equal loops stays on its loop when the source is moved, reversed, or
+/// both: the eight goes round neither way, and one drawn from its crossing is its own reversal after
+/// half a turn. So does a piece of an open source that is reversed and moved by its own length, which
+/// puts one end back where it was.
+#[test]
+fn a_piece_stays_on_its_loop_of_a_figure_eight_and_on_a_source_moved_by_its_length() {
+    let crossing = [[0.0, 0.0], [20.0, 10.0], [40.0, 0.0], [20.0, -10.0], [0.0, 0.0], [-20.0, 10.0], [-40.0, 0.0], [-20.0, -10.0], [0.0, 0.0]];
+    let tip = [[40.0, 0.0], [20.0, -10.0], [-20.0, 10.0], [-40.0, 0.0], [-20.0, -10.0], [20.0, 10.0], [40.0, 0.0]];
+    let bent = [[10.0, 0.0], [20.0, 16.0], [45.0, 14.0], [70.0, 0.0]];
+    let some = [[0.0, 0.0], [7.3, -11.9], [-31.7, 0.1], [100.0, 63.3]];
+    let cases = [("crossing", fit(&crossing), &some[..]), ("tip", fit(&tip), &some[..]), ("open", fit(&bent), &[[-60.0, 0.0], [60.0, 0.0]][..])];
+    for (what, geom, moves) in cases {
+        let (mut sk, link, curve) = projected(geom.clone());
+        let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
+        let (from, to) = (place(0.1), place(0.3));
+        let piece = cut(&mut sk, curve, from, to);
+        let before = along(&sk, &piece);
+        for by in moves {
+            let by = Vec2::new(by[0], by[1]);
+            let drawn = [geom.clone()];
+            for (way, fresh) in [("moved", shifted(&drawn, by)), ("reversed", shifted(&read_reversed(&drawn), by))] {
+                let mut now = sk.clone();
+                let update = now.update_link_detail(&link, &fresh).unwrap();
+                assert!(update.released.is_empty(), "{what}, {way} by {by:?}: {update:?}");
+                let miss = along(&now, &piece).iter().zip(&before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
+                assert!(miss < 1e-5, "{what}, {way} by {by:?}: {miss} off");
+            }
+        }
+    }
+}
+
 /// A spline with tangent handles reads as one curve per span, in the order it runs. Reversed, each
 /// curve of the projection is the span from the other end, as in 0.74.0, and a piece goes with the
 /// curve it is cut from: it stays linked, and is a stretch of that curve.

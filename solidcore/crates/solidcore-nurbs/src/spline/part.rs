@@ -149,21 +149,25 @@ fn rounding(from: &[Vec3]) -> f64 {
     1e-9 * steps.map(|(a, b)| (*b - *a).dot(*b - *a)).sum::<f64>()
 }
 
-/// How alike the shapes of the two curves of `pairs` are, whatever a move, a turn or a scale does to
-/// one of them: the cosine of the angle between them (Kendall's distance between planar shapes), 1
-/// for one shape.
-fn likeness(pairs: &[(Vec3, Vec3)]) -> f64 {
+/// The two curves of `pairs`, each about its own centre.
+fn centred(pairs: Vec<(Vec3, Vec3)>) -> Vec<(Vec3, Vec3)> {
     let n = pairs.len().max(1) as f64;
     let (a, b) = pairs
         .iter()
         .fold((Vec3::ZERO, Vec3::ZERO), |(a, b), (p, q)| (a + *p, b + *q));
     let (a, b) = (a * (1.0 / n), b * (1.0 / n));
+    pairs.into_iter().map(|(p, q)| (p - a, q - b)).collect()
+}
+
+/// How alike the shapes of the two curves of `pairs` ([`centred`]) are, whatever a move, a turn or a
+/// scale does to one of them: the cosine of the angle between them (Kendall's distance between
+/// planar shapes), 1 for one shape.
+fn likeness(pairs: &[(Vec3, Vec3)]) -> f64 {
     let (mut old, mut new, mut along, mut across) = (0.0, 0.0, 0.0, 0.0);
-    for (p, q) in pairs {
-        let (u, v) = (*p - a, *q - b);
-        old += u.dot(u);
-        new += v.dot(v);
-        along += u.dot(v);
+    for (u, v) in pairs {
+        old += u.dot(*u);
+        new += v.dot(*v);
+        along += u.dot(*v);
         across += u.x * v.y - u.y * v.x;
     }
     let size = (old * new).sqrt();
@@ -174,32 +178,40 @@ fn likeness(pairs: &[(Vec3, Vec3)]) -> f64 {
     }
 }
 
-/// Twice the area a closed curve through `points` goes round, positive where it does so
-/// counterclockwise.
-fn area(points: &[Vec3]) -> f64 {
+/// Whether a closed curve through `points` (about its centre) goes round counterclockwise. `None`
+/// where it goes as much one way as the other, but for rounding, as a figure eight with equal loops
+/// does.
+fn way_round(points: &[Vec3]) -> Option<bool> {
     let next = points.iter().skip(1).chain(points.first());
-    points
+    let twice_area: f64 = points
         .iter()
         .zip(next)
         .map(|(p, q)| p.x * q.y - q.x * p.y)
-        .sum()
+        .sum();
+    let size: f64 = points.iter().map(|p| p.dot(*p)).sum();
+    (twice_area.abs() > ONE_PLACE * size).then_some(twice_area > 0.0)
 }
 
 /// The square of the sine of the angle ([`likeness`]) below which two shapes are one, up to rounding.
 const ONE_SHAPE: f64 = 1e-9;
 
-/// The share of a curve's length within which two places are one, up to rounding.
+/// The share of a curve's length within which two places are one, up to rounding, and the share of
+/// the square of its size below which its area is none.
 const ONE_PLACE: f64 = 1e-6;
 
 /// As [`carried`], for a curve with a start of its own, which reads as before (moved, turned,
 /// scaled or mirrored) unless it was reversed. `None` where neither explains `new`.
 ///
-/// It reads as before while an open curve runs roughly the way it did, or has an end where it was,
-/// and while a closed one goes round the way it did. Else a reading is told by its shape: `new` must
-/// be nearer to it than half way to the other reading of `old`, so that it can't be nearer to that.
-/// Where the readings of `old` are one shape (an arch and its mirror image, an S turned half round)
-/// nothing sets them apart, and it counts as reversed, so what is on it stays in place. An open
-/// curve whose two ends are each where the other was is reversed also where it was reshaped.
+/// It reads as before while an open curve runs roughly the way it did, and a closed one goes round
+/// the way it did. A closed one that goes round neither way does where its points are nearer to where
+/// they were than reversed, with only the centres put together. Else a reading is told by its shape:
+/// `new` must be nearer to it than half way to the other reading of `old`.
+///
+/// Where the reversed reading of `old` is the same shape as the other (an S, or an arch and its
+/// mirror image) or nearly, the shape can't set them apart, and it counts as reversed, so what is on
+/// it stays in place. An open curve whose two ends are each where the other was is reversed also
+/// where it was reshaped. One with an end where that end was is reversed only where the shape sets
+/// the reversed reading apart from both others.
 /// `start`: where a reversed closed curve has the start it had, if that is known.
 pub fn carried_from_start(
     old: impl Fn(f64) -> Option<Vec3>,
@@ -208,17 +220,19 @@ pub fn carried_from_start(
     start: Option<f64>,
 ) -> Option<Carried> {
     let onward = Carried::default();
-    let from = sampled(&old, closed)?;
     let (a, b, c, d) = (old(0.0)?, old(1.0)?, new(0.0)?, new(1.0)?);
-    let steps = from.iter().zip(from.iter().skip(1));
-    let near = ONE_PLACE * steps.map(|(p, q)| p.dist(*q)).sum::<f64>();
-    let is = |p: Vec3, q: Vec3| p.dist(q) <= near;
-    let as_before = if closed {
-        area(&from) * area(&sampled(&new, closed)?) >= 0.0
+    if !closed && (b - a).dot(d - c) >= 0.0 {
+        return Some(onward);
+    }
+    let from = sampled(&old, closed)?;
+    let as_before = centred(paired(&from, &new, closed, onward)?);
+    let ways = if closed {
+        let (was, now): (Vec<Vec3>, Vec<Vec3>) = as_before.iter().copied().unzip();
+        way_round(&was).zip(way_round(&now))
     } else {
-        (b - a).dot(d - c) >= 0.0 || is(a, c) || is(b, d)
+        None
     };
-    if as_before {
+    if ways.is_some_and(|(was, now)| was == now) {
         return Some(onward);
     }
     let back = match start {
@@ -232,18 +246,24 @@ pub fn carried_from_start(
         },
         None => carried(&old, &new, closed, Some(true))?,
     };
-    // How alike it is to `old` as it was and as its mirror image.
-    let both = |pairs: Vec<(Vec3, Vec3)>| {
+    let reversed = centred(paired(&from, &new, closed, back)?);
+    let along = |pairs: &[(Vec3, Vec3)]| pairs.iter().map(|(p, q)| p.dot(*q)).sum::<f64>();
+    let nearer_as_before = closed && along(&as_before) > along(&reversed);
+    if ways.is_none() && nearer_as_before {
+        return Some(onward);
+    }
+    // How alike the curves of `pairs` are, and the first and the mirror image of the second.
+    let both = |pairs: &[(Vec3, Vec3)]| {
         let mirrored: Vec<(Vec3, Vec3)> = pairs
             .iter()
             .map(|(p, q)| (*p, Vec3::new(q.x, -q.y, q.z)))
             .collect();
-        [likeness(&pairs), likeness(&mirrored)]
+        [likeness(pairs), likeness(&mirrored)]
     };
-    let now = both(paired(&from, &new, closed, onward)?);
-    let reversed = likeness(&paired(&from, &new, closed, back)?);
+    let now = both(&as_before);
+    let reversed = likeness(&reversed);
     // And how alike `old` itself is to its reversed reading, which is how far apart the two are.
-    let apart = both(paired(&from, &old, closed, back)?);
+    let apart = both(&centred(paired(&from, &old, closed, back)?));
     // The cosine of twice an angle is twice the square of its cosine, less 1.
     let differ = |other: f64| 1.0 - other * other > ONE_SHAPE;
     let told = |by: f64, other: f64| differ(other) && 2.0 * by * by - 1.0 > other;
@@ -254,9 +274,22 @@ pub fn carried_from_start(
     {
         return Some(onward);
     }
+    let steps = from.iter().zip(from.iter().skip(1));
+    let near = ONE_PLACE * steps.map(|(p, q)| p.dist(*q)).sum::<f64>();
+    let is = |p: Vec3, q: Vec3| p.dist(q) <= near;
+    if !closed && (is(a, c) || is(b, d)) {
+        let clearly = apart.into_iter().all(|other| told(reversed, other));
+        return Some(if clearly { back } else { onward });
+    }
     let [turned, mirrored] = apart;
+    let farther = turned.min(mirrored);
+    // The shape would fit both: a figure eight whose larger loop became the smaller one.
+    let [as_drawn, _] = now;
+    if nearer_as_before && told(as_drawn, farther) {
+        return Some(onward);
+    }
     let exchanged = !closed && is(a, d) && is(b, c);
-    let fits = !differ(reversed) || told(reversed, turned.min(mirrored));
+    let fits = !differ(reversed) || told(reversed, farther);
     (exchanged || fits).then_some(back)
 }
 
@@ -963,6 +996,14 @@ mod tests {
             let mirrored = reversed(on, &|s| more(s).map(mirrored));
             assert!(mirrored == (name == "bow"), "{name}, mirrored");
         }
+        // Reversed and moved by its own length, so that one end is back where it was: told where the
+        // reversed curve is neither the turned nor the mirrored one.
+        for (name, on) in [("skew", skew), ("bow", bow), ("wave", wave)] {
+            for by in [10.0, -10.0] {
+                let slid = |s: f64| on(1.0 - s).map(|p| p + Vec3::new(by, 0.0, 0.0));
+                assert!(reversed(on, &slid) == (name == "skew"), "{name}, by {by}");
+            }
+        }
         // One end drawn back past the other: the curve reads as before while the other is where it
         // was. Where that moves too, the shape is as far from both readings.
         for (name, on) in [("skew", skew), ("bow", bow), ("wave", wave)] {
@@ -1016,6 +1057,42 @@ mod tests {
                 "{back:?}"
             );
         }
+    }
+
+    /// A figure eight with equal loops goes round no more one way than the other, so the way round says
+    /// nothing: drawn from its crossing, where half a turn makes it its own reversal, and from a tip,
+    /// where a mirroring does. Moved it reads as before, and reversed as reversed, wherever it is and
+    /// with the rounding of any place. So does one whose larger loop became the smaller one, which goes
+    /// round the other way.
+    #[test]
+    fn a_figure_eight_is_reversed_only_where_it_was() {
+        let turn = |s: f64| std::f64::consts::TAU * s;
+        // The loop on the right is `k` longer than 40, and the one on the left as much shorter.
+        let crossing = |s: f64, k: f64| {
+            let x = turn(s).det_sin();
+            Vec3::new(40.0 * x + k * x.abs(), 15.0 * turn(2.0 * s).det_sin(), 0.0)
+        };
+        let tip = |s: f64, _: f64| {
+            Vec3::new(
+                40.0 * turn(s).det_cos(),
+                15.0 * turn(2.0 * s).det_sin(),
+                0.0,
+            )
+        };
+        let shapes: [&dyn Fn(f64, f64) -> Vec3; 2] = [&crossing, &tip];
+        for (i, eight) in shapes.into_iter().enumerate() {
+            for step in 0..40 {
+                let by = Vec3::new(-71.3 + 3.7 * f64::from(step), 0.31 * f64::from(step), 0.0);
+                let old = |s: f64| Some(eight(s, 0.0));
+                let moved = carried_from_start(old, |s| Some(eight(s, 0.0) + by), true, Some(0.0));
+                assert!(moved == Some(Carried::default()), "{i}, {step}: {moved:?}");
+                let back = carried_from_start(old, |s| Some(eight(-s, 0.0) + by), true, Some(0.0));
+                assert!(back.is_some_and(|r| r.reversed), "{i}, {step}: {back:?}");
+            }
+        }
+        let old = |s: f64| Some(crossing(s, 1.0));
+        let other = carried_from_start(old, |s| Some(crossing(s, -1.0)), true, Some(0.0));
+        assert!(other == Some(Carried::default()), "{other:?}");
     }
 
     /// A zigzag of degree 1 between (−1, −1) and (1, 2), which passes the origin at a distance,
