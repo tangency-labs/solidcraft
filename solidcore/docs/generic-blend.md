@@ -1035,6 +1035,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A concave blend whose end face stops at a rising one.** The End of a round or chamfer lies on
+  the end face E carried on as far as the rails need. Where E stops at an inside edge short of a
+  rail and a flat face Q rises from there (an arm's top, level beside the corner and then sloping
+  up), the fill ended on E's plane beside Q, an open ledge between them. What is missing is the
+  blend's own section, along the edge, between E's plane and Q's: the section's prism within the
+  wedge the two planes make. It is planned before the blends and joined on after them
+  (`blend/fill_up_rise.rs`, #41953), only between flat faces, where three edges meet at both ends
+  of E's edge with the wall, Q's own edge with the wall runs on past the rail, Q stands over E at
+  that contact and not at the other, and nothing else of the part comes near. A top that falls
+  away instead trims the fill without this. Constant radius or equal distances only.
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,

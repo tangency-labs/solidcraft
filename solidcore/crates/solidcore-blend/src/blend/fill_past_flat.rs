@@ -82,7 +82,7 @@ fn meet([p, q, r]: [Flat; 3], near: Point3) -> Option<Point3> {
 }
 
 /// The two edges other than `e` at `v`, where three edges meet there.
-fn others_at(b: &Brep, v: VertexId, e: EdgeId) -> Result<Option<[EdgeId; 2]>> {
+pub(super) fn others_at(b: &Brep, v: VertexId, e: EdgeId) -> Result<Option<[EdgeId; 2]>> {
     let all = vertex::edges(b, v, None)?;
     let mut others = all.iter().copied().filter(|&o| o != e);
     Ok(match (others.next(), others.next(), all.len()) {
@@ -92,7 +92,7 @@ fn others_at(b: &Brep, v: VertexId, e: EdgeId) -> Result<Option<[EdgeId; 2]>> {
 }
 
 /// The face of `e` that is not `f`, where `e` lies between `f` and one other face.
-fn across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
+pub(super) fn across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
     Ok(match *edge::faces(b, e, None)? {
         [x, y] if x == f => Some(y),
         [x, y] if y == f => Some(x),
@@ -101,7 +101,11 @@ fn across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
 }
 
 /// `edges` with the one of `f` first, or `None` where not exactly one of them is `f`'s.
-fn of_face_first(b: &Brep, [x, y]: [EdgeId; 2], f: FaceId) -> Result<Option<[EdgeId; 2]>> {
+pub(super) fn of_face_first(
+    b: &Brep,
+    [x, y]: [EdgeId; 2],
+    f: FaceId,
+) -> Result<Option<[EdgeId; 2]>> {
     let on = |e| Ok::<_, SolidError>(edge::faces(b, e, None)?.contains(&f));
     Ok(match (on(x)?, on(y)?) {
         (true, false) => Some([x, y]),
@@ -319,7 +323,7 @@ pub fn on_chamfers(piece: &Brep, fill: &FillPastFlat) -> Result<Vec<FaceId>> {
 }
 
 /// `w`'s outward normal on `face`, one of its two.
-fn normal_on(w: &StraightWedge, face: FaceId) -> Option<Vec3> {
+pub(super) fn normal_on(w: &StraightWedge, face: FaceId) -> Option<Vec3> {
     w.faces
         .iter()
         .zip(&w.normals)

@@ -4180,16 +4180,21 @@ fn blend_impl_tried(
     }
     // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
     // before: what the concave one's fill lacks past that earlier flat, planned on the body as
-    // it is now and joined on once they are made ([`fill_past_flat`]). With such a fill both are
+    // it is now and joined on once they are made ([`fill_past_flat`]); and (#41953) what the fill
+    // of a round or chamfer lacks under a face that rises beside its end. With such a fill both are
     // made on a copy, installed at the end: a stop between them leaves `body` as it came in
-    let past_flats = if kind == Blend::Chamfer
-        && corners == Corners::Filled
-        && setbacks.is_empty()
-        && options.chamfer_corner == ChamferCorner::Mitre
-    {
-        fill_past_flat::plan(body, order, edges, sizes)?
-    } else {
-        None
+    let sought = match kind {
+        Blend::Round => Some(fill_past_flat::Sought::Rounds),
+        Blend::Chamfer => Some(fill_past_flat::Sought::Chamfers {
+            mitred: options.chamfer_corner == ChamferCorner::Mitre,
+        }),
+        _ => None,
+    };
+    let past_flats = match sought {
+        Some(sought) if corners == Corners::Filled && setbacks.is_empty() => {
+            fill_past_flat::plan(body, order, edges, sizes, sought)?
+        }
+        _ => None,
     };
     let given = body;
     let (body, order) = match &past_flats {
@@ -4366,7 +4371,7 @@ fn blend_impl_tried(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
-            // the chamfers as they were made
+            // the blends as they were made
             Ok(None) | Err(_) => {
                 crate::session::failure_back(failed);
                 blended.clone()
