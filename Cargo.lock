@@ -6532,6 +6532,8 @@ name = "solidcore-faceted"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-mesh",
+ "cad-values",
  "solidcore-kernel",
  "thiserror 2.0.21",
 ]
@@ -7304,6 +7306,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "web-time",
+ "winapi-util",
  "zip",
 ]
 
@@ -7593,6 +7596,7 @@ dependencies = [
  "pollster 0.4.0",
  "proc-macro2",
  "quote",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

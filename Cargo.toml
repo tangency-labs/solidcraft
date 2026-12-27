@@ -326,6 +326,7 @@ wasm-bindgen-futures = "0.4"
 wasmtime = { version = "48.0.12", default-features = false }
 wat = "1"
 web-sys = "0.3"
+winapi-util = "0.1.11"
 windows-sys = "0.61"
 winit = { version = "0.30", default-features = false }
 winreg = "0.56"
