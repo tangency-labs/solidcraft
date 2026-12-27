@@ -355,6 +355,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         sheet_by_order: false,
         old_cap_names: Vec::new(),
         require_sheet_faces: false,
+        exact_box_pick: false,
         participants: Vec::new(),
         participant_features: Vec::new(),
         shell_piece_order: false,

@@ -1640,6 +1640,9 @@ pub struct Assembly {
     /// Pairs of parts that touch or overlap by design (#32248).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intended_contacts: Vec<crate::motion::IntendedContact>,
+    /// The clashes still to be dealt with, and the last saved check (#39281).
+    #[serde(default, skip_serializing_if = "crate::clash_review::ClashReview::is_empty")]
+    pub clash_review: crate::clash_review::ClashReview,
     /// Contact sets take effect.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contact_enabled: bool,
@@ -1787,6 +1790,7 @@ impl Assembly {
             && self.links.is_empty()
             && self.contact_sets.is_empty()
             && self.intended_contacts.is_empty()
+            && self.clash_review.is_empty()
             && !self.contact_enabled
             && !self.contact_all
             && self.studies.is_empty()
@@ -5661,7 +5665,7 @@ pub mod cam;
 
 #[path = "joints_placed.rs"]
 pub(crate) mod placed;
-pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap, occurrence_worlds};
+pub use placed::{Inside, PlacedCopy, PlacedPose, SolvedSide, both_datums, frame_snap, occurrence_worlds};
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
