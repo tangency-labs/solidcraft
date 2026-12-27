@@ -19276,7 +19276,7 @@ mod refused_ok_tests {
         let mut h = hole_dialog();
         h.frames(2);
         let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
-        assert!(crate::scenario::rect_of("dialog:widget:Least wall").is_some());
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_min_wall").is_some());
         assert!(commands(&h).unwrap()[0].1.get("min_wall").is_none(), "empty by default: no check");
         let mut type_in = |text: &str| {
             let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not the Hole window") };
