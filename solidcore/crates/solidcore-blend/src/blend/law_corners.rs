@@ -469,7 +469,8 @@ pub fn sphere_zone(
 /// `sm_CurveBetween` (7babe17): a copy of `curve` running from `from` to `to` (reversed
 /// if it runs the other way), trimming a longer crossing to those points.
 /// Returns `None` when either point is off the curve by more than `tol`, and for a closed
-/// curve unless the points are one, at its start ([`arc_between`] for two points).
+/// curve unless the points are one, at its start ([`arc_between`] for two points). Under
+/// [`with_traced_crossings_only`] a longer crossing is not trimmed: it is `None`, and counted.
 ///
 /// # Errors
 ///
@@ -491,6 +492,9 @@ pub fn curve_between(
         !forward
     } else if start.closer_than(tol, end) {
         // a closed crossing runs between the points both ways round: `arc_between` says which
+        return Ok(None);
+    } else if traced_crossings_only() {
+        note_left_to_wider_search();
         return Ok(None);
     } else {
         // SSI ends at the pieces' domain boundaries, which need not be the
@@ -637,17 +641,22 @@ fn running(
     Ok((start.closer_than(tol, from) && end.closer_than(tol, to)).then_some(curve))
 }
 
-// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These two cross a retry that
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These cross a retry that
 // solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
 // thread, as `fillet_standard_solver::touch_circle` keeps its own for the same kind of retry. Only
-// `with_corners_after_the_trim` sets the switch, and it puts it back on return and on a panic; the
-// count only grows and is read as a difference.
+// `with_corners_after_the_trim` and `with_traced_crossings_only` set the switches, and they put them
+// back on return and on a panic; the counts only grow and are read as differences.
 std::thread_local! {
     /// [`with_corners_after_the_trim`] is running on this thread.
     static AFTER_THE_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many times this thread built rounds at their corners before a trim
     /// ([`rounds_built_before_the_trim`]).
     static BEFORE_THE_TRIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_traced_crossings_only`] is running on this thread.
+    static TRACED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many corners this thread refused, or took at another edge, for that switch
+    /// ([`corners_left_to_wider_search`]).
+    static LEFT_TO_WIDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times this thread has built rounds past their faces exactly at their law's corners
@@ -683,6 +692,41 @@ pub fn with_corners_after_the_trim<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_corners_after_the_trim`] is running on this thread.
 pub(crate) fn corners_after_the_trim() -> bool {
     AFTER_THE_TRIM.with(std::cell::Cell::get)
+}
+
+/// How many law corners this thread has left to the wider search under
+/// [`with_traced_crossings_only`]: a count that only grows. A caller whose blend failed there with
+/// the count moved may try it again without the switch.
+#[must_use]
+pub fn corners_left_to_wider_search() -> u64 {
+    LEFT_TO_WIDER.with(std::cell::Cell::get)
+}
+
+/// Count one such corner ([`corners_left_to_wider_search`]).
+pub(crate) fn note_left_to_wider_search() {
+    LEFT_TO_WIDER.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// `f`, with the peaks of its rounds' laws on this thread built only where a traced crossing of
+/// the sides starts and ends at the rail points of the first edge they share, as all were before
+/// tangency-labs/solidcraft#36858: no longer crossing trimmed to them, no arc of a closed one, no
+/// end section for one that is not traced, and no other shared edge.
+pub fn with_traced_crossings_only<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            TRACED_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(TRACED_ONLY.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_traced_crossings_only`] is running on this thread.
+pub(crate) fn traced_crossings_only() -> bool {
+    TRACED_ONLY.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

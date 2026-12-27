@@ -186,6 +186,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "plugin.check",
     "inspect.measure",
     "document.inspect",
+    // The kernel's check of every body, then every edge against the faces it lies near.
+    "inspect.check_body",
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
@@ -202,6 +204,10 @@ const READ_ON_A_COPY: &[&str] = &[
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
     "motion.interference",
+    // Both solve every joint of the design and find each one's origins on its parts: 22 s on a
+    // tab just opened, of a thousand joints and more among thousands of bodies.
+    "joint.list",
+    "joint.inspect",
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
@@ -435,6 +441,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "model.faces"
             | "model.select"
             | "inspect.measure"
+            | "inspect.check_body"
             | "inspect.machinability"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
@@ -644,6 +651,19 @@ fn is_restore_checkpoint_restore(req: &ControlRequest) -> bool {
 fn shows_design(session: &solidcraft_engine::Session, doc: &Arc<solidcraft_engine::doc::Document>) -> bool {
     Arc::ptr_eq(&session.doc, doc) || session.undo.iter().chain(&session.redo).any(|snap| Arc::ptr_eq(&snap.doc, doc))
 }
+
+/// Whether `req` changes an open design: once a quit is chosen ([`crate::SolveApp::quit_under_way`])
+/// it would be lost, so it is answered with [`closing`].
+pub(crate) fn lost_by_a_quit(req: &ControlRequest) -> bool {
+    crate::SolveApp::is_mutating_existing_tab(req) || is_restore_checkpoint_restore(req)
+}
+
+/// The reply to a request a chosen quit refuses ([`lost_by_a_quit`]).
+pub(crate) fn closing() -> Value {
+    json!({"ok": false, "error": CLOSING})
+}
+
+const CLOSING: &str = "SolidCraft is closing: it takes no more changes";
 
 /// The reply to a request whose design left the window while it computed.
 fn design_replaced(label: &str) -> Value {
@@ -2140,6 +2160,11 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        // A file has the part where a release still computing puts it.
+        if writes_file {
+            crate::joint_drag::land(self);
+        }
         let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
@@ -2172,7 +2197,6 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         let job = ControlJob {
             label: label(self, id),
             req,
@@ -2583,6 +2607,7 @@ impl SolveApp {
         let selected_before = self.session.selection.clone();
         let was_empty = self.session.undo.len() <= 2 && self.session.world_state().is_ok_and(|world| world.bodies.is_empty());
         self.docs.camera_recalled = false;
+        let design_before = self.session.design_revision();
         let result = match worker {
             Ok(Ok(computed)) => crate::agent_chat::with_tool_request(self, req.chat_turn.as_ref(), |app| app.session.accept_commands(computed))
                 .map_err(|e| e.to_string())
@@ -2618,6 +2643,7 @@ impl SolveApp {
         if let Some(level) = level {
             reply["param_check"] = json!(level.name());
         }
+        crate::control::say_revisions(&mut reply, design_before, self.session.design_revision());
         let _ = req.reply.send(reply);
         ctx.request_repaint();
     }
@@ -2691,6 +2717,7 @@ impl SolveApp {
         if !any_active {
             return;
         }
+        let quitting = self.quit_under_way();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2762,12 +2789,13 @@ impl SolveApp {
                     continue;
                 }
                 let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&slot.session, doc));
-                if left {
+                let lost = quitting && lost_by_a_quit(&job.req);
+                if left || lost {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
                         if let Work::BreakLink { progress, .. } = &job.work {
                             progress.cancel();
                         }
-                        let _ = job.req.reply.send(design_replaced(&job.label));
+                        let _ = job.req.reply.send(if lost { closing() } else { design_replaced(&job.label) });
                         check_idle_release = true;
                     }
                     continue;
@@ -2940,6 +2968,7 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
+        let quitting = self.quit_under_way();
         // Snapshot which background tabs are held by `file_load` and which queued mutating
         // requests are blocked by linked-hierarchy reservations before mutably borrowing `self.docs`.
         let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -3030,6 +3059,13 @@ impl SolveApp {
                         && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
                     {
                         break;
+                    }
+                    if quitting && slot.jobs.chat_jobs.held.front().is_some_and(lost_by_a_quit) {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(closing());
+                            check_idle_release = true;
+                        }
+                        continue;
                     }
                     if let Some(front) = slot.jobs.chat_jobs.held.front()
                         && crate::SolveApp::is_mutating_existing_tab(front)
@@ -3352,6 +3388,11 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+    // A file has the part where a release still computing puts it.
+    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+        log::warn!("a dragged part went back: {e}");
+    }
     let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
@@ -3383,7 +3424,6 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
-    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
@@ -3751,6 +3791,7 @@ fn finish_background_break_link_job(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
     let was_empty = slot.session.undo.len() <= 2 && slot.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    let design_before = slot.session.design_revision();
     let result = match worker {
         Ok(Ok(computed)) => {
             let accepted = if req.chat_turn.is_some() {
@@ -3804,6 +3845,7 @@ fn finish_background_break_link_job(
     if let Some(level) = level {
         reply["param_check"] = json!(level.name());
     }
+    crate::control::say_revisions(&mut reply, design_before, slot.session.design_revision());
     let _ = req.reply.send(reply);
     false
 }
@@ -4793,9 +4835,11 @@ mod tests {
         job.done = done;
     }
 
-    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next, and with
+    /// whether the design changed for its `revisions`, whose numbers do too.
     fn untimed(v: &Value) -> Value {
         match v {
+            Value::Object(o) if o.contains_key("before") && o.contains_key("after") && o.len() == 2 => json!({"changed": o["after"] != o["before"]}),
             Value::Object(o) => {
                 Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
             }
@@ -5410,6 +5454,7 @@ mod tests {
         h.app.run("doc.open", json!({"path": asm_path})).unwrap();
         h.app.session.settle_feature_checks(true);
         let doc_a = h.app.session.document_id.clone();
+        let before = h.app.session.design_revision();
 
         // Open Tab B and leave Tab A in the background.
         crate::documents::new_tab(&mut h.app);
@@ -5453,6 +5498,9 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), 1, "background tab undo recorded");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1, "background tab undo restores link");
+        // #41617: the reply says which design it ran on and which it left.
+        assert_eq!(got["revisions"]["before"], before, "{got}");
+        assert!(got["revisions"]["after"].as_u64().is_some_and(|after| after != before), "{got}");
     }
 
     /// #35347: a concurrent user edit while `Work::BreakLink` computes on the worker must never be

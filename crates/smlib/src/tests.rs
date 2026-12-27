@@ -231,10 +231,10 @@ const ANSWERING: &[&str] = &[
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
     "offset_faces_by_index",
-    "offset_faces_keeping_rounds",
     "offset_faces",
     "transform_face",
     "thicken",
+    "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
     "has_rim_joints",
@@ -256,6 +256,7 @@ const ANSWERING: &[&str] = &[
     "extend_distances_at_corners",
     "extend_room_to_a_turn",
     "face_points",
+    "face_point",
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
@@ -443,12 +444,12 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
-    assert!(a.offset_faces_keeping_rounds(&[usize::MAX], &[], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
     says("has_rim_joints", a.has_rim_joints());
+    says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
@@ -477,6 +478,7 @@ fn every_entry_point_answers() {
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
+    says("face_point", a.face_point(0));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
@@ -494,7 +496,7 @@ fn every_entry_point_answers() {
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says(
         "refuting_point",
-        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
+        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]], 0.0),
     );
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());
