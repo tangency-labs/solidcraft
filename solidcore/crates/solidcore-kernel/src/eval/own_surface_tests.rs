@@ -490,6 +490,37 @@ fn a_parameter_line_stays_inside_its_face() {
     );
 }
 
+/// S(u, v) = (1000 u, v, 0) with a knot at u = 1/2. A line asked for 5e-9 past the knot, 5e-6 mm, is
+/// there and not on the knot, and so is one 5e-9 inside either end; the knot itself, and a value two
+/// roundings off it, are the knot. The ends themselves are outside.
+#[test]
+fn a_parameter_line_is_where_it_was_asked_for_beside_a_knot_too() {
+    let flat = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 500.0, 1000.0]
+            .iter()
+            .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect(),
+    };
+    let whole = box_loop([[0.0, 1.0], [0.0, 1.0]]);
+    let line = |value: f64| parameter_line(&flat, &uses(&whole), Held::U, value).unwrap();
+    for value in [0.500_000_005, 0.499_999_995, 5e-9, 1.0 - 5e-9] {
+        let made = line(value).unwrap();
+        assert_eq!(made.value, value);
+        assert_eq!(made.uv, [[value, 0.0], [value, 1.0]]);
+        for (&[x, y, z, _], end) in made.points.iter().zip([0.0, 1.0]) {
+            near([x, y, z], [1000.0 * value, end, 0.0]);
+        }
+    }
+    for value in [0.5, 0.5 + 2.0 * f64::EPSILON] {
+        assert_eq!(line(value).unwrap().value, 0.5);
+    }
+    for value in [0.0, 1.0] {
+        assert_eq!(line(value), Err(NoLine::Outside([0.0, 1.0])));
+    }
+}
+
 /// A piece is on the side of the line its own edge along it says, whichever parameter the line
 /// holds and whichever way the edge runs. A piece bounded by the cubic of control points (0.1, 1),
 /// (0.95, 2/3), (0.1, 1/3), (0.1, 0) and the line u = 0.1 bulges to u = 0.1 + 0.85 · 4/9 =

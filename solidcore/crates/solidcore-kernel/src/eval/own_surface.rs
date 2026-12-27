@@ -604,7 +604,7 @@ pub struct ParameterLine {
     pub knots: Vec<f64>,
     /// Its control points (x, y, z) and weights.
     pub points: Vec<[f64; 4]>,
-    /// The parameter it holds: the one asked for, or the knot within rounding of it.
+    /// The parameter it holds: the one asked for, or the knot it is but for rounding.
     pub value: f64,
     /// Its ends in the surface's parameters: it runs straight between them, in even step with its
     /// own parameter.
@@ -650,10 +650,8 @@ pub fn parameter_line(
         ));
     };
     let reach = reach(uses);
-    // `x` of `axis`, the knot within rounding of it if there is one: a cut beside a knot would
-    // leave a span of rounding only.
-    let on_knot = |axis: usize, (lo, hi): (f64, f64), x: f64| {
-        let near = ON_KNOT * (1.0 + (hi - lo));
+    // `x` of `axis`, or the knot nearest it within `near`.
+    let on_knot = |axis: usize, near: f64, x: f64| {
         at(grid.knots, axis)
             .iter()
             .copied()
@@ -661,17 +659,19 @@ pub fn parameter_line(
             .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
             .unwrap_or(x)
     };
+    // The face's ends: as its pcurves hold them, and on the knots those stray from.
     let ends = |axis: usize, (lo, hi): (f64, f64)| {
-        reach.map_or([lo, hi], |r| {
-            let [a, b] = at(r, axis);
-            [a, b].map(|x| on_knot(axis, (lo, hi), x).clamp(lo, hi))
-        })
+        let held = reach.map_or([lo, hi], |r| at(r, axis).map(|x| x.clamp(lo, hi)));
+        let near = ON_KNOT * (1.0 + (hi - lo));
+        (held, held.map(|x| on_knot(axis, near, x).clamp(lo, hi)))
     };
-    let [low, high] = ends(axis, across);
-    let [from, to] = ends(along, length);
-    let value = on_knot(axis, across, value);
-    let near = ON_KNOT * (1.0 + (across.1 - across.0));
-    if !(value - low > near && high - value > near) {
+    let ([held_low, held_high], [low, high]) = ends(axis, across);
+    let (_, [from, to]) = ends(along, length);
+    // The value asked for is kept, wherever a knot is. Only one that a knot worked out in a few
+    // operations could be (the same knot, made again by an edit upstream) is that knot.
+    let rounding = gamma(16) * across.0.abs().max(across.1.abs());
+    let value = on_knot(axis, rounding, value);
+    if !(value - low.max(held_low) > rounding && high.min(held_high) - value > rounding) {
         return Ok(Err(NoLine::Outside([low, high])));
     }
     let (_, rows) = grid.cut(axis, across.0, value)?;

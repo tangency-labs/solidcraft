@@ -1,6 +1,7 @@
 //! Split at Knot (`surface.split_at_knot`): one B-spline face split along the line where one of its
 //! parameters has a value, a knot's or any other (`kernel::nets::split_at_parameter`), each piece on
-//! a surface of its own. One feature and one undo step. The face is found as Edit Face finds its.
+//! a surface of its own where its edges all follow parameter lines. One feature and one undo step.
+//! The face is found as Edit Face finds its.
 
 use std::collections::HashSet;
 
@@ -31,16 +32,18 @@ pub static COMMANDS: &[CommandSpec] =
      model.control_net's distinct_knots, or any value between two)",
             feature_common_doc!(),
             ". Splits one B-spline face along that line, which is exact: a row of the face's own net with the knot inserted (no \
-     fit). The two pieces share it as one edge and each gets a surface of its own, the same points at the same parameters, so \
-     surface.edit_face and surface.rebuild take one. surface.match works on a whole body, not on one piece: it refuses a solid, \
-     and of a sheet it leaves the matched face alone. The body's shape, volume and other faces stay. Splitting \
+     fit). The two pieces share it as one edge, and a piece whose edges all follow parameter lines gets a surface of its \
+     own, the same points at the same parameters, a net surface.edit_face and surface.rebuild can take (each checks the piece \
+     itself). surface.match works on a whole surface body, not on one piece: it refuses a solid, and of a sheet it leaves only \
+     the matched face. The body's shape, volume and other faces stay. Splitting \
      at a crease (a knot repeated degree times) leaves a smooth net on each side. A trimmed face is split too; a piece with an \
      edge that follows no parameter line, or one that goes the whole way round a surface on periodic knots, keeps the whole \
      surface under it, with a warning. Refused: not_spline (a plane or \
      cylinder has no net: surface.convert_to_nurbs gives it one), knot_outside (with the ends), no_cut. The split makes the \
      body again, which can put the pieces of a converted cylinder back on their cylinder: the shape stays exact, but such a \
      piece has no net to read and is not in faces. → the feature's result, plus body and \
-     faces [{face, face_name, trimmed, degree {u,v}, count {u,v}}], the pieces",
+     faces [{face, face_name, trimmed, degree {u,v}, count {u,v}}], the pieces that have a net (trimmed: \
+     the whole surface is still under it, and the net edits refuse it)",
         ))];
 
 /// `surface.split_at_knot`: the face at `face` split where its `direction` is `value`.
