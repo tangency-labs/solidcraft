@@ -450,6 +450,7 @@ pub fn radial_profile(
         }
         let opts = PlanarSectionOptions {
             subset_faces: Some(faces),
+            shared_for_each_face: true,
             approx_tol_3d: Some(tolerance),
             outputs: SectionOutputs {
                 curves_3d: true,
@@ -485,7 +486,7 @@ fn radius_of_section(
     bi: &Binomials,
 ) -> Result<Option<f64>> {
     let p = Point3::new(0.0, 0.0, z);
-    let section = create_planar_section_curves(k, b, p, Vec3::Z, opts)?;
+    let section = planar_section_curves(k, b, p, Vec3::Z, opts, true)?;
     let mut radius = None;
     for (curve, face) in section
         .curves_3d
@@ -534,6 +535,17 @@ pub fn create_planar_section_curves(
     plane_normal: Vec3,
     opts: &PlanarSectionOptions,
 ) -> Result<PlanarSection> {
+    planar_section_curves(k, b, plane_point, plane_normal, opts, false)
+}
+
+fn planar_section_curves(
+    k: &Kernel,
+    b: &mut Brep,
+    plane_point: Point3,
+    plane_normal: Vec3,
+    opts: &PlanarSectionOptions,
+    require_complete: bool,
+) -> Result<PlanarSection> {
     // init outputs
     let mut out_uv: Vec<Option<Curve>> = Vec::new();
     let mut out_faces: Vec<FaceId> = Vec::new();
@@ -576,7 +588,9 @@ pub fn create_planar_section_curves(
 
         let tol = opts.approx_tol_3d.unwrap_or(face_tol);
 
-        let is_planar = status_free(surface_is_planar(k, b, f, &surface, tol), false)?;
+        // A maximum can include repeated curves and curves on embedded edges.
+        let is_planar =
+            !require_complete && status_free(surface_is_planar(k, b, f, &surface, tol), false)?;
 
         // create surface planar sections - put output curves into s3DCurves and sUVCurves
         let section = face_planar_section_curves(
@@ -592,7 +606,7 @@ pub fn create_planar_section_curves(
         );
         let (mut curves_3d, mut uv_curves) = match section {
             Ok(s) => (s.curves_3d, s.uv_curves),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) if require_complete || e.is_unported_or_cancelled() => return Err(e),
             Err(_) => continue,
         };
         // (one UV entry per 3D curve, as upstream indexes them)
@@ -752,14 +766,14 @@ pub fn create_planar_section_curves(
             true,
         ) {
             Ok(t) => t,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) if require_complete || e.is_unported_or_cancelled() => return Err(e),
             Err(_) => continue,
         };
         let trim_3d = trimmed.curves_3d.unwrap_or_default();
         let trim_uv = trimmed.uv_curves.unwrap_or_default();
         // Trimmed in 3D, a section curve that covers itself gives each of its covers of the
         // face's pieces (see [`distinct_pieces`]): keep one of each.
-        let trim_3d = if opts.outputs.uv_curves {
+        let trim_3d = if opts.outputs.uv_curves || require_complete {
             trim_3d
         } else {
             distinct_pieces(k, trim_3d, tol)?
