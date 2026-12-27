@@ -52,7 +52,7 @@
 //! place of the coordinates and the box's diagonal.
 //!
 //! The bound of how far apart two meridians' tangents are ([`directions_apart`]), which an offset
-//! multiplies by its distance, counts the rounding of the Bézier spans, of their halvings and of
+//! multiplies by its distance, counts the rounding of the Bézier spans (sized by the whole net), of their halvings and of
 //! every step after ([`Coefficients`]), and rounds up. It is of the two meridians as they come,
 //! already mapped into one half-plane: the mapping's rounding is not in it, as it is not in the
 //! comparison of their nets beside it.
@@ -739,7 +739,7 @@ fn meridian_normals_apart(
 ) -> Option<f64> {
     let ((spans_a, rounded_a), (mut spans_b, rounded_b)) =
         (homogeneous_spans(a)?, homogeneous_spans(b)?);
-    let rounded = rounded_a.max(rounded_b);
+    let rounded = [rounded_a, rounded_b];
     if !same_dir {
         spans_b.reverse();
         for span in &mut spans_b {
@@ -759,13 +759,46 @@ fn meridian_normals_apart(
     Some(most)
 }
 
-/// The Bézier spans of a line or a spline, homogeneous, and how many roundings each of their
-/// coordinates has had, each of at most the net's largest coordinate there: none where the net is one
-/// span as it stands. Else a span's control is made by at most `degree` insertions at each of the
+/// How the coordinates of a homogeneous span were rounded on the way from the net it was made of:
+/// `times` over, and by no more each time than a rounding of the net's largest, since each step is a mean of what
+/// was there. A finished span can be much smaller than the net it came from, so the sizes are the net's.
+#[derive(Clone, Copy)]
+struct Rounded {
+    times: usize,
+    /// The length of the net's largest coordinates.
+    far: f64,
+    /// The net's largest weight.
+    weight: f64,
+}
+
+impl Rounded {
+    fn of(net: &[[f64; 4]], times: usize) -> Self {
+        let [x, y, z, weight] = net.iter().fold([0.0_f64; 4], |[x, y, z, w], p| {
+            let [a, b, c, d] = p.map(f64::abs);
+            [x.max(a), y.max(b), z.max(c), w.max(d)]
+        });
+        Self {
+            times,
+            far: Vec3::new(x, y, z).length(),
+            weight,
+        }
+    }
+
+    /// Rounded `times` more.
+    fn and(self, times: usize) -> Self {
+        Self {
+            times: self.times + times,
+            ..self
+        }
+    }
+}
+
+/// The Bézier spans of a line or a spline, homogeneous, and how their coordinates were rounded: not at all
+/// where the net is one span as it stands. Else a span's control is made by at most `degree` insertions at each of the
 /// at most `degree + 1` knots inside the support of a control of that span, and an insertion is a mean of
 /// two controls whose shares (two differences and a quotient), products and sum round 5 times.
-#[allow(clippy::type_complexity)] // spans of controls, and their count of roundings
-fn homogeneous_spans(c: &crate::eval::Curve) -> Option<(Vec<Vec<[f64; 4]>>, usize)> {
+#[allow(clippy::type_complexity)] // spans of controls, and their rounding
+fn homogeneous_spans(c: &crate::eval::Curve) -> Option<(Vec<Vec<[f64; 4]>>, Rounded)> {
     use crate::curve::spline_projection::bezier_spans;
     use crate::eval::Curve as RecordCurve;
     let on = |&[x, y, z]: &[f64; 3]| [x, y, z, 1.0];
@@ -774,11 +807,16 @@ fn homogeneous_spans(c: &crate::eval::Curve) -> Option<(Vec<Vec<[f64; 4]>>, usiz
         let (first, last) = knots.split_at_checked(degree + 1)?;
         let one = |ks: &[f64]| ks.windows(2).all(|k| matches!(k, [s, t] if s == t));
         let whole = last.len() == degree + 1 && one(first) && one(last);
-        let rounded = if whole { 0 } else { 5 * degree * (degree + 1) };
+        let times = if whole { 0 } else { 5 * degree * (degree + 1) };
+        let rounded = Rounded::of(points, times);
         Some((bezier_spans(degree, knots, points).ok()?, rounded))
     };
     match c {
-        RecordCurve::Line { start, end } => Some((vec![vec![on(start), on(end)]], 0)),
+        RecordCurve::Line { start, end } => {
+            let span = vec![on(start), on(end)];
+            let rounded = Rounded::of(&span, 0);
+            Some((vec![span], rounded))
+        }
         RecordCurve::Spline { knots, points } => {
             spans(knots, &points.iter().map(on).collect::<Vec<_>>())
         }
@@ -795,15 +833,21 @@ fn homogeneous_spans(c: &crate::eval::Curve) -> Option<(Vec<Vec<[f64; 4]>>, usiz
 /// most twice the vectors' difference over the length of either. Where the coefficients turn too far for a
 /// direction, each half is asked, `halvings` times over; `None` where that finds none.
 ///
-/// The spans' coordinates have had `rounded` roundings each. The difference is taken with what both
+/// `rounded` says how the coordinates of each were rounded. The difference is taken with what both
 /// spans' coefficients may be off by added, the least length with `N_a`'s taken off; the direction and the
 /// scale are any, so their own rounding costs nothing.
-fn directions_apart(a: &[[f64; 4]], b: &[[f64; 4]], rounded: usize, halvings: u32) -> Option<f64> {
+fn directions_apart(
+    a: &[[f64; 4]],
+    b: &[[f64; 4]],
+    rounded: [Rounded; 2],
+    halvings: u32,
+) -> Option<f64> {
+    let [rounded_a, rounded_b] = rounded;
     let &[x, y, z, w] = a.first()?;
     let about = Vec3::new(x / w, y / w, z / w);
     let (na, nb) = (
-        tangent_coefficients(a, about, rounded),
-        tangent_coefficients(b, about, rounded),
+        tangent_coefficients(a, about, rounded_a),
+        tangent_coefficients(b, about, rounded_b),
     );
     let (total_a, total_b) = (na.total(), nb.total());
     if let Ok(along) = total_a.unitize() {
@@ -829,7 +873,7 @@ fn directions_apart(a: &[[f64; 4]], b: &[[f64; 4]], rounded: usize, halvings: u3
     }
     let deeper = halvings.checked_sub(1)?;
     // Each half is `a.len() - 1` rows of means from its span, a mean one rounding.
-    let rounded = rounded + a.len().saturating_sub(1);
+    let rounded = rounded.map(|r| r.and(a.len().saturating_sub(1)));
     let ((a0, a1), (b0, b1)) = (halves(a), halves(b));
     Some(
         directions_apart(&a0, &b0, rounded, deeper)?
@@ -858,14 +902,14 @@ impl Coefficients {
 /// from `about` (which changes no tangent, and keeps far coordinates from cancelling), up to one
 /// positive factor.
 ///
-/// Their rounding, with `W` the largest weight and the spans' coordinates rounded `rounded` times: a
-/// weight is off by at most `dw = gamma(rounded) W`, a point `x - about w` by `dx`, its coordinates'
+/// Their rounding, with `W` the span's largest weight: a weight is off by at most `dw`, `gamma(rounded.times)` of the
+/// net's largest, a point `x - about w` by `dx`, its coordinates'
 /// share and `about dw`, then the product's and the difference's rounding. With `X` the longest such point,
 /// a term `(x1 - x0) w - x (w1 - w0)`, at most `3 X W` long, is off by `3 W dx + 4 X dw` for what it is
 /// made of, and it rounds 5 times itself. Its share is three binomials of `degree` factors in all
 /// `4 degree`, 2 roundings a factor, a product and a quotient; the shares of one coefficient sum to 1; and
 /// at most `degree` terms are summed.
-fn tangent_coefficients(span: &[[f64; 4]], about: Vec3, rounded: usize) -> Coefficients {
+fn tangent_coefficients(span: &[[f64; 4]], about: Vec3, rounded: Rounded) -> Coefficients {
     let near: Vec<(Vec3, f64)> = span
         .iter()
         .map(|&[x, y, z, w]| (Vec3::new(x, y, z) - about * w, w))
@@ -882,16 +926,10 @@ fn tangent_coefficients(span: &[[f64; 4]], about: Vec3, rounded: usize) -> Coeff
             *sum += ((x1 - x0) * w - x * (w1 - w0)) * share;
         }
     }
-    let largest = |k: usize| {
-        span.iter()
-            .filter_map(|p| p.get(k))
-            .fold(0.0_f64, |m, x| m.max(x.abs()))
-    };
-    let far = Vec3::new(largest(0), largest(1), largest(2)).length();
-    let weight = largest(3);
+    let weight = near.iter().fold(0.0_f64, |m, (_, w)| m.max(w.abs()));
     let long = near.iter().map(|(x, _)| x.length()).fold(0.0_f64, f64::max);
-    let dw = gamma(rounded) * weight;
-    let dx = gamma(rounded) * far
+    let dw = gamma(rounded.times) * rounded.weight;
+    let dx = gamma(rounded.times) * rounded.far
         + about.length() * dw
         + gamma(2) * about.length() * weight
         + gamma(1) * long;
@@ -1758,10 +1796,33 @@ mod tests {
         // (the difference of two neighbours below is exact)
         let apart = (r * f64::EPSILON - (r * w - r)).abs() / 30.0;
         assert!(apart > 5.4e-10, "{apart}");
-        let bound = directions_apart(&a, &b, 0, DIRECTION_HALVINGS).unwrap();
+        let (ra, rb) = (Rounded::of(&a, 0), Rounded::of(&b, 0));
+        let bound = directions_apart(&a, &b, [ra, rb], DIRECTION_HALVINGS).unwrap();
         assert!(bound >= apart && bound < 1e-6, "{bound}, {apart}");
-        let back = directions_apart(&b, &a, 0, DIRECTION_HALVINGS).unwrap();
+        let back = directions_apart(&b, &a, [rb, ra], DIRECTION_HALVINGS).unwrap();
         assert!(back >= apart && back < 1e-6, "{back}, {apart}");
+    }
+
+    /// A span's rounding is that of the net it was made of. This net starts at 1e6 and its last span
+    /// is (11, 12.5), (10, 15), (11, 20): the bound against itself is that of 30 roundings at 1e6, near 1e-8,
+    /// where the span's own size gives near 1e-12.
+    #[test]
+    fn a_spans_rounding_is_sized_by_its_whole_net() {
+        let points = vec![
+            [1e6, 0.0, 0.0],
+            [10.0, 0.0, 5.0],
+            [12.0, 0.0, 10.0],
+            [10.0, 0.0, 15.0],
+            [11.0, 0.0, 20.0],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0];
+        let curve = crate::eval::Curve::Spline { knots, points };
+        let (spans, rounded) = homogeneous_spans(&curve).unwrap();
+        let last = spans.last().unwrap();
+        assert_eq!((spans.len(), rounded.times), (3, 30));
+        let bound = |r: Rounded| directions_apart(last, last, [r; 2], DIRECTION_HALVINGS).unwrap();
+        let (net, own) = (bound(rounded), bound(Rounded::of(last, 30)));
+        assert!(net > 1e-9 && net < 1e-6 && own < 1e-11, "{net}, {own}");
     }
 
     /// The bound of the tangents' difference holds what a fine sampling finds, on a rational span
