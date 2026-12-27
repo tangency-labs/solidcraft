@@ -57,7 +57,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.resolve(s, ADD)?;
     let resolved = record.resolve_view(view).map_err(|_| bad(ADD, format!("the drawing has no view {}", solidcraft_doc::ids::encode(view))))?;
     // The hole and its edge are read on the design the view draws.
-    let rebuilt = picked_design(s, &record, view);
+    let rebuilt = picked_design(s, &record, view, ADD)?;
     let on = rebuilt.as_ref().unwrap_or(s);
     let state = on.model.state();
     let read = hardware_callout::read(&state.surface_sheets, &hole).map_err(|why| bad(ADD, why))?;

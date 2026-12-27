@@ -1221,10 +1221,26 @@ fn a_notes_picks_on_a_view_of_another_configuration_name_that_configurations_edg
     let branches = json!({"add": [{"edge": edge(2)}, {"corner": {"centre": corner(2)["centre"], "path": [part]}}]});
     run(&mut s, "drawing.note.edit", json!({"note": added["note"], "set": {"branches": branches}}));
     let read = run(&mut s, INSPECT, json!({"note": added["note"]}));
-    assert!(read["branches"].as_array().unwrap().iter().all(|branch| branch["status"] == "ok"), "{read}");
-    assert_eq!(read["branches"].as_array().unwrap().len(), 3, "{read}");
+    let found = read["branches"].as_array().unwrap();
+    assert_eq!(found.len(), 3, "{read}");
+    // Each leader ends on its own hole's rim, or on its centre.
+    for (branch, x) in found.iter().zip([30.0, 50.0, 50.0]) {
+        assert_eq!(branch["status"], "ok", "{read}");
+        assert!((branch["point"][0].as_f64().unwrap() - x).abs() < 2.0 + 1e-6, "{read}");
+    }
     let anchor = json!({"edge": {"view": view, "edge": edge(1)}});
     let on_rim = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, 20], "content": "Deburr"}));
     assert_eq!(on_rim["status"], "ok", "{on_rim}");
+    // A point is given where the design places the part, also on a view that draws it exploded.
+    run(&mut s, "occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]}));
+    let apart = run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": part, "translate": [0, 0, 100]}]}));
+    run(&mut s, "explode.show", json!({"view": null}));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"exploded": apart["view"]}}));
+    let anchor = json!({"edge": {"view": view, "edge": {"point": [12, 0, 5], "path": [part]}}});
+    let exploded = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, 0], "content": "Apart"}));
+    assert_eq!(exploded["status"], "ok", "{exploded}");
+    let anchor = json!({"corner": {"view": view, "corner": {"centre": {"point": [12, 0, 5]}, "path": [part]}}});
+    let centre = run(&mut s, ADD, json!({"anchor": anchor, "at": [60, -20], "content": "Apart"}));
+    assert_eq!(centre["status"], "ok", "{centre}");
     assert_eq!(s.doc.configs.active_row().map(|row| row.name.as_str()), Some("Plain"), "the design stays as it was");
 }

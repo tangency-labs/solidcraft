@@ -12,6 +12,7 @@ use solidcraft_doc::drawing::dimension::{ModelPoint, Reference, Status};
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
 use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders_refused};
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
+use solidcraft_doc::drawing_view::{Exploded, Pose};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::Scene;
@@ -58,8 +59,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              annotation of the view by id; its leader ends on the mark's or circle's centre, the line's own end, or the line's middle); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
              or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
              {corner} or {centre: a centre annotation as the anchor names one}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
-             for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
-             draw is refused. One undo step; no model is evaluated.",
+             for it. Saved by name, never the point picked; on a view of another configuration it is picked on a scratch copy of the \
+             design in that configuration, the design left as it is; an edge or a corner on a part its view doesn't \
+             draw is refused. One undo step; the design's own model isn't evaluated.",
         ),
     CommandSpec::new(DELETE, "Delete Note", crate::checked!("drawing.note.delete", delete)).begins_edit()
         .icon("delete")
@@ -77,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
              as the list is now, each once], add?: [{edge}, {corner} or {centre}], after those that stay}} → {note, changed: [fields]}. What it \
-             belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; no model is evaluated.",
+             belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; only a branch added on a view of another configuration evaluates, a scratch copy of the design.",
         ),
     CommandSpec::new(INSPECT, "Inspect Note", crate::checked!("drawing.note.inspect", inspect))
         .icon("inspect")
@@ -115,7 +117,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let record = s.drawing(ADD)?.clone();
     let anchor = anchor(s, &record, request.anchor, request.at_edge, ADD)?;
-    let rebuilt = anchor.view().filter(|_| !request.branches.is_empty()).and_then(|view| picked_design(s, &record, view));
+    let rebuilt = match anchor.view().filter(|_| !request.branches.is_empty()) {
+        Some(view) => picked_design(s, &record, view, ADD)?,
+        None => None,
+    };
     let on = rebuilt.as_ref().unwrap_or(s);
     let branches = request.branches.iter().map(|pick| branch(on, &record, anchor.view(), pick, ADD)).collect::<Result<Vec<_>>>()?;
     let align = Some(request.align.unwrap_or(HAlign::Left));
@@ -152,7 +157,7 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
         AnchorParam::View(view) => Anchor::View(on_view(view.resolve(s, cmd)?)?),
         AnchorParam::Edge { view, edge: picked } => {
             let view = on_view(view.resolve(s, cmd)?)?;
-            let rebuilt = picked_design(s, record, view);
+            let rebuilt = picked_design(s, record, view, cmd)?;
             let on = rebuilt.as_ref().unwrap_or(s);
             let edge = on.doc.edge_reference(&on.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
             let along = super::drawing_balloon::leader_along(on, &edge, &picked.pick, at_edge, cmd)?;
@@ -160,7 +165,7 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
         }
         AnchorParam::Corner { view, corner } => {
             let view = on_view(view.resolve(s, cmd)?)?;
-            let rebuilt = picked_design(s, record, view);
+            let rebuilt = picked_design(s, record, view, cmd)?;
             let on = rebuilt.as_ref().unwrap_or(s);
             let point = on.doc.corner_reference(&on.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?;
             Anchor::Corner { view, point }
@@ -174,15 +179,28 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
 
 /// The design a pick on view `view` of `record` is named on, when the view draws a part rebuilt
 /// with values of its own, which numbers its edges its own way: a copy put in the view's
-/// configuration. None for a view that draws the design's own parts, and for one whose copy can't
-/// be made, which draws nothing to pick.
-pub(super) fn picked_design(s: &Session, record: &Drawing, view: u64) -> Option<Session> {
-    let view = record.resolve_view(view).ok()?;
+/// configuration. None for a view that draws the design's own parts. Refused when the copy can't
+/// be made: the design's own numbering would name other edges.
+///
+/// The copy keeps the parts where the design places them, where a pick's `point` is given: a view's
+/// position or exploded state only moves parts, and numbers nothing. A step of a motion study with
+/// model keys stays, since those rebuild parts.
+pub(super) fn picked_design(s: &Session, record: &Drawing, view: u64, cmd: &str) -> Result<Option<Session>> {
+    let Ok(mut view) = record.resolve_view(view) else { return Ok(None) };
+    view.exploded.value = Exploded::Assembled;
+    let keys_rebuild =
+        matches!(view.pose.value, Pose::Study(at) if at.drawn(&s.doc.assembly.studies).is_some_and(|(study, _)| study.has_model_keys()));
+    if !keys_rebuild {
+        view.pose.value = Pose::Designed;
+    }
     let choice = crate::drawing_view::ViewSessions::new(s).choice(&view);
     if !choice.evaluates() {
-        return None;
+        return Ok(None);
     }
-    crate::drawing_view::copy_for(s, &choice).ok().map(|copy| copy.session)
+    match crate::drawing_view::copy_for(s, &choice) {
+        Ok(copy) => Ok(Some(copy.session)),
+        Err(_) => Err(bad(cmd, "the view's configuration can't be built, so nothing on it can be picked")),
+    }
 }
 
 /// Refuses a note whose intersection anchor or branch cannot be measured in its view (for example,
@@ -317,7 +335,10 @@ fn new_branches(s: &Session, id: u64, set: BranchesSet) -> Result<Vec<Branch>> {
         ByNumber::Twice => bad(EDIT, "`branches.remove` names each branch once"),
         ByNumber::Count(why) => bad(EDIT, why.to_string()),
     })?;
-    let rebuilt = note.anchor.view().filter(|_| !set.add.is_empty()).and_then(|view| picked_design(s, record, view));
+    let rebuilt = match note.anchor.view().filter(|_| !set.add.is_empty()) {
+        Some(view) => picked_design(s, record, view, EDIT)?,
+        None => None,
+    };
     let on = rebuilt.as_ref().unwrap_or(s);
     let added = set.add.iter().map(|pick| branch(on, record, note.anchor.view(), pick, EDIT)).collect::<Result<Vec<_>>>()?;
     if let Some(view) = note.anchor.view() {

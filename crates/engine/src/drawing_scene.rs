@@ -2937,7 +2937,17 @@ fn drawn_notes(
         return Vec::new();
     }
     let on: Vec<(u64, u64)> = notes.iter().map(|note| (note.id, note.anchor.view().unwrap_or_default())).collect();
-    let read = read_with(s, sessions, d, &on, solidcraft_doc::Document::resolve_notes);
+    let mut sessions = sessions;
+    let read = read_with(s, sessions.as_deref_mut(), d, &on, solidcraft_doc::Document::resolve_notes);
+    // A hardware callout says what its hole's record says on the design its view draws.
+    let callouts: Vec<Option<String>> = notes
+        .iter()
+        .map(|note| {
+            note.hardware.as_ref()?;
+            let from = sessions.as_deref_mut()?.of_view(d, note.anchor.view()?);
+            Some(note_text(s, from, d, note, &mut Tree::new(&s.doc, &s.model.state())))
+        })
+        .collect();
     let state = s.model.state();
     let mut tree = Tree::new(&s.doc, &state);
     let one = |at: usize, note: &Arc<Note>, tree: &mut Tree<'_>| {
@@ -2964,7 +2974,7 @@ fn drawn_notes(
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
-        let text = note_text(s, d, note, tree);
+        let text = callouts.get(at).cloned().flatten().unwrap_or_else(|| note_text(s, s, d, note, tree));
         let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let end = d.sheet_of(&note.anchor).map(|at| d.sheet_terminator(at)).unwrap_or_default();
@@ -2982,9 +2992,10 @@ fn drawn_notes(
 }
 
 /// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
-/// record says now (lost, the text it had); any other note its content, its fields read for its sheet.
-fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
-    crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
+/// record says now on `from`, the design its view draws (lost, the text it had); any other note its
+/// content, its fields read for its sheet.
+fn note_text(s: &Session, from: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
+    crate::drawing_hardware_callout::text(from, d, note).unwrap_or_else(|| {
         d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
     })
 }
@@ -3106,7 +3117,8 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
     let read = ViewSessions::new(&copy).read_on(&d, &[(id, view)], Document::resolve_notes).map_err(|e| bad(ADD, e.to_string()))?;
     let resolved = read.into_iter().next().ok_or_else(|| bad(ADD, "the note wasn't read"))?;
     let state = copy.model.state();
-    let text = note_text(&copy, &d, note, &mut Tree::new(&copy.doc, &state));
+    let mut views = ViewSessions::new(&copy);
+    let text = note_text(&copy, views.of_view(&d, view), &d, note, &mut Tree::new(&copy.doc, &state));
     crate::cmd::note_alone_on_view(&copy, &d, note, &resolved, &text, view).map(|(.., scene)| scene).map_err(|why| bad(ADD, why))
 }
 
