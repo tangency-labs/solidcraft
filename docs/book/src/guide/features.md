@@ -57,7 +57,7 @@ does the same.
 
 | Panel | Features |
 |---|---|
-| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
+| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
@@ -291,6 +291,14 @@ cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, 
 for walls of straight lines or of whole circles. A wall thicker than the
 radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
 within 0.0001 mm.
+
+**Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
+the two neighbouring runs of a solid sweep are cut where their walls meet, if the profile is drawn
+square to the path. Beside a curve they are still cut on the plane that halves the corner, without
+a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
+tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
+rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
+such a sweep can lose a little volume.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
