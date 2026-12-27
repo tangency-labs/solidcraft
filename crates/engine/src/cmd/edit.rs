@@ -120,7 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots) → {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
+        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots); held?: bool (true = the one a tool goes back to itself: internal, pushed out by no other and pushing out none; forget it at the end) → {checkpoint: id, held?}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
     CommandSpec::new("edit.restore_checkpoint", "Restore Checkpoint", crate::checked!("edit.restore_checkpoint", restore_checkpoint)).any_part().icon("restore")
         .noundo()
         .doc_only()
@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RENAME_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineRenameResult>)
         .params("feature: id|name, name (references to it follow)"),
-    CommandSpec::new("timeline.group", "New Feature Folder", crate::checked!("timeline.group", group))
+    CommandSpec::new("timeline.group", "New Folder", crate::checked!("timeline.group", group))
         .icon("folder")
         .doc_only()
         .contract(&GROUP_CONTRACT)
@@ -176,11 +176,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RENAME_GROUP_CONTRACT)
         .output(output_schema_for::<TimelineGroupRenamed>)
         .params("group: id, name (renames the folder holding features and joints)"),
-    CommandSpec::new("timeline.move_to_group", "Move Features to Folder", crate::checked!("timeline.move_to_group", move_to_group))
+    CommandSpec::new("timeline.move_to_group", "Move to Folder", crate::checked!("timeline.move_to_group", move_to_group))
         .icon("folder")
         .contract(&MOVE_TO_GROUP_CONTRACT)
         .output(output_schema_for::<TimelineMovedToGroup>)
-        .params("features?: [id|name], joints?: [id|name], groups?: [ids], group?: id (omit or null to move to the timeline root; features from the middle of a folder then go right after that folder, refused when a feature that worked would fail, or when an active feature would end up behind the history marker)"),
+        .params("features?: [id|name], joints?: [id|name], groups?: [ids], group?: id (features that are not next to that folder move to its end, or to its start when they stand before it, when nothing breaks there, and are active or rolled back as the features there; omit or null to move to the timeline root; features from the middle of a folder then go right after that folder, refused when a feature that worked would fail, or when an active feature would end up behind the history marker)"),
     CommandSpec::new("timeline.move_many", "Move Timeline Items", crate::checked!("timeline.move_many", move_many))
         .icon("reorder")
         .contract(&MOVE_MANY_CONTRACT)
@@ -591,17 +591,29 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         Some(_) => snap.doc.body_renames_to(&s.doc),
         None => s.doc.body_renames_to(&snap.doc),
     };
+    // The names of the parameters too, for the sketches on the drawings' sheets (#39397).
+    let param_renames = match snap.part {
+        Some(_) => snap.doc.param_renames_to(&s.doc),
+        None => s.doc.param_renames_to(&snap.doc),
+    };
     let explicit_refs: Vec<(&str, &str)> = explicit_renames.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut snap = match snap.part {
         Some(id) => Snapshot {
-            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs, &snap.numbers),
+            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs, &param_renames, &snap.numbers),
             active_sheet_sketch: snap.active_sheet_sketch.clone(),
             section: snap.section.clone(),
             ..was.clone()
         },
         // A sheet sketch being edited stays as it is: the model's steps never end or start one.
-        None => Snapshot { doc: drawings_from(snap.doc, &s.doc, &explicit_refs), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
+        None => Snapshot {
+            doc: drawings_from(snap.doc, &s.doc, &explicit_refs, &param_renames),
+            active_sheet_sketch: s.active_sheet_sketch.clone(),
+            ..snap
+        },
     };
+    if let Some(entry) = &mut snap.active_sheet_sketch {
+        entry_params_renamed(entry, &|name| param_renames.get(name).map(String::as_str))?;
+    }
     snap.sketching_view = s.historical_sketch_owner(snap.active_sketch, snap.sketching_view);
     if s.checked_sheet_sketch_owner(&s.view_context, snap.active_sheet_sketch.as_deref(), &snap.doc).is_err() {
         snap.active_sheet_sketch = None;
@@ -682,13 +694,30 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     Ok(was)
 }
 
+/// The sheet sketch being edited, with the parameters its sketch to cancel back to uses renamed by
+/// `lookup`, as the ones in the drawing are. How many expressions changed.
+pub(super) fn entry_params_renamed<'a>(entry: &mut Arc<crate::SheetSketchEdit>, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+    let Some(original) = &entry.original else { return Ok(0) };
+    let Some((renamed, n)) = original.with_params_renamed("", "", &|e| solidcraft_doc::expr::rename_references(e, lookup))? else { return Ok(0) };
+    Arc::make_mut(entry).original = Some(Arc::new(renamed));
+    Ok(n)
+}
+
 /// `doc` with its drawing `id`, and the item numbers of the bill of materials views `numbers`, as
 /// `step` has them: those views are the ones the drawing's step renumbered.
-fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str, &str)], numbers: &[(u64, bom::View)]) -> Arc<Document> {
+fn drawing_from(
+    doc: &Arc<Document>,
+    step: &Document,
+    id: u64,
+    explicit: &[(&str, &str)],
+    params: &std::collections::BTreeMap<String, String>,
+    numbers: &[(u64, bom::View)],
+) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
-        // Bodies renamed since the step keep their references.
+        // Bodies and parameters renamed since the step keep their references.
         let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
+        let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -699,12 +728,19 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str
     doc
 }
 
-/// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
-/// step does.
-fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &str)]) -> Arc<Document> {
+/// The model's step `step` with each of its drawings as `now` has it, naming the bodies and the
+/// parameters as the step does.
+fn drawings_from(
+    mut step: Arc<Document>,
+    now: &Document,
+    explicit: &[(&str, &str)],
+    params: &std::collections::BTreeMap<String, String>,
+) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        match now.drawing_as_named_in_with(n, &step, explicit) {
+        let bodies = now.drawing_as_named_in_with(n, &step, explicit);
+        let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
+        match renamed {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
             None => Some(n.clone()),
@@ -726,8 +762,24 @@ fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &st
 }
 
 fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
-    let checkpoint = if bool_(p, "internal") == Some(true) { s.internal_checkpoint() } else { s.checkpoint() };
-    reply("edit.checkpoint", crate::schema::edit::CheckpointResult { checkpoint, restored: None, form_restored: None, param_warnings: Vec::new() })
+    let held = bool_(p, "held") == Some(true);
+    let checkpoint = if held {
+        s.held_checkpoint()
+    } else if bool_(p, "internal") == Some(true) {
+        s.internal_checkpoint()
+    } else {
+        s.checkpoint()
+    };
+    reply(
+        "edit.checkpoint",
+        crate::schema::edit::CheckpointResult {
+            checkpoint,
+            held: held.then_some(true),
+            restored: None,
+            form_restored: None,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
@@ -738,6 +790,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             crate::schema::edit::CheckpointResult {
                 checkpoint: id,
+                held: None,
                 restored: Some(restored),
                 form_restored: form_restored.then_some(true),
                 param_warnings: Vec::new(),
@@ -1106,7 +1159,7 @@ fn group_tree(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> (std::colle
     (visited, features)
 }
 
-fn sort_group_features(doc: &mut solidcraft_doc::Document) {
+pub(super) fn sort_group_features(doc: &mut solidcraft_doc::Document) {
     sort_folder_features(&doc.features, &mut doc.timeline_groups);
 }
 
@@ -1216,11 +1269,16 @@ impl Session {
     /// `parent` (`None` at the history's root), in words for a menu's tooltip; `None` when it
     /// would make it.
     pub fn group_refusal(&self, features: &[u64], parent: Option<ObjectId>) -> Option<String> {
-        if features.is_empty() {
+        self.folder_refusal(features, &[], parent)
+    }
+
+    /// [`Session::group_refusal`] for a new folder that also holds the folders `groups`.
+    pub fn folder_refusal(&self, features: &[u64], groups: &[ObjectId], parent: Option<ObjectId>) -> Option<String> {
+        if features.is_empty() && groups.is_empty() {
             return Some("No features are selected".into());
         }
         let trial = solidcraft_doc::TimelineGroup { id: TRIAL_FOLDER, name: String::new(), parent, features: features.to_vec(), joints: Vec::new() };
-        let (folders, broken) = folders_with(&self.doc, trial, &[]);
+        let (folders, broken) = folders_with(&self.doc, trial, groups);
         let broken = broken?;
         Some(match split_folder(&folders, TRIAL_FOLDER, broken) {
             Some(name) => format!("Grouping these features would split folder {name}"),
@@ -1371,7 +1429,19 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
         next
     };
     let mut next = regrouped(&s.doc);
-    if target.is_none() && solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_some() {
+    let split = solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_some();
+    if let Some(target) = target.filter(|_| split) {
+        // Not next to the folder, the features go there (#33865).
+        s.pin_timeline_body_names();
+        next = regrouped(&s.doc);
+        let mut moving = group_feature_ids(&s.doc, &groups);
+        moving.extend(features.iter().copied());
+        let (moved, model) = move_beside_folder(s, &next, target, &moving, cmd)?;
+        next = moved;
+        if let Some(model) = model {
+            s.model = model;
+        }
+    } else if split {
         // Left where they are, the features would split the folder: they go right after it (#36205).
         s.pin_timeline_body_names();
         next = regrouped(&s.doc);
@@ -1388,6 +1458,48 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
     require_contiguous_groups(&next, cmd)?;
     *s.doc_mut() = next;
     reply(cmd, TimelineMovedToGroup { features, joints, groups, group: target, param_warnings: Vec::new() })
+}
+
+/// `next`, the design with the features `moving` already listed in the folder `target`, with them
+/// moved next to what the folder holds besides them, or, when it holds nothing, next to what the
+/// nearest folder around it holds, or to each other. They go after it when one of them stands
+/// after its first feature, else before it, and to its other side when that would break a feature.
+/// They are active or rolled back as the feature they land next to. Returns the design and the
+/// model the move was checked on.
+fn move_beside_folder(
+    s: &Session,
+    next: &Document,
+    target: ObjectId,
+    moving: &std::collections::BTreeSet<u64>,
+    cmd: &str,
+) -> Result<(Document, Option<solidcraft_doc::Model>)> {
+    let mut beside = std::collections::BTreeSet::new();
+    let mut folder = Some(target);
+    for _ in 0..=s.doc.timeline_groups.len() {
+        let Some(id) = folder.filter(|_| beside.is_empty()) else { break };
+        beside = group_feature_ids(&s.doc, &[id]);
+        beside.retain(|feature| !moving.contains(feature));
+        folder = s.doc.timeline_groups.iter().find(|group| group.id == id).and_then(|group| group.parent);
+    }
+    if beside.is_empty() {
+        beside.clone_from(moving);
+    }
+    let features = &s.doc.features;
+    let place = |ids: &std::collections::BTreeSet<u64>| {
+        let first = features.iter().position(|feature| ids.contains(&feature.id));
+        first.zip(features.iter().rposition(|feature| ids.contains(&feature.id)))
+    };
+    let (Some((first, last)), Some((_, moving_last))) = (place(&beside), place(moving)) else {
+        return Err(bad(cmd, "the features to move are not in the timeline"));
+    };
+    let marker = s.doc.marker.unwrap_or(features.len());
+    let ids: Vec<u64> = moving.iter().copied().collect();
+    let go = |slot: usize, neighbour: usize| {
+        reorder_features(s, next.clone(), &ids, slot, Some(neighbour < marker), false, cmd).map(|(doc, _, _, model)| (doc, model))
+    };
+    let (after, before) = ((last.saturating_add(1), last), (first, first));
+    let (one, other) = if moving_last < first { (before, after) } else { (after, before) };
+    go(one.0, one.1).or_else(|refusal| go(other.0, other.1).map_err(|_| refusal))
 }
 
 /// Moves each feature of `leaving` (those that just left their folder for the top level) that still
@@ -2999,9 +3111,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
-    // Picks sent again at the same coordinates are named anew too, as a blend's are. A pick the
-    // edit leaves as it was keeps the name it has: its point may be where the edge was, where no
-    // edge is now.
+    // A pick the edit leaves as it was keeps the name it has: its point may be where the edge was,
+    // where no edge, or another one, is now. So does a saved point sent again, while its pick's edge
+    // is there.
     // Which lists of picks the caller sent, by the field each list is given in.
     let sent_lists: Vec<bool> = match &nf.kind {
         FeatureKind::Patch { .. } => {
@@ -3019,15 +3131,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(now), Some(was)) = (surface_edge_picks(&nf.kind), surface_edge_picks(&f.kind))
         && (now != was || resent)
     {
-        // Each pick with whether its list was sent.
-        let flat = |picks: &SurfaceEdgePicks| -> Vec<(bool, (Option<String>, cad_values::Vec3))> {
+        // Each pick with the list it is in.
+        let flat = |picks: &SurfaceEdgePicks| -> Vec<(usize, (Option<String>, cad_values::Vec3))> {
             let lists = picks.1.iter().enumerate();
-            lists
-                .flat_map(|(list, (body, points))| {
-                    let sent = sent_lists.get(list).copied().unwrap_or(false);
-                    points.iter().map(move |p| (sent, (body.clone(), *p)))
-                })
-                .collect()
+            lists.flat_map(|(list, (body, points))| points.iter().map(move |p| (list, (body.clone(), *p)))).collect()
         };
         let (now_flat, was_flat) = (flat(&now), flat(&was));
         // The name a pick has from before the edit, when the edit left the pick as it was.
@@ -3039,21 +3146,34 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|n| !n.is_empty())
         };
         // Before the marker nothing can be named anew: only the names kept stay.
-        let fresh = if unbuilt_before {
-            Vec::new()
+        let before = if unbuilt_before {
+            None
         } else {
             s.flush_deferred_edits();
-            solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind)
+            Some(s.model.state_before(id))
+        };
+        let fresh = before.as_ref().map(|st| solidcraft_doc::surface_edge_names(&s.doc, st, nf.component, &nf.kind)).unwrap_or_default();
+        // Whether a pick sent is a saved one whose edge is still there. A Patch's loop and its edges
+        // with a continuity of their own are apart, and its picks may lie on several bodies.
+        let patch = matches!(nf.kind, FeatureKind::Patch { .. });
+        let on_its_edge = |list: usize, (body, point): &(Option<String>, cad_values::Vec3), name: &String| {
+            (!patch || was.1.get(list).is_some_and(|(_, had)| had.contains(point)))
+                && before.as_ref().is_some_and(|st| {
+                    let mut on = st.bodies.iter().filter(|m| patch || body.as_ref().is_none_or(|named| *named == m.name));
+                    on.any(|m| solidcraft_doc::naming::locate_edge(m, name, *point).is_ok())
+                })
         };
         let names: Vec<String> = now_flat
             .iter()
             .enumerate()
-            .map(|(k, (sent, pick))| {
+            .map(|(k, (list, pick))| {
                 let new = fresh.get(k).filter(|n| !n.is_empty());
                 let old = kept(pick);
-                // A pick of a list the caller sent is named where it is now, if an edge is there;
-                // a pick of a list left alone keeps its name, wherever its point is now.
-                let (first, second) = if *sent { (new, old) } else { (old, new) };
+                // A new point of a list the caller sent is named where it is now, if an edge is
+                // there. A saved point, sent or left alone, keeps its pick's edge.
+                let sent = sent_lists.get(*list).copied().unwrap_or(false);
+                let anew = sent && !old.is_some_and(|name| on_its_edge(*list, pick, name));
+                let (first, second) = if anew { (new, old) } else { (old, new) };
                 first.or(second).cloned().unwrap_or_default()
             })
             .collect();
@@ -4958,7 +5078,7 @@ fn check_reorder(
 /// has not run yet builds the seed from its own inputs, so a pattern moved above its seed still
 /// built, copying a boss that came after it (#9622). Only an order the move makes counts: a design
 /// saved with a feature ahead of one it uses can still be reordered in other ways.
-fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document) -> Vec<(String, Vec<String>)> {
+pub(super) fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document) -> Vec<(String, Vec<String>)> {
     let places = |doc: &solidcraft_doc::Document| -> std::collections::HashMap<u64, usize> {
         doc.features.iter().enumerate().map(|(k, f)| (f.id, k)).collect()
     };
@@ -5656,6 +5776,15 @@ pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
             *steady_halves = *steady;
         }
         _ => {}
+    }
+}
+
+/// A Rebuild Surface saved before it kept its face's u, v, and sense (`keeps_directions`, #36719)
+/// goes on handing the face back as it did, whatever a redefine changes: the steps after it were
+/// made on that face. Making it again keeps the directions.
+fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
+    if let (FeatureKind::SurfaceRebuild { keeps_directions: was, .. }, FeatureKind::SurfaceRebuild { keeps_directions, .. }) = (before, after) {
+        *keeps_directions = *was;
     }
 }
 
@@ -6822,6 +6951,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
+    keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
@@ -7033,6 +7163,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
+        slot.sheet_by_order = new.sheet_by_order;
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
@@ -7182,6 +7313,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
+        doc.body_masses = s.doc.body_masses.clone();
     }
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).

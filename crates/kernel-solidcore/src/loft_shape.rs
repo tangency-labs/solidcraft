@@ -97,16 +97,6 @@ pub(crate) fn refuse_angle_with_rails(shape: &LoftShape, rails: usize) -> Result
     Ok(())
 }
 
-/// The refusal of ends above `g0` on a solid loft along three or more guide rails, whose skin
-/// solidcore makes in one piece without end conditions; along one or two rails the ends are
-/// conditioned on the skin through the sections and the rails' stations.
-pub(crate) fn refuse_ends_with_many_rails(shape: &LoftShape, rails: usize) -> Result<()> {
-    if rails > 2 && !shape.free_ends() {
-        return Err(KernelError::Invalid("not supported yet: three or more guide rails on a loft whose ends are above g0".into()));
-    }
-    Ok(())
-}
-
 /// solidcore's end frame as the kernel's.
 pub(crate) fn end_frame(f: solidcore_ops::sweep::LoftEndFrame) -> LoftEndFrame {
     LoftEndFrame {

@@ -1130,7 +1130,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::Export { .. } => {
                 let (command, params) = request.command();
                 let r = app.run(command, params);
-                let has_pmi = app.session.doc.annotations.has_pmi();
+                let has_pmi = app.session.doc.has_pmi();
                 say_export(app, &request, &r, has_pmi);
                 r
             }
@@ -1190,7 +1190,7 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
         let r = app.run(command, params);
-        let has_pmi = app.session.doc.annotations.has_pmi();
+        let has_pmi = app.session.doc.has_pmi();
         say_export(app, &request, &r, has_pmi);
         return;
     }
@@ -3039,7 +3039,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             match job {
                 Ok(mut made) if matches!(request.kind, Kind::Export { .. }) => {
                     let said = std::mem::take(&mut made.session.log);
-                    let has_pmi = made.session.doc.annotations.has_pmi();
+                    let has_pmi = made.session.doc.has_pmi();
                     let r = export_landed(app, request, said, Ok(made.result), has_pmi);
                     request.answer(r);
                 }
