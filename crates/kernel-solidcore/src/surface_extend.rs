@@ -2905,7 +2905,8 @@ fn up_to_faces_beside(to: &ToBody, stops: &StoppingFaces, longest: f64) -> Resul
                 Err(e) => return Err(e.into()),
             };
         }
-        if keeps_far_edge(body, &long, &grown_in(&long, &grown)?, &cut, far_tolerance(body.size(), long.size()))? {
+        let (far, tol) = (grown_in(&long, &grown)?, far_tolerance(body.size(), long.size()));
+        if keeps_far_edge(body, &long, &far, &cut, tol)? || ends_on_far_edge(body, &long, &far, &cut, &grown, tol)? {
             return Ok(None);
         }
         Ok(Some((cut, grown)))
@@ -3816,6 +3817,37 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
             Err(KernelError::Invalid("the strip would fold over itself before it reaches the body it extends up to: use a smaller angle".into()))
         }
     }
+}
+
+/// Whether an open edge of `cut`, the extension `long` of `body`'s faces `grown` cut at a target, is
+/// a piece of a far edge of `long`'s faces `faces` ([`keeps_far_edge`] says which edges those are): its
+/// middle lies on one, within `tol`. So a piece of any length is found, wherever it is along the edge,
+/// as where two cuts meet past the far edge and leave a corner of it between them.
+fn ends_on_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body, grown: &[usize], tol: f64) -> Result<bool> {
+    let open = |r: &brep::Brep, faces: &BTreeSet<usize>| -> BTreeSet<usize> {
+        let loops = faces.iter().filter_map(|f| r.faces.get(*f)).flat_map(|f| &f.loops);
+        let edges = loops.flat_map(|l| match l {
+            brep::Loop::Edges { edges } => edges.as_slice(),
+            brep::Loop::Vertex { .. } => &[],
+        });
+        edges.map(|u| u.edge as usize).filter(|e| r.edges.get(*e).is_some_and(|e| e.uses.len() == 1)).collect()
+    };
+    let of_long = open(long.record(), faces);
+    let mut far = Vec::new();
+    for e in long.edges(tol)?.into_iter().filter(|e| of_long.contains(&e.index)) {
+        let (Some(a), Some(b)) = (e.points.first(), e.points.last()) else { continue };
+        if body.face_at(*a, tol).is_none() && body.face_at(*b, tol).is_none() {
+            far.push(e.index);
+        }
+    }
+    let form = long.ops_body().ok_or_else(|| failed("far edge", "the extension has no solidcore form"))?;
+    let (ops, order) = &*form;
+    for e in open(cut.record(), &grown_in(cut, grown)?) {
+        if point_on_edges(ops, order, &far, edge_middle(cut.record(), e)?, tol)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `cut`, the law strip or the extension `long` cut at a target, still holds part of its
@@ -5637,6 +5669,23 @@ mod tests {
         for opts in [with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true), law(0.0, ExtendLimit::UpToBody(&wall))] {
             let out = extend_surface(&s, &at, &opts).unwrap();
             assert!(rel(area(&out), 101.75) < 1e-9, "{:?}: {}", opts.mode, area(&out));
+        }
+    }
+
+    /// The same two edges and wall, the wall's corner at (2.5 + h/2, h) for several heights h: 80 below
+    /// y = 0 and ∫₀ʰ (6.5 + y/2) dy above it. An extension that ends just short of the corner, however
+    /// little of its far edge is left between the two cuts, goes on: none loses the corner.
+    #[test]
+    fn two_edges_up_to_a_wall_keep_the_corner_at_any_height() {
+        let s = with_a_leg();
+        let at = [Vec3::new(2.0, 1.0, 0.0), Vec3::new(-1.0, 2.0, 0.0)];
+        for h in [3.0, 3.25, 3.5, 3.75, 4.0, 4.25, 4.5, 4.75] {
+            let wall = wall_along(&[(2.85, 0.7), (2.5 + h / 2.0, h), (-1.0, h)]);
+            for opts in [with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true), law(0.0, ExtendLimit::UpToBody(&wall))] {
+                let out = extend_surface(&s, &at, &opts).unwrap_or_else(|e| panic!("{h} {:?}: {e}", opts.mode));
+                let want = 80.0 + 6.5 * h + h * h / 4.0;
+                assert!(rel(area(&out), want) < 1e-9, "{h} {:?}: {} vs {want}", opts.mode, area(&out));
+            }
         }
     }
 
