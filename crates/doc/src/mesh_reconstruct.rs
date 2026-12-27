@@ -110,10 +110,29 @@ fn built(fitted: &Reconstruction, source: &Mesh) -> Result<Reconstructed, Kernel
 /// ([`mesh_shape::stray`]).
 ///
 /// # Errors
-/// The body does not mesh, or the work was cancelled.
+/// The body or one of its faces ([`without_triangles`]) does not mesh, or the work was cancelled.
 fn stray(body: &Body, source: &Mesh, tolerance: f64) -> Result<Option<Stray>, KernelError> {
     let made = body.mesh(&MeshTolerance::chord(tolerance * mesh_shape::CHORD))?;
+    let missing = without_triangles(&made, body.face_count());
+    if missing > 0 {
+        return Err(KernelError::Invalid(format!(
+            "{missing} of the reconstructed solid's faces could not be compared with the mesh, so it may not be the same shape: use another tolerance, or convert the mesh with the Standard method instead"
+        )));
+    }
     mesh_shape::stray(source, &made, tolerance, &OnThreads).map_err(|_| KernelError::Failed("measuring the reconstructed solid cancelled".into()))
+}
+
+/// How many of a body's `faces` have no triangle in its mesh `made`. [`Body::mesh`] leaves out a face it cannot mesh
+/// and gives the others, and what is left out is compared with nothing: a small face that is off, or that lies close
+/// beside another, would pass unseen (#36372 review).
+fn without_triangles(made: &Mesh, faces: usize) -> usize {
+    let mut meshed = vec![false; faces];
+    for &face in &made.tri_face {
+        if let Some(seen) = usize::try_from(face).ok().and_then(|f| meshed.get_mut(f)) {
+            *seen = true;
+        }
+    }
+    meshed.iter().filter(|seen| !**seen).count()
 }
 
 /// The kernel's pool for the measurement, which stops on Cancel: before its next piece, and within a long one.
@@ -227,6 +246,21 @@ mod tests {
             mesh.triangles.extend([[i, j, n + j], [i, n + j, n + i], [2 * n, j, i], [2 * n + 1, n + i, n + j]]);
         }
         mesh
+    }
+
+    /// (#36372 review) A face the kernel could not mesh is counted, whichever it is, since nothing of it is compared: a
+    /// block's six faces are all there, and without the triangles of its first, its last or both, one or two are missing.
+    #[test]
+    fn a_face_without_triangles_is_not_taken_as_compared() {
+        let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 20.0, 10.0)).unwrap();
+        let whole = block.mesh(&MeshTolerance::chord(0.01)).unwrap();
+        assert_eq!((block.face_count(), without_triangles(&whole, 6)), (6, 0));
+        for gone in [vec![0], vec![5], vec![0, 5]] {
+            let mut part = whole.clone();
+            let kept = whole.triangles.iter().zip(&whole.tri_face).filter(|(_, f)| !gone.contains(*f));
+            (part.triangles, part.tri_face) = kept.map(|(t, f)| (*t, *f)).unzip();
+            assert_eq!(without_triangles(&part, 6), gone.len(), "without {gone:?}");
+        }
     }
 
     /// (#36372) A solid is measured against its mesh from both sides, so what it lost and what it gained are both
