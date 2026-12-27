@@ -742,3 +742,31 @@ fn a_patch_does_not_move_to_a_neighbour_that_shares_a_side() {
         assert_eq!(patch_error(&s).is_some(), own.contains(&leg), "side {side} of {own:?} without {leg}");
     }
 }
+
+/// The square's corners ride the parameter `r`, the round hole stays at z = 0 (#42298).
+fn patched_square_with_hole() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({ "name": "r", "expression": "0 mm" }));
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    let c = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+    for k in 0..c.len() {
+        let [a, b] = [c[k], c[(k + 1) % c.len()]];
+        run(&mut s, "sketch.line3d", json!({ "points": [[a[0], a[1], "0 mm + r"], [b[0], b[1], "0 mm + r"]] }));
+    }
+    run(&mut s, "sketch.arc3d", json!({ "start": [5, 0, 0], "through": [0, 5, 0], "end": [-5, 0, 0] }));
+    run(&mut s, "sketch.arc3d", json!({ "start": [-5, 0, 0], "through": [0, -5, 0], "end": [5, 0, 0] }));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+    s
+}
+
+#[test]
+fn a_patch_whose_hole_leaves_its_plane_says_so() {
+    let mut s = patched_square_with_hole();
+    let out = s.execute("parameters.change", &json!({ "name": "r", "expression": "10 mm" }));
+    let told = match &out {
+        Ok(v) => v.to_string(),
+        Err(e) => e.to_string(),
+    };
+    assert!(told.contains("a hole this patch was made with"), "{told}");
+}

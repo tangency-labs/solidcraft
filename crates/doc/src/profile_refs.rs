@@ -286,7 +286,8 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
         let nth = now.iter().take(i).filter(|other| *other == curves).count();
         let exact = now.iter().enumerate().any(|(k, other)| k != i && within(other, curves));
         let curves = curves.iter().map(|id| id.to_string()).collect();
-        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves, nth, exact, last: last.clone() })
+        let holes = ss.profiles_3d.get(i)?.hole_curves.clone();
+        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves, nth, exact, last: last.clone(), holes })
     });
     named.collect::<Option<Vec<_>>>().unwrap_or_default()
 }
@@ -339,6 +340,16 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
     let twice = |k: usize, at: usize| found.iter().enumerate().any(|(other, f)| other != k && *f == Some(at));
     let unsure = |k: usize, at: usize| indices.get(k).and_then(|&i| named(k, i)).is_some_and(|l| patch_loop_mostly_new(ss, l, at));
     found.iter().enumerate().map(|(k, f)| f.filter(|&at| !(twice(k, at) && unsure(k, at)))).collect()
+}
+
+/// Whether a hole `saved` had is still drawn but the loop at `found` has no hole with any of its
+/// curves. A hole whose curves are all gone was deleted, so filling it is what was asked for.
+pub fn patch_loop_lost_hole(ss: &SolvedSketch, saved: &Loop3d, found: usize) -> bool {
+    let Some(now) = ss.profiles_3d.get(found) else { return false };
+    saved.holes.iter().any(|hole| {
+        let ids: BTreeSet<&str> = hole.iter().map(String::as_str).collect();
+        !curves_left(ss, &ids).is_empty() && !now.hole_curves.iter().flatten().any(|id| ids.contains(id.as_str()))
+    })
 }
 
 /// Those of `curves` the sketch still has, other than as construction.

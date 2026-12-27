@@ -147,6 +147,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             ),
                         );
                     }
+                    if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i) && crate::patch_loop_lost_hole(ss, l, at)) {
+                        return Err(DocError::Invalid(format!(
+                            "a hole this patch was made with is no longer in its loop in sketch `{}` (it may have left the loop's plane): move it back, or edit the patch and pick its boundary again",
+                            ss.name
+                        )));
+                    }
                     made.push(kernel::patch_region(&p.plane, &p.region)?);
                 }
             }

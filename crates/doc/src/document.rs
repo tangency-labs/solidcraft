@@ -383,6 +383,10 @@ pub struct Loop3d {
     /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub last: std::collections::BTreeMap<String, u64>,
+    /// The curve ids of each of its holes, each once, sorted. A hole whose curves are still drawn
+    /// but that the loop no longer has (the outline moved out of its plane) fails the patch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<String>>,
 }
 
 impl Loop3d {
