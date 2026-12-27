@@ -51,6 +51,9 @@ supplies an owned scratch session and adopts its edits only after a successful c
    was before that command, and the run goes on. A feature that fails to compute is not a refusal
    either: the command's reply carries the feature and its `error`, and the run goes on. The plugin
    can delete the feature or change it until it computes.
+   The additive `folder-errors@0.1` capability makes an absent declared folder grant
+   catchable for direct `files` calls, using the existing `permission-denied` result;
+   other refusals retain the transaction policy above.
 6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
    is suppressed), no feature may fail that did not fail the same way before the run, and the call
    must remain within its budget. Only then are the native results accepted as one undo step.
@@ -151,7 +154,17 @@ and pass them to the session and its worker copies; the plugins folder's grant s
 that id's stored grants with the manifest's requests; another plugin's grants never apply.
 A hand-installed package with no grant record receives no groups or folders. Removing a package
 through `plugin.remove` deletes its grant record; `plugin.revoke` deletes the record and keeps the
-package. These are host preferences, never design data.
+package. `plugin.approve` replaces the approvals for an installed package without
+reinstalling it, using the same validation and an exact reviewed package hash.
+Preferences > Plugins exposes folder addition, replacement, and removal through
+this command. These are host preferences, never design data.
+
+`file-dialogs@0.1` enables entry input properties annotated with
+`x-solidcraft-file-dialog: "open"` or `"save"`. The UI passes a typed selected or
+cancelled value and consent for one file for that invocation. The direct `files`
+interface uses that property's name and an empty relative path. Programmatic calls
+supply a path under existing approval and never open dialogs. See
+[one-run file access](plugins.md#open-or-save-one-file-for-an-entry-run).
 
 `doc.info` (group `doc`, effect `read`) reports the design a run started on, as it was before the
 run: `path`, `read_only`, `unsaved`, `disk` and `document_id`. `run_package` records them in

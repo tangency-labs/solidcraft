@@ -3567,6 +3567,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "render.batch"
             | "plugin.run"
             | "plugin.install"
+            | "plugin.approve"
             | "plugin.remove"
             | "plugin.revoke"
             | "view.quick_measure"
