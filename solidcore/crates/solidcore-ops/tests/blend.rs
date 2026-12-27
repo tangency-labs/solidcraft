@@ -46927,3 +46927,52 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #39522 (review): the same at a wall thicker than the round's radius less a hair, and in a small
+/// block with a peak close to the round's end. The rule for a foot under a leaning wall, which reads
+/// the corner of two insets, was asked for here too and kept the round's last piece, whose inset has
+/// closed to nothing: 36 of 116 such shells were refused, these two among them. The piece runs on
+/// smoothly into the round before it and goes by its normal alone.
+///
+/// The first volume is the block's less the cavity's, integrated as in
+/// `a_part_with_a_dip_in_a_variable_round_shells`. In the second the radius changes by 0.15 within
+/// 0.75 mm, so the round is no longer a circle's section across the edge: that integral gives
+/// 1272.175, and the builds before #39522 1272.184.
+#[test]
+fn a_shell_passes_the_last_piece_of_a_varying_round() {
+    all_fixes();
+    for (size, radii, wall, closed, want) in [
+        (
+            [100.0, 60.0, 40.0],
+            [3.301, 3.3, 3.301],
+            3.15,
+            true,
+            70_292.045,
+        ),
+        (
+            [24.0, 15.0, 18.0],
+            [1.874, 2.024, 1.874],
+            0.776,
+            false,
+            1272.184,
+        ),
+    ] {
+        let b = make_box([0.0; 3], size).unwrap();
+        let e = edge_at(&b, [0.0, size[1] / 2.0, size[2]]);
+        let start = vertex_at(&b, [0.0, 0.0, size[2]]);
+        let knots = [0.0, 0.0, 0.05, 1.0, 1.0];
+        fillet_variable(&b, e, start, 1, &knots, &radii).unwrap();
+        let order = b.own_order();
+        let boxes = b.face_boxes(&order).unwrap();
+        let below = boxes.iter().position(|[_, high]| high[2] < 0.1);
+        let open: Vec<usize> = below.filter(|_| !closed).into_iter().collect();
+        solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &open, -wall),
+            Result::is_ok,
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size:?}");
+        let got = volume(&b);
+        assert!((got - want).abs() < 2e-3, "{size:?}: {got}, want {want}");
+    }
+}

@@ -354,6 +354,26 @@ fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, histor
     Err(failed(name, what, detail))
 }
 
+/// (#34749 review) `attempt`, the offset `name` of `b`, and where it is refused and an edge or a corner
+/// of it was made by the rules of #34749 for them, the same without those rules
+/// ([`solidcore_ops::session::settling_offset_edges`]): a wall whose corners are close to what they
+/// may leave open can build either way only. The first refusal is the one shown where neither builds.
+/// A result whose check is left to the end of the feature is checked here for that, and only where
+/// such an edge was taken.
+/// Pinned by `walls_of_crowned_six_sided_patches_build_on_both_sides` and
+/// `a_crowned_patch_keeps_the_walls_it_had` (engine).
+fn either_offset_edges(name: &str, b: &Body, attempt: impl FnMut() -> Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
+    let deferred = crate::validation::step() == crate::validation::Step::Defer;
+    let refused = |made: &Result<(Body, Option<History>)>| match made {
+        Err(e) => !ends_the_search(e) && !stopped(),
+        Ok((body, history)) if deferred => smlib_operand_ordered(b)
+            .and_then(|(sb, _)| check_result(name, b, &sb, body, history))
+            .is_err_and(|e| crate::validation::is_result_only_check_refusal(&e)),
+        Ok(_) => false,
+    };
+    solidcore_ops::session::settling_offset_edges(attempt, |made| !refused(made))
+}
+
 /// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
 /// it and a rim edge of the sheet runs over several spans, the thicken with those edges cut at
 /// their joints (a side wall per span), if that one passes; else `first` as it was. Tried once.
@@ -958,8 +978,10 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     }
     let closed = !b.is_surface();
     let wall = Some(thickness.abs());
-    let first = run("thicken", b, wall, |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
-    let made = if closed { first } else { wall_per_span(b, thickness, symmetric, first) };
+    let made = either_offset_edges("thicken", b, || {
+        let first = run("thicken", b, wall, |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
+        if closed { first } else { wall_per_span(b, thickness, symmetric, first) }
+    });
     // A flat sheet tens of metres wide can be refused for the fit of its own trims, or get a wall
     // that is off, with no message (#34865): it is tried once more with them lifted onto its plane
     // exactly. Only then, as the walls come out in other faces (a round one whole, not in halves),
@@ -1102,7 +1124,7 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
     if !(distance.is_finite() && distance.abs() > 1e-9 && distance.abs() <= 1e6) {
         return Err(KernelError::Invalid("the offset distance must be non-zero and at most 1e6 mm".into()));
     }
-    let (r, h) = run("offset", b, None, |s| s.offset_solid(distance, round))?;
+    let (r, h) = either_offset_edges("offset", b, || run("offset", b, None, |s| s.offset_solid(distance, round)))?;
     let h = h.map(|mut h| {
         for f in &mut h.faces {
             if f.change == Change::Kept && f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, .. })) {

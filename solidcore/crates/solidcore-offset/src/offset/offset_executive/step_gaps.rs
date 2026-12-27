@@ -2194,15 +2194,19 @@ impl OffsetExecutive {
         // Not in the run that closes the narrow gaps too (#37182): it is made because a corner
         // grown over both ends did not merge, so there every gap past the tolerance is bridged.
         // The corner's offsets on the other faces are closed the same way, or none is
-        // ([`Self::grown_corners`], #40644).
+        // ([`Self::grown_corners`], #40644). An offset as traced
+        // ([`OffsetEdges`](crate::kernel::OffsetEdges)) grows none.
+        let offset_edges = kernel.contact_readings().offset_edges();
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
         if self.loop_gaps == LoopGaps::PastTenTolerances
+            && !offset_edges.are_as_traced()
             && gap_length <= tolerance_gap(b)
             && original_vertex.is_none_or(|v| self.corner_grows.get(&v) != Some(&false))
             && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
         {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
+            offset_edges.note_changed();
             return Ok(None);
         }
 

@@ -48,9 +48,6 @@ use std::rc::Rc;
 /// down or run on differs from itself by rounding alone.
 const SAME: f64 = 1e-6;
 
-/// The operation a cancellation names.
-const OP: &str = "query::contact::own_inset";
-
 /// How many parts of a base [`keeps_off`] looks at for one pair of pieces: past that nothing is
 /// told of the pair, and it is cut. Only those over the rectangle of the pair are opened.
 const MAX_PARTS: usize = 1 << 12;
@@ -268,6 +265,10 @@ impl Lines {
 
 /// The condition of the module docs: whether no point the base `all` has over the parameters of `s` is
 /// nearer to the inset over `a`, `above` it on its `side`, than `above`.
+///
+/// # Errors
+///
+/// Those of the arithmetic; a cancellation.
 pub(super) fn keeps_off(
     k: &Kernel,
     all: &Rc<Part>,
@@ -299,7 +300,7 @@ pub(super) fn keeps_off(
         let Some(part) = work.pop() else {
             return Ok(true);
         };
-        k.check_cancelled(OP)?;
+        k.check_cancelled(super::clearance::OP)?;
         if !meets(part.uv, rect) {
             continue;
         }

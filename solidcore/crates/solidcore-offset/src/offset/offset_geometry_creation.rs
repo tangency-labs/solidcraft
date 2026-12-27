@@ -3417,6 +3417,10 @@ fn drop_repeated_pieces(
     tol: f64,
 ) -> Result<()> {
     const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
+    let offset_edges = k.contact_readings().offset_edges();
+    if offset_edges.are_as_traced() {
+        return Ok(());
+    }
     let mut later = 1;
     // whether a piece was dropped for each of them
     let mut stands = vec![false; ssi.curves_3d.len()];
@@ -3438,6 +3442,7 @@ fn drop_repeated_pieces(
             later += 1;
             continue;
         };
+        offset_edges.note_changed();
         let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(f64::INFINITY);
         // the pieces after the dropped one move down by one. With the later piece dropped,
         // `later` names the next piece not yet compared; with the earlier one dropped, the
@@ -12318,7 +12323,9 @@ impl OffsetGeometryCreation {
                     // before the branch point belongs to all of them and the intersector gives
                     // it to any one, so which of them a neighbour bounds tells nothing.
                     let nearer = match min_curve {
-                        Some((best, _, _)) => {
+                        Some((best, _, _))
+                            if !k.contact_readings().offset_edges().are_as_traced() =>
+                        {
                             let uses = [offset_edgeuse, other_offset_edgeuse];
                             let copies = match &copies {
                                 Some(c) => c,
@@ -12331,9 +12338,14 @@ impl OffsetGeometryCreation {
                                 tol,
                             )?
                         }
-                        None => None,
+                        _ => None,
                     };
-                    if nearer.unwrap_or((my_dropped, dist) < (min_dropped, min_dist)) {
+                    // (an operation refused with this is done again without it)
+                    let as_bounded = (my_dropped, dist) < (min_dropped, min_dist);
+                    if nearer.is_some_and(|nearer| nearer != as_bounded) {
+                        k.contact_readings().offset_edges().note_changed();
+                    }
+                    if nearer.unwrap_or(as_bounded) {
                         min_curve = Some((c3, uv1, uv2));
                         min_dropped = my_dropped;
                         min_dist = dist;

@@ -1400,8 +1400,14 @@ impl Context {
             sys_notify_callback,
             ..
         } = &mut *self;
-        for held in late_notifications.iter_mut() {
-            if HeldEdit::standing(&held.edits) != Standing::Kept || std::thread::panicking() {
+        // How each stands, the newest asked first. An edit inside another is kept only with it, and
+        // the other can be kept in another thread meanwhile: asked for first, the older call was
+        // passed over as open, and the newer one, kept by then, told before it (#39522 review).
+        let kept = |held: &HeldCalls| HeldEdit::standing(&held.edits) == Standing::Kept;
+        let mut kept: Vec<bool> = late_notifications.iter().rev().map(kept).collect();
+        kept.reverse();
+        for (held, kept) in late_notifications.iter_mut().zip(kept) {
+            if !kept || std::thread::panicking() {
                 continue;
             }
             let its_own =
