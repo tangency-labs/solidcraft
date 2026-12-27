@@ -583,6 +583,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
 
 /// What stands up on a carried face ([`raised`]).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about one face
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane ([`run_on_in_plane`]).
     pub faces: Vec<FaceId>,
@@ -848,7 +849,9 @@ fn crosses_smooth_boundary(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<
         if plane_normal(k, b, next, tol)?.is_some() {
             continue;
         }
-        if tangent_all_along(k, b, e, (1.0_f64 - SMOOTH).acos())? == Some(Tangency::Tangent) {
+        if tangent_all_along(k, b, e, crate::math::det::acos(1.0 - SMOOTH))?
+            == Some(Tangency::Tangent)
+        {
             return Ok(true);
         }
     }
