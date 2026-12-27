@@ -146,6 +146,8 @@ fn equation(p: &Value, cmd: &str, old: Option<&EquationCurve>) -> Result<Equatio
         // A curve saved before plain numbers read degrees keeps its mark through an edit
         // (#19630): its formulas were written for radians, and stay where they were.
         radians_trig: old.is_some_and(|o| o.radians_trig),
+        // And one brought from a design in another unit keeps reading its numbers in that unit.
+        units: old.and_then(|o| o.units.clone()),
     };
     sketch_equation::check(&eq).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(eq)
