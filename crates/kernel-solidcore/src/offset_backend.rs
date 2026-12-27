@@ -514,6 +514,11 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
+    // Before that, one that left a hair of an offset closing to a point, and is refused for the pole
+    // the hair makes there, is made once more with it carried on (#40953): once, and not for the
+    // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
+    // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
+    // certified run too.
     //
     // What a try after the first refusal leaves: a wall that builds; a stop, an internal failure or
     // a defect of its own, which is the answer (#34749, #35649 review); else the first refusal, with its words, its
@@ -528,8 +533,26 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             answer => answer,
         }
     };
-    let attempt = |t: f64| {
-        let without_touching_rules = match settled(t, ShellRules::Usual) {
+    let attempt = |t: f64, further: bool| {
+        let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
+        let mut usual = settled(t, ShellRules::Usual);
+        if let Err(first) = usual {
+            let pole = further && crate::validation::left_a_pole(&first.0);
+            usual = if pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
+                if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                    crate::rigor::worded_by_rigor();
+                    return Err(first);
+                }
+                match retried(first, &|| once(t, ShellRules::ClosingHairs)) {
+                    // the answer, before any other rules are tried, as below
+                    Err(end) if ends_the_search(&end.0) => return Err(end),
+                    stands => stands,
+                }
+            } else {
+                Err(first)
+            };
+        }
+        let without_touching_rules = match usual {
             Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
                 match retried(first, &|| solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t, ShellRules::Usual))) {
                     // the answer, before any other rules are tried (#39522 review)
@@ -558,14 +581,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // The first of `walls` that builds. A stop, an internal failure or a defect of a thinner wall's
     // try ends the search as a wall that builds does, and is the answer (#34749, #35649 review).
     let first_built = |walls: &[f64]| {
-        let found = crate::par::first_beside(walls, |&wall| match attempt(wall) {
+        let found = crate::par::first_beside(walls, |&wall| match attempt(wall, false) {
             Ok(_) => Some(Ok(wall)),
             Err(refusal) if ends_the_search(&refusal.0) => Some(Err(refusal.0)),
             Err(_) => None,
         });
         found.transpose()
     };
-    let ((r, h), walls) = match attempt(thickness) {
+    let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
         // a stopped or internally failed run, or a defect, tries no thinner wall: that is the answer
         Err(refusal) if ends_the_search(&refusal.0) => return Err(refusal.0),

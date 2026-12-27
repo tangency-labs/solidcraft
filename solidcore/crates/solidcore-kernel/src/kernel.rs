@@ -329,6 +329,15 @@ impl TraceEnds {
     }
 }
 
+/// Whether a trimmed offset is carried on where the hair of it left past a knot closes to a point
+/// (not upstream, tangency-labs/solidcraft#40953), and whether one was left as it is that could be.
+/// A clone notes into the same record, as with [`TraceEnds`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClosingHairs {
+    carried_on: bool,
+    left: Arc<AtomicBool>,
+}
+
 /// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
 /// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
 /// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
@@ -386,6 +395,57 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    grazes: Grazes,
+}
+
+/// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
+/// both, by how far apart the edge's angles to the face show them to be, or only where the points
+/// are within half of that (not upstream, tangency-labs/solidcraft#37299 and #39190). Either can be
+/// the way that builds: kept apart they can leave an edge shorter than its tolerance, and one
+/// vertex for both can swallow the piece of the edge between them. So an operation that is refused
+/// with them apart, and kept some apart, is done again with them shared. A clone notes into the
+/// same record.
+#[derive(Clone, Debug, Default)]
+pub struct Grazes {
+    shared: bool,
+    kept_apart: Arc<AtomicBool>,
+}
+
+impl Grazes {
+    /// The two crossings share a vertex wherever one can hold both.
+    #[must_use]
+    pub fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::shared`].
+    #[must_use]
+    pub const fn are_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Whether two crossings that one vertex can hold are to share it; notes that they were kept
+    /// apart where they are not.
+    pub(crate) fn share_a_vertex(&self) -> bool {
+        if !self.shared {
+            self.note_kept_apart();
+        }
+        self.shared
+    }
+
+    /// Notes that two crossings one vertex could hold were kept apart.
+    pub fn note_kept_apart(&self) {
+        self.kept_apart.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether two crossings one vertex could hold were kept apart.
+    #[must_use]
+    pub fn kept_apart(&self) -> bool {
+        self.kept_apart.load(Ordering::Relaxed)
+    }
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -550,6 +610,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_grazes(self, grazes: &Grazes) -> Self {
+        Self {
+            grazes: grazes.clone(),
+            ..self
+        }
+    }
+
+    /// How an edge's two crossings of a face it grazes are held.
+    pub(crate) const fn grazes(&self) -> &Grazes {
+        &self.grazes
     }
 
     /// What these do with the crossings a curve's solve left out.
@@ -828,6 +903,11 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
+    /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
+    /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
+    /// is of the B-reps this kernel is working on. Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) face_outline_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
@@ -935,6 +1015,10 @@ pub struct Caches {
     /// end point it stops just short of, and whether one was left short
     /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
     pub(crate) trace_ends: TraceEnds,
+    /// Not upstream (tangency-labs/solidcraft#40953): whether a hair of an offset that closes to a
+    /// point is carried on, and whether one was left ([`Kernel::with_closing_hairs`]).
+    /// Crate-private: not a kernel option.
+    pub(crate) closing_hairs: ClosingHairs,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -948,6 +1032,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            face_outline_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             sample_long_trim_raise: false,
@@ -965,6 +1050,7 @@ impl Default for Caches {
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             trace_ends: TraceEnds::default(),
+            closing_hairs: ClosingHairs::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -992,6 +1078,7 @@ impl Caches {
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
+            closing_hairs: self.closing_hairs.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
@@ -3828,6 +3915,7 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
+                closing_hairs: k.caches.closing_hairs.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -4168,6 +4256,36 @@ impl Kernel {
         let out = f(self);
         self.caches.trace_ends = held;
         (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with every hair of a trimmed offset that closes to a point carried on until it does
+    /// not (`carried_on`) or left as it is, and gives with its result whether one was left; then
+    /// restores the previous mode (tangency-labs/solidcraft#40953). Carrying one on moves where the
+    /// walls beside it meet, so it is for a shell refused without it.
+    pub fn with_closing_hairs<T>(
+        &mut self,
+        carried_on: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let hairs = ClosingHairs {
+            carried_on,
+            left: Arc::default(),
+        };
+        let left = Arc::clone(&hairs.left);
+        let held = std::mem::replace(&mut self.caches.closing_hairs, hairs);
+        let out = f(self);
+        self.caches.closing_hairs = held;
+        (out, left.load(Ordering::Relaxed))
+    }
+
+    /// Whether a hair of an offset that closes to a point is to be carried on
+    /// ([`Self::with_closing_hairs`]); else it is noted as left.
+    pub(crate) fn carries_closing_hair_on(&self) -> bool {
+        let hairs = &self.caches.closing_hairs;
+        if !hairs.carried_on {
+            hairs.left.store(true, Ordering::Relaxed);
+        }
+        hairs.carried_on
     }
 
     /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
