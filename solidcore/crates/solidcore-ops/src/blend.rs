@@ -82,7 +82,7 @@ use solidcore::blend::fillet_executive::session::{
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 pub use solidcore::blend::fillet_law::RoundSection;
-use solidcore::blend::fillet_law::{ProofWork, RunOn};
+use solidcore::blend::fillet_law::{ProofWork, RoundingLetBy, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -1458,7 +1458,10 @@ enum JointSides {
 fn with_joint_sides<T>(mut run: impl FnMut(JointSides) -> (Result<T>, bool)) -> Result<T> {
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match run(JointSides::Kept) {
-        (Err(e), true) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+        (Err(e), true)
+            if !trimming_at_end_rims()
+                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+        {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
             crate::attempts::run("ops.blend.roll_over_at_joints", || {
@@ -1570,25 +1573,30 @@ impl ConcaveTrim {
     /// failure). All of it with the sides at joints as [`with_joint_sides`] says, and once more
     /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        or_at_a_looser_tolerance(|| {
-            with_joint_sides(|sides| {
-                let trim = Self::on().joining(sides);
-                let mut kept = false;
-                let made = match f(&trim) {
-                    Err(e)
-                        if trim.taken.get()
-                            && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-                    {
-                        let untrimmed = Self::with(false).joining(sides);
-                        let made = f(&untrimmed);
-                        kept = untrimmed.kept_at_a_joint.get();
-                        made
-                    }
-                    other => other,
-                };
-                (made, kept || trim.kept_at_a_joint.get())
-            })
-        })
+        then_at_end_rims(
+            || {
+                or_at_a_looser_tolerance(|| {
+                    with_joint_sides(|sides| {
+                        let trim = Self::on().joining(sides);
+                        let mut kept = false;
+                        let made = match f(&trim) {
+                            Err(e)
+                                if trim.taken.get()
+                                    && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                            {
+                                let untrimmed = Self::with(false).joining(sides);
+                                let made = f(&untrimmed);
+                                kept = untrimmed.kept_at_a_joint.get();
+                                made
+                            }
+                            other => other,
+                        };
+                        (made, kept || trim.kept_at_a_joint.get())
+                    })
+                })
+            },
+            ends_the_work,
+        )
     }
 }
 
@@ -2295,6 +2303,7 @@ fn pass_on(
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
+        s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
         s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
@@ -2361,6 +2370,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+            END_RIMS.with(|c| c.set(EndRims::Watching(true)));
         }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
@@ -4089,12 +4101,17 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let made = or_with_trace_ends_closed(|| {
-        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
-    });
+    let made = then_at_end_rims(
+        || {
+            or_with_trace_ends_closed(|| {
+                kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+                blend_impl_tried(
+                    body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+                )
+            })
+        },
+        ends_the_work,
+    );
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -4114,10 +4131,12 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
         )
     };
     match noting_knot_stops(&run) {
-        (Err(refused), true) if !ends(&refused) => match without_knot_stops(&run) {
-            Err(e) if !ends(&e) => Err(refused),
-            made => made,
-        },
+        (Err(refused), true) if !ends(&refused) && !trimming_at_end_rims() => {
+            match without_knot_stops(&run) {
+                Err(e) if !ends(&e) => Err(refused),
+                made => made,
+            }
+        }
         (made, _) => made,
     }
 }
@@ -5210,6 +5229,83 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
+/// (not upstream, #32426) Whether this thread's blends trim an open concave round by the rim
+/// beside its end wall ([`FilletSession::set_end_rim_trim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndRims {
+    /// Outside [`then_at_end_rims`]: no.
+    Off,
+    /// No, on the first try; `true` once a session's rail left its face across such a rim
+    /// ([`FilletSession::passed_end_rim`]).
+    Watching(bool),
+    /// Yes: the second try.
+    Trimmed,
+}
+
+thread_local! {
+    static END_RIMS: std::cell::Cell<EndRims> = const { std::cell::Cell::new(EndRims::Off) };
+}
+
+/// `run` as it is without the end-rim trim; only where all of it is refused, and a rail left
+/// its face across a rim beside an end wall, `run` again with the trim. Where that does not
+/// build either, the first refusal stands. So the trim changes no blend that builds without it:
+/// a caller with ways of its own past a blend's refusal runs them all inside this, since inside
+/// it a blend refused is refused at once, and tries no trim itself. `stops`: whether an error is
+/// no refusal but the end of the work (a cancellation).
+///
+/// # Errors
+/// `run`'s.
+pub fn then_at_end_rims<T, E>(
+    run: impl Fn() -> std::result::Result<T, E>,
+    stops: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    struct Restore(EndRims);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            let _ = END_RIMS.try_with(|c| c.set(before));
+        }
+    }
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+        return run();
+    }
+    let _restore = Restore(EndRims::Off);
+    END_RIMS.with(|c| c.set(EndRims::Watching(false)));
+    let refused = match run() {
+        Err(e) if !stops(&e) => e,
+        done => return done,
+    };
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Watching(true) {
+        return Err(refused);
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    END_RIMS.with(|c| c.set(EndRims::Trimmed));
+    match run() {
+        Err(e) if !stops(&e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        done => done,
+    }
+}
+
+/// Whether `e` ends a blend's work rather than refusing it.
+const fn ends_the_work(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+    )
+}
+
+/// Whether this is the second try of [`then_at_end_rims`]: a blend's other second tries are not
+/// made inside it, so that no two of them multiply.
+fn trimming_at_end_rims() -> bool {
+    END_RIMS
+        .try_with(std::cell::Cell::get)
+        .is_ok_and(|state| state == EndRims::Trimmed)
+}
+
 /// Which try at a blend this thread is in ([`or_with_trace_ends_closed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TraceTry {
@@ -5266,7 +5362,7 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
 /// not build the first refusal stands. A blend inside a blend is part of its try.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if trace_try() != TraceTry::Outside {
+    if trace_try() != TraceTry::Outside || trimming_at_end_rims() {
         return run();
     }
     let refused = match in_trace_try(TraceTry::First, &run) {
@@ -5341,7 +5437,7 @@ fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRoll
 /// again: one blend more for such a failure, none otherwise. A blend inside a blend is part of
 /// its try.
 fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if wall_rolls() != WallRolls::Outside {
+    if wall_rolls() != WallRolls::Outside || trimming_at_end_rims() {
         return run();
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -5438,7 +5534,7 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 
 /// The two tries of [`or_at_a_looser_tolerance`].
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if tolerance_try() != ToleranceTry::Outside {
+    if tolerance_try() != ToleranceTry::Outside || trimming_at_end_rims() {
         return run();
     }
     let refused = match in_tolerance_try(ToleranceTry::First, &run) {
@@ -14489,8 +14585,29 @@ fn variable_chain(
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
 ) -> Result<()> {
-    let once = || variable_chain_once(body, edges, start, (degree, knots, radii), with);
-    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
+    let law = (degree, knots, radii);
+    // the plain attempt is the round in strips, as every round was before #39682: the only try
+    // with its corners after the trim
+    let once = || {
+        variable_chain_once(
+            body,
+            edges,
+            start,
+            law,
+            with,
+            true,
+            &RoundingLetBy::default(),
+        )
+    };
+    let run = || {
+        or_with_trace_ends_closed(|| {
+            divided_where_refused_as_one(body, |divides, let_by| {
+                law_corners_or_as_before(body, || {
+                    variable_chain_once(body, edges, start, law, with, divides, let_by)
+                })
+            })
+        })
+    };
     or_with_wider_crossings(
         body,
         || or_with_corners_after_the_trim(body, run, once),
@@ -14505,6 +14622,8 @@ fn variable_chain_once(
     start: [f64; 3],
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+    divides: bool,
+    let_by: &RoundingLetBy,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
@@ -14553,7 +14672,12 @@ fn variable_chain_once(
                     };
                     let laws = laws
                         .into_iter()
-                        .map(|law| Ok(with(law)?.with_run_on(run_on).with_proof_work(work)))
+                        .map(|law| {
+                            Ok(with(law)?
+                                .with_run_on(run_on)
+                                .with_proof_work(work)
+                                .dividing_at_rounding(divides, let_by))
+                        })
                         .collect::<solidcore::Result<Vec<_>>>()?;
                     let expect = blend_expect(k, b, contract)?;
                     let (r0, r1) = (
@@ -14723,12 +14847,35 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
+    // the plain attempt is the round in strips, as every round was before #39682: the only try
+    // with its corners after the trim
     let once = || {
         fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
+            body,
+            order,
+            edge,
+            start,
+            degree,
+            knots,
+            radii,
+            contract,
+            section,
+            true,
+            &RoundingLetBy::default(),
         )
     };
-    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
+    let run = || {
+        or_with_trace_ends_closed(|| {
+            divided_where_refused_as_one(body, |divides, let_by| {
+                law_corners_or_as_before(body, || {
+                    fillet_variable_once(
+                        body, order, edge, start, degree, knots, radii, contract, section, divides,
+                        let_by,
+                    )
+                })
+            })
+        })
+    };
     or_with_wider_crossings(
         body,
         || or_with_corners_after_the_trim(body, run, once),
@@ -14826,6 +14973,46 @@ fn or_with_corners_after_the_trim<T>(
     }
 }
 
+/// COMPROMISE: `attempt` with its round in one face across every joint of the radius law that
+/// jumps by no more than rounding, and where that is refused, `attempt` again with the round
+/// divided at those joints ([`FilletLaw::divides_at_rounding`]), as before #39682. As one face
+/// some rounds are still refused that build in strips: a loft's whose surface's net doubles back
+/// on itself, a wall's tapering to a hundredth of its radius. The second attempt is made only
+/// where a joint was let by, since the round is the same without one. Where both are refused the
+/// first refusal is the answer. A cancellation, a fuel limit or a body changed meanwhile ends it
+/// at once.
+fn divided_where_refused_as_one<T>(
+    body: &Body,
+    attempt: impl Fn(bool, &RoundingLetBy) -> Result<T>,
+) -> Result<T> {
+    let let_by = RoundingLetBy::default();
+    // the body as the attempt finds it, as in [`law_corners_or_as_before`]
+    let edits = body.edits_now();
+    let first = match attempt(false, &let_by) {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Invariant { .. }
+            | Error::Internal(_)
+            | Error::Argument),
+        ) => return Err(e),
+        Err(e) if let_by.any() => e,
+        made => return made,
+    };
+    match crate::body::expecting_unchanged(body, edits, || attempt(true, &let_by)) {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Invariant { .. }
+            | Error::Internal(_)),
+        ) => Err(e),
+        Err(_) => Err(first),
+        made => made,
+    }
+}
+
 /// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
 /// radius law that the angle test on the round's curves does not see (a jump of the law's slope
 /// too slight for it), `attempt` again with such corners left to that test, as before: the
@@ -14864,6 +15051,8 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    divides: bool,
+    let_by: &RoundingLetBy,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -14916,7 +15105,8 @@ fn fillet_variable_once(
                     let law = FilletLaw::of_radii(degree, knots, radii, reversed)?
                         .with_section(section)
                         .with_run_on(run_on)
-                        .with_proof_work(work);
+                        .with_proof_work(work)
+                        .dividing_at_rounding(divides, let_by);
                     // A seam splits the representation, not the requested round. Give every
                     // continuation its share of one law, rather than ending a variable round
                     // at the seam or repeating the whole law on each piece.
@@ -14981,7 +15171,8 @@ fn fillet_variable_once(
                                 let law = law
                                     .with_section(section)
                                     .with_run_on(run_on)
-                                    .with_proof_work(work);
+                                    .with_proof_work(work)
+                                    .dividing_at_rounding(divides, let_by);
                                 if cornered {
                                     law.keeping_parameter()
                                 } else {

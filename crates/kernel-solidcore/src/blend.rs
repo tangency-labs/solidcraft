@@ -193,15 +193,17 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    let mut gone = Vec::new();
-    let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
-        .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
-        .map(|(b, dropped)| {
-            gone = dropped;
-            b
-        });
-    let b = or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
-    Ok((b, gone))
+    then_at_end_rims(|| {
+        let mut gone = Vec::new();
+        let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
+            .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
+            .map(|(b, dropped)| {
+                gone = dropped;
+                b
+            });
+        let b = or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
+        Ok((b, gone))
+    })
 }
 
 /// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
@@ -391,12 +393,21 @@ pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: Fi
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
+    let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
+    let out = unless_overlapping(body, edges, radius, out);
+    op.end(&out);
+    out
+}
+
+/// [`fillet_removing_rolled`] as it is without the end-rim trim ([`then_at_end_rims`]):
+/// [`rounds_removing`], or last the rounds cut off by square walls.
+fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     let counted = solidcore_ops::square_wall_refusals();
     // last, the rounds cut off by an open run of walls square to their face, after every other
     // answer (solidcore#3466): SMLib's, so a low wall that is not carried on keeps its top edge;
     // not where nothing above was refused for such walls: the same blend would only be refused
     // again ([`solidcore_ops::square_wall_refusals`])
-    let out = match rounds_removing(body, edges, radius, turn) {
+    match rounds_removing(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if solidcore_ops::square_wall_refusals() == counted {
@@ -410,10 +421,24 @@ pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: Fi
             })
         }),
         out => out,
+    }
+}
+
+/// `build`, and only where all of it is refused, `build` again with its concave rounds trimmed by
+/// the rim beside an edge's end wall ([`solidcore_ops::then_at_end_rims`], #32426). `build` holds
+/// every way the application has past SMLib's refusal, so a round one of them builds stays the
+/// one it was. Refused both times: the first refusal, with its code.
+pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    let coded = || {
+        build().map_err(|e| {
+            let code = crate::failure::code_for(&e);
+            Box::new((e, code))
+        })
     };
-    let out = unless_overlapping(body, edges, radius, out);
-    op.end(&out);
-    out
+    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|refused| {
+        let (e, code) = *refused;
+        crate::failure::remember(e, code)
+    })
 }
 
 /// [`fillet_removing_rolled`] within its span, also for each step of [`carried_in_turn`].
