@@ -378,6 +378,8 @@ pub enum CornerEnds {
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    /// ([`Self::crossing_short_lines`])
+    short_lines: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
     hook_turns: HookTurns,
@@ -807,6 +809,44 @@ impl ContactReadings {
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
         self.has(Note::PairTurned)
+    }
+}
+
+/// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
+/// whole of it lies within that reach, and so counts as running along it (not upstream,
+/// tangency-labs/solidcraft#29806), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line crossing the edge. They note into the same record.
+    #[must_use]
+    pub fn crossing_short_lines(&self) -> Self {
+        Self {
+            short_lines: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line crosses the edge ([`Self::crossing_short_lines`]).
+    #[must_use]
+    pub const fn crosses_short_lines(&self) -> bool {
+        self.short_lines
+    }
+
+    /// Notes that such a line was taken as running along its edge.
+    pub fn note_short_line(&self) {
+        self.keep(Note::ShortLine);
+    }
+
+    /// Forgets such lines, for the next operation that notes into the same record.
+    pub fn forget_short_lines(&self) {
+        self.given
+            .fetch_and(!(Note::ShortLine as u32), Ordering::Relaxed);
+    }
+
+    /// Whether such a line was taken as running along its edge, so an operation that failed
+    /// may succeed with it crossing the edge.
+    #[must_use]
+    pub fn had_short_line(&self) -> bool {
+        self.has(Note::ShortLine)
     }
 }
 
@@ -3452,9 +3492,8 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     #[must_use]
     pub fn counts_polls(&self) -> bool {
-        self.polls.is_some()
-            || self.observer.is_some()
-            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.is_some() || token.observer.is_some())
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
