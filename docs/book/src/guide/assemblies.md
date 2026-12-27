@@ -253,6 +253,13 @@ point, its x and y running along the two edges into the face. The edge, the face
 are found again by name, so a bracket set 40 mm in from a panel's corner (a planar joint with
 values `[40, 40, 0]`) stays 40 mm in from that corner when the panel changes size.
 
+In scripts, give a hole as `"circle": [x, y, z]`, with a point on its rim or its centre: a screw
+joined there follows the hole when a parameter moves it. The other forms do something else at a
+hole. `"face"` follows the centre of the whole face. `"edge"` on a round edge is a point on the
+rim, not the centre. `"point"` is fixed in the part and follows nothing. `joint.as_built` without
+`at` is fixed in both parts too. A joint at a fixed point still holds after the hole moves, so it
+shows no error and no conflict, but the screw is beside the hole.
+
 To center a slider in a slot, open **Constrain** and turn on **Center between two faces**.
 Pick the two parallel walls of the slot, then pick the reference on the slider. Pick a plane
 that marks the slider's middle, or turn on **Center the part by two faces** and pick its two
@@ -441,6 +448,9 @@ default), `z` with `axis` also turns one of its axes, and `joints` names the onl
 move (the other joints of a closed loop they are in follow). The answer says whether it
 `reached` the point and how close it got (`error_mm`, `error_deg`), and when it falls short,
 the limits it rests on (`stopped_by_limit`) or the loop that stopped it (`stopped_by_loop`).
+A joint value that an expression sets stays where the expression puts it: the answer names the
+joint and the expression (`stopped_by_expression`), and a drag says so in the status line. Change
+the parameter to move it, or drive the joint, which drops the expression.
 With contact sets on, the joints stop where two parts of a set touch (`stopped_by_contact`), and
 those that leave both parts where they are go on toward the point.
 
@@ -593,8 +603,11 @@ and the point `at` which they touch, or `"loop"` where a closed loop can no long
 `"limit"`), and with `report_gaps` the nearest gap at every sample and the nearest each part came
 to another (`min_gap`). The samples are fine enough that no part passes through another between
 two (or `step` apart), and the first contact is bisected until no part moves more than `refine`
-(0.01 mm by default) across it. Gaps are distances between the parts' tessellations
-(`gap_method: "mesh"`): exact for flat faces, within `gap_tolerance_mm` for curved ones. Pairs
+(0.01 mm by default) across it. The sweep measures solid gaps within a fixed allowance per pair
+at each position. If the solid search runs out of work, it uses the distance between the pair's
+contact triangles at that position. `gap_method` is `"mesh"` if any pair used that distance
+and `"brep"` for solid gaps alone. `gap_tolerance_mm` gives the largest gap error allowance,
+including both bodies' tessellation tolerances when their triangles were used. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
@@ -665,7 +678,8 @@ or corrupt sources keep their previous bodies and are retried next time, without
 other links. The same **Update changed linked designs when a tab comes back** preference controls
 automatic STEP refresh. Use **Break Link** on the
 component to keep an independent copy, or pass `link: false` to `file.insert_step`. Older designs keep their unlinked imports. The web app keeps independent
-copies because uploaded files have no disk source path.
+copies because uploaded files have no disk source path. A packed STEP file (`.stpZ`, `.step.gz`)
+also comes in as an independent copy: unpack it first to link it.
 
 A file that an installed **importer plugin** reads links the same way: **Insert Design** takes it
 (`component.insert_design` with `path`, and `format` and `options` to choose the importer). The
@@ -729,7 +743,12 @@ the assembly; links inside the linked design are broken the same way, so nothing
 When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
-is not brought in (it would add its components a second time; the reply's notices say so). One
+is not brought in (it would add its components a second time; the reply's notices say so, and that
+any configuration table stays in the linked file). A
+[configuration table](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md) of the linked design comes in too when the
+assembly has none, with the link's row active. The reply's notices name anything that could not
+be carried over (folder, placement and weld suppression columns, for one), or, when the assembly has a
+table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
@@ -747,7 +766,9 @@ To send a design with everything it links, use **File → Package…** (`file.pa
 saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
 component with its own history, as **Break Link** brings it, the links are cut and the rebuild
 cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
-since they are the source. The open design, its file and its linked files are not changed, and
+since they are the source. A design has one configuration table: the package keeps its own, or
+takes that of the first linked design that has one, and the reply's notices name the rows of the
+others. The open design, its file and its linked files are not changed, and
 Package refuses to write over the design's own file or a file it links. A linked design that
 can't be read keeps the bodies it last read, without history, and the reply's `not_included`
 (the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
