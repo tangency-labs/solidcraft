@@ -445,5 +445,5 @@ fn a_cylinder_a_hair_past_a_turned_rim_refused_by_0_70_0_builds_on_open() {
     let built = measured(&mut opened);
     assert!(rel(built.0, shared) < 1e-8, "{built:?} against {shared}");
     let state = opened.model.state();
-    assert!(state.body("Part").unwrap().body.is_manifold_solid().unwrap_or(false), "one closed solid");
+    assert!(state.body("Part").unwrap().body.view().unwrap().is_manifold_solid(), "one closed solid");
 }

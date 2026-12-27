@@ -452,6 +452,7 @@ mod tests {
     /// two edges after offsetting, leaving eight free edges and no faces kept apart (#38604).
     #[test]
     fn extended_corners_report_no_gap_when_the_loft_sews_back_together() {
+        use solidcraft_math::{PlaneGeom as _, Seg2Geom as _};
         use solidcraft_values::{Plane, Seg2, Vec2};
         use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
         let section = |x, z| {

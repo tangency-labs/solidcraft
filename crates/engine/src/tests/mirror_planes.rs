@@ -1137,7 +1137,7 @@ fn joined_mirror_saved_piece_survives_merging_and_rebuild() {
         let state = s.model.state();
         assert_eq!(state.bodies.len(), 1);
         let body = &state.body("Block").unwrap().body;
-        assert!(body.is_manifold_solid().unwrap());
+        assert!(body.view().unwrap().is_manifold_solid());
         let measured = solidcraft_kernel::measure(body).unwrap();
         assert!((measured.volume - 84.0).abs() < 1e-6, "{}", measured.volume);
     }
