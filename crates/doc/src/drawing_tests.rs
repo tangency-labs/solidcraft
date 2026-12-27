@@ -2784,9 +2784,9 @@ fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
 
 /// A new drawing's dates are in ISO 8601's form (#22084), which saves nothing; a format chosen is
 /// saved by name and read back, and a name no format has is refused. A drawing saved before it had a
-/// format (its `format_pending` without this change, or format 1) keeps the order its computer writes
-/// dates in, saves that and reads it back, and its rows' dates are as they were. Nothing else of it
-/// changes, and one that already says its format keeps it.
+/// date format (drawing format 35 without this change in its `format_pending`, or format 1) keeps the
+/// order its computer writes dates in, saves that and reads it back, and its rows' dates are as they
+/// were. Nothing else of it changes, and one that already says its format keeps it.
 #[test]
 fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
     use solidcraft_geom::date::DateFormat;
@@ -2817,9 +2817,10 @@ fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
     assert_ne!(refused(&d, |v| v["dates"] = json!("year_week")), "read");
 
     let mut older = new;
-    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "drawing-dates").collect();
-    assert_eq!(before.len() + 1, DRAWING.pending_names().len(), "the change is pending");
-    older["format_pending"] = json!(before);
+    // As a build just before the change saved it: format 35, with the other changes of format 36 in
+    // its list, so this one alone runs as it opens.
+    older["format"] = json!(DRAWING.format_string(35));
+    older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let opened = read(&older).unwrap();
     let mut expected = d.clone();
     expected.dates = DateFormat::Computer;
