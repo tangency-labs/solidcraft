@@ -246,7 +246,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
-                append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
+                append_warning(warning, crate::stitch_text::stitch_open(&name, open));
                 note_shared_edges(&sewn, distance, warning)?;
             }
             let mut out = ModelBody::new(name, sewn, creator);
