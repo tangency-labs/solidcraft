@@ -380,6 +380,14 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
+/// A square in the plane of a carried face, in the frame of its slab, that a blend of `reach` on a
+/// body of `size` stays inside.
+#[must_use]
+pub fn all_round(reach: f64, size: f64) -> [[f64; 2]; 4] {
+    let far = 2.0 * (size + reach);
+    [[-far, -far], [far, -far], [far, far], [-far, far]]
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).

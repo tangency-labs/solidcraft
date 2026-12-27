@@ -1237,7 +1237,7 @@ fn a_blend_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis
         stands.extend(bore.map(|r| upright([31.3, -3.4, -9.0], r, 80.0, "cut")));
         let covered = json!({"base": [31.2, -3.4, -1], "axis": [0, 0, 1], "radius": 0.9, "height": 80, "operation": "cut", "targets": ["T"]});
         for blend in [&round, &chamfer] {
-            let made = [&bare[..], &[hole("cut")], &stands, &[blend.clone()]].concat();
+            let made = [&bare[..], &[hole("cut")], &stands, std::slice::from_ref(blend)].concat();
             let less = [
                 blend.clone(),
                 hole("new"),
@@ -1295,4 +1295,60 @@ fn a_round_over_a_leaning_hole_beside_a_bored_boss_is_built() {
         let right = built(&[&bare[..], &round, &less, &stands].concat()).unwrap();
         assert!((made - right).abs() < 1e-2, "radius {radius}: {made} against {right}");
     }
+}
+
+/// #39498: the same where the opening along the hole's axis can't be cut out of the round. The first part
+/// is built the other way, right; the other way leaves the second open over the boss too, 0.854 mm³ too
+/// light, so it is refused, or right.
+#[test]
+fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it_either_way() {
+    let part = |[wide, top, radius]: [f64; 3],
+                (base, axis, r): ([f64; 3], [f64; 3], f64),
+                (x, y, wider, tall): (f64, f64, f64, f64),
+                bore: Option<f64>| {
+        let bare = [
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"})),
+            ("sketch.line", json!({"points": [[-60, -22], [12, -22], [12, top], [0, top], [0, 0], [-60, 0]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": wide, "operation": "new", "body_name": "B"})),
+        ];
+        let round = [("solid.fillet", json!({"edges": [[0.03 * wide, 0, 0]], "radius": radius}))];
+        let hole = |operation: &str| {
+            let body = if operation == "new" { json!({"body_name": "T"}) } else { json!({"targets": ["B"]}) };
+            let mut hole = json!({"base": base, "axis": axis, "radius": r, "height": 90, "operation": operation});
+            hole.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            [("solid.cylinder", hole)]
+        };
+        let mut stands = vec![upright([x, y, -1.0], wider, tall, "join")];
+        stands.extend(bore.map(|r| upright([x, y, -9.0], r, 70.0, "cut")));
+        let less = [
+            ("solid.cylinder", json!({"base": [x, y, -1], "axis": [0, 0, 1], "radius": wider, "height": 200, "operation": "cut", "targets": ["T"]})),
+            ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"})),
+        ];
+        let made = built(&[&bare[..], &hole("cut"), &stands, &round].concat());
+        (made, built(&[&bare[..], &round, &hole("new"), &less, &stands].concat()).unwrap())
+    };
+    let (made, right) = part(
+        [100.0, 8.174_761_408_705_095, 9.479_595_177_884_203],
+        (
+            [52.282_591_484_418_54, -5.862_693_661_662_109, -29.998_857_691_925_14],
+            [-0.004_261_876_735_100_151, 0.007_615_039_625_582_554, 0.999_961_923_064_171_3],
+            0.847_905_194_516_963_1,
+        ),
+        (52.408_838_059_720_466, -5.208_388_202_331_052, 0.714_266_519_948_818_4, 2.595_361_849_834_221_7),
+        Some(0.338_753_757_237_504),
+    );
+    let made = made.unwrap();
+    assert!((made - right).abs() < 1e-2, "{made} against {right}");
+    let (made, right) = part(
+        [40.0, 4.599_922_135_232_532, 5.100_363_617_143_162],
+        (
+            [22.419_329_035_423_683, -1.184_709_527_296_397, -29.998_857_691_925_14],
+            [0.008_673_733_844_521_58, -0.000_958_521_256_301_239_3, 0.999_961_923_064_171_3],
+            0.578_085_044_935_442_9,
+        ),
+        (23.356_552_814_355_858, -1.166_510_878_331_441_7, 0.425_737_154_280_274_7, 1.363_472_031_179_442_4),
+        None,
+    );
+    assert!(made.as_ref().is_err() || (made.as_ref().unwrap() - right).abs() < 1e-2, "{made:?} against {right}");
 }
