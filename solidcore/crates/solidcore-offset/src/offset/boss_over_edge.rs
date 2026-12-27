@@ -205,7 +205,7 @@ fn outside(k: &Kernel, b: &Brep, g: FaceId, boss: &Boss) -> Result<bool> {
     }
     let mut middle = Vec3::ZERO;
     for &q in &hull {
-        middle = middle + (q - first);
+        middle += q - first;
     }
     let middle = first + middle * (1.0 / hull.len() as f64) - boss.base;
     let mut ways = vec![
