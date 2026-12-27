@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/import-ring-seam-hair-0.72.0.sc | SolidCraft contributors | original test design (a band of a ring between two flats, its STEP file written from formulas) saved by the SolidCraft 0.72.0 release CLI; no third-party geometry | MIT OR Apache-2.0 |

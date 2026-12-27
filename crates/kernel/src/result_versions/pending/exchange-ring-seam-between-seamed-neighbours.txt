@@ -1,0 +1,1 @@
+exchange: a STEP ring or ball band whose neighbours both got their seams first gets one seam line with them and passes the check, whatever order the file lists its faces in

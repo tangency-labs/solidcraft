@@ -88,6 +88,35 @@ fn an_elliptic_ring_imported_by_0_69_0_with_its_seam_half_way_round_gets_its_vol
     assert!(rel(got, 3.6 * PI * PI) < 1e-6, "the whole ring: {got}");
 }
 
+/// `import-ring-seam-hair-0.72.0.sc`, saved by SolidCraft 0.72.0, is an imported STEP file (#40000):
+/// the band of a ring of radii 10 and 5 between flats at z = -3 and 3, whose two circles start
+/// 1.4e-7 mm apart round the axis. 0.72.0 left one start vertex beside the seam it added, so the
+/// part needed repair and Shell was refused. The import is read again
+/// (`exchange-ring-seam-between-circles-a-hair-apart.txt`); the shape is the same, so nothing is
+/// said to have come out differently, and Shell takes the part.
+///
+/// By hand: between z = a and b a ring of tube radius r holds `pi (100 (b - a) + 20 A + r^2 (b - a)
+/// - (b^3 - a^3) / 3)`, `A` the integral of `sqrt(r^2 - z^2)`. The band is that for r = 5 from -3 to
+/// 3; open at the top and 1 mm thick, it loses that for r = 4 from -2 to 3.
+#[test]
+fn a_ring_band_imported_by_0_72_0_with_a_vertex_beside_its_seam_can_be_shelled() {
+    let band = |r: f64, a: f64, b: f64| {
+        let under = |z: f64| 0.5 * (z * (r * r - z * z).sqrt() + r * r * (z / r).det_asin());
+        PI * ((100.0 + r * r) * (b - a) + 20.0 * (under(b) - under(a)) - (b * b * b - a * a * a) / 3.0)
+    };
+    let whole = band(5.0, -3.0, 3.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/import-ring-seam-hair-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let got = ball(&mut opened);
+    assert!(rel(got, whole) < 1e-6, "the band: {got} against {whole}");
+    run(&mut opened, "solid.shell", json!({"faces": [[0, 0, 3]], "thickness": 1}));
+    let (got, shelled) = (ball(&mut opened), whole - band(4.0, -2.0, 3.0));
+    assert!(rel(got, shelled) < 1e-6, "shelled: {got} against {shelled}");
+}
+
 /// `step-ring-flat-off-its-edge-0.70.0.sc`, saved by SolidCraft 0.70.0, is an imported STEP file
 /// (#39138): a ring of radius 20 and tube radius 5 with a flat at x = 23 whose plane the file has
 /// 1e-5 mm off the edge round it. 0.70.0 read the piece ground off, 131.04 mm3. The design is

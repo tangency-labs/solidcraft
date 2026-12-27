@@ -2298,6 +2298,104 @@ fn add_circle_edge(asm: &mut Assembly<'_>, id: u64, radius: f64, z: f64, phase: 
     asm.add_edge(id, circle, [0.0, std::f64::consts::TAU], [v, v]).unwrap()
 }
 
+/// The seam of each face of `asm`, in face order: the edge its loop uses twice.
+fn seams_of(asm: &Assembly<'_>) -> Vec<usize> {
+    let twice = |es: &Vec<(u32, bool)>| es.iter().enumerate().find_map(|(i, &(e, _))| es[i + 1..].iter().any(|u| u.0 == e).then_some(e as usize));
+    let seam = |l: &Bound| match l {
+        Bound::Edges(es) => twice(es),
+        Bound::Vertex(_) => None,
+    };
+    asm.faces.iter().map(|f| f.loops.iter().find_map(seam).unwrap()).collect()
+}
+
+/// A band of a ring (radii 10 and 5, z = -3 to 3) whose circles start 2e-8 radians apart, listed
+/// after both faces beside it, which have their seams by then. Neither start vertex could move, and
+/// the band's seam missed one by 2.8e-7 mm. The seams of the three are put on one line, in the
+/// edges they had.
+///
+/// Between two caps of a ball of radius sqrt(3^2 + 14^2) that line is the lower circle's start, on
+/// a quarter line. With a cylinder above whose seam the file has, it is that seam's: its vertices
+/// stay where the file has them, and the lower cap's seam comes round to it.
+#[test]
+fn a_ring_band_after_both_its_neighbours_gets_one_seam_line_with_them() {
+    let hair = 2e-8;
+    let frame = || Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let ball = || BSurface::Sphere { frame: frame(), radius: 205.0_f64.sqrt() };
+    for file_seam in [false, true] {
+        let mut asm = Assembly::new(1e-6, None);
+        let (lower, up_l) = add_circle_edge(&mut asm, 1, 14.0, -3.0, 0.0);
+        let (upper, up_u) = add_circle_edge(&mut asm, 2, 14.0, 3.0, hair);
+        let mut kept = Vec::new();
+        if file_seam {
+            let (top, up_t) = add_circle_edge(&mut asm, 3, 14.0, 6.0, hair);
+            let ends = [asm.edges[upper as usize].vertices[0], asm.edges[top as usize].vertices[0]];
+            kept = ends.iter().map(|&v| (v as usize, asm.vertices[v as usize].point)).collect();
+            let line = BCurve::Line { start: kept[0].1, end: kept[1].1 };
+            let (seam, up_s) = asm.add_edge(4, line, [0.0, 1.0], ends).unwrap();
+            let wall = vec![Bound::Edges(vec![(upper, up_u), (seam, up_s), (top, !up_t), (seam, !up_s)])];
+            asm.add_face(10, BSurface::Cylinder { frame: frame(), radius: 14.0 }, wall, None, true).unwrap();
+        } else {
+            asm.add_face(10, ball(), vec![Bound::Edges(vec![(upper, up_u)])], None, true).unwrap();
+        }
+        asm.add_face(11, ball(), vec![Bound::Edges(vec![(lower, !up_l)])], None, true).unwrap();
+        let ring = BSurface::Torus { frame: frame(), major_radius: 10.0, minor_radius: 5.0, tube_start: 0.0 };
+        let rims = vec![Bound::Edges(vec![(lower, up_l)]), Bound::Edges(vec![(upper, !up_u)])];
+        asm.add_face(12, ring, rims, None, true).unwrap();
+        let edges = asm.edges.len();
+        let added = if file_seam { 2 } else { 3 };
+        assert_eq!(asm.add_seams(&mut [vec![(0, true), (1, true), (2, true)]]), Ok((added, 0)), "file's seam: {file_seam}");
+        assert_eq!(asm.edges.len(), edges + added, "file's seam: {file_seam}: drawn again in the edges they had");
+        let line = if file_seam { hair } else { 0.0 };
+        for e in seams_of(&asm) {
+            let edge = &asm.edges[e];
+            let c = crate::kernel::CurveEval::new(&edge.curve).unwrap();
+            for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
+                let (p, end) = (Vec3::from(asm.vertices[v as usize].point), c.point(t).unwrap());
+                assert!(p.dist(end) < 1e-10, "file's seam: {file_seam}, edge {e}: {p:?} against {end:?}");
+                // A pole has no angle.
+                if p.x > 1.0 {
+                    assert!((det::atan2(p.y, p.x) - line).abs() < 1e-12, "file's seam: {file_seam}, edge {e}: {p:?}");
+                }
+            }
+        }
+        for (v, was) in kept {
+            assert_eq!(asm.vertices[v].point, was, "a vertex the file's seam ends at stays");
+        }
+    }
+}
+
+/// A torus (radii 10 and 3) of four bands, whose circles start 7e-12 radians apart, one after
+/// another round the tube. Each vertex but the last lies within 1e-10 mm of its band's seam, and
+/// the fourth band, back to the first circle, misses one by 2.5e-10 mm with neither free to move.
+/// The seams go on the line at angle 0, the first circle's start. With the vertices within 1e-10 mm
+/// of the line left where they were, the gaps added up to a miss again, and the chain was given up.
+#[test]
+fn a_torus_of_bands_whose_small_gaps_add_up_gets_one_seam_line() {
+    let step = 7e-12;
+    let mut asm = Assembly::new(1e-6, None);
+    let (across, up) = (10.0, 3.0 * std::f64::consts::FRAC_1_SQRT_2);
+    let circles = [(across + up, up), (across - up, up), (across - up, -up), (across + up, -up)];
+    let rims: Vec<(u32, bool)> =
+        circles.iter().zip(1u8..).map(|(&(r, z), id)| add_circle_edge(&mut asm, id.into(), r, z, step * f64::from(id - 1))).collect();
+    for k in 0..4 {
+        let ((low, up_l), (high, up_h)) = (rims[k], rims[(k + 1) % 4]);
+        let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let torus = BSurface::Torus { frame, major_radius: 10.0, minor_radius: 3.0, tube_start: 0.0 };
+        let bounds = vec![Bound::Edges(vec![(low, up_l)]), Bound::Edges(vec![(high, !up_h)])];
+        asm.add_face(10 + k as u64, torus, bounds, None, true).unwrap();
+    }
+    assert_eq!(asm.add_seams(&mut [vec![(0, true), (1, true), (2, true), (3, true)]]), Ok((4, 0)));
+    for e in seams_of(&asm) {
+        let edge = &asm.edges[e];
+        let c = crate::kernel::CurveEval::new(&edge.curve).unwrap();
+        for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
+            let (p, end) = (Vec3::from(asm.vertices[v as usize].point), c.point(t).unwrap());
+            assert!(det::atan2(p.y, p.x).abs() < 1e-13, "edge {e}: {p:?}");
+            assert!(p.dist(end) < 1e-12, "edge {e}: {p:?} against {end:?}");
+        }
+    }
+}
+
 /// #25900: a grooved shaft (r = 10, h = 20, groove rg = 6, g = 4 at z = 8..12) whose two outer
 /// cylindrical lands are written as ONE face with four full-turn circle loops (in scrambled order,
 /// and with shifted start angles on the upper land so `band_seam` splits a rim) splits into one
