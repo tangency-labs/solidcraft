@@ -4345,7 +4345,7 @@ mod tests {
         let plate = fillet(&plate, &[Vec3::new(60.0, 40.0, 20.0), Vec3::new(0.0, 40.0, 20.0)], 5.0).unwrap();
         let boss = crate::cylinder(Vec3::new(30.0, 40.0, 20.0), Vec3::Z, 25.0, 15.0).unwrap();
         let body = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
-        let foot = [Vec3::new(30.0, 65.0, 20.0), Vec3::new(30.0, 15.0, 20.0)];
+        let foot = tangent_chain(&body, &[Vec3::new(30.0, 65.0, 20.0)]).unwrap();
         let round = |after: usize| {
             let watch = std::sync::Arc::new(After(AtomicUsize::new(0), after));
             let made = crate::watch::watching(watch.clone(), || fillet(&body, &foot, 2.0));

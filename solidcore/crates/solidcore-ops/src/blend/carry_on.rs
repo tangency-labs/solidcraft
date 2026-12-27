@@ -964,8 +964,9 @@ pub fn carry_on_loop<O: CarryOnOps>(
 /// its edge, and so does the next one's on the other side, in the same section
 /// (tangency-labs/solidcraft#42380).
 ///
-/// `Ok(None)` where a group's round fails or takes material away, and where the joined body is not
-/// one piece with just what the groups' rounds add.
+/// `Ok(None)` where a group's round fails, and where the joined body is not one piece with just what
+/// the groups' rounds add. The volumes tell a round that takes material away too: another part's
+/// round has what it took, so the joined body has more than the sum.
 ///
 /// # Errors
 /// The step that failed after the rounds built.
@@ -983,11 +984,6 @@ pub fn blend_by_part<O: CarryOnOps>(
         let Ok(part) = blend(group) else {
             return Ok(None);
         };
-        let what = "comparing the round of a part of the foot with the body";
-        let lost = ops.boolean(body, &part, CarryOnBool::Cut);
-        if lost.map_err(failed(what))?.is_some() {
-            return Ok(None);
-        }
         added += volume(&part)? - before;
         joined = match joined {
             None => Some(part),
