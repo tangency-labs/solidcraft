@@ -177,7 +177,8 @@ impl SolveApp {
         }
         // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
         *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
-        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
+        let name = offered_file_name(name, cfg!(any(windows, target_arch = "wasm32")));
+        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(&name, extensions)), Box::new(complete));
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
@@ -416,9 +417,37 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// `name` as a save dialog is offered it. A design, body or drawing name may hold a `/`
+/// (`1/4 inch`), which no file name can. `windows`: the characters Windows refuses go too; elsewhere
+/// an open file's own name may hold them, and it is offered as it is.
+fn offered_file_name(name: &str, windows: bool) -> String {
+    let refused = |c: char| c == '/' || c.is_control() || (windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+    name.chars().map(|c| if refused(c) { '_' } else { c }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_dialog_is_offered_a_name_a_file_can_have() {
+        assert_eq!(offered_file_name("1/4 inch.sc", false), "1_4 inch.sc");
+        assert_eq!(offered_file_name("Rev:2 *.sc", false), "Rev:2 *.sc", "names a file can have are kept");
+        assert_eq!(offered_file_name("Rev:2 *.sc", true), "Rev_2 _.sc");
+        assert_eq!(offered_file_name("Étagère v1.5.sc", true), "Étagère v1.5.sc");
+
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let seen = offered.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, _| {
+            *seen.borrow_mut() = name.to_string();
+            Box::pin(std::future::ready(None))
+        }));
+        h.app.session.doc_mut().name = "1/4 inch bracket".into();
+        crate::toolbar::save_as(&mut h.app);
+        h.frames(2);
+        assert_eq!(*offered.borrow(), "1_4 inch bracket.sc");
+    }
     use solidcraft_engine::geom::prelude::*;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
