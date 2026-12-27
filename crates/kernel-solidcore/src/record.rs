@@ -66,7 +66,8 @@ pub(crate) fn body_from_ops_edit(
     Ok(Body::from_record(record)?
         .with_history_counts(history, &counts(&[operand]))?
         .with_face_sources(sources)
-        .inherit_regularization_protection(operand))
+        .inherit_regularization_protection(operand)
+        .unchecked_as_in(&[operand]))
 }
 
 /// The origins of a result edge that is (a piece of, or the moved) edges `edges` of operand
