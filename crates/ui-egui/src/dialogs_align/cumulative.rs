@@ -518,6 +518,7 @@ fn reset_picks(d: &mut Dialog) {
         input.items.clear();
     }
     d.active = 1;
+    d.awaiting_pick = false;
     d.error = None;
 }
 
@@ -547,6 +548,10 @@ const LETTERS: [&str; 3] = ["U", "V", "W"];
 /// Handles for what the kept matches leave free, while nothing is picked for the next one: they
 /// would cover the faces to pick.
 pub(crate) fn triad(app: &SolveApp, d: &Dialog) -> Option<Triad> {
+    // Explicitly activating a pick field gives even a small face under the ring the next click.
+    if d.awaiting_pick && matches!(d.active, 1 | 2) {
+        return None;
+    }
     let m = d.align_matches.as_deref()?.at_rest(app, d)?;
     let [slide, _] = m.numbers(app).ok()?;
     let (translate, rotate) = (m.free.slides.contains(&true), m.free.turns.contains(&true));

@@ -189,6 +189,9 @@ fn the_next_pick_reaches_the_other_plate_and_flip_keeps_both_bores() {
     }
     let triad = super::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(triad.rings, [false; 3]);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.awaiting_pick = true;
+    assert!(super::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).is_none());
     pick_body_face(&mut h, 1, "Plate", Vec3::new(30., 10., 5.));
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.active, 2);
