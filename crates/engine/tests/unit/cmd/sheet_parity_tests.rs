@@ -188,6 +188,32 @@ fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
 }
 
 #[test]
+fn nearly_coplanar_returns_keep_tear_relief_on_both_sides() {
+    use solidcraft_feature_sheet_metal::{JointKind, Relief};
+
+    let (mut s, edges) = guard_lips(Some(0.5));
+    let parents = s.model.state().surface_sheets[0].sheet.panels.len();
+    run(&mut s, "sheet.flange", json!({"edges":edges,"angle":47.5,"height":12,"corner_relief_shape":"tear"}));
+    assert!(no_errors(&s));
+    let state = s.model.state();
+    assert!(state.bodies[0].body.validity().is_empty());
+    let joints = &state.surface_sheets[0].sheet.joints;
+    let torn = joints
+        .iter()
+        .filter(|j| j.b.panel >= parents)
+        .map(|j| {
+            let JointKind::Bend(b) = &j.kind else { return 0 };
+            [&b.relief.0, &b.relief.1].iter().filter(|r| matches!(r, Relief::Tear { .. })).count()
+        })
+        .sum::<usize>();
+    // Two corners, each with a torn end on each of the adjoining returns.
+    assert_eq!(torn, 4);
+    assert_eq!(joints.iter().filter(|j| matches!(&j.kind, JointKind::Rip(r) if r.divider.is_some())).count(), 2);
+    assert_eq!(flat(&mut s)["outline"].as_array().unwrap().len(), 1);
+    run(&mut s, "sheet.export_dxf", json!({}));
+}
+
+#[test]
 fn nearly_coplanar_returns_keep_the_edited_gap_through_the_stock() {
     use solidcraft_feature_sheet_metal::{EdgeFrom, JointKind};
     use solidcraft_geom::prelude::*;
@@ -212,6 +238,7 @@ fn nearly_coplanar_returns_keep_the_edited_gap_through_the_stock() {
         let frames = sheet.folded_places().unwrap();
         let (j, joint) = sheet.sheet.joints.iter().enumerate().find(|(_, j)| [j.a.panel, j.b.panel] == panels).unwrap();
         let JointKind::Rip(rip) = &joint.kind else { panic!() };
+        assert!(rip.source.is_none(), "a return made by Flange has no edge from Convert");
         let divider = rip.divider.as_ref().unwrap();
         let frame = frames[panels[0]].unwrap();
         let (origin, normal) = (frame.point(divider.point), frame.vector(divider.normal));

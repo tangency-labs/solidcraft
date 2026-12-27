@@ -1,1 +1,0 @@
-make: a Boundary Surface through a flat loop with a corner that opens past 180 degrees is the flat face inside the loop, where it was a blend that folds over itself (#38273)

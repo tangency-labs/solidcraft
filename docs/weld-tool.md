@@ -198,8 +198,8 @@ renumbering gives W1…Wn in creation order and keeps labels.
 `weld.export` writes the saved welds as a QA list, as `{"format":"json"}` (the default) or
 `{"format":"csv"}`. With a `path` it writes the file and takes the format from the ending
 (`.csv`, `.json`) when `format` is left out; without one the text comes back in the reply. It
-reads the records only: nothing is built, measured or changed, and a weld that does not build is
-listed like any other, unless the status is asked for (below). Welds come in number order. `ids`,
+reads the records, and for an intermittent weld the lengths laid on its joint: nothing is changed,
+and a weld that does not build is listed like any other. Welds come in number order. `ids`,
 `numbers`, `process`, `weld_type` and `statuses` narrow the list (a weld must pass every filter
 given). `"bom": true` puts a UTF-8 byte order
 mark before a CSV for Excel; the default is none.
@@ -213,11 +213,14 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 
 - `joint_length_mm` is a value of the weld, repeated on each of its CSV rows: count it once per
   `id`. No record holds it yet, so it is `null` / empty in this version.
-- `deposited_length_mm` is the specified deposited length. For an intermittent weld it comes
-  from the saved spans, count × element length, for each side; it is not the travel summed over
+- `deposited_length_mm` is the length an intermittent weld lays on its joint, for each side: its
+  elements added up as they are built, without the ones left out, with the lengths set on their
+  own, and without what the joint's end or From/To cuts off; it is not the travel summed over
   passes. In the CSV it is that row's side. In the JSON the weld's value is the sum of its
-  sides when every side's length is known. It is `null` / empty where the saved settings do
-  not give the length, and for a continuous weld, which may cover only part of its joint.
+  sides when every side's length is known. It is `null` / empty where the length is not known: for
+  a weld that does not build, is suppressed or was converted to bodies, for one another part runs
+  through, and for a continuous weld, which may cover only part of its joint. `spans` still says
+  what such a weld asks for.
 - `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
   `pass_total`; all three are `null` / empty for a weld with no pass layout.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
@@ -226,7 +229,9 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is reserved and always `null` / empty: no record holds an execution class.
-- Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
+- Each side has its own type and sizes: `weld_type` and `size` of each of the JSON's `sides`, the
+  size columns and the last column, `side_weld_type`, of its CSV row. The weld's own `weld_type` is
+  the arrow side's. `spans` is the row as saved, the same for both sides.
 
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
 returns where a weld can run between them, from planar faces and straight edges:
