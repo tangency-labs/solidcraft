@@ -11146,6 +11146,10 @@ fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Why `rounds_up_to` takes no `heal: false`.
+pub(super) const ROUNDS_CLOSE: &str =
+    "`rounds_up_to` closes the gaps the rounds leave: leave out `heal: false`, or list the `faces` to take away and leave open";
+
 /// Delete Face with `rounds_up_to`: every round of `body` of that radius or less.
 fn delete_rounds(s: &mut Session, p: &Value, limit: Expr) -> Result<Value> {
     let cmd = "face.delete";
@@ -11154,10 +11158,7 @@ fn delete_rounds(s: &mut Session, p: &Value, limit: Expr) -> Result<Value> {
         return Err(bad(cmd, "give `faces` or `rounds_up_to`, not both"));
     }
     if bool_(p, "heal") == Some(false) {
-        return Err(bad(
-            cmd,
-            "`rounds_up_to` closes the gaps the rounds leave: leave out `heal: false`, or list the `faces` to take away and leave open",
-        ));
+        return Err(bad(cmd, ROUNDS_CLOSE));
     }
     check_expr(s, &limit, Kind::Length, cmd, "rounds_up_to")?;
     if !built_length(s, &limit).is_ok_and(|v| v > 0.0) {

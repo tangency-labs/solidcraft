@@ -2725,6 +2725,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             _ => *rounds_up_to = None,
         }
     }
+    // Rounds up to a radius always close their gaps, as `face.delete` has it: the flags of a feature
+    // that listed faces don't stay beside the radius, and gaps left open can't be asked for.
+    if let FeatureKind::DeleteFace { heal, grow, rounds_up_to: Some(_), .. } = &mut nf.kind {
+        if set.get("heal") == Some(&json!(false)) {
+            return Err(bad(cmd, super::features::ROUNDS_CLOSE));
+        }
+        (*heal, *grow) = (true, false);
+    }
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)

@@ -1016,6 +1016,15 @@ fn an_edit_replaces_the_radius_with_faces_and_back() {
     let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"faces": faces, "rounds_up_to": 2.5}})).unwrap_err().to_string();
     assert!(e.contains("not both"), "{e}");
     near(&mut s, without(3.0));
+    // The rule closes its gaps: it can't be told to leave them open, and the flags of a feature that
+    // listed faces go when the radius replaces them.
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"heal": false}})).unwrap_err().to_string();
+    assert!(e.contains("heal: false"), "{e}");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": faces, "heal": false, "grow": true}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rounds_up_to": 2.5}}));
+    near(&mut s, without(3.0));
+    let kept = s.doc.features.iter().find(|f| f.id == id).map(|f| &f.kind);
+    assert!(matches!(kept, Some(solidcraft_doc::FeatureKind::DeleteFace { heal: true, grow: false, .. })), "{kept:?}");
 }
 
 /// No round up to the limit: the body stays as it is, and the warning says there was none.
