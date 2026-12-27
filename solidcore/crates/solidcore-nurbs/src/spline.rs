@@ -29,7 +29,7 @@ mod parameter_line;
 mod part;
 
 pub use curve::{CurvePiece, NurbsCurve};
-pub use part::{Carried, CurveSpans, carried, joined, nearest_places, padded, part};
+pub use part::{Carried, CurveSpans, carried, carried_from_start, joined, nearest_places, padded, part};
 
 /// Highest polynomial degree accepted in either direction: the plan evaluator's bound
 /// (`crate::MAX_SPLINE_DEGREE`), which is the B-rep record's own (`Brep::validate`;

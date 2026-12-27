@@ -67,7 +67,7 @@ fn point_kinds(curves: &[LCurve], points: usize, depths: Option<&[usize]>) -> Ve
 /// where it was (it did not move), else the one of its kind nearest to where it was relative
 /// to the whole link (the link grew or shrank around it), when that one is clearly the nearest.
 /// Two old points never become one new point.
-pub(super) fn match_points(old: &[Vec2], old_kind: &[u8], new: &[Vec2], new_kind: &[u8], needed: &[usize]) -> Vec<Option<usize>> {
+fn match_points(old: &[Vec2], old_kind: &[u8], new: &[Vec2], new_kind: &[u8], needed: &[usize]) -> Vec<Option<usize>> {
     let mut map = vec![None; old.len()];
     if needed.len().saturating_mul(new.len()) > MAX_MATCH_WORK {
         return map;
@@ -393,31 +393,25 @@ pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
 }
 
 /// Twice the signed area a closed spline's control polygon encloses (its start, its inner points,
-/// its end where that is another point, back to the start): positive where it turns anticlockwise.
-/// `None` for another curve or a point it does not have.
+/// back to the start): positive where it turns anticlockwise. `None` for another curve or a point
+/// it does not have.
 pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
-    let LCurve::Spline(a, b, f, n, ..) = *c else { return None };
-    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).chain((b != a).then_some(b)).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
+    let LCurve::Spline(a, _, f, n, ..) = *c else { return None };
+    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
     let next = ring.iter().skip(1).chain(ring.first());
     Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
 }
 
 /// What says which old curve of a link each pair given to a rebuild is ([`Sketch::rebuild_link`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PairedBy<'a> {
+pub(super) enum PairedBy {
     /// The names of the edges the curves were projected from, or their places.
     Edge,
     /// The names of the faces an Intersect section cuts ([`face_curve_identities`]).
     Face,
-    /// The link follows one curve of another sketch, by that curve's id: its reading is that curve
-    /// however many points it has now, and runs the way the link's does ([`Sketch::face_source`]).
-    SketchCurve {
-        /// Whether it is known that it does: not for every curve picked in place of the old one.
-        told: bool,
-        /// Which inner point of the reading each inner point of the link's curve is, where the
-        /// points of the source tell ([`Sketch::inner_points`]).
-        inner: Option<&'a [(usize, usize)]>,
-    },
+    /// The link follows one spline of another sketch by its id: it is that spline however many
+    /// points it has now, its start still the start and its end the end.
+    SketchCurve,
 }
 
 /// The pairs of a link that is one curve before and after a rebuild: its only curve is that curve.
@@ -428,16 +422,18 @@ pub(super) const ONE_CURVE: &[(usize, usize)] = &[(0, 0)];
 /// traversal direction is witnessed and `None` when a moved open curve's direction is not yet
 /// established (so offsets never silently assume unchanged orientation; #29086).
 /// Pieces of an Intersect section that exact face names pair are paired by
-/// [`face_curve_identities`] instead. A curve of another sketch runs as the old one, where that is told.
+/// [`face_curve_identities`] instead, and a spline of another sketch runs as it does there.
 fn named_curve_identities(
     cur: &[LCurve],
     old: &[Vec2],
     lay: &Layout,
     names: &[(usize, usize)],
-    by: PairedBy<'_>,
+    by: PairedBy,
 ) -> BTreeMap<usize, (usize, Option<bool>)> {
-    if by == PairedBy::Face {
-        return face_curve_identities(cur, old, lay, names);
+    match by {
+        PairedBy::Edge => {}
+        PairedBy::Face => return face_curve_identities(cur, old, lay, names),
+        PairedBy::SketchCurve => return names.iter().map(|&(i, j)| (i, (j, Some(false)))).collect(),
     }
     let old_all = old;
     let ends = |c: &LCurve| match *c {
@@ -512,19 +508,19 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
 }
 
 /// Old layout point -> new layout point in `map`, for the ends and centres of the curves exact face
-/// names pair, or the ends of a link's one sketch curve (`identities`): a point is where its paired
-/// curves put it when all of them that run through it agree, and no other point goes there. Where the
+/// names pair, or the ends of the one spline a link follows (`identities`, from
+/// [`named_curve_identities`]): a point is where its paired curves
+/// put it when all of them that run through it agree, and no other point goes there. Where the
 /// curves through a point disagree (a corner between a face that moved and one that did not), the
-/// match by place stands, unless the point it found is another's by its curves. A line whose
+/// match by place stands, unless the point it found is another's by its faces. A line whose
 /// direction is not witnessed puts its ends nowhere: the match by place stands for them.
-fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
+fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
     let mut seen: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (k, (j, reverse)) in identities {
         let pairs: Vec<(usize, usize)> = match (cur.get(*k), lay.curves.get(*j)) {
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
-            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
-            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
+            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) => vec![(*a0, *b0), (*a1, *b1)],
             (Some(LCurve::Circle(a, _)), Some(LCurve::Circle(b, _))) => vec![(*a, *b)],
             (Some(LCurve::Arc(a0, a1, a2)), Some(LCurve::Arc(b0, b1, b2))) => vec![(*a0, *b0), (*a1, *b1), (*a2, *b2)],
             _ => Vec::new(),
@@ -539,16 +535,16 @@ fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
             claims.entry(*new).or_default().push(*old);
         }
     }
-    let by_curve: BTreeMap<usize, usize> = claims
+    let by_face: BTreeMap<usize, usize> = claims
         .into_iter()
         .filter_map(|(new, olds)| match olds.as_slice() {
             [old] => Some((*old, new)),
             _ => None,
         })
         .collect();
-    let taken: BTreeSet<usize> = by_curve.values().copied().collect();
+    let taken: BTreeSet<usize> = by_face.values().copied().collect();
     for (old, slot) in map.iter_mut().enumerate() {
-        if let Some(new) = by_curve.get(&old) {
+        if let Some(new) = by_face.get(&old) {
             *slot = Some(*new);
         } else if slot.is_some_and(|new| taken.contains(&new)) {
             *slot = None;
@@ -557,25 +553,15 @@ fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
 }
 
 impl Sketch {
-    /// Whether the design names a curve or point of this sketch by an id that it would only have
-    /// if link `id` were made anew as `lay`, with nothing said to be the old curve, rather than
-    /// with its one curve kept ([`ONE_CURVE`], paired by `kept`). Builds up to 0.74.0 made it anew
-    /// when the spline it follows gained or lost a point, each time the design was evaluated, so
-    /// features made after that name the new ids, and so do the faces they made (`F3:side:s2`).
-    /// Such a link is still made anew, so that they build as they did. Once the sketch is edited
-    /// its new curve is the saved one, which later points then keep. A point that it gets either
-    /// way (a new fit point) says nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new_ids_named(
-        &self,
-        id: &str,
-        lay: &Layout,
-        points: &[usize],
-        curves: &[usize],
-        cur: Option<&[LCurve]>,
-        kept: PairedBy<'_>,
-        depths: Option<&Depths>,
-    ) -> bool {
+    /// Whether the design names a curve or point of this sketch by an id ([`Sketch::named_outside`])
+    /// that it would only have if link `id`, which follows one spline, were made anew as `lay`
+    /// rather than kept ([`PairedBy::SketchCurve`]). Releases up to 0.74.0 made it anew when the
+    /// spline gained or lost a point, each time the design was evaluated, so features made after
+    /// that name the new ids, and so do the faces they made (`F3:side:s2`). Such a link is still
+    /// made anew, so that they build as they did. Once the sketch is edited its new curve is the
+    /// saved one, which is kept from then on. A point that it gets either way (a new fit point)
+    /// says nothing.
+    pub(super) fn new_ids_named(&self, id: &str, lay: &Layout, points: &[usize], curves: &[usize], cur: Option<&[LCurve]>) -> bool {
         let named = &self.named_outside.0;
         if named.is_empty() {
             return false;
@@ -585,13 +571,13 @@ impl Sketch {
         if self.cut_splines().iter().any(|(_, source)| curves.contains(source)) {
             return false;
         }
-        let made = |pairs: &[(usize, usize)], by: PairedBy<'_>, depths: Option<&Depths>| {
+        let made = |pairs: &[(usize, usize)], by: PairedBy| {
             let mut sk = self.clone();
-            sk.rebuild_link(id, lay, points, curves, cur, pairs, by, depths).is_ok().then_some(sk)
+            sk.rebuild_link(id, lay, points, curves, cur, pairs, by, None).is_ok().then_some(sk)
         };
         let held = |sk: &Sketch, id: &str| sk.curve_index(id).is_some() || sk.point_index(id).is_some();
-        let Some(anew) = made(&[], PairedBy::Edge, None) else { return false };
-        let kept = made(ONE_CURVE, kept, depths);
+        let Some(anew) = made(&[], PairedBy::Edge) else { return false };
+        let kept = made(ONE_CURVE, PairedBy::SketchCurve);
         named.iter().any(|n| held(&anew, n) && !kept.as_ref().is_some_and(|kept| held(kept, n)))
     }
 
@@ -611,7 +597,7 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
-        by: PairedBy<'_>,
+        by: PairedBy,
         depths: Option<&Depths>,
     ) -> Result<()> {
         let saved = self.clone();
@@ -630,7 +616,7 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
-        by: PairedBy<'_>,
+        by: PairedBy,
         depths: Option<&Depths>,
     ) -> Result<()> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
@@ -649,10 +635,7 @@ impl Sketch {
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
-        let mut identities = match by {
-            PairedBy::SketchCurve { told, .. } => named_edges.iter().map(|(i, j)| (*i, (*j, told.then_some(false)))).collect(),
-            PairedBy::Edge | PairedBy::Face => named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by),
-        };
+        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by);
         let named_old: BTreeSet<usize> = identities.keys().copied().collect();
         let named_fresh: BTreeSet<usize> = identities.values().map(|(j, _)| *j).collect();
         // What refers to the old entities: the sketch's own curves and its constraints.
@@ -688,16 +671,8 @@ impl Sketch {
                 let held: Vec<usize> = needed.iter().copied().collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
                 if by != PairedBy::Edge {
-                    paired_points(&mut map, cur, lay, &identities);
+                    face_points(&mut map, cur, lay, &identities);
                 }
-                // An inner point whose source is gone is no other one, wherever that is.
-                let pair_inner = |map: &mut [Option<usize>]| {
-                    if let (PairedBy::SketchCurve { inner: Some(inner), .. }, [LCurve::Spline(_, _, f, n, ..)]) = (by, cur) {
-                        let paired: BTreeMap<usize, usize> = inner.iter().copied().collect();
-                        map.iter_mut().enumerate().skip(*f).take(*n).for_each(|(k, slot)| *slot = paired.get(&k).copied());
-                    }
-                };
-                pair_inner(&mut map);
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
                 // Past the work bound no point was matched, and no circle is either.
                 let within_held = held.len().saturating_mul(lay.pts.len()) <= MAX_MATCH_WORK;
@@ -726,7 +701,6 @@ impl Sketch {
                         *slot = *held;
                     }
                 }
-                pair_inner(&mut id_points);
                 // Past the work bound no point was matched, and the curves are not either.
                 let within = rest.len().saturating_mul(lay.pts.len()) <= MAX_MATCH_WORK;
                 let mut taken: BTreeSet<usize> = curve_map.values().map(|(j, _)| *j).chain(named_fresh.iter().copied()).collect();
@@ -881,7 +855,7 @@ impl Sketch {
         let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
         let mut unknown_direction = BTreeSet::new();
-        let mut turned_lines = Vec::new();
+        let mut turned = Vec::new();
         for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
                 curve_ids.insert(new.id.clone(), old.id.clone());
@@ -890,7 +864,7 @@ impl Sketch {
                     // A line read back from its other end keeps the way it ran: what turns about it
                     // (a plane at an angle, #38476) or was offset from it stays on its side.
                     Some(true) if matches!(new.kind, CurveKind::Line { .. }) => {
-                        turned_lines.push(first_curve + j);
+                        turned.push(first_curve + j);
                     }
                     Some(true) => {
                         reversed.insert(old.id.clone());
@@ -902,7 +876,7 @@ impl Sketch {
                 }
             }
         }
-        for i in turned_lines {
+        for i in turned {
             if let Some(CurveKind::Line { a, b }) = self.curves.get_mut(i).map(|c| &mut c.kind) {
                 std::mem::swap(a, b);
             }
@@ -937,21 +911,37 @@ impl Sketch {
                 }
             }
         }
-        let sources = self
-            .offsets
-            .iter_mut()
-            .flat_map(|o| &mut o.sources)
-            .chain(self.freeform_chain_offsets.iter_mut().flat_map(|o| &mut o.sources))
-            .map(|(source, _)| source)
-            .chain(self.freeform_offsets.iter_mut().map(|o| &mut o.source));
-        for source in sources {
-            if unknown_direction.contains(source)
-                && let Some(temp) = retired.get(source)
-            {
-                source.clone_from(temp);
+        for offset in &mut self.offsets {
+            for (source, forward) in &mut offset.sources {
+                if unknown_direction.contains(source) {
+                    if let Some(temp) = retired.get(source) {
+                        source.clone_from(temp);
+                    }
+                } else {
+                    *forward ^= reversed.contains(source);
+                }
             }
         }
-        self.follow_turned_curves(&reversed, &BTreeSet::new());
+        for offset in &mut self.freeform_offsets {
+            if unknown_direction.contains(&offset.source) {
+                if let Some(temp) = retired.get(&offset.source) {
+                    offset.source.clone_from(temp);
+                }
+            } else {
+                offset.forward ^= reversed.contains(&offset.source);
+            }
+        }
+        for offset in &mut self.freeform_chain_offsets {
+            for (source, forward) in &mut offset.sources {
+                if unknown_direction.contains(source) {
+                    if let Some(temp) = retired.get(source) {
+                        source.clone_from(temp);
+                    }
+                } else {
+                    *forward ^= reversed.contains(source);
+                }
+            }
+        }
         // Nothing refers to the old entities any more: they go without taking anything along.
         // A rebuild of grouped text is not a user deletion: preserve its group and axis.
         // Closed groups recapture the outline; open groups keep its replacement member IDs.

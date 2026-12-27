@@ -1294,13 +1294,28 @@ fn spline_cv5(s: &mut Session, p: &Value) -> Result<Value> {
     spline(s, p, "sketch.spline.control_point_5", true, 5, None)
 }
 
-/// A list of numbers under `key`, each finite (a JSON number is).
+/// A list of numbers under `key`, each finite (a JSON number is) and within what a design file
+/// holds ([`solidcraft_doc::format::MAX_REAL`] either way): a larger one is taken and the saved
+/// design then does not open again.
 fn number_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<f64>> {
     p.get(key)
         .and_then(Value::as_array)
         .ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers")))?
         .iter()
-        .map(|x| x.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers"))))
+        .enumerate()
+        .map(|(i, x)| {
+            let x = x.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers")))?;
+            if x.abs() > solidcraft_doc::format::MAX_REAL {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`{key}[{i}]` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                        solidcraft_doc::format::MAX_REAL
+                    ),
+                ));
+            }
+            Ok(x)
+        })
         .collect()
 }
 
@@ -1502,11 +1517,9 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_modify::refuse_cut_spline(sk, c, cmd, None)?;
         sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))?;
-        // What other sketches take from this spline stays where it is. They are held against the spline
-        // as it runs now, so the design has it first.
+        // An offset curve on a face keeps to a side along this spline: it stays where it is.
         if let Some(sketch) = design_sketch {
-            super::sketch_store::write(doc, sketch, sk.clone())?;
-            solidcraft_doc::project::turn_followers(doc, sketch, &id);
+            solidcraft_doc::project::turn_offset_sides(doc, sketch, &id);
         }
         Ok(())
     })?;

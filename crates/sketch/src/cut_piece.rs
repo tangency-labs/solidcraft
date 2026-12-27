@@ -23,7 +23,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
-use crate::link::{LinkSource, LinkUpdate};
+use crate::link::LinkSource;
 use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError};
 use crate::nurbs::Nurbs;
 use crate::solver::{Analysis, DrivingValues, Hold, SolveReport, solve_after_edit_with_analysis, solve_with};
@@ -82,6 +82,11 @@ impl Place {
         self.u + self.turn
     }
 }
+
+/// Of a curve with a start of its own: where that is on it once it is reversed and closed, as a
+/// share of its length. `None` within: at another place, which only the shape tells.
+#[derive(Clone, Copy, Debug)]
+struct OwnStart(Option<f64>);
 
 /// A piece as it is stored, and the places of its ends, of which the first is in the first turn.
 #[derive(Clone, Debug)]
@@ -326,16 +331,18 @@ impl Source {
         Some([share(a)?, share(b)?])
     }
 
-    /// Which way `new` reads this curve. `as_before`: it runs as this one, from the same start
-    /// ([`Sketch::reads_as_before`]). Else the shapes tell: for a model edge and an ellipse (measured
-    /// from its major axis, which can change ends when it is tilted), which have no start of their
-    /// own, and for a picked curve whose ends say nothing. Nothing is told of a closed curve that was
-    /// opened or an open one closed.
-    fn read_as(&self, new: &Source, as_before: bool) -> Option<bspline::Carried> {
-        if as_before || self.closed != new.closed {
-            return Some(bspline::Carried { reversed: false, shift: 0.0 });
+    /// Which way `new` reads this curve. `start`: where it has the start it had if it was reversed,
+    /// for a curve with a start of its own ([`Sketch::own_start`]). A model edge and an ellipse
+    /// (measured from its major axis, which can change ends when it is tilted) have none, and
+    /// nothing but the shapes tells. Nothing is told of a closed curve that was opened or an open one
+    /// closed.
+    fn read_as(&self, new: &Source, start: Option<OwnStart>) -> Option<bspline::Carried> {
+        let (was, now) = (|s: f64| self.point_at_share(s).map(lifted), |s: f64| new.point_at_share(s).map(lifted));
+        match start {
+            _ if self.closed != new.closed => Some(bspline::Carried::default()),
+            Some(OwnStart(start)) => bspline::carried_from_start(was, now, self.closed, start),
+            None => bspline::carried(was, now, self.closed, None),
         }
-        bspline::carried(|s| self.point_at_share(s).map(lifted), |s| new.point_at_share(s).map(lifted), self.closed, None)
     }
 }
 
@@ -770,26 +777,6 @@ impl Sketch {
         stuck
     }
 
-    /// Curves `sources` run the other way now, in place, and have the start they had before at the
-    /// shares `starts` of their length: the pieces cut from them stay where they are, each still
-    /// from its own start to its own end.
-    pub(crate) fn turn_cut_spans(&mut self, starts: &BTreeMap<usize, f64>) {
-        for (ci, source) in self.cut_splines() {
-            let (Some(start), Some(from)) = (starts.get(&source), self.curves.get(source)) else { continue };
-            let closed = match &from.kind {
-                CurveKind::Spline { periodic: true, .. } => true,
-                kind => kind.ends().is_some_and(|(a, b)| a == b),
-            };
-            if let Some(span) = self.curves.get_mut(ci).and_then(|c| c.cut_span.as_mut()) {
-                let [a, b] = span.map(|s| start - s);
-                // Of a closed curve the lesser is in the first turn.
-                let first = if closed { a.min(b).floor() } else { 0.0 };
-                *span = [a - first, b - first];
-            }
-        }
-        self.refresh_cut_pieces();
-    }
-
     /// Did a step from the positions `before`, at which the pieces were computed, bring the ends of
     /// a piece together, past each other or more than once round a closed curve? A drag
     /// stops before it, as it does before a line has no length. Only pieces with an end that moved
@@ -936,11 +923,14 @@ impl Sketch {
     /// After an update of link `id`: every piece's ends go to the shares of the new source's length
     /// they had of the old one's, and the piece is computed there. `before`: the sketch before the
     /// update ([`Sketch::before_cut_update`]), whose shares are those of its positions, as a stored
-    /// span may be older. `update`: what the update did, by which a piece goes the way that all else
-    /// on its source went. A piece whose source is gone, is no spline, ellipse or conic any more, or no longer has that stretch
-    /// (a closed curve opened inside it) is released. Returns those, by id. Where the update changed
-    /// nothing, nothing is measured.
-    pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>, update: &LinkUpdate) -> Vec<String> {
+    /// span may be older. A piece whose source is gone, is no spline, ellipse or conic any more, or
+    /// no longer has that stretch (a closed curve opened inside it) is released. Returns those, by
+    /// id. Where the update changed nothing, nothing is measured.
+    ///
+    /// All else on the source goes by its start and its end, and changes ends with it when it is
+    /// reversed. A piece is a stretch of it, so it stays where it is then, told by the shapes
+    /// ([`Source::read_as`]).
+    pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>) -> Vec<String> {
         let Some(before) = before else { return self.settle_cut_pieces() };
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();
         let mut pieces = Vec::new();
@@ -958,7 +948,7 @@ impl Sketch {
                 if old.same(&new) {
                     return Some(Updated { old, new: None });
                 }
-                let reading = old.read_as(&new, before.reads_as_before(from, update))?;
+                let reading = old.read_as(&new, before.own_start(from))?;
                 Some(Updated { old, new: Some((new, reading)) })
             });
             let placed = match updated {
@@ -978,13 +968,16 @@ impl Sketch {
         pieces
     }
 
-    /// Whether `curve`, of a link of this sketch, runs after `update` of the link as it did before:
-    /// a curve of another sketch, which has a start of its own, was turned before the reading was
-    /// taken where that ran the other way ([`Sketch::face_source`]). Of any other curve nothing says
-    /// so, nor of a picked one of which the update couldn't tell.
-    fn reads_as_before(&self, curve: &Curve, update: &LinkUpdate) -> bool {
-        let of_sketch = curve.link.as_deref().and_then(|l| self.link(l)).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
-        of_sketch && !update.undirected && matches!(curve.kind, CurveKind::Spline { .. } | CurveKind::Conic { .. })
+    /// `None` for a curve without a start of its own: a model edge, or an ellipse. A curve of another
+    /// sketch has the one it was drawn with. Reversed it has the same, if it is closed, but for a
+    /// periodic control point spline, which starts between two of its points.
+    fn own_start(&self, curve: &Curve) -> Option<OwnStart> {
+        let link = self.link(curve.link.as_deref()?)?;
+        match (&link.source, &curve.kind) {
+            (LinkSource::SketchCurve { .. }, CurveKind::Spline { control: true, periodic: true, .. }) => Some(OwnStart(None)),
+            (LinkSource::SketchCurve { .. }, CurveKind::Spline { .. } | CurveKind::Conic { .. }) => Some(OwnStart(Some(0.0))),
+            _ => None,
+        }
     }
 
     fn place_cut_piece(&mut self, ci: usize, new: &Source, reading: bspline::Carried, span: [f64; 2]) -> bool {

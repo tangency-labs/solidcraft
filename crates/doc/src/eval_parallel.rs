@@ -302,6 +302,7 @@ fn relative_chain_candidate(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
             | FeatureKind::Sketch { .. }
@@ -625,7 +626,7 @@ fn eval_component_chain(
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
-                absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
+                absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
             // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
             .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))

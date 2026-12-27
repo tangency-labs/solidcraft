@@ -21,8 +21,6 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
-#[path = "link_direction.rs"]
-mod direction;
 #[path = "link_kept.rs"]
 mod kept;
 #[path = "link_loops.rs"]
@@ -30,7 +28,6 @@ mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
 
-pub use direction::{MadeFrom, SourceNow, SourcePoints};
 pub use kept::NameNow;
 
 /// Most entities a single link may produce.
@@ -524,11 +521,6 @@ pub struct Link {
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
-    /// For a copy of a spline of another sketch in the plane of this one: the points of the spline it
-    /// was made from, which tell whether that was reversed since. Read it with [`Sketch::made_from`]; only
-    /// [`Sketch::set_made_from`] writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    made_from: Option<MadeFrom>,
 }
 
 /// Most members one link may leave out.
@@ -597,19 +589,7 @@ impl Link {
             omit_edges: Vec::new(),
             scan_fit: false,
             read_planes: None,
-            made_from: None,
         }
-    }
-
-    /// What the link says its copy was made from, also where the copy is no longer that one
-    /// ([`Sketch::made_from`]).
-    pub fn noted_source(&self) -> Option<&MadeFrom> {
-        self.made_from.as_ref()
-    }
-
-    /// Take out what the copy was made from, where the text of a sketch stands for its geometry.
-    pub fn drop_noted_source(&mut self) {
-        self.made_from = None;
     }
 }
 
@@ -1605,11 +1585,6 @@ pub struct LinkUpdate {
     /// Pieces cut from a spline, ellipse or conic of the link that it no longer has (their ids);
     /// they are ordinary curves now.
     pub released: Vec<String>,
-    /// The link's one spline was made again from a picked one, and nothing told the way that runs.
-    pub(crate) undirected: bool,
-    /// The source was taken to run the other way now, and another answer was as good: one that was
-    /// mirrored or turned half round reads the same as one that was reversed.
-    pub direction_guessed: bool,
 }
 
 impl Sketch {
@@ -1913,7 +1888,6 @@ impl Sketch {
         let id = self.fresh("j")?;
         self.links.push(Link::new(id.clone(), kind, source));
         self.build_link(&id, &lay)?;
-        self.keep_source_now(&id);
         Ok(id)
     }
 
@@ -2210,12 +2184,14 @@ impl Sketch {
         self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
     }
 
-    /// Whether link `id` holds a spline and `geom` is one with another number of points, or closed
-    /// where that is open: what [`Sketch::update_link`] makes a new spline for.
+    /// Whether link `id` holds a spline and `geom` is one of other points (another number of them,
+    /// control points for fit points, another degree, closed for open), which
+    /// [`Sketch::update_link`] may make a new spline for.
     pub fn link_spline_changes(&self, id: &str, geom: &[LinkGeom]) -> bool {
-        let [LinkGeom::Spline { pts, control, periodic, .. }] = geom else { return false };
+        let [LinkGeom::Spline { pts, control, degree, periodic, nurbs }] = geom else { return false };
+        let now = (pts.len(), *control, *degree, *periodic, nurbs.is_some());
         self.link_curves(id).iter().filter_map(|i| self.curves.get(*i)).any(|c| match &c.kind {
-            CurveKind::Spline { pts: held, control: poles, periodic: closed, .. } => (held.len(), poles, closed) != (pts.len(), control, periodic),
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => (pts.len(), *control, *degree, *periodic, nurbs.is_some()) != now,
             _ => false,
         })
     }
@@ -2666,17 +2642,11 @@ impl Sketch {
         // A closed group's replacement outline and captured frame are one edit, including
         // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
         let saved = self.is_closed_group_text_link(id).then(|| self.clone());
-        let direction_guessed = self.face_source(id, geom, picked);
         let before_cut = self.before_cut_update(id);
         let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
         self.named_outside.0.clear();
-        if result.is_ok() {
-            self.keep_source_now(id);
-        }
-        self.source_now.0 = None;
         let result = result.and_then(|mut updated| {
-            updated.0.direction_guessed = direction_guessed;
-            updated.0.released = self.place_cut_pieces(id, before_cut, &updated.0);
+            updated.0.released = self.place_cut_pieces(id, before_cut);
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
             }
@@ -2890,7 +2860,10 @@ impl Sketch {
                         }
                     }
                 }
-                return Ok((LinkUpdate::default(), if same { in_order() } else { geometric.clone().and_then(read) }));
+                return Ok((
+                    LinkUpdate { rebuilt: false, ..LinkUpdate::default() },
+                    if same { in_order() } else { geometric.clone().and_then(read) },
+                ));
             }
         }
         // A resized face can enumerate the same boundary in another order. Match the
@@ -2988,7 +2961,7 @@ impl Sketch {
                         nurbs.clone_from(value);
                     }
                 }
-                return Ok((LinkUpdate::default(), in_order()));
+                return Ok((LinkUpdate { rebuilt: false, ..LinkUpdate::default() }, in_order()));
             } else if !ambiguous {
                 let (a, b) = match &loop_roles {
                     Some(roles) => (roles.old_normal.clone(), roles.fresh_normal.clone()),
@@ -3119,7 +3092,7 @@ impl Sketch {
                             nurbs.clone_from(value);
                         }
                     }
-                    return Ok((LinkUpdate::default(), read(kept)));
+                    return Ok((LinkUpdate { rebuilt: false, ..LinkUpdate::default() }, read(kept)));
                 }
                 // A face resized by more than the match above allows (#9001: an angle's wall made
                 // thicker moves the inner corner by more than a tenth of the face) is still the
@@ -3182,7 +3155,7 @@ impl Sketch {
                     nurbs.clone_from(k);
                 }
             }
-            return Ok((LinkUpdate::default(), in_order()));
+            return Ok((LinkUpdate { rebuilt: false, ..LinkUpdate::default() }, in_order()));
         }
         // A face seen edge-on was once saved as two lines on the same two points, one each way;
         // it is one line now. Keep the first line (an offset or a constraint may name it) and
@@ -3238,24 +3211,18 @@ impl Sketch {
         let cur = cur.as_deref().filter(|_| depths.is_some() || !(ambiguous || unmatched));
         // A link to one curve of another sketch follows that curve by its id, so while it reads as
         // a spline, its one spline is the one held before however many points it was given or
-        // lost. One of the same number of points is updated in place above. Where the source was
-        // picked anew (Repair Link) the spline stands for the old one, but nothing says that it
-        // runs the same way. A spline that is now a line, or the other way round, is another
-        // curve: what is constrained on it may not fit it. So is one whose new ids the design uses
-        // already ([`Sketch::new_ids_named`]).
-        let one_spline = one_for_one
+        // lost. One of the same number of points is updated in place above. A curve picked anew
+        // (Repair Link) is another one. So is a spline that is now a line, or the other way round:
+        // what is constrained on it may not fit it. One whose new ids the design uses already is
+        // made anew too ([`Sketch::new_ids_named`]).
+        let follows = !picked
+            && one_for_one
             && geometric.is_none()
             && matches!(cur, Some([LCurve::Spline(..)]))
             && matches!(lay.curves.as_slice(), [LCurve::Spline(..)])
             && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
-        // Its curve runs as the reading does by now ([`Sketch::face_source`]), but for a picked one of
-        // which nothing told.
-        let held = curves.first().and_then(|ci| self.curve_link_geom(*ci)).filter(|_| one_spline && picked);
-        let told = held.zip(direction::spline_of(&lay, 0)).is_none_or(|(old, new)| direction::turned(&old, &new, true).is_some());
-        let inner = if one_spline && !picked { cur.and_then(|cur| self.inner_points(id, cur, &lay)) } else { None };
-        let followed = rebuild::PairedBy::SketchCurve { told, inner: inner.as_deref() };
-        let (identities, by) = if one_spline && !self.new_ids_named(id, &lay, &points, &curves, cur, followed, depths.as_ref()) {
-            (rebuild::ONE_CURVE, followed)
+        let (identities, by) = if follows && !self.new_ids_named(id, &lay, &points, &curves, cur) {
+            (rebuild::ONE_CURVE, rebuild::PairedBy::SketchCurve)
         } else {
             (identities, by)
         };
@@ -3278,7 +3245,7 @@ impl Sketch {
             }
         }
         self.release_cut_pieces();
-        Ok((LinkUpdate { rebuilt: true, dropped, undirected: !told, ..LinkUpdate::default() }, in_order()))
+        Ok((LinkUpdate { rebuilt: true, dropped, ..LinkUpdate::default() }, in_order()))
     }
 
     /// Where this sketch's points were in `stored`, the same sketch before its links were

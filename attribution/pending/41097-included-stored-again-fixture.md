@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/included-spline-stored-again-0.74.0.sc` | SolidCraft | made for the test, not from anyone's model: a spline projected into one sketch and included in another, then reversed, and both sketches edited after that, saved with SolidCraft 0.74.0 | MIT OR Apache-2.0 |

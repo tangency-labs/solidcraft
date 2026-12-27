@@ -497,8 +497,6 @@ impl Sketch {
         let id = if geom.is_empty() {
             let id = self.fresh("j")?;
             self.links.push(Link::new(id.clone(), kind, source));
-            // 3D curves keep no record of it.
-            self.source_now.0 = None;
             id
         } else {
             self.add_link(kind, source, geom)?
@@ -928,6 +926,7 @@ impl Sketch {
             };
             match &mut c.kind {
                 WireConstraintKind::Coincident { a, b }
+                | WireConstraintKind::Symmetric { a, b, .. }
                 | WireConstraintKind::Distance { a, b, .. }
                 | WireConstraintKind::AxisDistance { a, b, .. } => {
                     remap(a)?;

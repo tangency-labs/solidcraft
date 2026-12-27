@@ -107,6 +107,90 @@ fn left_over(pairs: &[(Vec3, Vec3)]) -> [f64; 2] {
     [(size - 2.0 * along.det_hypot(across)).max(0.0), moved]
 }
 
+/// At how many even steps of its length a curve is compared with another reading of it.
+const SAMPLES: usize = 32;
+
+fn share(i: usize) -> f64 {
+    i as f64 / SAMPLES as f64
+}
+
+/// The points of a curve at even shares of its length, but for a closed curve's end, its start.
+fn sampled(curve: &impl Fn(f64) -> Option<Vec3>, closed: bool) -> Option<Vec<Vec3>> {
+    let last = if closed { SAMPLES - 1 } else { SAMPLES };
+    (0..=last).map(|i| curve(share(i))).collect()
+}
+
+/// Each point of `from` ([`sampled`]) with the one that `new` has in its place when read as `r`.
+fn paired(
+    from: &[Vec3],
+    new: &impl Fn(f64) -> Option<Vec3>,
+    closed: bool,
+    r: Carried,
+) -> Option<Vec<(Vec3, Vec3)>> {
+    let pair = |(i, p): (usize, &Vec3)| {
+        let s = if r.reversed {
+            r.shift - share(i)
+        } else {
+            r.shift + share(i)
+        };
+        let s = if closed {
+            s.rem_euclid(1.0)
+        } else {
+            s.clamp(0.0, 1.0)
+        };
+        Some((*p, new(s)?))
+    };
+    from.iter().enumerate().map(pair).collect()
+}
+
+/// What two sums of squares over `from` may differ by and still be one.
+fn rounding(from: &[Vec3]) -> f64 {
+    let steps = from.iter().zip(from.iter().skip(1));
+    1e-9 * steps.map(|(a, b)| (*b - *a).dot(*b - *a)).sum::<f64>()
+}
+
+/// As [`carried`], for a curve with a start of its own, which reads as before unless it was
+/// reversed. It was where its ends lie the other way round now and the reversed reading explains
+/// its shape as well as the other does with a turn, a move and a mirroring. So one that looks the
+/// same after a half turn or a mirroring counts as reversed, and what is on it stays in place. The
+/// shape may have changed a little too, by a point more, which is why "as well" is within twice.
+/// `start`: where a reversed closed curve has the start it had, if that is known.
+pub fn carried_from_start(
+    old: impl Fn(f64) -> Option<Vec3>,
+    new: impl Fn(f64) -> Option<Vec3>,
+    closed: bool,
+    start: Option<f64>,
+) -> Option<Carried> {
+    let onward = Carried::default();
+    let back = match start {
+        _ if !closed => Carried {
+            reversed: true,
+            shift: 1.0,
+        },
+        Some(shift) => Carried {
+            reversed: true,
+            shift,
+        },
+        None => carried(&old, &new, closed, Some(true))?,
+    };
+    if !closed && (old(1.0)? - old(0.0)?).dot(new(1.0)? - new(0.0)?) >= 0.0 {
+        return Some(onward);
+    }
+    let from = sampled(&old, closed)?;
+    let pairs = paired(&from, &new, closed, onward)?;
+    let mirrored: Vec<(Vec3, Vec3)> = pairs
+        .iter()
+        .map(|(p, q)| (*p, Vec3::new(q.x, -q.y, q.z)))
+        .collect();
+    let least = left_over(&pairs)[0].min(left_over(&mirrored)[0]);
+    let reversed = left_over(&paired(&from, &new, closed, back)?)[0];
+    Some(if reversed <= 2.0 * least + rounding(&from) {
+        back
+    } else {
+        onward
+    })
+}
+
 /// Which way the planar curve `old` was read again as `new`, both given by the point at a share of
 /// their length: as itself, reversed, or (`closed`) from another start. A turn and a move of the
 /// whole curve tell nothing about its reading, so the reading that such a motion explains best is
@@ -118,31 +202,8 @@ pub fn carried(
     closed: bool,
     turned: Option<bool>,
 ) -> Option<Carried> {
-    const SAMPLES: usize = 32;
-    let share = |i: usize| i as f64 / SAMPLES as f64;
-    // A closed curve's end is its start.
-    let last = if closed { SAMPLES - 1 } else { SAMPLES };
-    let from: Vec<Vec3> = (0..=last).map(|i| old(share(i))).collect::<Option<_>>()?;
-    let judged = |r: Carried| -> Option<[f64; 2]> {
-        let pairs: Vec<(Vec3, Vec3)> = from
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let s = if r.reversed {
-                    r.shift - share(i)
-                } else {
-                    r.shift + share(i)
-                };
-                let s = if closed {
-                    s.rem_euclid(1.0)
-                } else {
-                    s.clamp(0.0, 1.0)
-                };
-                Some((*p, new(s)?))
-            })
-            .collect::<Option<_>>()?;
-        Some(left_over(&pairs))
-    };
+    let from = sampled(&old, closed)?;
+    let judged = |r: Carried| Some(left_over(&paired(&from, &new, closed, r)?));
     let shifts = |reversed: bool| {
         if closed {
             (0..SAMPLES).map(share).collect()
@@ -158,12 +219,7 @@ pub fn carried(
             tried.push((r, judged(r)?));
         }
     }
-    let spread: f64 = from
-        .iter()
-        .zip(from.iter().skip(1))
-        .map(|(a, b)| (*b - *a).dot(*b - *a))
-        .sum();
-    let same = 1e-9 * spread;
+    let same = rounding(&from);
     let least = |tried: &[(Carried, [f64; 2])]| {
         let best = tried
             .iter()
@@ -788,6 +844,76 @@ mod tests {
             nearest_places(1, &k, &c, Vec3::ZERO, 1e-6),
             Ok(vec![0.0, 1.0])
         );
+    }
+
+    /// A curve with a start of its own reads as before when it is reshaped a little, moved, turned
+    /// half round or mirrored, and the other way when it is reversed, also with that and moved.
+    /// One that a half turn or a mirroring maps to itself counts as reversed where its ends changed
+    /// places.
+    #[test]
+    fn a_curve_with_a_start_of_its_own_is_reversed_or_reads_as_before() {
+        type At = fn(f64) -> Option<Vec3>;
+        let skew: At = |s| Some(Vec3::new(10.0 * s, 8.0 * s * s * (1.0 - s), 0.0));
+        let bow: At = |s| Some(Vec3::new(10.0 * s, 8.0 * s * (1.0 - s), 0.0));
+        let wave: At = |s| Some(Vec3::new(10.0 * s, 20.0 * s * (1.0 - s) * (0.5 - s), 0.0));
+        let bump = |s: f64| {
+            let u = (s - 0.2) / 0.1;
+            Vec3::new(
+                0.0,
+                if u.abs() < 1.0 {
+                    0.03 * (1.0 - u * u)
+                } else {
+                    0.0
+                },
+                0.0,
+            )
+        };
+        let moved = |p: Vec3| p + Vec3::new(3.0, -40.0, 0.0);
+        let half_round = |p: Vec3| Vec3::new(10.0 - p.x, -p.y, 0.0);
+        let mirrored = |p: Vec3| Vec3::new(10.0 - p.x, p.y, 0.0);
+        let reversed = |old: At, new: &dyn Fn(f64) -> Option<Vec3>| {
+            let read = carried_from_start(old, new, false, None);
+            read.is_some_and(|r| {
+                assert!(r.shift == if r.reversed { 1.0 } else { 0.0 });
+                r.reversed
+            })
+        };
+        for (name, on) in [("skew", skew), ("bow", bow), ("wave", wave)] {
+            let more = |s: f64| on(s).map(|p| p + bump(s));
+            assert!(!reversed(on, &on), "{name}");
+            assert!(!reversed(on, &more), "{name}, reshaped");
+            assert!(!reversed(on, &|s| more(s).map(moved)), "{name}, moved");
+            assert!(reversed(on, &|s| on(1.0 - s)), "{name}, reversed");
+            assert!(reversed(on, &|s| more(1.0 - s)), "{name}, both");
+            assert!(
+                reversed(on, &|s| more(1.0 - s).map(moved)),
+                "{name}, all three"
+            );
+            let turned = reversed(on, &|s| more(s).map(half_round));
+            assert!(turned == (name == "wave"), "{name}, half round");
+            let mirrored = reversed(on, &|s| more(s).map(mirrored));
+            assert!(mirrored == (name == "bow"), "{name}, mirrored");
+        }
+        // An egg walked round, and the other way from a tenth of the way on.
+        let egg = |s: f64| {
+            let a = std::f64::consts::TAU * s;
+            let (sin, cos) = (a.det_sin(), a.det_cos());
+            Some(Vec3::new(
+                3.0 * cos + 0.4 * cos * cos,
+                2.0 * sin + 0.3 * cos,
+                0.0,
+            ))
+        };
+        let round = |s: f64| s.rem_euclid(1.0);
+        let same = carried_from_start(egg, |s| egg(s).map(half_round), true, None);
+        assert!(same == Some(Carried::default()), "{same:?}");
+        for start in [None, Some(0.1)] {
+            let back = carried_from_start(egg, |s| egg(round(0.1 - s)), true, start);
+            assert!(
+                back.is_some_and(|r| r.reversed && (r.shift - 0.1).abs() < 1e-6),
+                "{back:?}"
+            );
+        }
     }
 
     /// A zigzag of degree 1 between (−1, −1) and (1, 2), which passes the origin at a distance,
