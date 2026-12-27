@@ -1220,12 +1220,24 @@ fn unchecked_pair_carries_non_boolean_distance_while_staying_excluded_from_neare
     let results = [
         Ok(PairResult {
             unchecked: Some("relate conflict".into()),
-            distance: Some(BodyDistance { distance: 0.0, from: Vec3::new(10.0, 5.0, 5.0), to: Vec3::new(10.0, 5.0, 5.0), exact: true, unproved: 0.0 }),
+            distance: Some(BodyDistance {
+                distance: 0.0,
+                from: Vec3::new(10.0, 5.0, 5.0),
+                to: Vec3::new(10.0, 5.0, 5.0),
+                exact: true,
+                unproved: 0.0,
+            }),
             ..PairResult::default()
         }),
         Ok(PairResult {
             unchecked: Some("certified_vertex_gaps".into()),
-            distance: Some(BodyDistance { distance: 0.25, from: Vec3::new(10.0, 5.0, 5.0), to: Vec3::new(10.25, 5.0, 5.0), exact: false, unproved: 0.0 }),
+            distance: Some(BodyDistance {
+                distance: 0.25,
+                from: Vec3::new(10.0, 5.0, 5.0),
+                to: Vec3::new(10.25, 5.0, 5.0),
+                exact: false,
+                unproved: 0.0,
+            }),
             ..PairResult::default()
         }),
     ];
