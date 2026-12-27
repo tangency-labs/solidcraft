@@ -2768,6 +2768,51 @@ fn text_at(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     })
 }
 
+/// #42511: Apply makes the joint and keeps the window open for the next pair, one undo step each.
+/// The type stays; what was set for the pair just joined does not go into the next joint. Editing
+/// a joint has no Apply.
+#[test]
+fn apply_makes_a_joint_and_the_window_waits_for_the_next_pair() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let steps = h.app.session.undo.len();
+    let pick = |h: &mut crate::scenario::Harness, at: [Vec3; 2]| {
+        let mut d = h.app.dialog.take().unwrap();
+        for p in at {
+            d.pick(&h.app.session, face_sel(&h.app.session, p).unwrap());
+        }
+        h.app.dialog = Some(d);
+    };
+    h.app.start("joint.create");
+    pick(&mut h, [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)]);
+    let Kind::Assembly(Asm::Joint(f)) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Joint window") };
+    let doc = h.app.session.doc.clone();
+    f.select_kind(1, &doc);
+    (f.name, f.flip, f.angle, f.capture_position) = ("Hinge".into(), true, "30 deg".into(), false);
+    f.limits[0].0 = true;
+    h.settle();
+    assert!(h.widget("Done").is_some() && h.widget("OK").is_none(), "a window with Apply ends the run with Done");
+    h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+    h.settle();
+
+    let joints = &h.app.session.doc.assembly.joints;
+    assert_eq!(joints.iter().map(|j| (j.name.as_str(), j.kind)).collect::<Vec<_>>(), [("Hinge", JointKind::Revolute)]);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    let d = h.app.dialog.as_ref().expect("Apply keeps the window open");
+    assert!(d.inputs.iter().all(|i| i.items.is_empty()) && d.active == 0, "the next joint starts with no picks");
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("still the Joint window") };
+    assert_eq!((f.kind, f.capture_position), (1, false), "the type and the options stay");
+    assert_eq!((f.name.as_str(), f.flip, f.angle.as_str(), f.limits[0].0), ("", false, "0 deg", false), "the last pair's own values do not");
+
+    let first = h.app.session.doc.assembly.joints[0].id;
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 1, "Cancel keeps the joint already made");
+    h.app.dialog = edit_joint(&h.app, first);
+    h.settle();
+    assert!(h.widget("OK").is_some() && h.widget("Done").is_none(), "Edit Joint has no Apply");
+}
+
 /// OK pressed while the animated preview is computing and released once it is not (the busy
 /// spinner coming and going between the two frames) still applies the joint.
 #[test]
@@ -2794,7 +2839,7 @@ fn ok_click_survives_a_busy_preview() {
     };
     frame(&mut app, false, vec![]);
     let out = frame(&mut app, false, vec![]);
-    let ok = text_at(&out, "OK").expect("an OK button");
+    let ok = text_at(&out, "Done").expect("a Done button");
     let button = |pressed| egui::Event::PointerButton { pos: ok, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, true, vec![egui::Event::PointerMoved(ok)]);
     frame(&mut app, true, vec![button(true)]);

@@ -437,6 +437,22 @@ impl JointForm {
         }
     }
 
+    /// Apply made this joint and the window stays open for the next one (#42511): the type, how the
+    /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
+    /// limits and what was found for them belong to the pair of parts just joined.
+    pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let mut next = JointForm {
+            kind: self.kind,
+            between_faces: self.between_faces,
+            preview_alignment_on_hover: self.preview_alignment_on_hover,
+            capture_position: self.capture_position,
+            primary_order: self.primary_order,
+            ..JointForm::new(self.as_built, doc)
+        };
+        next.fit_limits(doc);
+        *self = next;
+    }
+
     fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;

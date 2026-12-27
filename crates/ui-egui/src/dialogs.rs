@@ -5638,6 +5638,8 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::Section { add, .. } => *add,
         // A text just placed: Apply keeps it, and the next click places another (#36875).
         Kind::Text(k) => k.placed(),
+        // One pair of parts after another (#42511).
+        Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) => f.editing.is_none(),
         _ => false,
     }
 }
@@ -9589,6 +9591,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         if let Kind::Text(k) = &mut d.kind {
             crate::sketch_text::place_next(app, k);
+        }
+        if let Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) = &mut d.kind {
+            f.start_next(&app.session.doc);
         }
         for input in &mut d.inputs {
             input.items.clear();
