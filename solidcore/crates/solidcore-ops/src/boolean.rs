@@ -56,8 +56,8 @@ use crate::body::{
 };
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{
-    failed_so_far, failure_back, later_try, read_locked, run_on, run_taking, trying_again,
-    BallReading,
+    combines, failed_so_far, failure_back, later_try, read_locked, run_on, run_taking,
+    trying_again, BallReading,
 };
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
@@ -384,26 +384,24 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
-        // the copies only where the pair has a face that the crossing beside a seam is looked for on
-        let again = if expect.solid() && (has_ball_or_ring(&ca)? || has_ball_or_ring(&cb)?) {
-            Some((
+        // (#39711) The operands for a second try, where the user combines a ball or a ring. Not
+        // inside a later try of another kind, or the tries would multiply; nor where the call's work
+        // is limited, or a valid first answer could be lost to the limit.
+        let second_try = combines()
+            && !later_try()
+            && crate::fuel::limit("SmApiBoolean").is_none()
+            && expect.solid()
+            && (has_ball_or_ring(&ca)? || has_ball_or_ring(&cb)?);
+        let (mut done, mut again) = if second_try {
+            let copies = (
                 ca.clone_standing_for_self_keeping_definitions()?,
                 cb.clone_standing_for_self_keeping_definitions()?,
-            ))
+            );
+            let (first, left) =
+                k.with_side_pieces(false, |k| matched_pair(k, ca, cb, op, expect, contract));
+            (first, left.then_some(copies))
         } else {
-            None
-        };
-        let mut done = match again {
-            None => matched_pair(k, ca, cb, op, expect, contract),
-            Some(again) => {
-                let (first, left) =
-                    k.with_side_pieces(false, |k| matched_pair(k, ca, cb, op, expect, contract));
-                if left {
-                    with_pieces_joined(k, first, again, op, expect, contract)
-                } else {
-                    first
-                }
-            }
+            (matched_pair(k, ca, cb, op, expect, contract), None)
         };
         // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
         // is not sound: once more without it. Only a sound body with every piece is taken. Not
@@ -411,11 +409,14 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
         if let Some(without) = without_planes {
             if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
                 match without_the_gap(k, without, op, expect) {
-                    Ok(Some(body)) => done = Ok(body),
+                    Ok(Some(body)) => (done, again) = (Ok(body), None),
                     Err(stop) if stop.is_cancelled() => return Err(stop),
                     Ok(None) | Err(_) => {}
                 }
             }
+        }
+        if let Some(again) = again {
+            done = with_pieces_joined(k, done, again, op, expect, contract);
         }
         if let Err(e) = &done {
             if matches!(
@@ -458,8 +459,8 @@ fn has_ball_or_ring(b: &Brep) -> KernelResult<bool> {
 }
 
 /// Whether `b` may be `other`, such as an operand given back whole: as many faces on each kind of
-/// surface, and the same volume, or one that can't be told. The kinds alone don't say it: a hollow ring cut down to a
-/// sliver has a face on a ring and one on a ball too, as it had before.
+/// surface, and the same volume, or one that can't be told. The kinds alone don't say it: a hollow
+/// ring cut down to a sliver has a face on a ring and one on a ball too, as it had before.
 fn may_be(k: &Kernel, b: &Brep, other: &Brep) -> KernelResult<bool> {
     let kinds = |body: &Brep| -> KernelResult<Vec<_>> {
         let of = |f: &_| {
@@ -643,10 +644,11 @@ fn matched_pair(
 /// - is empty, or may be an operand given back whole ([`may_be`]).
 ///
 /// Then the `operands` are taken again with those pieces joined, and that body is the result where it
-/// is valid, but for one that is what a valid `first` was already. Where that fails, a `first` that may be a whole operand is refused, as one whose
-/// intersection could not be imprinted: a join tries other ways round after most other errors, and
-/// would give that operand back. Every other `first` stands, and a refusal never becomes a whole
-/// operand.
+/// is valid and has every piece of theirs ([`has_every_piece`]), but for one that is what a valid
+/// `first` was already. Where that fails, a `first` that is empty or may be a whole operand is
+/// refused, as one whose intersection could not be imprinted: a join tries other ways round after
+/// most other errors, and would give that operand back. Every other `first` stands, and a refusal
+/// never becomes a whole operand.
 fn with_pieces_joined(
     k: &mut Kernel,
     first: KernelResult<Done>,
@@ -680,6 +682,9 @@ fn with_pieces_joined(
     };
     let again_a = ca.clone_standing_for_self_keeping_definitions()?;
     let again_b = cb.clone_standing_for_self_keeping_definitions()?;
+    // (their own copies: those that stand for them share what the boolean remembers of the faces
+    // it splits, and points inside a ball were then placed outside it)
+    let (all_a, all_b) = (brep_copy(k, &ca)?, brep_copy(k, &cb)?);
     let (second, _) = k.with_side_pieces(true, |k| {
         matched_pair(k, again_a, again_b, op, expect, contract)
     });
@@ -690,7 +695,11 @@ fn with_pieces_joined(
     }
     match second {
         Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) => second,
-        Ok(Done::Body(b, outward)) if is_valid(k, &b)? && (whole || !is_whole(k, &b)?) => {
+        Ok(Done::Body(b, outward))
+            if is_valid(k, &b)?
+                && (whole || !is_whole(k, &b)?)
+                && has_every_piece(k, &b, &all_a, &all_b, op)? =>
+        {
             Ok(Done::Body(b, outward))
         }
         Ok(Done::Empty) if matches!(first, Ok(Done::Empty)) => first,

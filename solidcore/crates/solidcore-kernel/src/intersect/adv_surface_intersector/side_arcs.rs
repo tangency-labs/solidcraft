@@ -776,12 +776,15 @@ pub(super) fn find(
     let pieces = &k.caches.side_pieces;
     let found = find_as(k, si, curves, caches, pieces.are_joined())?;
     if pieces.wanted() && !pieces.are_joined() {
-        let joined = find_as(k, si, curves, &mut DropPointCaches::default(), true)?;
-        pieces.join(match (&found, &joined) {
-            (Found::Arc(a, _), Found::Arc(b, _)) => {
-                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.crv_pos() != b.crv_pos())
+        let joined = find_as(k, si, curves, &mut DropPointCaches::default(), true);
+        pieces.join(match (&found, joined) {
+            (_, Err(e)) if e.is_cancelled() => return Err(e),
+            // (this only asks, and what the mode found stands)
+            (_, Err(_)) => false,
+            (Found::Arc(a, _), Ok(Found::Arc(b, _))) => {
+                a.len() != b.len() || a.iter().zip(&b).any(|(a, b)| a.crv_pos() != b.crv_pos())
             }
-            (Found::Nothing | Found::Lost(_), Found::Nothing) => false,
+            (Found::Nothing | Found::Lost(_), Ok(Found::Nothing)) => false,
             _ => true,
         });
     }
@@ -954,7 +957,9 @@ pub(crate) fn join_at_the_tips(
     }
     let traced = si.curve_points().to_vec();
     let kept = match end_at_the_tips(k, si, shared) {
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) if e.is_cancelled() || pieces.are_joined() && e.is_unported_or_cancelled() => {
+            return Err(e);
+        }
         Ok(kept) => kept,
         Err(_) => true,
     };

@@ -345,6 +345,27 @@ pub(crate) fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with this thread's booleans as those of two bodies the user combines: one of a ball or
+/// a ring that comes out in doubt is done again with the pieces its seams cut the crossing into
+/// joined (tangency-labs/solidcraft#39711). A boolean inside another operation, such as a round, is
+/// not: it has its own ways on from a refusal, and an empty answer means something to it. Puts the
+/// thread's own state back after it, also when `f` panics.
+pub fn combining<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMBINING.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(COMBINING.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread's booleans are of two bodies the user combines ([`combining`]).
+pub(crate) fn combines() -> bool {
+    COMBINING.with(Cell::get)
+}
+
 /// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
 /// of [`settling_grazes`].
 pub(crate) fn later_try() -> bool {
@@ -1394,6 +1415,8 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread's booleans are of two bodies the user combines ([`combining`]).
+    static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// How this thread's calls read contacts ([`settling_contacts`]).

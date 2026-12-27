@@ -10866,7 +10866,7 @@ fn part_in_round(
         } else {
             (round(), part())
         };
-        match boolean(first, second, op) {
+        match session::combining(|| boolean(first, second, op)) {
             Ok(Some(got)) => {
                 let off = volume(&got) - want;
                 let report = got.check(CheckLevel::All).unwrap();
@@ -11106,7 +11106,10 @@ fn a_sliver_of_a_hollow_body_is_not_that_body_given_back() {
     let centre = [0.0, -0.001_568_670_062_417_802_6, 1.516_463_230_294_297_5];
     let ball = || make_sphere(centre, radius).unwrap();
     let ring = || solidcore_ops::make_torus([0.0; 3], 7.029, 5.871).unwrap();
-    let less = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let less = |a, b| {
+        let cut = session::combining(|| boolean(a, b, BooleanOp::Subtract));
+        cut.unwrap().unwrap()
+    };
 
     let hollow = less(ring(), make_sphere([7.029, 0.0, 0.0], 1.0).unwrap());
     let left = volume(&less(hollow, ball()));

@@ -384,9 +384,11 @@ A trace that starts where a boundary crosses the other surface can be such an ar
 runs on through the band the surfaces lie within the tolerance in, and two of them ended 0.001 mm apart
 (#39711). A boolean leaves them so at first, and what it gives then is its result where that keeps the
 crossing: a valid body that is neither empty nor an operand given back whole (as many faces of each kind,
-and the same volume). Else it runs again with the pieces joined (`Kernel::with_side_pieces`,
-`with_pieces_joined`); every other caller leaves them as they are. There the arc takes its place where it
-is proved and has the same ends. An arc too low to be proved, cut off the tip of a loop that is clear
+and the same volume). Else, where the user combines two bodies (`session::combining`), it runs again with
+the pieces joined (`Kernel::with_side_pieces`, `with_pieces_joined`), and takes that body only if it is
+valid and has every piece of the operands. Every other caller leaves the pieces as they are: the booleans
+inside a round, an offset or a split, and `union_all`, `union_copies` and `intersect_copies`. In the second
+run the arc takes the trace's place where it is proved and has the same ends. An arc too low to be proved, cut off the tip of a loop that is clear
 elsewhere, keeps its trace, with its ends moved to the tips (`side_arcs::end_at_the_tips`). Where its
 last span would then cross the seam by more than the tolerance, which the crossing never does, the
 crossing is lost. An end that is an exact root on a boundary stays: the next curve ends in it too.

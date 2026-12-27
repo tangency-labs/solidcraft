@@ -3931,7 +3931,7 @@ pub fn face_intersect_breps_cached(
                 let mut kept = centres.clone();
                 match keep_pieces_of_longer_loops(k, &curves_3d, &curve_types, &mut kept, zone_tol)
                 {
-                    Err(e) if pieces.are_joined() || e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) if pieces.are_joined() || e.is_cancelled() => return Err(e),
                     // (nothing told, and only the second try asks)
                     Err(_) => {}
                     Ok(()) => {
