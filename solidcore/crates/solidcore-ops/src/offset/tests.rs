@@ -25906,6 +25906,55 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         let post = make_cylinder([15.0, 10.5, 1.0], 0.5, h - 1.0).unwrap();
         bored(h, post, 25.0)
     };
+    // the same hole over a rib that ends far below it: nothing comes out from under it
+    let bored_low = |h: f64| {
+        let rib = make_box([14.5, 13.0, 1.0], [1.0, 2.0, 4.0]).unwrap();
+        bored(h, rib, 25.0)
+    };
+    // the groove for a lid in the wall of an open pocket, a notch in the wall across from it, and
+    // away from both a blind hole that ends on the way out
+    let lidded = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, -1.0, 3.0], [5.0, 9.0, 60.0]).unwrap());
+        let b = cut(b, make_box([8.5, -1.0, 7.0], [2.0, 2.0, 60.0]).unwrap());
+        let b = cut(b, make_box([11.5, -5.0, 7.75], [4.0, 13.0, 2.0]).unwrap());
+        cut(b, y_cylinder([4.0, 9.6], 1.0, 3.0))
+    };
+    // a post half in the wall of the pocket, a hole that takes its tip and no more, and a blind
+    // hole away from both that ends on the way out
+    let tipped = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 14.0, 1.0], 1.2, h - 1.0).unwrap());
+        let b = cut(b, y_cylinder([15.0, 10.4], 1.0, 13.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
+    };
+    // the same in a pocket that is open in front, where the hole has no side on the moved face:
+    // a round post, and a nose with a flat front
+    let open_front = |h: f64, stands: Body| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, -1.0, 4.0], [20.0, 15.0, 60.0]).unwrap());
+        let b = cut(join(b, stands), y_cylinder([15.0, 10.4], 2.0, 13.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
+    };
+    let tip_open = |h: f64| {
+        let post = make_cylinder([15.0, 14.0, 1.0], 1.2, h - 1.0).unwrap();
+        open_front(h, post)
+    };
+    let nose_open = |h: f64| {
+        let nose = make_box([13.5, 12.8, 1.0], [3.0, 2.0, h - 1.0]).unwrap();
+        open_front(h, nose)
+    };
+    // a hole that ends in the tip of a post, and a thinner one that goes on through the post and
+    // leaves two pieces of that end, one over the other
+    let end_in_two = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 10.95, 1.0], 1.1, h - 1.0).unwrap());
+        let b = cut(b, y_cylinder([15.0, 9.0], 1.3, 10.0));
+        let b = cut(b, y_cylinder([15.0, 9.2], 0.6, 13.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
+    };
     // the tip of a drill over a thin pin in the pocket
     let drilled = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -25965,7 +26014,7 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 36] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 46] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -26015,6 +26064,61 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
             &bored_post,
             &[0.8, 1.0],
             false,
+        ),
+        (
+            "a stepped hole over a low rib",
+            &bored_low,
+            &[0.8, 1.0],
+            true,
+        ),
+        (
+            "a lid's groove, a blind hole",
+            &lidded,
+            &[0.5, 0.75, 2.0],
+            true,
+        ),
+        ("a hole takes a post's tip", &tipped, &[1.2, 2.4], false),
+        (
+            "a hole takes a post's tip, under it",
+            &tipped,
+            &[0.3, 1.0],
+            true,
+        ),
+        (
+            "an open pocket, a post's tip",
+            &tip_open,
+            &[2.2, 3.4],
+            false,
+        ),
+        (
+            "an open pocket, a post's tip, under it",
+            &tip_open,
+            &[0.3, 2.0],
+            true,
+        ),
+        (
+            "an open pocket, a nose's front",
+            &nose_open,
+            &[2.3, 3.4],
+            false,
+        ),
+        (
+            "an open pocket, a nose's front, under it",
+            &nose_open,
+            &[0.3, 1.0],
+            true,
+        ),
+        (
+            "a hole's end in two pieces",
+            &end_in_two,
+            &[0.3, 1.0],
+            false,
+        ),
+        (
+            "a hole's end in two pieces, under it",
+            &end_in_two,
+            &[0.1],
+            true,
         ),
         ("a drill's tip over a pin", &drilled, &[2.8, 4.0], false),
         (

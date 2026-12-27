@@ -1478,6 +1478,16 @@ impl Deck {
         })
     }
 
+    /// Whether one of its faces that lean over comes up to the old plane ([`comes_up`]).
+    fn reaches(&self, k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
+        for &f in &self.faces {
+            if comes_up(k, b, m, f, self.solid)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether it can leave room over a place that it covers: one of its surfaces leans over it.
     fn closes(&self, n: Vec3) -> bool {
         let leans = |known: &(Bound, bool)| leans_over(known, self.solid, n);
@@ -1638,50 +1648,91 @@ fn hollow(k: &Kernel, b: &mut Brep, m: &Moved<'_>, f: FaceId) -> Result<bool> {
 fn stumps(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<Vec<FaceId>> {
     let mut found = Vec::new();
     for f in bp1::faces(b, None)? {
-        if m.picked.contains(&f) || m.beside.contains(&f) || !hollow(k, b, m, f)? {
-            continue;
-        }
-        let (bound, taper) = (filled(k, b, f)?, taper(b, f)?);
-        let covers = |q: Point3| {
-            let at = Extent3d::from_points(q, q);
-            bound.is_some_and(|(bound, fills)| bound.side_of(&at, m.tol) == Some(!fills))
-                || taper.is_some_and(|taper| taper.signed_distance(q) < -m.tol)
-        };
-        let mut taken = false;
-        for e in face4::edges(b, f, None, false, None)? {
-            let curve = edge_curve(k, b, e)?;
-            for g in edge::faces(b, e, None)? {
-                let on = face_ops::surface(b, g)?.and_then(AnalyticSupport::of);
-                for i in 0..STRETCHES {
-                    let s = (f64::from(i) + 0.5) / f64::from(STRETCHES);
-                    let p = curve.evaluate_point(k, curve.natural_interval().evaluate(s))?;
-                    taken =
-                        taken || g != f && up_the_wall(m, on.as_ref(), p, 0.0).is_some_and(covers);
-                }
-            }
-        }
-        if taken {
+        let known = m.picked.contains(&f) || m.beside.contains(&f);
+        if !known && hollow(k, b, m, f)? && took(k, b, m, f)? {
             found.push(f);
         }
     }
     Ok(found)
 }
 
+/// Whether the face `f` of a hole or a post leans over, and does so at the old plane: a moved face
+/// has an edge on it, or it has taken a wall there ([`took`]). The top of a groove in the side of a
+/// pocket does not, nor does a cone that stands in the pocket.
+fn comes_up(k: &Kernel, b: &mut Brep, m: &Moved<'_>, f: FaceId, solid: bool) -> Result<bool> {
+    let leans = match filled(k, b, f)? {
+        Some(known) => leans_over(&known, solid, m.n),
+        None => solid || taper(b, f)?.is_none() || hollow(k, b, m, f)?,
+    };
+    let known = solid || m.beside.contains(&f);
+    Ok(leans && (known || hollow(k, b, m, f)? && took(k, b, m, f)?))
+}
+
+/// Whether the face `f` of a hole has taken a wall under it at the old plane: the wall ends at it,
+/// and the way on up from there is in the hole.
+fn took(k: &Kernel, b: &mut Brep, m: &Moved<'_>, f: FaceId) -> Result<bool> {
+    let (bound, taper) = (filled(k, b, f)?, taper(b, f)?);
+    let covers = |q: Point3| {
+        let at = Extent3d::from_points(q, q);
+        bound.is_some_and(|(bound, fills)| bound.side_of(&at, m.tol) == Some(!fills))
+            || taper.is_some_and(|taper| taper.signed_distance(q) < -m.tol)
+    };
+    for e in face4::edges(b, f, None, false, None)? {
+        let curve = edge_curve(k, b, e)?;
+        for g in edge::faces(b, e, None)? {
+            if g == f {
+                continue;
+            }
+            let on = face_ops::surface(b, g)?.and_then(AnalyticSupport::of);
+            for i in 0..STRETCHES {
+                let s = (f64::from(i) + 0.5) / f64::from(STRETCHES);
+                let p = curve.evaluate_point(k, curve.natural_interval().evaluate(s))?;
+                if up_the_wall(m, on.as_ref(), p, 0.0).is_some_and(covers) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the faces `f` and `g` are two pieces of one side of a hole, parted by a pocket: they are
-/// on one surface, not an upright one, with the solid on the same side of it.
+/// on one surface, with the solid on the same side of it. On an upright one they are the end of a
+/// hole, parted by the next hole ([`share_a_side`]).
 fn one_side(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId, g: FaceId) -> Result<bool> {
     let on =
         |f: FaceId| -> Result<_> { Ok(face_ops::surface(b, f)?.and_then(AnalyticSupport::of)) };
     let (Some(s), Some(t)) = (on(f)?, on(g)?) else {
         return Ok(false);
     };
-    if runs_along(&s, m.n) || !same_surface(&s, &t, m.tol) {
+    if !same_surface(&s, &t, m.tol) || runs_along(&s, m.n) && !share_a_side(b, m, f, g)? {
         return Ok(false);
     }
     let (Some((bound, fills)), Some((at, n))) = (filled(k, b, f)?, outward(k, b, g)?) else {
         return Ok(false);
     };
     Ok((bound.out_at(at).dot(n) > 0.0) == fills)
+}
+
+/// Whether one face that is not upright, the side of a hole, goes on from both `f` and `g`.
+fn share_a_side(b: &Brep, m: &Moved<'_>, f: FaceId, g: FaceId) -> Result<bool> {
+    let beside = |f: FaceId| -> Result<Vec<FaceId>> {
+        let mut all = Vec::new();
+        for e in face4::edges(b, f, None, false, None)? {
+            all.extend(edge::faces(b, e, None)?);
+        }
+        Ok(all)
+    };
+    let others = beside(g)?;
+    for h in beside(f)? {
+        if others.contains(&h) && !m.picked.contains(&h) {
+            let on = face_ops::surface(b, h)?.and_then(AnalyticSupport::of);
+            if on.is_some_and(|s| !runs_along(&s, m.n)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a moved face has a part in the square of the old plane that goes from `middle` as far as
@@ -1853,6 +1904,7 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
 /// that stood. It makes no difference if the deck still covers all of that way at the new plane,
 /// `depth` over the old one.
 fn loses_a_wall(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck, depth: f64) -> Result<bool> {
+    let reaches = deck.reaches(k, b, m)?;
     let mut floors: Vec<(FaceId, EdgeId, FaceId)> = Vec::new();
     for &g in &deck.faces {
         let upright = face_ops::surface(b, g)?
@@ -1862,7 +1914,9 @@ fn loses_a_wall(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck, depth: f64
             for h in edge::faces(b, e, None)? {
                 // (the floor of a pocket that a hole ends in line with is a face of the deck too)
                 let own = deck.faces.contains(&h) && (upright || !convex(k, b, e)?);
-                if h == g || own || m.picked.contains(&h) {
+                // (beside a pocket the old plane tells of the new one, where nothing closes over it)
+                let open = upright && !reaches;
+                if h == g || own || open || m.picked.contains(&h) {
                     continue;
                 }
                 let on = face_ops::surface(b, h)?.and_then(AnalyticSupport::of);
@@ -2120,16 +2174,14 @@ fn passes_a_wall(
                     let on = |on: &AnalyticSupport| {
                         supports.iter().position(|s| same_surface(s, on, m.tol))
                     };
-                    let Some(own) = wall.on.as_ref().and_then(on) else {
-                        continue; // cut out of the layer as a whole
-                    };
-                    let told = Told {
+                    // (`None` where the layer was cut to it as a whole)
+                    let told = wall.on.as_ref().and_then(on).map(|own| Told {
                         own,
                         supports,
                         of_deck: &of_deck,
                         standing,
-                    };
-                    let known = Some(&told);
+                    });
+                    let known = told.as_ref();
                     if comes_back(k, b, m, (&deck, &walls), wall, tools, cells, known, depth)? {
                         return Ok(true);
                     }
@@ -2141,7 +2193,7 @@ fn passes_a_wall(
                 return Ok(true);
             }
             for wall in walls.iter().filter(|wall| !wall.beside) {
-                if closes && wall.bound.is_none() {
+                if wall.bound.is_none() && deck.reaches(k, b, m)? {
                     if deck.hides(k, b, m, wall, depth)? {
                         continue;
                     }
@@ -2306,8 +2358,13 @@ fn comes_back(
                     here.push((at, own.and_then(|own| sides.get(own)).copied()));
                 }
             }
-            // (a post that stands out may lean over a place where there is no layer)
-            if here.is_empty() && (told.is_some() || !deck.high) {
+            // (there may be no layer where a post that stands out leans over, or over the end of a
+            // hole that has taken the tip of a wall)
+            if here.is_empty() && !wall.beside && !deck.high {
+                continue;
+            }
+            // (the layer was cut to this wall, and has it there)
+            if told.is_none() && wall.beside && !here.is_empty() {
                 continue;
             }
             if let Some(told) = told {
