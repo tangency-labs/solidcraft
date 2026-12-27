@@ -1103,6 +1103,27 @@ pub struct JointDynamics {
     pub damping: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint, seen through its gearing: kg m² (a turning
+    /// value) or kg (a sliding one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armature: Option<f64>,
+    /// A position drive: a motor holding the value at its target, its output limited by `effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<JointDrive>,
+}
+
+/// A position drive on one joint value, in SI: its output is `stiffness · (target − value) −
+/// damping · speed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JointDrive {
+    /// N m/rad or N/m.
+    pub stiffness: f64,
+    /// N m s/rad or N s/m.
+    #[serde(default)]
+    pub damping: f64,
+    /// rad or m.
+    #[serde(default)]
+    pub target: f64,
 }
 
 impl JointDynamics {
@@ -1115,6 +1136,10 @@ impl JointDynamics {
             velocity: self.velocity.filter(positive),
             damping: self.damping.filter(not_negative),
             friction: self.friction.filter(not_negative),
+            armature: self.armature.filter(not_negative),
+            drive: self
+                .drive
+                .filter(|d| not_negative(&d.stiffness) && not_negative(&d.damping) && d.target.is_finite() && d.target.abs() <= MAX_DYNAMICS),
         }
     }
 }
@@ -2523,6 +2548,9 @@ pub fn clamp(j: &Joint, q: &mut [f64]) {
 pub enum Analysis {
     /// Placement, loop closure, conflicts and errors only; `Solution::dof` is empty.
     Placement,
+    /// As [`Analysis::Placement`], and the loop behind each conflict, for a reply that names it
+    /// without the degrees of freedom.
+    Conflicts,
     /// Also count each occurrence's remaining motion, including nearby singular poses.
     DegreesOfFreedom,
     /// Also count how each pair of parts a moving joint joins moves against each other.
@@ -2592,7 +2620,8 @@ pub struct Solution {
     /// Remaining degrees of freedom per occurrence (6 = free, 0 = fixed): how many independent
     /// values still move it, from the fixed occurrences, with loops kept closed and a value a
     /// motion link sets moving with the values its link chain starts from (a driven gear has its
-    /// driving gear's one, a screw's travel its turn's). Empty for [`Analysis::Placement`].
+    /// driving gear's one, a screw's travel its turn's). Empty for [`Analysis::Placement`] and
+    /// [`Analysis::Conflicts`].
     pub dof: BTreeMap<u64, usize>,
     /// Remaining degrees of freedom of each pair of occurrences a moving joint joins, lowest id
     /// first, against each other: a part locked to one that moves has 0 here and its partner's
@@ -4729,7 +4758,7 @@ fn solve_built(
         let pairs = moving.map(|j| (j.a.occurrence.min(j.b.occurrence), j.a.occurrence.max(j.b.occurrence))).filter(|(a, b)| a != b).collect();
         sol.pair_dof = pair_dof(tree, closing, asm, vals, &pairs);
     }
-    if analysis != Analysis::Placement {
+    if !matches!(analysis, Analysis::Placement | Analysis::Conflicts) {
         if !closing.is_empty() {
             let recomputed = loop_dof(tree, closing, asm, vals, &mut dof);
             if !driven_placed.is_empty() {
