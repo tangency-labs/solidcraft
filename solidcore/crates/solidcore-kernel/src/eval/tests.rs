@@ -189,6 +189,204 @@ fn grid(dom: [[f64; 2]; 2], n: usize) -> Vec<[f64; 2]> {
     out
 }
 
+/// A net put on a plane ([`form::on_plane`]) has each control point dropped square onto it, by hand
+/// on the plane through (0, 0, 1) along x and (0, 4, 3), whose unit normal is n = (0, -3, 4)/5:
+/// (2, 5, 0) is (5·(-3) + (0 - 1)·4)/5 = -3.8 from it and lands on (2, 5 - 0.6·3.8, 0.8·3.8) =
+/// (2, 2.72, 3.04); (1, 0, 1) and (3, 4, 4) are on it and stay; (0, 0, 6) is 4 above it and lands on
+/// (0, 2.4, 2.8). With weights w the homogeneous points are w times these. Knots, weights and places
+/// stay, whichever way the plane is given. A net on z = 7 put on that plane is itself, bit for bit;
+/// a surface that is no spline, a plane that is none and axes with no normal have no answer.
+#[test]
+fn a_net_put_on_a_plane_has_each_point_dropped_square_onto_it() {
+    let planes = [
+        Surface::Plane {
+            origin: [0.0, 0.0, 1.0],
+            u_axis: [2.0, 0.0, 0.0],
+            v_axis: [0.0, 4.0, 3.0],
+        },
+        Surface::PlaneThrough {
+            origin: [0.0, 0.0, 1.0],
+            u_point: [1.0, 0.0, 1.0],
+            v_point: [0.0, 4.0, 4.0],
+        },
+    ];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let off = [
+        [[2.0, 5.0, 0.0], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 0.0, 6.0]],
+    ];
+    let on = [
+        [[2.0, 2.72, 3.04], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 2.4, 2.8]],
+    ];
+    let weights = [[1.0, 0.5], [2.0, 0.25]];
+    let spline = |points: [[[f64; 3]; 2]; 2]| Surface::Spline {
+        u_knots: knots(),
+        v_knots: knots(),
+        points: points.iter().map(|row| row.to_vec()).collect(),
+    };
+    let rational = Surface::RationalSpline {
+        u_knots: knots(),
+        v_knots: knots(),
+        homogeneous: (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let ([x, y, z], w) = (off[i][j], weights[i][j]);
+                        [x * w, y * w, z * w, w]
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    for plane in &planes {
+        let Some(Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        }) = form::on_plane(&spline(off), plane)
+        else {
+            panic!("a polynomial net stays one");
+        };
+        assert_eq!((u_knots, v_knots), (knots(), knots()));
+        let Some(Surface::RationalSpline { homogeneous, .. }) = form::on_plane(&rational, plane)
+        else {
+            panic!("a rational net stays one");
+        };
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let (want, w) = (on[i][j], weights[i][j]);
+            let (p, h) = (points[i][j], homogeneous[i][j]);
+            assert_eq!(h[3], w, "the weight of {i}, {j}");
+            for c in 0..3 {
+                assert!((p[c] - want[c]).abs() <= 1e-14, "{i}, {j}: {p:?}");
+                assert!((h[c] - want[c] * w).abs() <= 1e-14, "{i}, {j}: {h:?}");
+            }
+        }
+    }
+    let level = Surface::Plane {
+        origin: [0.3, -0.7, 7.0],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let flat = spline([
+        [[0.1, 0.2, 7.0], [0.1, 9.7, 7.0]],
+        [[5.3, 0.2, 7.0], [4.9, 9.7, 7.0]],
+    ]);
+    assert_eq!(form::on_plane(&flat, &level), Some(flat.clone()));
+    let folded = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [2.0, 0.0, 0.0],
+    };
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert_eq!(form::on_plane(&flat, &folded), None);
+    assert_eq!(form::on_plane(&flat, &cylinder), None);
+    assert_eq!(form::on_plane(&level, &level), None);
+}
+
+/// A plane's NURBS form ([`form::plane`]) is the plane on the plane's own parameters: the
+/// bilinear interpolation of an affine map is that map, so at every (u, v) of the box the form's
+/// point is the plane's and its partials are the plane's axes, to the rounding of the four corner
+/// evaluations and the blend (coordinates of size 100 here: a few units in the last place,
+/// < 1e-12). Its knots are the box it is asked over ([`form::bilinear`]), its corners included.
+/// A plane through three points the same; another kind, an empty or reversed box, and a box that
+/// is not finite have none.
+#[test]
+fn a_plane_s_form_is_the_plane_on_its_own_parameters() {
+    let planes = [
+        Surface::Plane {
+            origin: [100.0, -20.0, 3.0],
+            u_axis: [0.6, 0.8, 0.0],
+            v_axis: [0.0, 0.0, 2.0],
+        },
+        Surface::PlaneThrough {
+            origin: [1.0, 2.0, 3.0],
+            u_point: [4.0, 2.0, 3.0],
+            v_point: [1.0, 2.0, -7.0],
+        },
+    ];
+    let dom = [[-12.5, 40.0], [3.0, 17.25]];
+    for s in &planes {
+        let form = form::plane(s, dom).unwrap();
+        let Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } = &form
+        else {
+            panic!("a plane's form is a polynomial spline: {form:?}");
+        };
+        assert_eq!(u_knots, &vec![-12.5, -12.5, 40.0, 40.0]);
+        assert_eq!(v_knots, &vec![3.0, 3.0, 17.25, 17.25]);
+        assert_eq!((points.len(), points[0].len()), (2, 2));
+        let (a, b) = (
+            SurfaceEval::new(s).unwrap(),
+            SurfaceEval::new(&form).unwrap(),
+        );
+        let corners = [
+            [dom[0][0], dom[1][0]],
+            [dom[0][0], dom[1][1]],
+            [dom[0][1], dom[1][0]],
+            [dom[0][1], dom[1][1]],
+        ];
+        for uv in grid(dom, 12).into_iter().chain(corners) {
+            let (p, pu, pv) = a.derivs(uv[0], uv[1]).unwrap();
+            let (q, qu, qv) = b.derivs(uv[0], uv[1]).unwrap();
+            assert!(close(p, q, 1e-12), "{s:?} at {uv:?}: {p:?} vs {q:?}");
+            assert!(
+                close(pu, qu, 1e-12) && close(pv, qv, 1e-12),
+                "{s:?} at {uv:?}: partials"
+            );
+        }
+    }
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert!(form::plane(&cylinder, dom).is_none());
+    for bad in [
+        [[1.0, 1.0], [0.0, 1.0]],
+        [[2.0, 1.0], [0.0, 1.0]],
+        [[0.0, 1.0], [0.0, f64::INFINITY]],
+        [[f64::NAN, 1.0], [0.0, 1.0]],
+    ] {
+        assert!(form::plane(&planes[0], bad).is_none(), "{bad:?}");
+    }
+}
+
+/// The box a face's trims reach ([`form::reach`]) is its own box grown to the dehomogenised
+/// control points: over the box [0, 1] × [0, 2], a polynomial point (1.5, 0.5) takes u to 1.5,
+/// the rational [−1, 3, 2] is (−0.5, 1.5) and takes u down to −0.5, and [1, 5, 2] is (0.5, 2.5)
+/// and takes v up to 2.5 (all exact in binary), so the box is [−0.5, 1.5] × [0, 2.5]. Points
+/// inside leave the box as it is. A weight of zero, a negative or non-finite one, a coordinate
+/// that is not finite and a point whose division overflows give none.
+#[test]
+fn a_face_s_reach_is_its_box_grown_to_its_pcurves_control_points() {
+    let dom = [[0.0, 1.0], [0.0, 2.0]];
+    assert_eq!(
+        form::reach(dom, [[1.5, 0.5, 1.0], [-1.0, 3.0, 2.0], [1.0, 5.0, 2.0]]),
+        Some([[-0.5, 1.5], [0.0, 2.5]])
+    );
+    assert_eq!(
+        form::reach(dom, [[0.5, 1.0, 1.0], [1.0, 2.0, 2.0]]),
+        Some(dom)
+    );
+    assert_eq!(form::reach(dom, []), Some(dom));
+    for bad in [
+        [0.5, 0.5, 0.0],
+        [0.5, 0.5, -1.0],
+        [0.5, 0.5, f64::NAN],
+        [f64::INFINITY, 0.5, 1.0],
+        [0.5, f64::NAN, 1.0],
+        [1e300, 0.0, 1e-10],
+    ] {
+        assert_eq!(form::reach(dom, [bad]), None, "{bad:?}");
+    }
+}
+
 /// Each analytic kind, in closed form and as its exact NURBS form on NLib, lies on its exact
 /// surface with its exact normal and principal curvatures, to rounding. (Bench, 160 × 160
 /// samples: point ≤ 1.1e-15, normal ≤ 2.7e-15 rad, curvature ≤ 1.9e-14 per size for every
@@ -1208,6 +1406,142 @@ fn curve_jets_are_exact_on_every_kind() {
         );
         assert!(j.tangent.dot(j.point - centre).abs() < 1e-9);
     }
+}
+
+/// A curve's derivatives up to the fourth, exactly: a circle of radius R about `o` in its frame
+/// `(x, y)` is `o + R(x cos t + y sin t)`, whose k-th derivative turns `(cos, sin)` a quarter
+/// turn k times; a line's are zero past the first; the quarter circle of radius 2 about the
+/// origin as a rational quadratic B-spline has its point and tangent as its jet and its
+/// curvature vector `−p/4` as the part of `r''` across it over `|r'|²`.
+#[test]
+fn curve_derivatives_are_exact_to_the_fourth() {
+    let frame = tilted();
+    let (o, x, y) = (
+        Vec3::from(frame.origin),
+        Vec3::from(frame.x_axis),
+        Vec3::from(frame.y_axis),
+    );
+    let circle = CurveEval::new(&Curve::Circle { frame, radius: 3. }).unwrap();
+    for t in [0.0, 0.9, 4.0] {
+        let d = circle.derivatives(t, 4, false).unwrap();
+        let (s, c) = det::sin_cos(t);
+        let want = [
+            o + (x * c + y * s) * 3.,
+            (y * c - x * s) * 3.,
+            (x * c + y * s) * -3.,
+            (x * s - y * c) * 3.,
+            (x * c + y * s) * 3.,
+        ];
+        for (k, (got, want)) in d.iter().zip(want).enumerate() {
+            assert!(
+                close(*got, want, 1e-14),
+                "order {k} at {t}: {got:?} against {want:?}"
+            );
+        }
+        let (p, d1) = circle.derivs(t).unwrap();
+        assert!(
+            close(d[0], p, 1e-15) && close(d[1], d1, 1e-15),
+            "the first-order evaluation's"
+        );
+    }
+    let line = CurveEval::new(&Curve::Line {
+        start: [1., 0., 0.],
+        end: [4., 4., 0.],
+    })
+    .unwrap();
+    assert_eq!(
+        line.derivatives(0.5, 3, false).unwrap(),
+        vec![
+            Vec3::new(2.5, 2., 0.),
+            Vec3::new(3., 4., 0.),
+            Vec3::ZERO,
+            Vec3::ZERO
+        ]
+    );
+    assert_eq!(
+        line.derivatives(0.5, 0, false).unwrap(),
+        vec![Vec3::new(2.5, 2., 0.)]
+    );
+    assert!(
+        line.derivatives(0.5, 5, false).is_none(),
+        "above the fourth"
+    );
+    assert!(line.derivatives(f64::NAN, 1, false).is_none());
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = CurveEval::new(&Curve::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: vec![[2., 0., 0., 1.], [2. * w, 2. * w, 0., w], [0., 2., 0., 1.]],
+    })
+    .unwrap();
+    for t in [0.0, 0.4, 1.0] {
+        let d = quarter.derivatives(t, 2, false).unwrap();
+        let j = quarter.jet(t).unwrap();
+        assert!(close(d[0], j.point, 1e-14) && close(d[1].normalized().unwrap(), j.tangent, 1e-12));
+        let across = (d[2] - j.tangent * d[2].dot(j.tangent)) * (1.0 / d[1].len2());
+        assert!(close(across, d[0] * -0.25, 1e-12), "{t}: {across:?}");
+    }
+    // The quadratic over (0, 0, 0), (1, 0, 0), (2, 1, 0), (3, 0, 0) with knots 0, 0, 0, 1, 2, 2, 2
+    // is C1 at its knot 1: there it is at (P1 + P2)/2 = (1.5, 0.5, 0) moving at (1, 1, 0), but
+    // its second derivative is (−1, 1, 0) on the span that ends there and (1, −3, 0) on the one
+    // that starts there (each span's constant from the control points' second differences).
+    let kinked = CurveEval::new(&Curve::Spline {
+        knots: vec![0., 0., 0., 1., 2., 2., 2.],
+        points: vec![[0., 0., 0.], [1., 0., 0.], [2., 1., 0.], [3., 0., 0.]],
+    })
+    .unwrap();
+    let (below, above) = (
+        kinked.derivatives(1.0, 2, true).unwrap(),
+        kinked.derivatives(1.0, 2, false).unwrap(),
+    );
+    for (d, second) in [
+        (&below, Vec3::new(-1., 1., 0.)),
+        (&above, Vec3::new(1., -3., 0.)),
+    ] {
+        assert!(
+            close(d[0], Vec3::new(1.5, 0.5, 0.), 1e-15)
+                && close(d[1], Vec3::new(1., 1., 0.), 1e-15),
+            "{d:?}"
+        );
+        assert!(close(d[2], second, 1e-14), "{d:?}");
+    }
+    // So its curvature vector there, the part of r'' across (1, 1, 0) over |r'|² = 2, is
+    // (−1/2, 1/2, 0) arriving and (1, −1, 0) leaving.
+    for (below, bend) in [
+        (true, Vec3::new(-0.5, 0.5, 0.)),
+        (false, Vec3::new(1., -1., 0.)),
+    ] {
+        let j = kinked.jet_from(1.0, below).unwrap();
+        assert!(close(j.curvature, bend, 1e-14), "below {below}: {j:?}");
+    }
+    assert_eq!(kinked.jet(1.0), kinked.jet_from(1.0, false));
+    // The planes y = 0 and z = 0 meet on the X axis, traced from a straight leader over [0, 1]:
+    // at t = 2 the point (2, 0, 0) is the traced point's, which needs no tangent of the leader.
+    let plane = |u: [f64; 3], v: [f64; 3]| {
+        Box::new(Surface::Plane {
+            origin: [0.; 3],
+            u_axis: u,
+            v_axis: v,
+        })
+    };
+    let axis = CurveEval::new(&Curve::SurfaceIntersection {
+        surfaces: [
+            plane([1., 0., 0.], [0., 0., 1.]),
+            plane([1., 0., 0.], [0., 1., 0.]),
+        ],
+        leader: Box::new(Curve::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[0.; 3], [1., 0., 0.]],
+        }),
+        tolerance: 1e-9,
+    })
+    .unwrap();
+    let at = axis.point(2.0).unwrap();
+    assert!(close(at, Vec3::new(2., 0., 0.), 1e-12), "{at:?}");
+    assert_eq!(axis.derivatives(2.0, 0, false), Some(vec![at]));
+    assert!(
+        axis.derivatives(0.5, 2, false).is_none(),
+        "a traced curve's first derivative only"
+    );
 }
 
 /// A nest of curves taken apart one level at a time: dropped whole, it would recurse as deep as
@@ -2666,6 +3000,59 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
         assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
     }
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
+}
+
+/// Spline knots retain their own domain when a trim window is unwrapped by a period.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        (9., 0.),
+        (9., 2.),
+        (7., 2.),
+        (5., 2.),
+        (5., 0.),
+        (5., -2.),
+        (7., -2.),
+        (9., -2.),
+        (9., 0.),
+    ];
+    // Independent closed rational quadratic circle on a deliberately nonangular domain.
+    let knots = vec![10., 10., 10., 11., 11., 12., 12., 13., 13., 14., 14., 14.];
+    let homogeneous: Vec<[f64; 4]> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| {
+            let weight = if i % 2 == 0 { 1.0 } else { w };
+            [x * weight, 0.0, z * weight, weight]
+        })
+        .collect();
+    // Pin the producer's contract directly, independently of any importer fallback.
+    for forward in [false, true] {
+        let label = Surface::PlacedRevolution {
+            profile: Box::new(Curve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous: homogeneous.clone(),
+            }),
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [0., 0., 0., 1.],
+            ],
+            forward,
+        };
+        let extent = if forward {
+            [[6., 10.], [0., 2. * PI]]
+        } else {
+            [[0., 2. * PI], [6., 10.]]
+        };
+        let (_, domain) = form::surface_within(&label, extent, 1e-5).unwrap();
+        assert_eq!(domain[usize::from(!forward)], [10., 14.]);
+    }
 }
 
 /// A point off a surface along its normal has its foot where it left it; one moved sideways as

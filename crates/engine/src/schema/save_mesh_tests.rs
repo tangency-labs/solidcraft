@@ -319,3 +319,27 @@ fn the_reply_type_serializes_as_before() {
         matches(&r);
     }
 }
+
+/// `one_window_setting` goes beside `slicer` (#22558), and the reply with both matches its schema.
+#[test]
+fn the_one_window_setting_goes_beside_the_slicer() {
+    use super::{SaveMeshResult, SlicerDelivery};
+    let reply = SaveMeshResult {
+        skipped: Vec::new(),
+        path: "a.stl".into(),
+        bytes: 5,
+        format: "StlBinary".into(),
+        print_faces: Vec::new(),
+        warnings: Vec::new(),
+        delivery: SlicerDelivery {
+            slicer: Some("OrcaSlicer".into()),
+            one_window_setting: Some("Allow only one OrcaSlicer instance".into()),
+            ..Default::default()
+        },
+        param_warnings: Vec::new(),
+    };
+    let r = serde_json::to_value(reply).unwrap();
+    assert_eq!(r["one_window_setting"], "Allow only one OrcaSlicer instance");
+    assert_eq!(keys(&r), ["bytes", "format", "one_window_setting", "path", "slicer"].map(String::from).into(), "{r}");
+    matches(&r);
+}

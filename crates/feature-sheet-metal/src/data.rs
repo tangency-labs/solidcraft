@@ -141,6 +141,18 @@ pub struct Rip {
     /// straight on, so that a cut through a flat panel is a rip too.
     pub turns: Vec<f64>,
     pub lap: Lap,
+    /// The edge of the converted body this rip parts, where Convert knows it: the walls it cuts are
+    /// named from it. A rip that a feature makes has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ConvertedEdge>,
+}
+
+/// The converted body's actual boundary edge and its two incident source faces. These are
+/// construction identities, never a geometric match to a generated wall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ConvertedEdge {
+    pub edge: usize,
+    pub faces: [usize; 2],
 }
 
 /// How a rip parts its panels: what each is cut back from the edge, given how far the sheet
@@ -187,6 +199,16 @@ pub struct Bend {
     /// gives is more than 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_factor: Option<f64>,
+    /// Where a panel, `a` then `b`, keeps what runs on in the bend's band past the zone's start and
+    /// end though nothing of the panel lies beyond the band there: a cut took that later. As the
+    /// bend was made, such an overhang is a corner the bend would part from its panel, and is
+    /// trimmed (see [`Development::overhangs`]); what a cut leaves is the part's own.
+    #[serde(default, skip_serializing_if = "keeps_no_overhang")]
+    pub keeps_overhang: [[bool; 2]; 2],
+}
+
+fn keeps_no_overhang(keeps: &[[bool; 2]; 2]) -> bool {
+    *keeps == [[false; 2]; 2]
 }
 
 /// What is cut at one end of a bend's zone, from both its panels alike. Reliefs are the bend's,
@@ -280,6 +302,13 @@ pub struct Development {
     /// The bend ends a panel runs on past where the bend's relief has no width to cut: the
     /// bend's joint, the panel, and where along the joint the end lies.
     pub unrelieved: Vec<(usize, usize, f64)>,
+    /// The bend ends a panel overhangs with nothing of it beyond the bend's band to hold the
+    /// overhang, so that it was trimmed: the bend's joint, the side (0 the `a` panel, 1 the `b`)
+    /// and the end (0 the start, 1 the end).
+    pub overhangs: Vec<(usize, usize, usize)>,
+    /// Those of `overhangs` that are a corner of the panel's own outline, not one closed against
+    /// another flange: the bend's joint, the panel, and where along the joint the end lies.
+    pub trimmed_corners: Vec<(usize, usize, f64)>,
 }
 
 /// A panel laid flat, its rips' cuts taken off. For each loop of its region, `origins` gives what
@@ -300,8 +329,9 @@ pub enum EdgeFrom {
 }
 
 /// A bend's zone in the flat frame: its region, its edge on the `a` panel's side (`near`) and on
-/// the `b` panel's side (`far`), each from the end at the anchors' origin to the other, and the
-/// panels on those sides. Its ends join `near[k]` to `far[k]`.
+/// the `b` panel's side (`far`), each from the end at the anchors' origin to the other, the
+/// panels on those sides, and what their outlines leave out under the bend (`cuts`, carried into
+/// the zone, to be cut from its region). Its ends join `near[k]` to `far[k]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Zone {
     pub joint: usize,
@@ -309,6 +339,7 @@ pub struct Zone {
     pub near: [Vec2; 2],
     pub far: [Vec2; 2],
     pub panels: [usize; 2],
+    pub cuts: Vec<Region2>,
 }
 
 /// What a joint takes from a panel: the region to cut, and the line along which the panel's

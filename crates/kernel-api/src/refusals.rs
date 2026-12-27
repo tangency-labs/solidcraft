@@ -93,16 +93,33 @@ impl std::fmt::Display for CheckFailure {
     }
 }
 
-/// Why a repair that found no gap, hole or face SMLib refuses does nothing
-/// (the application error's `Repair`): SMLib's full check of the part decides which.
+fn loose_face_numbers(faces: &[usize]) -> String {
+    match faces {
+        [] => String::new(),
+        [face] => format!(" (face {} before patching)", face.saturating_add(1)),
+        _ => format!(" (faces before patching: {})", faces.iter().map(|f| f.saturating_add(1).to_string()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// Why Repair Part cannot make a usable part (the application error's `Repair`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum RepairRefusal {
+    /// Patches would only double a loose flat sheet: its faces as the part given to the repair
+    /// numbers them (zero-based), those of them it can tell.
+    #[error("Patch holes would double a loose sheet{}. It encloses no volume. The part is unchanged.", loose_face_numbers(.faces))]
+    LooseFaces { faces: Vec<usize> },
     /// The check passes: the part needs no repair.
     #[error("nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes")]
     NothingToRepair,
     /// The check fails the part, at the tests it names, for nothing the repair fixes.
     #[error("SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {0}")]
     CheckFails(CheckFailure),
+    /// The check fails the part only at face loops (one that runs the wrong way or encloses no
+    /// area), and none of them can be fixed without moving geometry.
+    #[error(
+        "SMLib's check fails the part at face loops that run the wrong way or enclose no area, and the repair cannot fix them without changing the shape: {0}. Delete the faces with those loops and repair again with holes patched, or export the part again from the program that made it"
+    )]
+    LoopsLeft(CheckFailure),
     /// The check fails the part and the bad-gap repair could not cover the bad gaps.
     #[error(
         "SMLib's check fails the part ({check}), and the bad-gap repair could not cover it: {}",
@@ -123,18 +140,24 @@ pub enum HealFailure {
     CouldNotRun(String),
 }
 
-/// A failed call of a kernel's own library, kept as data: the words it gave, the status it
-/// names for the failure where it names one (the application error's `Wrapper`), and why an
-/// offset of faces (a draft, a shell) was refused, where the library says. A caller reads the
-/// cause from `status` and `offset`, never from the words.
+/// A failed call of a kernel's own library, kept as data (the application error's `Wrapper`):
+/// the words it gave, whether it failed the operation without naming a size or input to change,
+/// and why an offset of faces (a draft, a shell) was refused, where the library says. A caller
+/// reads the cause from `operation_failed` and `offset`, never from the words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallError {
     /// The library's words for the failure, as it gave them.
     pub words: String,
-    /// The status the failure stands for, where the library names one.
-    pub status: Option<i32>,
+    /// The library failed the operation and named no size or input to change, so a smaller size
+    /// may build.
+    pub operation_failed: bool,
     /// Why an offset of faces was refused, where the library names one of these causes.
     pub offset: Option<OffsetCause>,
+    /// The face of the body the call was made on that the refusal names, by its index among the
+    /// body's record faces, where the library names one and the adapter can tell which it is.
+    /// A `u32`, not a `usize`, so that every error carrying a `KernelError` stays as small as it
+    /// was before this field (clippy's `result_large_err`, at 128 bytes, on a weld's refusal).
+    pub face: Option<u32>,
 }
 
 /// Why the kernel refused to move faces (a draft, a shell, an offset of faces), for a caller
@@ -187,7 +210,7 @@ mod tests {
     /// unchanged, and a failing feature's saved outcome keeps them.
     #[test]
     fn every_refusal_keeps_its_words() {
-        let words: [(String, &str); 11] = [
+        let words: [(String, &str); 12] = [
             (LipRefusal::BandFillsRim.to_string(), "the band is as wide as the rim, so no face is left beside it"),
             (
                 LipRefusal::BandCrossesRim.to_string(),
@@ -201,6 +224,29 @@ mod tests {
             (
                 RepairRefusal::CheckFails(check()).to_string(),
                 "SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): 3 failed tests: SmEdge::Test #7 Bad Edge Length (×2); SmLoop::Test #2 Bad Loop Orient",
+            ),
+            (
+                RepairRefusal::LoopsLeft(CheckFailure {
+                    failures: 2,
+                    tests: vec![
+                        FailedTest {
+                            name: "SmTrimmingTools::Test #3 Loop Orientation".into(),
+                            number: Some(3),
+                            owners: Vec::new(),
+                            edges: Vec::new(),
+                            times: 1,
+                        },
+                        FailedTest {
+                            name: "SmTrimmingTools::Test #4 Loop Orientation".into(),
+                            number: Some(4),
+                            owners: Vec::new(),
+                            edges: Vec::new(),
+                            times: 1,
+                        },
+                    ],
+                })
+                .to_string(),
+                "SMLib's check fails the part at face loops that run the wrong way or enclose no area, and the repair cannot fix them without changing the shape: 2 failed tests: SmTrimmingTools::Test #3 Loop Orientation; SmTrimmingTools::Test #4 Loop Orientation. Delete the faces with those loops and repair again with holes patched, or export the part again from the program that made it",
             ),
             (
                 RepairRefusal::GapRepairRefused { check: check(), refused: vec!["gap 1".into(), "gap 2".into()] }.to_string(),

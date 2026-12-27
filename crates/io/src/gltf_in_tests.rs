@@ -321,6 +321,27 @@ fn gltf_with_external_and_embedded_buffers() {
 }
 
 #[test]
+fn custom_vertex_attributes_leave_the_triangle_unchanged() {
+    let mut f = Fixture::default();
+    let points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let m = f.mesh("Triangle", &[(&points, &[0, 1, 2], None)]);
+    f.roots = vec![f.node(json!({"mesh": m}))];
+    let plain = read(&f.glb()).unwrap();
+
+    let view = f.view(&[0; 12]);
+    let temperature = f.accessors.len();
+    f.accessors.push(json!({"bufferView": view, "componentType": 5126, "count": 3, "type": "SCALAR"}));
+    f.meshes[m]["primitives"][0]["attributes"]["_TEMPERATURE"] = json!(temperature);
+
+    let imported = read(&f.glb()).unwrap();
+    assert_eq!(meshes(&imported), meshes(&plain));
+
+    // Only names starting with an underscore are available to applications.
+    f.meshes[m]["primitives"][0]["attributes"]["TEMPERATURE"] = json!(temperature);
+    assert!(read(&f.glb()).is_err());
+}
+
+#[test]
 fn strips_fans_and_unsupported_parts() {
     let mut f = Fixture::default();
     // A square as a strip and as a fan, and a line primitive that is skipped.
@@ -334,6 +355,52 @@ fn strips_fans_and_unsupported_parts() {
     f.meshes[m]["primitives"][0]["mode"] = json!(1);
     let e = read(&f.glb()).err().unwrap().to_string();
     assert!(e.contains("no triangle meshes"), "{e}");
+}
+
+#[test]
+fn points_lines_and_broken_triangles_are_counted_as_left_out() {
+    let mut f = Fixture::default();
+    let (p, mut t) = cube(0.01);
+    // Two stray indices after the cube's whole triangles.
+    t.extend([0, 1]);
+    let line: Vec<[f32; 3]> = vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0]];
+    // A triangle that repeats a corner.
+    let flat = vec![0u16, 0, 1];
+    let m = f.mesh("Part", &[(&p, &t, None), (&line, &[0, 1, 1, 2], None), (&line, &flat, None)]);
+    f.meshes[m]["primitives"][1]["mode"] = json!(1);
+    let n = f.node(json!({"mesh": m}));
+    f.roots = vec![n];
+    let g = read(&f.glb()).unwrap();
+    assert_eq!(meshes(&g).len(), 1);
+    assert_eq!(
+        g.feature.warnings,
+        [
+            "1 point or line primitive(s) were left out: only triangles are imported",
+            "1 triangle(s) with a repeated corner were left out",
+            "2 index(es) after the last whole triangle were left out"
+        ]
+    );
+    // A clean file says nothing.
+    let mut clean = Fixture::default();
+    let m = clean.cube_mesh("Cube", 0.01);
+    let n = clean.node(json!({"mesh": m}));
+    clean.roots = vec![n];
+    assert!(read(&clean.glb()).unwrap().feature.warnings.is_empty());
+}
+
+/// A strip stitched from two runs repeats an index on purpose: the four zero-area triangles at
+/// its joins are not part of the model, so nothing is said to be left out.
+#[test]
+fn a_strips_stitched_joins_are_not_triangles_left_out() {
+    let mut f = Fixture::default();
+    let (p, _) = cube(0.01);
+    let m = f.mesh("Part", &[(&p, &[0u16, 1, 2, 3, 3, 4, 4, 5, 6, 7], None)]);
+    f.meshes[m]["primitives"][0]["mode"] = json!(5);
+    let n = f.node(json!({"mesh": m}));
+    f.roots = vec![n];
+    let g = read(&f.glb()).unwrap();
+    assert_eq!(meshes(&g)[0].triangles.len(), 12, "the strip's four real triangles, three indices each");
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
 }
 
 /// The plan makes each component at its first placement, inside one made before (never inside
@@ -534,6 +601,9 @@ fn component_key_budget_refuses_incomplete_keys() {
         vertices: 0,
         triangles: 0,
         skipped: Vec::new(),
+        non_triangles: 0,
+        degenerate: 0,
+        stray_indices: 0,
         cut_off: false,
         stem: "test".into(),
     };

@@ -60,6 +60,8 @@ pub enum ThreadTip {
     Start,
     /// Every free end the thread reaches.
     Both,
+    /// Only the end opposite the start, which must be free.
+    End,
 }
 
 /// For `skip_serializing_if`: a field at its default is left out of the saved document.

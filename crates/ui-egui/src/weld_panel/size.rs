@@ -113,8 +113,9 @@ pub(super) fn size_rows<'a>(
     let (weld_type, face) = (state.weld_type, state.face);
     // the design's unit, as the boxes read their bare numbers (item 18)
     let unit: &'a str = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
-    // (h1 and h2, a face set on each half, have their boxes under Advanced)
-    let SizeValues { a, z, z1, z2, h, h1: _, h2: _, s, d, n, l, e, t, w } = &mut state.size;
+    // (h1 and h2, a face set on each half, have their boxes under Advanced; o, a row of spots'
+    // inset, has its own under the sketch)
+    let SizeValues { a, z, z1, z2, h, h1: _, h2: _, s, d, n, l, e, t, w, o: _ } = &mut state.size;
     let mut boxes = [
         ("a", Some(a)),
         ("z", Some(z)),
@@ -400,7 +401,22 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             WeldType::Edge => {
                 render(sink, [Field::hint("size_edge", "The bead covers both plate edges: its width comes from the plates.")]);
             }
-            WeldType::Spot | WeldType::Seam => {}
+            WeldType::Spot => spot_row(sink, state),
+            WeldType::Seam => {}
         }
     });
+}
+
+/// A saved row of spots along an edge (#24180 W48): how far in from the edge it lies, and its pitch
+/// or its count, whichever it was saved with.
+fn spot_row(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let Some(row) = state.spot_row else { return };
+    let unit = &state.unit.0;
+    let inset = format!("{}, {unit}", tr!("ui.weld.edge_distance"));
+    let pitch = format!("{}, {unit}", tr!("ui.weld.pitch"));
+    let second = match row {
+        SpotRow::Pitch => Field::text("row_pitch", &pitch, &mut state.size.e, ""),
+        SpotRow::Count => Field::text("row_count", tr!("ui.weld.count"), &mut state.size.n, ""),
+    };
+    render(sink, [Field::text("row_inset", &inset, &mut state.size.o, ""), second]);
 }

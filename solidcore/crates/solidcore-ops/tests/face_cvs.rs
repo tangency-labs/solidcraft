@@ -2459,3 +2459,65 @@ fn an_edit_face_flattens_a_round_into_its_chamfer_and_the_ends_follow() {
         assert_eq!(a.surface, b.surface);
     }
 }
+
+/// The wavy wall's top row pushed 0.5 along +y, corners still, as a field on the wall's net with
+/// a knot put in at the middle of each way: another net than the wall's, its corner rows and
+/// columns still zero.
+fn top_pushed_on_another_net(r: &Brep) -> solidcore::nurbs::offset_field::OffsetField {
+    use solidcore::nurbs::offset_field::OffsetField;
+    use solidcore::Vec3;
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = &r.faces[wall_face(r)].surface
+    else {
+        panic!("a spline wall")
+    };
+    // the knots on [0, 1] with one more at 0.5, and the count and degree with it
+    let finer = |k: &[f64], count: usize| {
+        let degree = k.len() - count - 1;
+        let (a, b) = (k[degree], k[count]);
+        let mut out: Vec<f64> = k.iter().map(|x| (x - a) / (b - a)).collect();
+        out.push(0.5);
+        out.sort_by(f64::total_cmp);
+        (degree, out)
+    };
+    let (rows, cols) = (points.len(), points[0].len());
+    let top_row = points[rows - 1].iter().all(|c| (c[2] - 2.0).abs() < 1e-9);
+    let ((p, ku), (q, kv)) = (finer(u_knots, rows), finer(v_knots, cols));
+    let (rows, cols) = (rows + 1, cols + 1);
+    let vectors = (0..rows)
+        .map(|i| {
+            (0..cols)
+                .map(|j| {
+                    let on_top = if top_row {
+                        i == rows - 1 && j > 0 && j < cols - 1
+                    } else {
+                        j == cols - 1 && i > 0 && i < rows - 1
+                    };
+                    Vec3::new(0.0, if on_top { 0.5 } else { 0.0 }, 0.0)
+                })
+                .collect()
+        })
+        .collect();
+    OffsetField {
+        degrees: (p, q),
+        u_knots: ku,
+        v_knots: kv,
+        vectors,
+    }
+}
+
+/// A field on another net than the face's that moves an edge the top cap shares is still
+/// refused: the cap's points along it are named by the net.
+#[test]
+fn an_edit_face_on_a_changed_net_that_moves_a_shared_edge_is_refused() {
+    use solidcore_ops::surface_cvs::field_face;
+    let r = wavy_wall();
+    let refused = field_face(&r, wall_face(&r), &top_pushed_on_another_net(&r));
+    assert!(
+        matches!(&refused, Err(Error::Unsupported(why)) if why.contains("net changed")),
+        "{refused:?}"
+    );
+}

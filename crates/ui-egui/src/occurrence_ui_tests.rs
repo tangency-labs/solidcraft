@@ -388,7 +388,7 @@ fn browser_reuses_unchanged_rows_and_refreshes_live_state_and_replaced_documents
         h.app.tree.cache.as_ref().unwrap().occurrences.get([second].as_slice()).unwrap().folders[0].as_ref().unwrap().entries().next().unwrap();
     assert_eq!(entry.row_key.strip_prefix("b:"), Some(second_body.as_str()));
     assert!(entry.is_selected(&h.app));
-    assert!(!entry.is_visible(&h.app));
+    assert!(!entry.is_visible(&h.app, Some(&[second])));
     assert!(h.app.session.body_visible(&first_body));
     assert_eq!(row(&h), before, "selection or visibility rebuilt stable row data");
 
@@ -1292,6 +1292,64 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
 }
 
+/// Select on a named selection whose saved parts are gone says how many it did not select.
+#[test]
+fn select_on_a_named_selection_says_how_many_of_its_items_are_gone() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    let mut components = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        let made = h.app.run("component.create", json!({"name": name})).unwrap();
+        placed.push(made["occurrence"].as_u64().unwrap());
+        components.push(made["component"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.session.selection = placed.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+    h.app.run("named_selection.save", json!({"name": "Electronics"})).unwrap();
+    let select = |h: &mut Harness| {
+        let menu = context_menu::items(&h.app, &Target::NamedSelection { name: "Electronics".into() });
+        let select = menu.iter().find(|i| i.id == "named_selection.apply").unwrap();
+        h.app.status = None;
+        context_menu::run_item(&mut h.app, select, egui::Pos2::ZERO);
+        h.app.status.clone().map(|(text, _, error)| (text, error))
+    };
+    assert_eq!(select(&mut h), None, "everything saved is still there");
+    h.app.run("component.delete", json!({"component": components[0]})).unwrap();
+    h.app.run("component.delete", json!({"component": components[1]})).unwrap();
+    let said = "Electronics: saved items not selected, as they can no longer be found in the design: 2.";
+    assert_eq!(select(&mut h), Some((said.to_string(), false)));
+    assert!(h.app.messages.iter().any(|m| m.text == said), "kept in Messages");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![placed[2]] }]);
+}
+
+/// #33830: the Select icon on a named selection picks its parts and leaves the keyboard
+/// free, so Isolate (Ctrl+I) works on that selection.
+#[test]
+fn isolate_works_after_the_select_button_on_a_named_selection() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        placed.push(h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    let kept = vec![Sel::Occurrence { path: vec![placed[0]] }, Sel::Occurrence { path: vec![placed[1]] }];
+    h.app.session.selection = kept.clone();
+    h.app.run("named_selection.save", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    click(&mut h, "namedselection:0:select");
+    assert_eq!(h.app.session.selection, kept, "Select picks the saved parts again");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the Select button does not hold the keyboard");
+    h.call("ui.key", json!({"key": "I", "cmd": true}));
+    h.frames(2);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Isolate ran");
+    assert!(!h.app.session.occurrence_hidden(&[placed[0]]) && !h.app.session.occurrence_hidden(&[placed[1]]));
+    assert!(h.app.session.occurrence_hidden(&[placed[2]]), "the part that was not in the selection is hidden");
+}
+
 /// A part inside an assembly, active, with a closed sketch of its own on XY: (harness, assembly,
 /// part).
 fn nested_part_active() -> (Harness, u64, u64) {
@@ -1546,7 +1604,7 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
 fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let outer = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
     let inner = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -1591,7 +1649,7 @@ fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
 fn left_from_a_body_stops_on_its_folder_and_closes_it() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
@@ -1621,7 +1679,7 @@ fn left_from_a_body_stops_on_its_folder_and_closes_it() {
 fn ctrl_with_an_arrow_key_never_unpicks_the_row_it_lands_on() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("component.activate", json!({"component":0})).unwrap();

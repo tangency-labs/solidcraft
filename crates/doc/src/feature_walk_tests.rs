@@ -190,8 +190,9 @@ fn a_face_picks_body_is_remapped_with_the_body() {
             body: body.map(|b| crate::BodyName(b.into())),
         })
     };
-    let mut kind =
-        FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false } };
+    let mut kind = FeatureKind::ConstructionPlane {
+        plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false, other_bisector: false },
+    };
     kind.remap_bodies(&BTreeMap::from([("Body1 (1)".into(), "Body1 (2)".into()), ("Other".into(), "Other (1)".into())]));
     let FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a, b, .. } } = &kind else { panic!("a midplane") };
     assert!(matches!(&**a, GeoRef::Face { body: Some(on), .. } if *on == "Body1 (2)"), "{a:?}");
@@ -251,7 +252,7 @@ fn construction_ids_follow_copies_in_every_definition() {
         json!({"type": "two_edges", "a": axis, "b": axis}),
         json!({"type": "axis_point", "axis": axis, "point": point}),
         json!({"type": "three_points", "a": point, "b": point, "c": point}),
-        json!({"type": "tangent", "face": plane, "at": [0, 0, 0]}),
+        json!({"type": "tangent", "face": plane, "at": [0, 0, 0], "point": point}),
         json!({"type": "along_path", "path": axis, "t": "0.5"}),
         json!({"type": "perpendicular", "plane": plane, "line": axis}),
     ];
@@ -337,6 +338,7 @@ fn picks_on_sketch_geometry_or_a_named_face_are_found_inside_the_definition() {
         json!({"type": "construction_plane", "plane": {"type": "flipped", "base": {
             "type": "offset", "distance": "10", "base": {"type": "along_path", "path": curve, "t": "0.5"}}}}),
         json!({"type": "construction_plane", "plane": {"type": "midplane", "a": top, "b": through}}),
+        json!({"type": "construction_plane", "plane": {"type": "tangent", "face": top, "at": [0, 0, 20], "point": point}}),
     ];
     let other_curve = json!({"type": "sketch_curve", "sketch": 5, "curve": "l60"});
     let left = [

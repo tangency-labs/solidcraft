@@ -77,6 +77,20 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
     assert!(origins(&b).iter().filter(|o| o.contains("Profile")).count() >= 1);
 }
 
+/// Saved designs hold these names: a wall beside a side shorter than twice the sweep's nearness
+/// (1e-5 of the body's size) is swept from its own side and the short one, whose middle is that near.
+#[test]
+fn the_walls_beside_a_very_short_side_keep_the_names_saved_designs_hold() {
+    let short = 2e-4;
+    let r =
+        region(Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 8.0), Vec2::new(10.0 - short, 8.0), Vec2::new(0.0, 5.0)]));
+    let b = crate::extrude(&Plane::XY, &[r], 0.0, 20.0).unwrap().remove(0);
+    let walls = |s: &[usize]| format!("{:?}", s.iter().map(|&segment| FaceOrigin::Profile { segment }).collect::<Vec<_>>());
+    let mut want = vec![cap(false), cap(true), walls(&[0]), walls(&[1, 2]), walls(&[2]), walls(&[2, 3]), walls(&[4])];
+    want.sort();
+    assert_eq!(origins(&b), want);
+}
+
 #[test]
 fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment() {
     // The issue's cut: a trapezoid 0.6 mm wide at radius 8 and 1.7 mm wide at radius 6, so its
@@ -659,6 +673,79 @@ fn a_sweep_follows_a_free_form_path_as_a_curve() {
     close(volume(&b), 16.0 * 46.220575543, 1e-3, "twisted square along a Bézier");
 }
 
+#[test]
+fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
+    // #30862. The quadratic (-10, 10), (0, -10), (10, 10) is the parabola y = x² / 10, x from -10
+    // to 10: its tightest bend is at the origin, radius 1 / y'' = 5. The profile's x is the
+    // inside of the bend, square to the path's start direction (1, -2).
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let across = Vec3::new(2.0, 1.0, 0.0).normalized().unwrap();
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: across, y: Vec3::Z };
+    let rect = |lo: f64, hi: f64| region(Loop2::polygon(&[Vec2::new(lo, -2.0), Vec2::new(hi, -2.0), Vec2::new(hi, 2.0), Vec2::new(lo, 2.0)]));
+    let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
+    for profile in [disc(6.0), rect(-2.0, 6.0)] {
+        // As an evaluation runs it: the check is left to the feature's end.
+        let (swept, _) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false));
+        let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
+        assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
+    }
+    // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
+    // radius, centred on the path: V = pi r² L (Pappus).
+    let length = 29.578857151;
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&disc(4.99)), &path, false).unwrap();
+    close(volume(&b), PI * 4.99 * 4.99 * length, 1e-3, "disc just inside the bend");
+    // 6 to the outside of the bend and 2 inside: nothing folds. The centroid lies 2 outside, so
+    // it travels L + 2 x the path's turn, 2 atan(2) = 2.214297435588; the area is 32.
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&rect(-6.0, 2.0)), &path, false).unwrap();
+    close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
+}
+
+/// #38767. The disc of radius 6 along the parabola above, still unchecked when it is moved and
+/// joined: the notes of the tool give the reason its own check gives, and so does the check of
+/// what a boolean made of it. A disc that fits has none.
+#[test]
+fn a_sweep_wider_than_a_bend_says_so_moved_and_in_a_boolean() {
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: Vec3::new(2.0, 1.0, 0.0).normalized().unwrap(), y: Vec3::Z };
+    crate::validating(crate::Validation::EachFeature, || {
+        let disc = |r: f64| smlib_sweeps::sweep(&plane, &pieces_of(&region(Loop2::circle(Vec2::ZERO, r))), &path, false).unwrap();
+        let wide = disc(6.0);
+        let far = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+        let moved = crate::transform_matrix(&wide, far).unwrap();
+        // A block clear of the moved sweep: the two are one body of two pieces.
+        let block = crate::box_solid(Vec3::new(-300.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let joined = crate::boolean(&block, &moved, crate::BoolOp::Union).unwrap().unwrap();
+        let noted = |b: &Body| crate::noted_folds([b]).refusal().map(|e| e.to_string());
+        let (from_moved, from_joined) = (noted(&moved).unwrap(), noted(&joined).unwrap());
+        let (in_boolean, own) = (crate::check_kept(&joined).unwrap_err().to_string(), crate::check_kept(&wide).unwrap_err().to_string());
+        assert!(own.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{own}");
+        assert_eq!([&from_moved, &from_joined, &in_boolean], [&own; 3]);
+        // Once a check judged the body, later features are not told of the sweep.
+        assert_eq!(noted(&joined), None);
+        assert_eq!(noted(&disc(4.99)), None);
+    });
+}
+
+/// #38767. A sweep that fails to build gives the reason where its work is certified. A fast run
+/// keeps the failure's own kind, so the certified run after it still tries.
+#[test]
+fn a_fast_sweep_that_fails_is_left_to_its_certified_run() {
+    let points = [[0.0, 0.0], [13.59, -20.33], [25.99, 13.92], [2.23, 6.13]].map(|[x, y]| Vec2::new(x, y));
+    let seg = Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let x = Vec3::new(0.336_566_328_899_417_23, 0.941_659_761_405_981_1, 0.0);
+    let profile = region(Loop2::circle(Vec2::ZERO, 7.837_326_267_686_239));
+    let failure = |rigor| {
+        crate::rigor::with_rigor(rigor, || smlib_sweeps::sweep(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &pieces_of(&profile), &path, false))
+            .unwrap_err()
+    };
+    let (fast, certified) = (failure(crate::rigor::Rigor::Fast), failure(crate::rigor::Rigor::Certified));
+    assert!(fast.failed_words().is_some(), "{fast}");
+    assert!(certified.to_string().contains("the profile, tilted to the path as it is, reaches 6.29"), "{certified}");
+}
+
 /// A ring about the origin: `outer` radius with a hole of radius `bore`.
 fn ring(outer: f64, bore: f64) -> Region2 {
     Region2 { outer: Loop2::circle(Vec2::ZERO, outer), holes: vec![Loop2::circle(Vec2::ZERO, bore)] }
@@ -1090,7 +1177,8 @@ fn fast_cylinder_rejects_invalid_inputs() {
     assert!(crate::cylinder(Vec3::ZERO, Vec3::ZERO, 5.0, 10.0).is_err());
     assert!(crate::cylinder(Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0), 5.0, 10.0).is_err());
     assert!(crate::cylinder(Vec3::new(f64::INFINITY, 0.0, 0.0), Vec3::Z, 5.0, 10.0).is_err());
-    for bad_r in [0.0, -2.0, 1e-6, 1e-5, f64::NAN, f64::INFINITY, 1e7] {
+    // 5e-6: a disc the zone tolerance across, no area the kernel can tell from a point (#32258).
+    for bad_r in [0.0, -2.0, 1e-6, 5e-6, f64::NAN, f64::INFINITY, 1e7] {
         assert!(crate::cylinder(Vec3::ZERO, Vec3::Z, bad_r, 10.0).is_err(), "radius {bad_r}");
     }
     for bad_h in [0.0, 5e-7, -5e-7, f64::NAN, f64::INFINITY, 1e7, -1e7] {
@@ -1166,7 +1254,7 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
+            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -1175,6 +1263,47 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
             assert!(a.centroid.dist(b.centroid) < 1e-9 * 30.0, "{what}: {:?} against {:?}", a.centroid, b.centroid);
         }
     }
+}
+
+/// (#34991 review) A loft through sections to a point places its rows by its drawn curves, not
+/// by how they are split. Three sections of the arch above (a cubic arch closed by a line, at
+/// 1, 0.8 and 0.6 of its size, 30 mm apart) lofted to the point (0, 5, 100), once with each arch
+/// one cubic and once split at a quarter into two pieces joined as the one curve they are
+/// drawn as, give one body: the same faces, volume, area and centroid. Each row is the same
+/// curve either way, so only where the rows lie along the loft could tell the two apart; before,
+/// every piece's start counted towards its row's centre, so the split moved each centre about
+/// 7 mm (at full size) towards the arch, and the rows' places along the loft with it.
+#[test]
+fn a_loft_to_a_point_places_its_rows_by_the_drawn_curves() {
+    let section = |k: usize, split: bool| {
+        let p = |x: f64, y: f64| Vec2::new(x, y) * (1.0 - 0.2 * k as f64);
+        let (p0, p1, p2, p3) = (p(20.0, 0.0), p(20.0, 30.0), p(-20.0, 30.0), p(-20.0, 0.0));
+        let cubic = Seg2::Cubic { p0, p1, p2, p3 };
+        let mut segs = if split {
+            let (head, tail) = cubic.split_at(0.25);
+            vec![head, tail]
+        } else {
+            vec![cubic]
+        };
+        segs.push(Seg2::Line { a: p3, b: p0 });
+        let pieces = pieces_of(&region(Loop2 { segs }));
+        let cubic: Vec<bool> = pieces.iter().map(|x| matches!(x.seg, Seg2::Cubic { .. })).collect();
+        let joins = |i: usize| i > 0 && cubic[i] && cubic[i - 1];
+        let pieces: Vec<Piece> = pieces.iter().enumerate().map(|(i, x)| Piece { joins_previous: joins(i), ..x.clone() }).collect();
+        (Plane::XY.offset(30.0 * k as f64), pieces)
+    };
+    let apex = Vec3::new(0.0, 5.0, 100.0);
+    let loft = |split: bool| {
+        let sections: Vec<(Plane, Vec<Piece>)> = (0..3).map(|k| section(k, split)).collect();
+        assert_eq!(sections[0].1.iter().filter(|x| x.joins_previous).count(), usize::from(split), "the split arch is one drawn curve");
+        smlib_sweeps::loft_sections_to_point(&sections, apex).unwrap()
+    };
+    let (whole, split) = (loft(false), loft(true));
+    assert_eq!(whole.face_count(), split.face_count());
+    let (a, b) = (crate::measure(&whole).unwrap(), crate::measure(&split).unwrap());
+    close(a.volume, b.volume, 1e-9, "volume");
+    close(a.area, b.area, 1e-9, "area");
+    assert!(a.centroid.dist(b.centroid) < 1e-9 * 100.0, "{:?} against {:?}", a.centroid, b.centroid);
 }
 
 /// A piece that goes to SMLib in halves keeps them where its tangent joint is matched. Each
@@ -1202,7 +1331,7 @@ fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
     };
     let sections = [section(0, 10.0), section(1, 20.0)];
     assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
-    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
     let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     assert_eq!(joined.face_count(), alone.face_count());

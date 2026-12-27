@@ -242,7 +242,9 @@ fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
 
 fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool, event: &mut WeldPanelEvent) {
     group(host, "where", |sink| {
-        for (step, id) in how_to(state).iter().zip(["how_to_1", "how_to_2", "how_to_3"]) {
+        // (a saved row of spots follows its edge: the steps place spots one by one)
+        let steps = if state.weld_type == WeldType::Spot && state.spot_row.is_some() { &[][..] } else { how_to(state) };
+        for (step, id) in steps.iter().zip(["how_to_1", "how_to_2", "how_to_3"]) {
             render(sink, [Field::hint(id, step)]);
         }
         let kind = state.where_kind();
@@ -305,6 +307,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                     missing: 0,
                     lit: None,
                     turn: None,
+                    // (a long chain of edges leaves the rest of the panel in sight, W107)
+                    rows: Some(4),
                 }),
                 colour: Some(crate::weld_panel::pick_ink(role)),
             };
@@ -355,13 +359,11 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             if state.weld_type == WeldType::Edge {
                 return;
             }
-        } else if sided(state) {
+        } else if sided(state) && state.no_other_side.is_none() {
             // the side is a choice only where the bead can be built on either: a fillet's corner on
             // the other side of the standing part, a groove weld from the plates' other face
             side_choice(sink, state, "side", "Side");
-            let side_hint = if let Some(why) = state.no_other_side {
-                why
-            } else if state.weld_type == WeldType::Butt && state.t_one_face {
+            let side_hint = if state.weld_type == WeldType::Butt && state.t_one_face {
                 "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line)."
             } else if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
@@ -380,7 +382,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         // is closed by itself (a ring round a stud, a rod or a tube) is all around as it is
         // (a sketch has no joint to go round)
         if state.weld_type == WeldType::Fillet && !state.floating {
-            render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
+            if state.all_around || !state.no_way_around {
+                render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
+            }
             let hint = if state.closed_run {
                 Some("This joint runs closed (a ring): the bead goes all the way round, with no ends.")
             } else if state.all_around {
@@ -393,10 +397,12 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
             // how two beads meet round an outside corner of the path (English for now, as the
             // edge weld's choice below)
-            render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
+            if !state.no_corners {
+                render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
+            }
         }
         // (main's both-sides toggle is the side choice above here)
-        if state.weld_type == WeldType::Edge {
+        if state.weld_type == WeldType::Edge && !state.no_corners {
             // how the cap turns a corner of its path: a mitre (following the material), rounded
             // like a bent bar, or wrapped round. English for now, as the Length section.
             render(sink, [Field::choice("corners", "Corners", &mut state.corners, &["Mitred", "Rounded", "Wrapped"])]);
@@ -441,9 +447,8 @@ pub(super) const SIDE_LABELS: [&str; 3] = ["ui.weld.arrow", "ui.weld.other", "ui
 
 /// Arrow side, other side or both sides, as one control of three icons (the words did not fit
 /// the panel: they are the icons' hover text). Both sides is kept as `both_sides` with the arrow
-/// side: the document knows the two sides only, and a flag for both. Where the parts give the
-/// weld no other side ([`WeldPanelState::no_other_side`]) the arrow side is the only one: the
-/// control is greyed, its hover text saying why. A T cut from one face
+/// side: the document knows the two sides only, and a flag for both. Not shown where the parts
+/// give the weld no other side ([`WeldPanelState::no_other_side`], W116). A T cut from one face
 /// ([`WeldPanelState::t_one_face`]) greys Both alone.
 pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) {
     let no_both = state.weld_type == WeldType::Butt && state.t_one_face;
@@ -455,7 +460,6 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
-    let off = state.no_other_side;
     let field = Field::control(
         id,
         Control::Icons {
@@ -467,12 +471,8 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
             off: no_both.then_some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T)),
         },
     );
-    let field = match off {
-        Some(why) => field.enabled(false).with_help(why),
-        None => field,
-    };
     render(sink, [field]);
-    if off.is_some() || (no_both && selected == 2) {
+    if no_both && selected == 2 {
         return;
     }
     if selected != current {
@@ -568,7 +568,7 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !finished(state.weld_type) {
         return;
     }
-    group_titled(host, "face", "Finish", |sink| {
+    group_titled(host, "face", tr!("ui.design_properties.finish"), |sink| {
         let chosen = finish_choice(sink, state, "face_profile", tr!("ui.weld.section.face"));
         // the chosen finish by name under the icons, and what blended toes are
         render(sink, [Field::hint("face_chosen", tr(chosen))]);
@@ -1168,6 +1168,18 @@ fn made(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelE
     });
 }
 
+/// A "Will create" row ("W3 Fillet · Edge 1, Edge 2") as the weld's name and its picks, the picks
+/// cut to one line's worth of text.
+pub(super) fn named_and_picks(row: &str) -> (&str, String) {
+    const MOST: usize = 60;
+    let (weld, picks) = row.split_once(" · ").unwrap_or((row, ""));
+    let mut short: String = picks.chars().take(MOST).collect();
+    if short.len() < picks.len() {
+        short.push('…');
+    }
+    (weld, short)
+}
+
 /// Picks of several types (#24180 W7): every weld one OK makes, the one whose settings the panel
 /// shows marked, each shown there by its Edit button; then the picks left out with why. English
 /// for now (weld playground).
@@ -1179,7 +1191,13 @@ fn will_create(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut Wel
         for (k, (row, current)) in state.will_create.iter().enumerate() {
             let mut clicked = false;
             let key = format!("will_create_{k}");
-            render(sink, [Field::labeled_action(&key, row, if *current { "Editing" } else { "Edit" }, !*current, &mut clicked)]);
+            // the picks go under the row, cut short: the card widens to fit its widest label, and
+            // a long chain's picks as the label covered the view (W107)
+            let (weld, picks) = named_and_picks(row);
+            render(sink, [Field::labeled_action(&key, weld, if *current { "Editing" } else { "Edit" }, !*current, &mut clicked)]);
+            if !picks.is_empty() {
+                render(sink, [Field::hint(&format!("{key}_picks"), &picks)]);
+            }
             if clicked {
                 *event = WeldPanelEvent::EditRow(k);
             }

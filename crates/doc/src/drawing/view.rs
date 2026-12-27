@@ -37,12 +37,13 @@
 //! is made from one yet; at most [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
 
 use cad_geom::det::DetMath;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{Projection, check_label};
+use solidcraft_geom::cell::{PaperText, Projection, check_label};
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_detail::Boundary;
 use solidcraft_geom::drawing_sheet::view_letter;
@@ -51,7 +52,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
-use super::cutting_line::CuttingLine;
+use super::cutting_line::{CuttingLine, SectionKind};
 use super::dimension::{DimensionKind, ModelEdge, check_edge};
 use super::fold::{Axonometry, auxiliary_basis, looking_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
@@ -173,6 +174,10 @@ pub struct AutoMarks {
     /// Persistent source edges excluded from this view. Lost references remain here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<ModelEdge>,
+    /// The kinds and sizes of marks it draws, its own; none: its parent's, then the drawing's
+    /// ([`Drawing::auto_kinds`]). Saved only when set, so a view without saves as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<super::auto_marks::AutoKinds>,
 }
 
 /// The most bytes a view's name has, as a sheet's name has.
@@ -180,13 +185,15 @@ pub const MAX_VIEW_NAME_BYTES: usize = super::MAX_NAME_BYTES;
 
 /// The most letters a view's letter has: `ZZZ` is the last one given.
 pub const MAX_LETTERS: usize = 3;
-/// What a new label prints before its letter: English capitals, as a new parts list's headings are,
-/// typed over after.
-pub const VIEW_WORDS: &str = "VIEW";
-/// What a detail view's label prints before its letter when made.
-pub const DETAIL_WORDS: &str = "DETAIL";
-/// What a new label prints before its scale.
-pub const SCALE_WORDS: &str = "SCALE";
+/// The built-in message a new label prints before its letter (`VIEW` in English), in its drawing's
+/// language as a new parts list's headings are, until typed over.
+pub const VIEW_WORDS: &str = "drawing.paper.view_label.view";
+/// What a label made before its words were a message saved in their place.
+const SAVED_VIEW_WORDS: &str = "VIEW";
+/// The built-in message a detail view's label prints before its letter when made (`DETAIL`).
+pub const DETAIL_WORDS: &str = "drawing.paper.view_label.detail";
+/// The built-in message a new label prints before its scale (`SCALE`).
+pub const SCALE_WORDS: &str = "drawing.paper.view_label.scale";
 
 /// A view's label (#13044): its letter, which a section line, a detail's circle or a note names the
 /// view by, and what it prints. Made when the view is given its letter, then typed over; drawn while
@@ -197,9 +204,9 @@ pub struct ViewLabel {
     /// One to [`MAX_LETTERS`] capitals A to Z.
     pub letter: String,
     /// What it prints before its letter, [`VIEW_WORDS`] when made; empty: the letter alone.
-    pub words: String,
+    pub words: PaperText,
     /// What it prints before its scale, [`SCALE_WORDS`] when made.
-    pub scale_words: String,
+    pub scale_words: PaperText,
     /// A name, on a line of its own under its letter's; empty: its view's name ([`View::name`]), if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
@@ -218,18 +225,25 @@ pub struct ViewLabel {
 }
 
 impl ViewLabel {
-    /// A new label of `letter`, printing [`VIEW_WORDS`] and [`SCALE_WORDS`].
-    pub fn new(letter: String) -> ViewLabel {
+    /// A new label of `letter`, printing the built-in [`VIEW_WORDS`] and [`SCALE_WORDS`].
+    pub fn given(letter: String) -> ViewLabel {
         ViewLabel {
             letter,
-            words: VIEW_WORDS.into(),
-            scale_words: SCALE_WORDS.into(),
+            words: PaperText::built_in(VIEW_WORDS),
+            scale_words: PaperText::built_in(SCALE_WORDS),
             name: String::new(),
             show_letter: true,
             show_scale: true,
             shown: true,
             offset: None,
         }
+    }
+
+    /// A label of `letter` printing `VIEW` and `SCALE` as typed text, as labels were made before
+    /// their words were built-in messages (#19884): what the drawing format's v2 step gives an older
+    /// drawing's views, whose words it saved in English. That step's output never changes.
+    pub fn new(letter: String) -> ViewLabel {
+        ViewLabel { words: PaperText::typed(SAVED_VIEW_WORDS), scale_words: PaperText::typed("SCALE"), ..ViewLabel::given(letter) }
     }
 }
 
@@ -582,11 +596,18 @@ pub struct Setting<T> {
     pub set_by: SetBy,
 }
 
+/// A section view id in [`Drawing::thin_section_hatches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HatchedSection(#[serde(with = "crate::ids")] pub u64);
+
 /// What a section view cuts with: its cutting line, and the plane it is drawn in, its parent's basis.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cut {
     pub line: CuttingLine,
     pub parent: Plane,
+    /// A detail of the section keeps its hatching, too.
+    pub hatch_thin_faces: bool,
 }
 
 /// A view as it draws: the source it draws, which way it looks, and each setting with who gave it.
@@ -696,6 +717,30 @@ impl DetailBoundary {
 
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
+        // A design file holds no number larger than `MAX_REAL`: a region given with one was taken, and
+        // the drawing then saved but did not open again.
+        let held = |name: &str, x: f64| {
+            if x.abs() > crate::format::MAX_REAL {
+                return Err(DocError::Invalid(format!(
+                    "a detail view's boundary: `{name}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    crate::format::MAX_REAL
+                )));
+            }
+            Ok(())
+        };
+        match *self {
+            DetailBoundary::Circle { centre, radius } => {
+                held("centre[0]", centre[0])?;
+                held("centre[1]", centre[1])?;
+                held("radius", radius)?;
+            }
+            DetailBoundary::Rectangle { min, max } => {
+                held("min[0]", min[0])?;
+                held("min[1]", min[1])?;
+                held("max[0]", max[0])?;
+                held("max[1]", max[1])?;
+            }
+        }
         let made = match *self {
             DetailBoundary::Circle { centre, radius } => Boundary::circle(Vec2::from(centre), radius),
             DetailBoundary::Rectangle { min, max } => Boundary::rectangle(Vec2::from(min), Vec2::from(max)),
@@ -709,6 +754,11 @@ fn is_zero(v: &f64) -> bool {
 }
 
 impl View {
+    /// The saved name used by the Browser, when the view has one.
+    pub fn saved_name(&self) -> Option<&str> {
+        (!self.name.is_empty()).then_some(self.name.as_str())
+    }
+
     /// Its own break map at the resolved scale. Children keep their independent projections.
     pub fn break_map(&self, scale: Scale) -> Result<Option<BreakMap>> {
         let Some(breaks) = &self.breaks else { return Ok(None) };
@@ -740,16 +790,19 @@ impl View {
         self.rotation != 0.0 && !matches!(self.kind, ViewKind::Flat { .. })
     }
 
-    /// What its label calls it: its words and letter (`VIEW B`). A section is named by its cutting
-    /// line, so its letter reads twice about a dash (`B-B`, #26386): the words a made label carries
-    /// are not its name and read as none, and words of its own read before it. None without a label.
-    /// The sheet label and every list that names the view read this, so they agree (#28975).
-    pub fn called(&self) -> Option<String> {
+    /// What its label calls it: its words and letter (`VIEW B`), its words as `words(text)` prints
+    /// them (built-in ones in the drawing's language). A section is named by its cutting line, so its
+    /// letter reads twice about a dash (`B-B`, #26386): the words a made label carries are not its name
+    /// and read as none, and words of its own read before it. None without a label. The sheet label and
+    /// every list that names the view read this, so they agree (#28975).
+    pub fn called(&self, words: &dyn Fn(&PaperText) -> Cow<'_, str>) -> Option<String> {
         let label = self.label.as_ref()?;
         let section = matches!(self.kind, ViewKind::Section { .. });
-        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        // The words every made label has: the message now, the string itself in a drawing saved before.
+        let made = label.words.message() == Some(VIEW_WORDS) || label.words.typed_text() == Some(SAVED_VIEW_WORDS);
+        let printed = if section && made { Cow::Borrowed("") } else { words(&label.words) };
         let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
-        Some(if words.is_empty() { named } else { format!("{words} {named}") })
+        Some(if printed.is_empty() { named } else { format!("{printed} {named}") })
     }
 }
 
@@ -896,11 +949,24 @@ impl Drawing {
         self.views.binary_search_by_key(&id, |v| v.id).ok()
     }
 
+    /// Only a section can choose this. Offset legs share a common pattern phase.
+    pub fn hatch_thin_faces(&self, id: u64) -> Option<bool> {
+        match &self.view(id)?.kind {
+            ViewKind::Section { line, .. } if line.kind() != SectionKind::Offset => Some(self.thin_section_hatches.contains(&HatchedSection(id))),
+            _ => None,
+        }
+    }
+
     /// The views' rules (the module's notes).
     pub(super) fn check_views(&self) -> Result<()> {
         require(self.views.len() <= MAX_VIEWS, || format!("a drawing has at most {MAX_VIEWS} views"))?;
         // In id order, so each view after this is found by halves.
         require(in_id_order(&self.views, |v| v.id), || "a drawing lists its views by id".into())?;
+        for &HatchedSection(id) in &self.thin_section_hatches {
+            require(matches!(self.view(id).map(|v| &v.kind), Some(ViewKind::Section { .. })), || {
+                format!("only a section view can hatch thin faces, and {} is not one", ids::encode(id))
+            })?;
+        }
         let mut broken = Vec::new();
         for view in &self.views {
             self.check_view(view).map_err(|e| DocError::Invalid(format!("view {}: {e}", ids::encode(view.id))))?;
@@ -925,6 +991,7 @@ impl Drawing {
                 check_edge(edge)?;
                 require(seen.insert((&edge.body, edge.origin_feature, &edge.path, &edge.name)), || "a centre mark exclusion is listed twice".into())?;
             }
+            rule.kinds.as_ref().map_or(Ok(()), super::auto_marks::AutoKinds::check)?;
         }
         let place = match view.place {
             ViewPlace::At([x, y]) => is_paper_coordinate(x) && is_paper_coordinate(y),
@@ -945,9 +1012,8 @@ impl Drawing {
         if let Some(label) = &view.label {
             let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
             require(letter, || "its letter is one to three capital letters A to Z".into())?;
-            for text in [&label.words, &label.scale_words, &label.name] {
-                check_label(text).map_err(|e| DocError::Invalid(e.to_string()))?;
-            }
+            let checked = [label.words.check(), label.scale_words.check(), check_label(&label.name)];
+            checked.into_iter().collect::<std::result::Result<(), _>>().map_err(|e| DocError::Invalid(e.to_string()))?;
             let offset = label.offset.is_none_or(|[x, y]| is_paper_coordinate(x) && is_paper_coordinate(y));
             require(offset, || format!("its label's offset is at most {MAX_SIDE_MM} mm from the view's centre"))?;
         }
@@ -1151,7 +1217,11 @@ impl Drawing {
                     let parent = basis;
                     basis = line.basis(&parent)?;
                     // Only the view itself and a detail of it are cut: a view projected from a section view isn't.
-                    cut = (view.id == id || detailed == Some(view.id)).then(|| Cut { line: line.clone(), parent });
+                    cut = (view.id == id || detailed == Some(view.id)).then(|| Cut {
+                        line: line.clone(),
+                        parent,
+                        hatch_thin_faces: self.hatch_thin_faces(view.id).unwrap_or(false),
+                    });
                 }
                 ViewKind::Auxiliary { toward: [x, y], .. } => basis = auxiliary_basis(&basis, Vec2::new(*x, *y), self.projection)?,
                 ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
@@ -1249,8 +1319,8 @@ impl Drawing {
     }
 
     /// The view `object` sits on, which a move of the view takes it along with: a dimension's, a
-    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a note's or
-    /// placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
+    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a weld
+    /// symbol's, a note's or placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
     /// on the sheet.
     pub fn view_under(&self, object: u64) -> Option<u64> {
         self.dimension(object)
@@ -1261,6 +1331,7 @@ impl Drawing {
             .or_else(|| self.centre_circle(object).map(|c| c.view))
             .or_else(|| self.feature_frame(object).map(|f| f.view))
             .or_else(|| self.datum_feature(object).map(|f| f.view))
+            .or_else(|| self.weld_annotation(object).map(|w| w.view))
             .or_else(|| self.notes.by_id(object).and_then(|n| n.anchor.view()))
             .or_else(|| self.placed_symbols.by_id(object).and_then(|p| p.anchor.view()))
             .or_else(|| self.sketches.iter().find(|sketch| sketch.id == object).and_then(|sketch| sketch.owner.view()))
@@ -1309,38 +1380,46 @@ impl Drawing {
         let Some(view) = self.view_index(id).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut) else { return Ok(()) };
         match &mut view.label {
             Some(label) => label.letter = letter,
-            None => view.label = Some(ViewLabel::new(letter)),
+            None => view.label = Some(ViewLabel::given(letter)),
         }
         self.view_letters = given;
         Ok(())
     }
 
-    /// Names detail view `id`'s label [`DETAIL_WORDS`] in place of [`VIEW_WORDS`], as ISO 128-30
-    /// names a detail (`DETAIL A`); a label with words of its own keeps them.
+    /// Names detail view `id`'s label the built-in [`DETAIL_WORDS`] in place of the built-in
+    /// [`VIEW_WORDS`], as ISO 128-30 names a detail (`DETAIL A`); a label with words of its own,
+    /// typed, keeps them.
     pub fn name_detail(&mut self, id: u64) {
         let Some(view) = self.view_index(id).and_then(|at| self.views.get_mut(at)) else { return };
         if !matches!(view.kind, ViewKind::Detail { .. }) {
             return;
         }
-        if let Some(label) = Arc::make_mut(view).label.as_mut().filter(|label| label.words == VIEW_WORDS) {
-            label.words = DETAIL_WORDS.into();
+        if let Some(label) = Arc::make_mut(view).label.as_mut().filter(|label| label.words.message() == Some(VIEW_WORDS)) {
+            label.words = PaperText::built_in(DETAIL_WORDS);
         }
     }
 
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name (else the view's), then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
-    /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
-    /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
-    /// words of its own print before it. None when it draws no label: it has none, doesn't need one,
-    /// is hidden, or shows no part.
-    pub fn label_text(&self, id: u64) -> Option<String> {
+    /// it (`SCALE 2:1`). `words(text)` is what its words print: built-in ones in the drawing's
+    /// language. A section is named by its cutting line, so its letter reads twice about a dash
+    /// (`B-B`, #26386): the words a made label carries are not its name and print as none, and words
+    /// of its own print before it. None when it draws no label: it has none, doesn't need one, is
+    /// hidden, or shows no part.
+    pub fn label_text(&self, id: u64, words: &dyn Fn(&PaperText) -> Cow<'_, str>) -> Option<String> {
         let view = self.view(id).filter(|view| view.needs_letter())?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
-        let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
+        let after = |text: &PaperText, what: String| {
+            let printed = words(text);
+            if printed.is_empty() { what } else { format!("{printed} {what}") }
+        };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
+        // Its numbers with the drawing's decimal mark, its profile's.
+        let marker = self.decimal_marker();
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        let letter = label.show_letter.then(|| view.called()).flatten();
+        let turn = turn.map(|turn| marker.written(&turn).into_owned());
+        let letter = label.show_letter.then(|| view.called(words)).flatten();
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),
@@ -1348,7 +1427,7 @@ impl Drawing {
             },
             // The label's own name line, else the view's name (#24734).
             [&label.name, &view.name].into_iter().find(|name| !name.is_empty()).cloned(),
-            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
+            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, marker.written(&scale.to_string()).into_owned())),
         ]
         .into_iter()
         .flatten()

@@ -65,7 +65,7 @@ cad-refusals = { path = "../cad-refusals" }
 # A failure's plain data: the remedy and the size that builds (`Error::remedy`), named by record index.
 solidcore-failure = { path = "../solidcore-failure" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 
 [features]
 # A process that names no fixes (`session::set_fixes`) runs with every one, from its first call on.
@@ -80,8 +80,8 @@ attempts = ["solidcore/attempts"]
 # The kernel rig corpus's entries are JSON, their records gzip: read by its runner
 # (tests/kernel_cases.rs) and by the unit tests' corpus cases (src/test_corpus.rs).
 [dev-dependencies]
-flate2 = "1.1"
-serde_json = { version = "1", features = ["float_roundtrip"] }
+flate2 = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

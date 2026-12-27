@@ -23,17 +23,21 @@ const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::n
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
+/// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
+/// reaches its end has it, so the window does not report it.
+pub const SECTION_STACK_END: &str = "the stack's end: drawn, not extruded";
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("mesh.convert", "Convert Mesh", crate::checked!("mesh.convert", convert)).begins_edit()
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
+        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method); replace_source?: bool (default true: the solid takes the mesh body's place and name; false keeps the mesh and adds the solid beside it as `<mesh> Solid`): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced mesh; name?"),
     CommandSpec::new("mesh.reduce", "Reduce Mesh", crate::checked!("mesh.reduce", reduce))
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
-        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; name?: feature name. Creates a separate mesh in the source component, preserving the original. Reports actual triangle count and warns when the target cannot be reached."),
+        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -203,7 +207,7 @@ fn length(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<Option<f64>> {
             Some(_) => Err(bad(cmd, format!("`{k}` must be a length: a number or an expression such as \"2 mm\""))),
         };
     };
-    let v = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
+    let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Length).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
     if v.is_finite() { Ok(Some(v)) } else { Err(bad(cmd, format!("`{k}` must be a finite length"))) }
 }
 
@@ -214,7 +218,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     if !source.body.is_mesh() {
-        return Err(bad(cmd, "select a mesh body"));
+        return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))));
     }
     // The sketches go into the active component. A body of that component is measured where it
     // is defined; with the design's top level active, a body of a component inside it (where
@@ -356,7 +360,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
         let mut number = 0usize;
         for (sketch, i) in &made {
             let Some(mut height) = heights.get(*i).copied().flatten() else {
-                skipped.push(SkippedSection { sketch: *sketch, reason: "the stack's end: drawn, not extruded".into() });
+                skipped.push(SkippedSection { sketch: *sketch, reason: SECTION_STACK_END.into() });
                 continue;
             };
             if let (Some(at), Some(next)) = (offsets.get(*i), offsets.get(i + 1))
@@ -429,6 +433,12 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     super::find_command(id).ok_or_else(|| EngineError::Other(format!("`{id}` is missing")))?.run_nested(s, p)
 }
 
+/// What a body that is not a mesh is, for a refusal that names it (#34127). A surface by what
+/// made it counts as one also where its shells close (a full turn of a closed profile).
+fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
+    if body.is_surface() { "a surface body" } else { "a solid body" }
+}
+
 /// The mesh body to convert: `body`, else the one selected body.
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     if let Some(name) = str_(p, "body").filter(|b| !b.trim().is_empty()) {
@@ -452,8 +462,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // component, as `appearance.assign` reads it (#9740).
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    // A body that is not a mesh is named with what it is: a converted body keeps the mesh
+    // body's name, so converting it again must not read as if the selection was not taken (#34127).
     if !source.body.is_mesh() {
-        return Err(bad(cmd, "select a mesh body"));
+        return Err(bad(cmd, format!("`{given}` is already {}: there is nothing to convert", kind_of(source))));
     }
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
@@ -470,7 +482,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair });
+    let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
+    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, parts_apart: false });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result
@@ -482,7 +495,7 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let state = s.model.state();
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
-    let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, "select a mesh body"))?.1.len();
+    let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))))?.1.len();
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
@@ -513,15 +526,21 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.into(), triangle_count, percentage });
+    let replace_source = bool_(p, "replace_source").unwrap_or(false);
+    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.clone().into(), triangle_count, percentage, replace_source });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     let mut result = result?;
-    let name = result["created_bodies"]
-        .as_array()
-        .and_then(|names| names.first())
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad(cmd, "reduction did not create a body"))?;
+    // A reduction that replaces its source keeps the source's name and creates no body.
+    let name = if replace_source {
+        body.as_str()
+    } else {
+        result["created_bodies"]
+            .as_array()
+            .and_then(|names| names.first())
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(cmd, "reduction did not create a body"))?
+    };
     let achieved = s
         .model
         .state()

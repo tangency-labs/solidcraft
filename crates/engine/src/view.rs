@@ -917,7 +917,7 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, &[], sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
@@ -931,7 +931,39 @@ pub fn sketch_lines_in_own_color(
     own: Option<[u8; 3]>,
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, own, &[], sampler, &Palette::DEFAULT)
+}
+
+/// The colour each curve of `drawn`, a solved copy of the design's sketch `id`, takes from its
+/// text (#28108); `None` for a text without one and for every other curve. Read from the design by
+/// the text's link: the solved copy may still hold an older colour, as a colour rebuilds nothing.
+pub fn sketch_text_colors(doc: &solidcraft_doc::Document, id: u64, drawn: &Sketch) -> Vec<Option<[u8; 3]>> {
+    let colors: std::collections::HashMap<&str, [u8; 3]> = doc
+        .sketch(id)
+        .into_iter()
+        .flat_map(|sketch| &sketch.links)
+        .filter_map(|link| match &link.source {
+            solidcraft_sketch::LinkSource::Text { color, .. } => color.map(|color| (link.id.as_str(), color)),
+            _ => None,
+        })
+        .collect();
+    if colors.is_empty() {
+        return Vec::new();
+    }
+    drawn.curves.iter().map(|curve| colors.get(curve.link.as_deref()?).copied()).collect()
+}
+
+/// [`sketch_lines_in_own_color`] with individual colours for text curves.
+pub fn sketch_lines_in_own_color_and_text(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, text_colors, sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
@@ -945,6 +977,7 @@ fn sketch_lines_in(
     active: bool,
     determined: &[bool],
     own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
@@ -985,6 +1018,13 @@ fn sketch_lines_in(
             p.sketch_fixed
         } else {
             p.sketch
+        };
+        // Custom text colours apply only to finished, ordinary text curves.
+        // While editing, sketch state colours retain priority.
+        let col = if !active && sk.is_text_curve(i) && !c.fixed && !c.centerline && !c.construction {
+            text_colors.get(i).copied().flatten().map_or(col, |[r, g, b]| Rgb(r, g, b))
+        } else {
+            col
         };
         for part in sampler(sk, i, plane) {
             out.push((part, col, c.construction || c.centerline));
@@ -1264,6 +1304,13 @@ pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
     PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }
 
+/// `cam` framing what `s` shows, looking the same way: a model render's `fit`. `s` is what the
+/// picture is drawn from ([`picture_shown`]), so bodies left out of it do not count.
+pub fn picture_fit(s: &Session, mut cam: Camera) -> Result<Camera> {
+    cam.fit(&solidcraft_render::view_bounds(&bounds(s)?));
+    Ok(cam)
+}
+
 /// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
 /// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
 /// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
@@ -1514,7 +1561,7 @@ fn build_scene(
         })
         .flatten()
         .collect();
-    let mut thread_budget = crate::cosmetic_threads::Budget::default();
+    let mut thread_markings = cosmetic_threads.then(|| crate::cosmetic_threads::Markings::new(&st.threads));
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
     // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
@@ -1567,18 +1614,23 @@ fn build_scene(
         } else if s.surface_types {
             // Surface Types: a plane keeps the stock grey, whatever look the body has.
             p.body
-        } else if let Some([r, g, b]) = component_color(s, body.component) {
+        } else if s.colored_components.is_some() {
+            let [r, g, b] = s.doc.identification_tint(body).color;
             Rgb(r, g, b)
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected || s.colored_components.is_some() {
+        let face_colors = if selected {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
             all_faces_opaque = Some(true);
             surface_types_face_colors(&body.body, &p.kernel_kinds)
+        } else if s.colored_components.is_some() {
+            // Identification colours share the body's opacity and have no surface finish.
+            all_faces_opaque = Some(true);
+            s.doc.identification_faces(body).into_iter().filter_map(|(f, [r, g, b])| Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))).collect()
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
@@ -1599,7 +1651,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+        let finish = if selected || s.surface_types || s.colored_components.is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1627,13 +1679,12 @@ fn build_scene(
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
-        if cosmetic_threads
-            && thread_budget.available()
+        if let Some(markings) = thread_markings.as_mut().filter(|m| m.marks(&body.name))
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
             && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
-            for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
+            for (a, b) in markings.segments(body, &mesh) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
             }
         }
@@ -1682,7 +1733,8 @@ fn build_scene(
             tracked_ok = false;
         }
         let own = s.doc.sketch_color(ss.feature);
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
+        let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
@@ -1719,6 +1771,21 @@ pub fn section_segments(m: &solidcraft_geom::Mesh, o: Vec3, n: Vec3) -> Vec<(Vec
         cut_triangle(m, t, o, n, eps, tol, &mut out);
     }
     out
+}
+
+/// The middle of what `plane` cuts, on the plane: of the box, in the plane's axes, around the
+/// outlines of its cut through every body on show, whatever other planes hide. Where Look At
+/// centres the view on a section; none when the plane cuts no body.
+pub fn section_middle(s: &Session, plane: &SectionPlane) -> Option<Vec3> {
+    let on = Plane::from_normal(plane.origin, plane.normal)?;
+    let state = s.world_state().ok()?;
+    let mut cut: Vec<[f64; 3]> = Vec::new();
+    for (_, body) in visible_body_meshes(s, &state) {
+        let lines = section_segments(&body.mesh(), plane.origin, plane.normal);
+        cut.extend(lines.into_iter().flat_map(|(a, b)| [on.to_local(a), on.to_local(b)]).map(|p| [p.x, p.y, 0.0]));
+    }
+    let [x, y, _] = solidcraft_kernel::points::point_bounds_center(cut)?;
+    Some(on.to_world(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
 /// The part of a cut outline segment `a`–`b` of plane `own` (from [`section_segments`]) that
@@ -2041,7 +2108,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || v.hidden_sketches.contains(&id) {
+    if placement_hidden || s.sketch_hidden(id, path) {
         return false;
     }
     if s.doc
@@ -2395,6 +2462,13 @@ mod tests {
         assert_eq!(drawn(&isolated), [100.0]);
         let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
         assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        // Fitted, the picture frames what it shows, not the design; the direction stays.
+        let framed = picture_fit(&isolated, cam).unwrap();
+        let middle = framed.target;
+        assert!((middle.x - 62.5).abs() < 1e-6 && (middle.y - 2.5).abs() < 1e-6 && (middle.z - 2.5).abs() < 1e-6, "on the screw: {middle:?}");
+        assert!(framed.distance < cam.distance / 4.0, "{} of {}", framed.distance, cam.distance);
+        assert_eq!((framed.yaw, framed.pitch), (cam.yaw, cam.pitch));
+        assert_eq!(picture_fit(&s, cam).unwrap().distance, cam.distance, "the design itself: as Home frames it");
         let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
         assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
 

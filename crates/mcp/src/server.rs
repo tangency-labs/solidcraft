@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::io::vfs::{self, PathScope};
 use solidcraft_mcp_server::{Contents, Info, ProgressReporter, Reference, ResourceError, Tools, notification};
 #[cfg(not(target_arch = "wasm32"))]
-use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, response};
+use solidcraft_mcp_server::{Incoming, Work, cancelled_notification, read_message, response};
 
 use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +66,10 @@ impl ResourceSubscriptions {
         Ok(())
     }
 
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.uris.contains(uri)
+    }
+
     pub(crate) fn unsubscribe(&mut self, uri: &str) -> bool {
         self.uris.remove(uri)
     }
@@ -90,10 +94,10 @@ impl ResourceSubscriptions {
 }
 
 /// Whether `uri` reflects the active design and should receive `notifications/resources/updated`
-/// when the design changes. The static command catalog (`solidcraft://commands`) is unaffected by
-/// design edits.
+/// when the design changes. The command catalog, one command's documentation and the bundled skill
+/// documents are unaffected by design edits.
 fn uri_affected_by_design_change(uri: &str) -> bool {
-    uri != "solidcraft://commands"
+    uri != "solidcraft://commands" && !uri.starts_with("solidcraft://command/") && !uri.starts_with("solidcraft://skill/")
 }
 
 /// Whether calling `name` with `args` may mutate the active design or switch tabs, so post-call
@@ -587,10 +591,18 @@ impl FlightState {
     }
 }
 
+/// A line for the stdout writer, with the message it answers counted as at work until the line
+/// is written and flushed (`solidcraft_mcp_server::Work`): the process never agrees to stop
+/// (`solidcraft_io::at_work`) between a reply made and a reply delivered. Notifications carry none.
+#[cfg(not(target_arch = "wasm32"))]
+type Outgoing = (String, Option<Work>);
+
 /// Items processed by the main [`Server::serve`] loop without polling timers when subscribed.
 #[cfg(not(target_arch = "wasm32"))]
 enum ServeEvent {
-    Message(Incoming, Vec<Value>),
+    /// A message read, its requests' ids, and the message counted as at work until its reply is
+    /// flushed.
+    Message(Incoming, Vec<Value>, Work),
     ReaderClosed,
     WriterClosed,
     ExternalChange(ChangeEvent),
@@ -676,9 +688,17 @@ impl Agent {
         self.initialized || !self.subscriptions.is_empty() || self.notification_sink.is_some()
     }
 
-    /// Whether `uri` names a resource currently served by this server.
-    fn is_known_resource(&self, uri: &str) -> bool {
-        self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri))
+    /// `Ok` when `resources/read` would serve `uri`: a listed resource, or one made from a
+    /// resource template whose target exists.
+    fn check_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+        if self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri)) {
+            return Ok(());
+        }
+        match crate::resources::read_template(self.backend.as_mut(), uri) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(ResourceError::Internal(e)),
+            None => Err(ResourceError::NotFound(format!("unknown resource `{uri}`"))),
+        }
     }
 
     /// Capture the baseline design state without emitting notifications if none is recorded yet.
@@ -828,6 +848,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn holds_work(&mut self) -> bool {
+        self.backend.holds_work()
+    }
+
     fn instructions(&self) -> String {
         let effective = self.options.or(self.app_options.unwrap_or_default());
         let instructions = instructions_for(effective);
@@ -1052,8 +1076,9 @@ impl Tools for Agent {
     }
 
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if !self.is_known_resource(uri) {
-            return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+        // An existing subscription stays valid after its target is deleted.
+        if !self.subscriptions.contains(uri) {
+            self.check_resource(uri)?;
         }
         self.subscriptions.subscribe(uri)?;
         if self.backend.in_process() || !self.defer_remote_baseline {
@@ -1063,10 +1088,10 @@ impl Tools for Agent {
     }
 
     fn unsubscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if self.subscriptions.unsubscribe(uri) || self.is_known_resource(uri) {
+        if self.subscriptions.unsubscribe(uri) {
             return Ok(());
         }
-        Err(ResourceError::NotFound(format!("unknown resource `{uri}`")))
+        self.check_resource(uri)
     }
 
     fn on_initialized(&mut self) {
@@ -1131,7 +1156,7 @@ fn run_stdin_reader(
     side: &Mutex<Option<Side>>,
     shutdown: &AtomicBool,
     reader_tx: &mpsc::Sender<ServeEvent>,
-    reader_out: &mpsc::Sender<String>,
+    reader_out: &mpsc::Sender<Outgoing>,
     refuse: &Refuse,
 ) -> std::io::Result<()> {
     let _done = EventDoneGuard(reader_tx, || ServeEvent::ReaderClosed);
@@ -1174,6 +1199,7 @@ fn run_stdin_reader(
                 {
                     let side_out = reader_out.clone();
                     let own_args = with_own_document(&tool_name, &args, own.as_deref());
+                    let work = Work::begin();
                     // A side call with no thread of its own takes its turn below, as when
                     // nothing is in flight (#26214).
                     let answered = start_thread(refuse, "mcp side call", scope, move || {
@@ -1187,7 +1213,7 @@ fn run_stdin_reader(
                             structure(&mut result);
                         }
                         // The client may be gone; the main loop sees that on its own write.
-                        let _ = side_out.send(response(id, result).to_string());
+                        let _ = side_out.send((response(id, result).to_string(), Some(work)));
                     });
                     if answered.is_ok() {
                         continue;
@@ -1211,7 +1237,7 @@ fn run_stdin_reader(
                         structure(&mut result);
                     }
                     // The client may be gone; the main loop sees that on its own write.
-                    let _ = reader_out.send(response(id, result).to_string());
+                    let _ = reader_out.send((response(id, result).to_string(), Some(Work::begin())));
                     continue;
                 }
             }
@@ -1223,8 +1249,11 @@ fn run_stdin_reader(
                 f.enqueue(&requests);
             }
             let ids = requests.into_iter().map(|mut r| r["id"].take()).collect();
+            // At work from here, while it waits its turn, to its reply flushed. Once the process
+            // has agreed to stop this doesn't return, and the message is not started.
+            let work = Work::begin();
             in_flight.fetch_add(1, Ordering::SeqCst);
-            if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
+            if reader_tx.send(ServeEvent::Message(incoming, ids, work)).is_err() {
                 break;
             }
         }
@@ -1361,12 +1390,12 @@ impl Server {
         let in_flight = AtomicUsize::new(0);
         let flight = Mutex::new(FlightState::new(self.inner.tools().listed));
         let side: Mutex<Option<Side>> = Mutex::new(self.side());
-        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
-                let _ = tx.send(msg.to_string());
+                let _ = tx.send((msg.to_string(), None));
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
@@ -1380,7 +1409,9 @@ impl Server {
             let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
                 let mut output = output;
-                for line in out_rx {
+                // A reply's message stops counting as at work only once it is flushed (`_work`
+                // lives to the end of each turn).
+                for (line, _work) in out_rx {
                     output.write_all(line.as_bytes())?;
                     output.write_all(b"\n")?;
                     output.flush()?;
@@ -1427,12 +1458,12 @@ impl Server {
         let flight = Arc::new(Mutex::new(FlightState::new(self.inner.tools().listed)));
         let side: Arc<Mutex<Option<Side>>> = Arc::new(Mutex::new(self.side()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
-                let _ = tx.send(msg.to_string());
+                let _ = tx.send((msg.to_string(), None));
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
@@ -1444,7 +1475,9 @@ impl Server {
         let writer = match spawn_thread(&refuse, "mcp stdout writer", move || -> std::io::Result<()> {
             let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
             let mut output = output;
-            for line in out_rx {
+            // A reply's message stops counting as at work only once it is flushed (`_work` lives
+            // to the end of each turn).
+            for (line, _work) in out_rx {
                 output.write_all(line.as_bytes())?;
                 output.write_all(b"\n")?;
                 output.flush()?;
@@ -1494,7 +1527,7 @@ impl Server {
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
         tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         in_flight: &AtomicUsize,
         flight: &Mutex<FlightState>,
         side: &Mutex<Option<Side>>,
@@ -1503,7 +1536,7 @@ impl Server {
         let mut watch = WatchMode::Idle;
         let mut use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
         let mut reader_closed = false;
-        while let Some((incoming, ids)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
+        while let Some((incoming, ids, work)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
             let listed = self.inner.tools().listed;
             let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
             self.inner.tools().cancel = cancel_flag;
@@ -1531,7 +1564,14 @@ impl Server {
                     watch = WatchMode::Idle;
                 }
             }
-            let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(out_tx);
+            // The message goes on counting as at work with its reply, to the writer's flush.
+            let sent = match reply {
+                Some(reply) => out_tx.send((reply, Some(work))).is_ok(),
+                None => {
+                    drop(work);
+                    true
+                }
+            } && self.flush_notifications(out_tx);
             in_flight.fetch_sub(1, Ordering::SeqCst);
             if !sent {
                 break;
@@ -1551,7 +1591,7 @@ impl Server {
         self.inner.tools().backend.side_channel().map(|r| r.addr().to_string())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<String>) -> bool {
+    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<Outgoing>) -> bool {
         let want = {
             let agent = self.inner.tools();
             !agent.backend.in_process() && agent.notifications_active()
@@ -1603,11 +1643,11 @@ impl Server {
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
         event_tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         watch: &mut WatchMode,
         use_poll_timeout: &mut bool,
         reader_closed: &mut bool,
-    ) -> Option<(Incoming, Vec<Value>)> {
+    ) -> Option<(Incoming, Vec<Value>, Work)> {
         loop {
             let item = if *use_poll_timeout {
                 match rx.recv_timeout(self.poll_interval) {
@@ -1628,7 +1668,7 @@ impl Server {
                 }
             };
             match item {
-                ServeEvent::Message(incoming, ids) => return Some((incoming, ids)),
+                ServeEvent::Message(incoming, ids, work) => return Some((incoming, ids, work)),
                 ServeEvent::ReaderClosed => {
                     *reader_closed = true;
                     return None;
@@ -1647,7 +1687,7 @@ impl Server {
         &mut self,
         watch: &mut WatchMode,
         event_tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         use_poll_timeout: &mut bool,
     ) {
         let backoff = FAILED_POLL_BACKOFF.min(self.poll_interval.saturating_mul(10));
@@ -1663,7 +1703,13 @@ impl Server {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn handle_external_change(&mut self, ev: ChangeEvent, watch: &mut WatchMode, out_tx: &mpsc::Sender<String>, use_poll_timeout: &mut bool) -> bool {
+    fn handle_external_change(
+        &mut self,
+        ev: ChangeEvent,
+        watch: &mut WatchMode,
+        out_tx: &mpsc::Sender<Outgoing>,
+        use_poll_timeout: &mut bool,
+    ) -> bool {
         match ev {
             ChangeEvent::Changed(state) => {
                 if self.inner.tools().notifications_active() {
@@ -1701,9 +1747,9 @@ impl Server {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn flush_notifications(&mut self, out_tx: &mpsc::Sender<String>) -> bool {
+    fn flush_notifications(&mut self, out_tx: &mpsc::Sender<Outgoing>) -> bool {
         for note in self.inner.take_notifications() {
-            if out_tx.send(note.to_string()).is_err() {
+            if out_tx.send((note.to_string(), None)).is_err() {
                 return false;
             }
         }
