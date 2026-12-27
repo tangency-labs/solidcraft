@@ -1,7 +1,6 @@
 //! Exact evaluation of a portable surface in its record parameters: solidcore's
 //! [`solidcore::eval::SurfaceEval`] over the record, in the record's vectors.
 
-use cad_geom::vec_geom::Vec3Geom;
 use solidcore::eval::{Axes, EvalSurface, SurfaceEval};
 use solidcore_record::{
     brep::{Curve, Surface},
@@ -254,17 +253,12 @@ impl ExactSurface {
 }
 
 /// Whether two faces face opposite ways at `p`: whether their normals at the points of their
-/// surfaces nearest `p` lean against each other. Each face is its surface and whether it is used
-/// along that surface's natural normal, `∂S/∂u × ∂S/∂v`. `None` where a surface has no point for
-/// `p` or no normal there (a pole, an apex).
+/// surfaces nearest `p` lean against each other ([`SurfaceEval::normals_oppose`]). Each
+/// face is its surface and whether it is used along that surface's natural normal. `None` where a
+/// surface has no point for `p` or no normal there (a pole, an apex).
 #[must_use]
 pub fn faces_oppose(p: Vec3, a: (&ExactSurface, bool), b: (&ExactSurface, bool)) -> Option<bool> {
-    let normal = |s: &ExactSurface| {
-        let [u, v] = s.project(p, None, f64::INFINITY)?;
-        let (_, du, dv) = s.derivs(u, v)?;
-        du.cross(dv).normalized()
-    };
-    let against = normal(a.0)?.dot(normal(b.0)?) < 0.0;
+    let against = a.0 .0.normals_oppose(&b.0 .0, vec3(p))?;
     Some(against == (a.1 == b.1))
 }
 
@@ -342,9 +336,9 @@ mod tests {
     use super::*;
 
     /// The plane z = 0 (normal +z) and the cylinder of radius 10 about the y axis through (0, 0, -10),
-    /// which touches it along the y axis, its normal +z there; used along
-    /// or against their surfaces, and the plane turned over by its axes. A point off both is read
-    /// at the nearest point of each.
+    /// which touches it along the y axis, its normal +z there; used along or
+    /// against their surfaces, and the plane turned over by its axes. A point off both is read at the
+    /// nearest point of each.
     #[test]
     fn faces_oppose_by_their_normals_and_the_side_they_are_used_on() {
         let plane = |v: f64| {

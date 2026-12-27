@@ -512,6 +512,20 @@ impl SurfaceEval {
         Some(sideways.length() <= reach)
     }
 
+    /// Whether this surface's natural normal (`∂S/∂u × ∂S/∂v`) and `other`'s, each at the point of
+    /// its surface nearest `p`, lean against each other: are more than a right angle apart. `None`
+    /// where a surface has no point for `p` or its partials are parallel there (a pole, an apex).
+    pub fn normals_oppose(&self, other: &SurfaceEval, p: Vec3) -> Option<bool> {
+        let normal = |s: &SurfaceEval| {
+            let [u, v] = s.project(p, None, f64::INFINITY)?;
+            let (_, su, sv) = s.derivs(u, v)?;
+            let n = su.cross(sv);
+            let nn = n.dot(n);
+            (nn > 0.0 && nn.is_finite()).then_some(n)
+        };
+        Some(normal(self)?.dot(normal(other)?) < 0.0)
+    }
+
     /// [`SurfaceEval::project`] with the search grid of a spline or revolution kept in `starts`
     /// ([`uv::project_with`]), which must serve this surface only.
     pub fn project_with(
