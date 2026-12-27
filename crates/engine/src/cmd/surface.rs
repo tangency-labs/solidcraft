@@ -12194,6 +12194,35 @@ mod tests {
         }
     }
 
+    /// An arc of 270°, radius 10 and 10 high, extended up to its point at 280° (#34040), given as a
+    /// point and as the corner of a wall that stands there: 100 · 280° = 488.692. The plane through that
+    /// point crosses the arc again at 80°, and what was drawn before that stays: the start edge at
+    /// (10, 0) is still one of the sheet's. Taken back, the arc is 100 · 270° again.
+    #[test]
+    fn extend_up_to_a_point_or_a_corner_never_cuts_the_sheet_as_it_was() {
+        let end = [10.0 * 280f64.to_radians().cos(), 10.0 * 280f64.to_radians().sin()];
+        for (form, up_to) in [("point", json!({"point": [end[0], end[1], 5]})), ("vertex", json!({"body": "Wall", "vertex": [end[0], end[1], 10]}))] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "sweep": 270, "id": "a"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Round", "curves": ["a"], "distance": 10, "body_name": "Sheet"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+            run(&mut s, "sketch.line", json!({"points": [end, [2.0 * end[0], 2.0 * end[1]]], "ids": ["l"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Foot", "curves": ["l"], "distance": 10, "body_name": "Wall"}));
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[0, -10, 5]], "up_to": up_to}));
+            let want = |deg: f64| 100.0 * deg.to_radians();
+            assert!((area(&s, "Sheet") - want(280.0)).abs() < 1e-3, "{form}: {}", area(&s, "Sheet"));
+            // The start edge is there to be extended in turn, straight on by 1 along −y.
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 0, 5]], "distance": 1, "mode": "tangent"}));
+            assert!((area(&s, "Sheet") - want(280.0) - 10.0).abs() < 1e-3, "{form}: {}", area(&s, "Sheet"));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            assert!((area(&s, "Sheet") - want(270.0)).abs() < 1e-3, "{form}: undone: {}", area(&s, "Sheet"));
+        }
+    }
+
     /// The sheet and the target in parts of their own (#34040). A vertex or a point is given where
     /// it is shown; the vertex is kept in its body's frame, the point in the sheet's. The root's
     /// 10 x 10 sheet grows to the corner (15, -5, -5) of a block in StopPart: 150; StopPart moved

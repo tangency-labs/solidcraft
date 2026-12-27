@@ -1,8 +1,10 @@
 //! Extend up to a point (#34040): the point is taken as the plane through it square to the
 //! direction the extension leaves the picked edge in, and the extension goes up to that plane by
-//! the one up-to-target path ([`super::extend_surface_noted`] with [`super::ExtendLimit::UpTo`]):
-//! the same search, refusals and cut back as up to any plane. Only the plane is worked out here,
-//! and what is to be said where the new edge does not pass through the point.
+//! the one up-to-target path ([`super::extend_meeting`] with [`super::ExtendLimit::UpTo`]): the
+//! same search, refusals and cut back as up to any plane, but the sheet as it was stays whole where
+//! that plane crosses it too ([`super::Crossed::Kept`]: more than half a turn of a cylinder does).
+//! Only the plane is worked out here, and what is to be said where the new edge does not pass
+//! through the point.
 //!
 //! The direction is read at the point of the picked edges nearest the target point, on the edge
 //! that point lies on: across the surface square to the edge, away from the face, or an Angle strip's
@@ -25,7 +27,7 @@ use solidcore_ops::ruled_strip::ruling_angle;
 use solidcore_record::{Plane, Vec3, brep};
 
 use super::{
-    ExtendLimit, ExtendMode, ExtendNote, ExtendOptions, extend_surface_noted, failed, grown, in_outer_loop, off_seams, picked_edges, record_edge,
+    Crossed, ExtendLimit, ExtendMode, ExtendNote, ExtendOptions, extend_meeting, failed, grown, in_outer_loop, off_seams, picked_edges, record_edge,
 };
 use crate::body::{Body, ops_failure};
 use crate::history::FaceOrigin;
@@ -59,7 +61,8 @@ struct Nearest {
 /// # Errors
 /// [`KernelError::Invalid`] for a point not finite or out of range, a point behind the edge or on
 /// it (not past it by more than the body's tolerance in that direction: a plane there would trim
-/// the face back, and a point target only ever extends), a point on the surface that a natural
+/// the face back, and a point target only ever extends), a plane that also crosses the surface where
+/// the extension can't end at it without cutting that, a point on the surface that a natural
 /// extension meets the plane before reaching, and an edge with no direction or a face with no
 /// normal at that point; [`KernelError::Failed`] where the point's distance from a curved
 /// extension could not be measured; and [`super::extend_surface`]'s, up to that plane.
@@ -67,7 +70,8 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
     body.require_brep("extend")?;
     let (plane, nearest) = up_to_point_plane(body, at, point, mode, angle)?;
     let tool = SplitTool::Plane(plane);
-    let (out, mut notes) = extend_surface_noted(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle })?;
+    let mut notes = Vec::new();
+    let (out, _) = extend_meeting(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle }, Crossed::Kept, &mut notes)?;
     if !matches!(nearest.leaving.surface.form(), Form::Plane { .. }) {
         // A tangent extension runs off flat and an Angle strip along its rulings, but for a
         // tangent one that had to grow along the surface.
@@ -411,7 +415,7 @@ mod tests {
     /// A point the strip holds already is not reached by growing it. The strip runs 0…200°, and its
     /// edge at 200° is left along (sin 20°, −cos 20°): the point at 10°, 170° on round the cylinder,
     /// lies 10 sin 170° = 1.74 past the edge that way, and its plane is met first at 210°, so the
-    /// extension would stop there, and trim the strip's start back to that plane.
+    /// extension would stop there, 160° short of the point the long way round.
     #[test]
     fn a_point_the_strip_already_holds_is_refused_where_the_extension_stops_short_of_it() {
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 200f64.to_radians() }];
@@ -419,6 +423,200 @@ mod tests {
         let on = |deg: f64| Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), 10.0);
         let e = up_to(&c, &[on(200.0)], on(10.0), ExtendMode::Natural, 0.0).unwrap_err().to_string();
         assert!(e.contains("stop short of the point"), "{e}");
+    }
+
+    /// The arc of `sweep` degrees from (10, 0) round z, 10 high.
+    fn round(sweep: f64) -> Body {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: sweep.to_radians() }];
+        crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 10.0).unwrap()
+    }
+    /// The point of radius 10 at `deg` degrees, at height `z`.
+    fn on_round(deg: f64, z: f64) -> Vec3 {
+        Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z)
+    }
+    /// Whether `out` reaches `p`.
+    fn holds(out: &Body, p: Vec3) -> bool {
+        !out.faces_within(p, 1e-6).unwrap().is_empty()
+    }
+
+    /// The plane through the point `d` further than an arc's edge, square to the way the edge is left,
+    /// is `10 sin d` past it, and the cylinder is there again `180° + d` before the edge: on an arc of
+    /// more than that, the plane crosses the arc as it was drawn. The arc stays whole: `10 · 10 · (sweep +
+    /// d)` in radians, one face of four edges, its first edge still at (10, 0). A plane there would
+    /// leave 200° of 270° + 10° (#38413). 90° + 80° goes most of the way to where the cylinder turns
+    /// back, 270° + 85° to where it nearly closes. Tangent runs `10 sin d` flat instead.
+    #[test]
+    fn an_arc_the_plane_crosses_again_keeps_its_start() {
+        for (sweep, d) in [(90.0, 80.0), (170.0, 10.0), (200.0, 10.0), (200.0, 30.0), (270.0, 10.0), (270.0, 85.0), (350.0, 5.0)] {
+            let s = round(sweep);
+            let (at, p) = ([on_round(sweep, 5.0)], on_round(sweep + d, 5.0));
+            let drawn = 100.0 * f64::to_radians(sweep);
+            for (mode, grown) in [
+                (ExtendMode::Natural, 100.0 * f64::to_radians(d)),
+                (ExtendMode::Curvature, 100.0 * f64::to_radians(d)),
+                (ExtendMode::Tangent, 100.0 * f64::to_radians(d).det_sin()),
+            ] {
+                // Curvature leaves the cylinder the farther it goes, and is told apart from it here.
+                if mode == ExtendMode::Curvature && d > 10.0 {
+                    continue;
+                }
+                let what = format!("{sweep} + {d}, {mode:?}");
+                let (out, notes) = extend_up_to_point(&s, &at, p, mode, true, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(rel(area(&out), drawn + grown) < 1e-5, "{what}: {} vs {}", area(&out), drawn + grown);
+                assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
+                for z in [0.0, 5.0, 10.0] {
+                    assert!(holds(&out, on_round(0.0, z)), "{what}: its first edge");
+                }
+                if mode == ExtendMode::Natural {
+                    assert!(notes.is_empty(), "{what}: the edge passes through the point: {notes:?}");
+                    assert!(holds(&out, p) && !holds(&out, on_round(sweep + d + 0.5, 5.0)), "{what}: it ends at the point");
+                }
+                // No line was left where the plane crosses the arc, nor one said to be drawn there.
+                assert!(out.split_lines().is_none() && !out.regularization_protected, "{what}");
+            }
+        }
+    }
+
+    /// Picked at its other edge, (10, 0), an arc of 270° goes on backwards: up to -10° it is 280° again,
+    /// and its end at 270° stays.
+    #[test]
+    fn an_arc_extended_from_its_start_keeps_its_end() {
+        let (s, p) = (round(270.0), on_round(-10.0, 5.0));
+        let out = up_to(&s, &[on_round(0.0, 5.0)], p, ExtendMode::Natural, 0.0).unwrap();
+        assert!(rel(area(&out), 100.0 * 280f64.to_radians()) < 1e-6, "{}", area(&out));
+        assert!(holds(&out, p) && holds(&out, on_round(270.0, 5.0)));
+    }
+
+    /// A closed tube, 10 high, goes up from its rim to a point 15 high: 2π · 10 · 15. An arc of 270°
+    /// goes up from its top edge the same, nothing round it cut.
+    #[test]
+    fn a_closed_tube_goes_up_to_a_point_past_its_rim() {
+        for sweep in [360.0, 270.0] {
+            let out = up_to(&round(sweep), &[on_round(90.0, 10.0)], on_round(135.0, 15.0), ExtendMode::Natural, 0.0).unwrap();
+            assert!(rel(area(&out), 150.0 * f64::to_radians(sweep)) < 1e-6, "{sweep}: {}", area(&out));
+        }
+    }
+
+    /// An arc of 270° and a square of its own beside it, in one body, up to 280°: the square is as it
+    /// was, 2 x 2, though the plane x = 10 sin 10° crosses it.
+    #[test]
+    fn a_part_that_does_not_grow_stays_whole_beside_a_crossed_arc() {
+        let line = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(2.0, 0.0) }];
+        let (s, square) = (round(270.0), crate::extrude_sheet(&Plane::XY, &[line], 4.0, 6.0).unwrap());
+        let kept = |i: usize| vec![crate::record::from_face(i, 0, crate::history::Change::Kept)];
+        let pieces = vec![(s.record().clone(), kept(0)), (square.record().clone(), kept(1))];
+        let both = crate::surfaces::sheet_of(pieces, false, &[&s, &square]).unwrap();
+        let out = up_to(&both, &[on_round(270.0, 5.0)], on_round(280.0, 5.0), ExtendMode::Natural, 0.0).unwrap();
+        assert_eq!(out.face_count(), 2);
+        assert!(rel(area(&out), 100.0 * 280f64.to_radians() + 4.0) < 1e-6, "{}", area(&out));
+    }
+
+    /// Two walls of an arc of 270°, 0 to 100° and 100° to 270°, sewn at 100°, up to 280°: the plane
+    /// crosses the first wall at 80°, a face that does not grow, and it stays whole.
+    #[test]
+    fn a_face_beside_the_extended_one_stays_whole() {
+        let wall = |start: f64, sweep: f64| {
+            let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: start.to_radians(), sweep: sweep.to_radians() };
+            crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 10.0).unwrap()
+        };
+        let both = crate::stitch(&[&wall(0.0, 100.0), &wall(100.0, 170.0)], 1e-6).unwrap();
+        assert_eq!(both.face_count(), 2);
+        let out = up_to(&both, &[on_round(270.0, 5.0)], on_round(280.0, 5.0), ExtendMode::Natural, 0.0).unwrap();
+        assert_eq!(out.face_count(), 2);
+        assert!(rel(area(&out), 100.0 * 280f64.to_radians()) < 1e-6, "{}", area(&out));
+        assert!(holds(&out, on_round(0.0, 5.0)));
+    }
+
+    /// A flat U: 20 x 5 at the foot, a left leg to y = 10 and a right one to y = 20, both 5 wide, 200. The
+    /// left leg up to a point at y = 15 grows by 5 x 5; the plane y = 15 crosses the right leg, which
+    /// stays. One face still, of eight edges.
+    #[test]
+    fn the_other_leg_of_a_u_stays_whole() {
+        let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (15.0, 20.0), (15.0, 5.0), (5.0, 5.0), (5.0, 10.0), (0.0, 10.0)];
+        let outer = Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y)));
+        let u = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
+            let out = up_to(&u, &[Vec3::new(2.5, 10.0, 0.0)], Vec3::new(2.0, 15.0, 0.0), mode, 0.0).unwrap();
+            assert!(rel(area(&out), 225.0) < 1e-9, "{mode:?}: {}", area(&out));
+            assert_eq!((out.face_count(), out.edge_count()), (1, 8), "{mode:?}");
+        }
+    }
+
+    /// The square with a notch, a half disc of radius 5 about (20, 10), cut out of its edge x = 20. From the
+    /// notch's bottom, (15, 10), the extension leaves along +x, and the plane x = 17 through the point
+    /// crosses the notch's own edge: past it lies the square itself. Ending there would cut the
+    /// square, so it is refused.
+    #[test]
+    fn a_plane_across_the_picked_edge_is_refused() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let notch = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 5.0, start: -FRAC_PI_2, sweep: -PI };
+        let segs = vec![
+            line((0.0, 0.0), (20.0, 0.0)),
+            line((20.0, 0.0), (20.0, 5.0)),
+            notch,
+            line((20.0, 15.0), (20.0, 20.0)),
+            line((20.0, 20.0), (0.0, 20.0)),
+            line((0.0, 20.0), (0.0, 0.0)),
+        ];
+        let s = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        assert!(rel(area(&s), 400.0 - 12.5 * PI) < 1e-9, "{}", area(&s));
+        let e = up_to(&s, &[Vec3::new(15.0, 10.0, 0.0)], Vec3::new(17.0, 10.0, 0.0), ExtendMode::Natural, 0.0);
+        assert!(e.is_err(), "{}", area(&e.unwrap()));
+    }
+
+    /// A quarter of a cone about z, radius 20 at the foot and 8 at the top, 20 along its side (12 in,
+    /// 16 up), 439.82. Its edge at 90° is left along −x, and at radius `r` the cone continued meets the plane x =
+    /// −c at asin(c / r) past the edge, so the strip added is (20 / 12) ∫ r asin(c / r) dr from 8 to 20, of which
+    /// r² / 2 asin(c / r) + c / 2 √(r² − c²) is the integral. Up to the point 20° further at radius
+    /// 19.25, c = 6.584: 578.77 in all.
+    ///
+    /// 45° further, c = 13.61: the narrow end never gets that far from the edge's own plane, so the
+    /// plane cuts only the wide end of whatever is built. No new edge from foot to top lies on it: refused, and
+    /// not the whole cone but for the bit beyond the plane (1543.57). Nor where only 30° are left open
+    /// and the point is 26° further (c = 8.44).
+    #[test]
+    fn a_cone_ends_at_the_plane_or_is_refused() {
+        let line = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(8.0, 16.0) }];
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let cone = crate::revolve_sheet(&xz, &[line], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, FRAC_PI_2).unwrap();
+        let b = measure(&cone).unwrap().bbox;
+        // Which way round it was turned: to y = 20, or to y = −20.
+        let side = if b.max.y > 1.0 { 1.0 } else { -1.0 };
+        let on = |deg: f64| Vec3::new(19.25 * deg.to_radians().det_cos(), side * 19.25 * deg.to_radians().det_sin(), 1.0);
+        let c = 19.25 * 20f64.to_radians().det_sin();
+        let part = |r: f64| 0.5 * r * r * (c / r).det_asin() + 0.5 * c * (r * r - c * c).sqrt();
+        let want = 140.0 * PI + (part(20.0) - part(8.0)) * 20.0 / 12.0;
+        assert!((want - 578.77).abs() < 0.01, "{want}");
+        let out = up_to(&cone, &[on(90.0)], on(110.0), ExtendMode::Natural, 0.0).unwrap();
+        assert!(rel(area(&out), want) < 1e-5, "{} vs {want}", area(&out));
+        for deg in [125.0, 135.0, 150.0] {
+            let e = up_to(&cone, &[on(90.0)], on(deg), ExtendMode::Natural, 0.0);
+            assert!(e.is_err(), "{deg}: {}", area(&e.unwrap()));
+        }
+        let line = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(8.0, 16.0) }];
+        let open = crate::revolve_sheet(&xz, &[line], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, 330f64.to_radians()).unwrap();
+        let e = up_to(&open, &[on(330.0)], on(356.0), ExtendMode::Natural, 0.0);
+        assert!(e.is_err(), "{}", area(&e.unwrap()));
+    }
+
+    /// The same cone, three quarters of the turn. The plane up to 290° crosses it again
+    /// between 0° and 90°, nearer its start the narrower it is. Whole, it has what the quarter gained and 270° of
+    /// the cone, 420π.
+    #[test]
+    fn a_crossed_cone_keeps_its_start() {
+        let line = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(8.0, 16.0) }];
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let cone = crate::revolve_sheet(&xz, &[line], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, 3.0 * FRAC_PI_2).unwrap();
+        // Which way round it was turned: the middle of the quarter it leaves open is off it.
+        let side = if holds(&cone, Vec3::new(0.0, 19.25, 1.0)) && holds(&cone, Vec3::new(10.0, 10.0 * 3f64.sqrt(), 0.0)) { 1.0 } else { -1.0 };
+        let on = |deg: f64| Vec3::new(19.25 * deg.to_radians().det_cos(), side * 19.25 * deg.to_radians().det_sin(), 1.0);
+        let c = 19.25 * 20f64.to_radians().det_sin();
+        let part = |r: f64| 0.5 * r * r * (c / r).det_asin() + 0.5 * c * (r * r - c * c).sqrt();
+        let want = 420.0 * PI + (part(20.0) - part(8.0)) * 20.0 / 12.0;
+        let out = up_to(&cone, &[on(270.0)], on(290.0), ExtendMode::Natural, 0.0).unwrap();
+        assert!(rel(area(&out), want) < 1e-5, "{} vs {want}", area(&out));
+        assert_eq!((out.face_count(), out.edge_count()), (1, 4));
+        assert!(holds(&out, on(0.0)));
     }
 
     /// A Tangent strip never turns back, however near the edge the plane lies. The edge at 90° up to
