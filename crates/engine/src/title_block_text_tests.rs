@@ -2033,11 +2033,12 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_under_it() {
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "TBC"}}));
     find(&runs(&s, sheet), "TBC");
     assert!(runs(&s, sheet).iter().all(|r| r.text != "DD.MM.YYYY"), "no format stands under a text it doesn't fit");
-    // A day in another order than the drawing's is refused, in words, and changes nothing.
-    let steps = s.undo.len();
-    let why = s.execute("drawing.revision.edit", &json!({"row": row, "set": {"date": "12/21/2026"}})).unwrap_err().to_string();
+    // So is a day in another order than the drawing's, with a warning that names the format.
+    let reply = s.execute("drawing.revision.edit", &json!({"row": row, "set": {"date": "12/21/2026"}})).unwrap();
+    let why = reply["warnings"].to_string();
     assert!(why.contains("12/21/2026") && why.contains("DD.MM.YYYY"), "{why}");
-    assert_eq!((s.undo.len(), s.drawing("test").unwrap().revisions.rows()[0].date.as_str()), (steps, "TBC"));
+    find(&runs(&s, sheet), "12/21/2026");
+    assert!(runs(&s, sheet).iter().all(|r| r.text != "DD.MM.YYYY"), "no format stands under it either");
     dates(&mut s, "iso");
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "2026-12-21"}}));
     let drawn = runs(&s, sheet);
