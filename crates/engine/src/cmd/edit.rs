@@ -5957,12 +5957,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // as Surface Extend's does; one that changes it makes that the thickness everywhere.
     // The stored places are in the frame of the sheet they are on; the command leaves places given as
     // they are saved there, so they go in as they are.
+    let mut places_left_on = None;
     if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &old.kind
         && cid == "surface.thicken"
         && let Some(parameters) = params.as_object_mut()
         && super::varying_size::is_stored_length(s, parameters.get("thickness"), thickness)
     {
         parameters.insert("thickness".into(), crate::schema::sizes::given_back(thickness, places, &|at| at, &stored_length));
+        places_left_on = solidcraft_doc::sheet_of_places(&old.kind);
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
     // Extrude window none for a second side: an edit that names neither keeps the stored ones,
@@ -6554,6 +6556,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
+    // Places left as they are saved are where their sheet is shown. With it suppressed or deleted that
+    // is nowhere, and another sheet can't take them: refused as the feature is, until it is given again.
+    if let Some(sheet) = places_left_on
+        && super::surface::sheet_now(&model_before, sheet).is_none()
+    {
+        return Err(bad(cmd, solidcraft_doc::sheet_of_places_gone(sheet)));
+    }
     // An Edge Flange's window sends back the points its edges were picked at. A change before
     // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
     // names, and so does an edit that sends the same points (#31498). A point the edit moved is

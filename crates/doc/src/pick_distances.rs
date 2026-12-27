@@ -113,6 +113,15 @@ pub fn sheet_of_places(kind: &FeatureKind) -> Option<&BodyName> {
     places_on.as_ref().or_else(|| bodies.first())
 }
 
+/// What a feature or an edit of one says when the sheet its places are on ([`sheet_of_places`]) is not
+/// in the design at that step: the places are in that sheet's frame, so without it they are nowhere.
+pub fn sheet_of_places_gone(sheet: &str) -> String {
+    format!(
+        "Thicken: its varying thickness is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
+         bring it back, or give the thickness again"
+    )
+}
+
 /// Move the places of a size that varies with the sheet they are kept on, by `moved(sheet)`; they
 /// stay where it doesn't move. `false`, and nothing moved, for a feature that keeps none so.
 pub(crate) fn move_places(kind: &mut FeatureKind, moved: &dyn Fn(&str) -> Option<Mat>) -> bool {

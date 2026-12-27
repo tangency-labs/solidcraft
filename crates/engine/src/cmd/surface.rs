@@ -1793,6 +1793,12 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature_local(s, p, kind)
 }
 
+/// The sheet a feature names `sheet`, as it is in `state`: the body of that name, else a piece it was
+/// split into; `None` when it is suppressed or deleted.
+pub(super) fn sheet_now<'a>(state: &'a solidcraft_doc::ModelState, sheet: &str) -> Option<&'a solidcraft_doc::ModelBody> {
+    state.body(sheet).or_else(|| state.bodies.iter().find(|b| b.split_from.as_deref() == Some(sheet)))
+}
+
 /// The places of a varying thickness, given where the sheets are shown, in the own frame of the first
 /// sheet, so that they go with it when its part moves (#34045); and the name of that sheet where
 /// `bodies` gives none ([`solidcraft_doc::sheet_of_places`]). They are all on that one, also with
@@ -1801,7 +1807,8 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// `body_features` make more of them.
 ///
 /// An edit that gives the places as the feature has them saved leaves them as they are while their
-/// sheet is the first one; else they go from where they are shown on it.
+/// sheet is the first one; else they go from where they are shown on it. With that sheet gone they are
+/// given again, where the sheets are shown: `timeline.redefine` refuses an edit that leaves them.
 fn keep_places_on_first_sheet(
     s: &Session,
     mut places: solidcraft_doc::SizePlaces,
@@ -1810,35 +1817,38 @@ fn keep_places_on_first_sheet(
     body_features: &[solidcraft_doc::FeatureId],
 ) -> (solidcraft_doc::SizePlaces, Option<BodyName>) {
     let state = s.model.state();
-    let shown = s.placed_document().body_frames_with_source(&state);
+    let placed_doc = s.placed_document();
+    let shown = placed_doc.body_frames_with_source(&state);
     // Where a sheet is shown: the first in the placement it is named in, else in the active one if it
-    // is the active component's, else in its part's first.
-    let frame = |sheet: &str| {
-        let of_sheet = || shown.iter().filter(move |(_, own, ..)| own == sheet);
+    // is the active component's, else in its part's first; without one, as the feature is built.
+    let frame = |sheet: &str| -> Option<solidcraft_doc::Mat> {
+        let body = sheet_now(&state, sheet)?;
+        let of_sheet = || shown.iter().filter(move |(_, own, ..)| *own == body.name);
         let named = given.filter(|given| bodies.first().is_some_and(|own| own == sheet) && *given != sheet);
         let in_active = |component: u64, path: &Vec<u64>| component == s.active_component && s.active_occurrence_path.as_ref() == Some(path);
         let placed = named
             .and_then(|named| of_sheet().find(|(world, ..)| world == named))
             .or_else(|| of_sheet().find(|(_, _, component, path, _)| in_active(*component, path)))
             .or_else(|| of_sheet().next());
-        placed.map_or_else(|| s.active_component_frame(), |(.., m)| *m)
+        let as_built = || placed_doc.placed_body_frame(body, &placed_doc.component_transform(placed_doc.model_body_component(body)));
+        Some(placed.map_or_else(as_built, |(.., m)| *m))
     };
     let sheets = super::features::resolved_body_names(s, bodies, body_features);
     if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id))
-        && let FeatureKind::Thicken { varying: Some(saved), body_features: were, .. } = &old.kind
+        && let FeatureKind::Thicken { varying: Some(saved), .. } = &old.kind
         && let Some(on) = solidcraft_doc::sheet_of_places(&old.kind)
         && places.points() == saved.points()
+        && let Some(from) = frame(on)
     {
-        // Features give their sheets anew each time: theirs is kept while it is one of them, also
-        // while the feature that makes it is suppressed.
-        let stays = bodies.first().map_or_else(|| sheets.iter().any(|sheet| on == sheet) || body_features == were.as_slice(), |first| on == first);
+        // Features give their sheets anew each time: the places' own is kept while it is one of them.
+        let stays = bodies.first().map_or_else(|| sheets.iter().any(|sheet| on == sheet), |first| on == first);
         if stays {
             return (places, bodies.is_empty().then(|| on.clone()));
         }
-        places.move_by(&frame(on));
+        places.move_by(&from);
     }
     let Some(first) = bodies.first().or_else(|| sheets.first()) else { return (places, None) };
-    if let Some(into) = solidcraft_doc::mat_inverse(&frame(first)) {
+    if let Some(into) = frame(first).and_then(|frame| solidcraft_doc::mat_inverse(&frame)) {
         places.move_by(&into);
     }
     (places, bodies.is_empty().then(|| BodyName::from(first)))
@@ -15468,6 +15478,56 @@ mod tests {
         holds(&s, 2);
         suppress(&mut s, makers[1], true);
         holds(&s, 1);
+    }
+
+    /// The sheet the places are on is suppressed, and an edit takes the other one, `Next`, at the same
+    /// x, by its feature or by its name. With the thickness left as it is, it is refused as the
+    /// feature is and nothing changes: the places can't be told without their sheet (read in the root
+    /// they would be 7 off with the part moved by 7, 20·∫₇²⁷ (1 + x/10) dx = 1080). With it given
+    /// again, 1 to 3 across `Next`, that holds 800, also where the part is not moved and the places
+    /// given are the numbers saved.
+    #[test]
+    fn a_varying_thickness_whose_sheet_is_gone_is_given_again() {
+        for (by_feature, x) in [(true, 7.0), (false, 7.0), (true, 0.0), (false, 0.0)] {
+            let what = format!("by feature {by_feature}, moved by {x}");
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if x != 0.0 {
+                move_part(&mut s, [x, 0.0, 0.0], false);
+            }
+            sheet(&mut s, "XY", "Next", [x, 40.0], [x + 20.0, 60.0]);
+            let makers = ["Sheet", "Next"].map(|name| s.model.state().body(name).unwrap().feature);
+            let across = along_x(x, 1.0, x + 20.0, 3.0);
+            let both = if by_feature {
+                json!({"body_features": makers, "thickness": across})
+            } else {
+                json!({"bodies": ["Sheet", "Next"], "thickness": across})
+            };
+            let id = run(&mut s, "surface.thicken", both)["feature"].as_u64().unwrap();
+            assert_eq!(solids(&s).len(), 2, "{what}");
+            run(&mut s, "timeline.suppress", json!({"feature": makers[0], "suppressed": true}));
+            let edit = |thickness: Value| {
+                let params = if by_feature {
+                    json!({"body_features": [makers[1]], "thickness": thickness})
+                } else {
+                    json!({"bodies": ["Next"], "thickness": thickness})
+                };
+                json!({"feature": id, "command": "surface.thicken", "params": params})
+            };
+            let before = s.doc.to_json();
+            let said = s.execute("timeline.redefine", &edit(json!(1))).unwrap_err().to_string();
+            assert!(said.contains("placed on the sheet `Sheet`, which is not there") && said.contains("give the thickness again"), "{what}: {said}");
+            assert_eq!(s.doc.to_json(), before, "{what}: refused, so nothing changes");
+            run(&mut s, "timeline.redefine", edit(across.clone()));
+            let got = solids(&s);
+            assert!(got.len() == 1 && (got[0] - 800.0).abs() < 1e-6, "{what}: {got:?}, not 800");
+            assert_eq!(
+                saved_places(&s, id),
+                ([x, x + 20.0].map(|x| cad_values::Vec3::new(x, 0.0, 0.0)).to_vec(), by_feature.then(|| "Next".to_string()))
+            );
+        }
     }
 
     /// A copy of the part that holds the sheet and its Thicken, made in the same design as a part of

@@ -298,10 +298,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // when a feature that makes some is suppressed, but the places are nowhere without theirs.
             let placed = match crate::sheet_of_places(&f.kind) {
                 Some(sheet) => Some(source_shown(doc, st, f, sheet).map_err(|why| match why {
-                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(format!(
-                        "Thicken: its varying thickness is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
-                         bring it back, or give the thickness again"
-                    )),
+                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(sheet)),
                     why => why,
                 })?),
                 None => None,

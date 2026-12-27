@@ -422,6 +422,7 @@ pub use pick_distances::SavedWith;
 pub use pick_distances::features_in_file;
 pub use pick_distances::settle_recorded;
 pub use pick_distances::sheet_of_places;
+pub use pick_distances::sheet_of_places_gone;
 pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;
