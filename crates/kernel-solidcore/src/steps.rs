@@ -252,8 +252,8 @@ fn unmade(run: &Arc<Run>, count: usize, size: f64) -> Body {
 /// tools near each other in different groups, or `None` where two tools meet.
 ///
 /// A union shows its bodies apart by boxes that stand off a round body by up to 41% of its
-/// radius, and works out intersections where those meet; so tools nearer than half their size
-/// go in different groups. That only chooses how the result is made.
+/// radius, and works out intersections where those meet; so round tools nearer than half their
+/// size go in different groups. That only chooses how the result is made.
 fn groups_apart(steps: &[(&Body, BoolOp)]) -> Result<Option<Vec<Vec<usize>>>> {
     struct Placed {
         step: usize,
@@ -265,7 +265,10 @@ fn groups_apart(steps: &[(&Body, BoolOp)]) -> Result<Option<Vec<Vec<usize>>>> {
     for (step, (tool, _)) in steps.iter().enumerate() {
         let b = tool.exact_bounds()?;
         let size = b.size();
-        boxes.push(Placed { step, exact: b.inflated(2.0 * tool.tolerance()), loose: b.inflated(0.25 * size.x.max(size.y).max(size.z)), group: 0 });
+        let exact = b.inflated(2.0 * tool.tolerance());
+        let round = (0..tool.face_count()).any(|f| tool.planar_face(f).is_none());
+        let loose = if round { b.inflated(0.25 * size.x.max(size.y).max(size.z)) } else { exact };
+        boxes.push(Placed { step, exact, loose, group: 0 });
     }
     boxes.sort_by(|a, b| a.loose.min.x.total_cmp(&b.loose.min.x).then(a.step.cmp(&b.step)));
     let mut open: Vec<Placed> = Vec::new();
