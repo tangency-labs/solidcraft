@@ -7186,9 +7186,9 @@ fn collapse_offset_status<T>(result: Result<T>) -> Result<T> {
 /// The SolidCraft fork's sheet-thicken wall merge (`ShellBrep`'s sheet branch after the
 /// stitch, tangency-labs/solidcore#978; opt-in [`ShellOptions::merge_sheet_side_walls`]):
 /// the walls are the faces other than the sheet's own (`sheet_faces`, the sheet's copies)
-/// along an edge of the sheet; every topological edge between two walls goes (the others,
-/// and every topological vertex, are kept), each wall it bounds first going onto its plane
-/// ([`put_planar_face_on_its_plane`]). Editing is enabled meanwhile. Whether there is such
+/// along an edge of the sheet or at a vertex of one; every topological edge between two walls
+/// goes (the others, and every topological vertex, are kept), each wall it bounds first going
+/// onto its plane ([`put_planar_face_on_its_plane`]). Editing is enabled meanwhile. Whether there is such
 /// an edge is asked on a trial copy (WR-792): no face of the shell is prepared for a merge
 /// that does not follow.
 ///
@@ -7207,18 +7207,23 @@ fn merge_sheet_side_walls(
     merge: bool,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    // the walls: the faces along the sheet's boundary, other than the sheet's own
+    // the walls: the faces along the sheet's boundary, other than the sheet's own, and those
+    // that touch it at a corner alone: a triangle that fills the corner between two walls
+    // (`step_gaps`), which can lie on the plane of both (solidcraft#36147)
     let mut walls: BTreeSet<FaceId> = BTreeSet::new();
     for e in bp1::edges(shell, None)? {
         let edge_faces = crate::topology::edge::faces(shell, e, None)?;
         if !edge_faces.iter().any(|f| sheet_faces.contains(f)) {
             continue;
         }
-        for f in edge_faces {
-            if !sheet_faces.contains(&f) {
-                walls.insert(f);
-            }
+        let mut beside = edge_faces;
+        for v in crate::topology::edge::vertices(shell, e, None)?
+            .into_iter()
+            .flatten()
+        {
+            beside.extend(crate::topology::vertex::faces(shell, v)?);
         }
+        walls.extend(beside.into_iter().filter(|f| !sheet_faces.contains(f)));
     }
 
     // With `merge`: keep every edge not between two walls, and every topological vertex.
