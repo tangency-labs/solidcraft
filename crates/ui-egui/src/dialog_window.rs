@@ -328,7 +328,14 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         // dialog now that the keys have run, and the dialog docks after it.
         ctx.request_repaint();
     } else if ended || !still(app) {
+        // Dialog OK only asks for the answer: the dialog is still there, and a click on its Cancel or
+        // Apply of the same batch reaches it with that, as in a docked card (#34244 review).
+        let clicked = app.dialog_window.answer_later.filter(|_| still(app));
         clear_keys(&mut app.dialog_window);
+        app.dialog_window.answer_later = clicked;
+        if clicked.is_some() {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1323,6 +1330,26 @@ mod tests {
                 assert_eq!((seen, keys.enter || keys.escape), (heard, heard), "{key:?}, recording: {}", !heard);
             }
         }
+    }
+
+    /// (#34244 review) Dialog OK's key and a click on Cancel in one batch: the click that waited for
+    /// the key reaches the dialog together with it, and Cancel wins, as in a docked card. Fails when
+    /// the key, which only asks for OK, takes the click along: the box was made.
+    #[test]
+    fn a_click_on_cancel_beside_the_ok_key_is_not_lost() {
+        let mut h = box_dialog_out();
+        h.app.dialog_window.keys_out.push("F9".into());
+        h.app.dialog_window.answer_later = Some(crate::ui_kit::Action::Cancel);
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.confirm), "OK is asked for");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.dialog.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the dialog did not close");
+            h.frames(1);
+        }
+        assert_eq!(h.app.session.doc.features.len(), 1, "cancelled: no second box");
+        assert_eq!(h.app.dialog_window.answer_later, None);
     }
 
     /// (#34244 review) An Enter, or a click on OK, that waits for its dialog's design is left

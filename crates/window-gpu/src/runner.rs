@@ -267,6 +267,8 @@ struct Viewport {
     /// A child window's pointer button that came after typing in one input batch, with the events
     /// after it, held for the next pass ([`hold_click_after_typing`]).
     held: Vec<egui::Event>,
+    /// A close asked for while a click is held: it comes after the click ([`close_after_held`]).
+    close_later: bool,
     /// Its surface has been configured once. Until then the window can show no frame, and its info
     /// gives no scale ([`Self::note_surface`]).
     drawable: bool,
@@ -375,6 +377,7 @@ impl Viewport {
             show_after_paint: false,
             pointer: Pointer::default(),
             held: Vec::new(),
+            close_later: false,
             drawable: false,
             painted: None,
         }
@@ -624,8 +627,12 @@ impl Shared {
         let state = viewport.state.as_mut()?;
         let mut input = on_clock(state.take_egui_input(&window), self.began);
         // The main window holds such a click in the app's own input hook, which runs for it alone.
-        if id != ViewportId::ROOT && hold_click_after_typing(&mut viewport.held, &mut input.events) {
-            self.ctx.request_repaint_of(id);
+        if id != ViewportId::ROOT {
+            let holds = hold_click_after_typing(&mut viewport.held, &mut input.events);
+            close_after_held(holds, &mut viewport.close_later, &mut viewport.info.events);
+            if holds {
+                self.ctx.request_repaint_of(id);
+            }
         }
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
@@ -884,6 +891,19 @@ fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::E
     };
     *held = events.split_off(typed.saturating_add(button));
     true
+}
+
+/// Keeps a close request in `later` while a click is held (`holds`), and puts it back in `events`
+/// once none is: the click was made before the close, and a window that closes takes what is held
+/// for it along (#34244 review).
+fn close_after_held(holds: bool, later: &mut bool, events: &mut Vec<egui::ViewportEvent>) {
+    let close = |e: &egui::ViewportEvent| *e == egui::ViewportEvent::Close;
+    if holds {
+        *later |= events.iter().any(close);
+        events.retain(|e| !close(e));
+    } else if std::mem::take(later) && !events.iter().any(close) {
+        events.push(egui::ViewportEvent::Close);
+    }
 }
 
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
@@ -1472,6 +1492,28 @@ mod tests {
         assert!(super::hold_click_after_typing(&mut held, &mut mixed));
         assert_eq!(mixed, vec![release, text("7")]);
         assert_eq!(held, vec![click]);
+    }
+
+    /// Typing, a click on OK and the window's close button in one batch: the close waits with the
+    /// click, and both come in the next pass (#34244 review). Fails when the close comes first: the
+    /// window went with the click still held for it.
+    #[test]
+    fn a_close_waits_for_the_click_held_before_it() {
+        use egui::ViewportEvent::Close;
+        let mut later = false;
+        let mut events = vec![Close];
+        super::close_after_held(true, &mut later, &mut events);
+        assert!(later && events.is_empty(), "the pass of the typing sees no close");
+        super::close_after_held(true, &mut later, &mut events);
+        assert!(later && events.is_empty(), "nor does one that holds another click");
+        super::close_after_held(false, &mut later, &mut events);
+        assert_eq!((later, events.as_slice()), (false, &[Close][..]), "the click's pass does");
+        // With nothing held a close comes at once, and one that waited is not doubled.
+        super::close_after_held(false, &mut later, &mut events);
+        assert_eq!((later, events.as_slice()), (false, &[Close][..]));
+        later = true;
+        super::close_after_held(false, &mut later, &mut events);
+        assert_eq!((later, events.as_slice()), (false, &[Close][..]));
     }
 
     use std::time::Duration;
