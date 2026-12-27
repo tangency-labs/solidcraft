@@ -2,8 +2,8 @@
 //! the cage has the symmetry afterwards too; where the picks and their copies meet, the edit is one
 //! that is its own copy.
 use super::symmetry::{PARTNER_TOLERANCE, Symmetry, canonical_cycle};
-use super::topology_tools::{BridgeOptions, bridge_cells, bridge_rows, bridge_turn};
-use super::{Cage, Result, bad};
+use super::topology_tools::{BridgeOptions, Sides, bridge_cells, bridge_rows, bridge_turn};
+use super::{Cage, MAX_FACES, Result, bad, key};
 use cad_geom::symmetry::SymmetryMap;
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
@@ -173,14 +173,71 @@ impl Cage {
             }));
         }
         self.bridge_paired(&a, &mut b, options.offset)?;
-        let (strands, mut faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
-        let partners = with_rings(symmetry, &strands, options.segments - 1, self.points.len())?;
+        let (strands, faces) = bridge_rows(&a, &b, Sides::Rings, options.segments, self.points.len())?;
+        self.with_bridge_and_copies(&strands, &[], faces, options, symmetry)
+    }
+
+    /// The bridge between two runs of rim edges, `joined`, which has `strands` and `faces`
+    /// ([`bridge_rows`]), on a cage with `symmetry`: with its copies, or alone where the two runs
+    /// together are their own copy. Runs that meet their copies only in part are refused, and so is a
+    /// bridge that would cross its mirror image.
+    pub(super) fn bridge_runs_symmetric(
+        &self,
+        strands: &[[usize; 2]],
+        joined: &[[usize; 2]],
+        faces: Vec<Vec<usize>>,
+        options: BridgeOptions,
+        symmetry: &Symmetry,
+    ) -> Result<Self> {
+        symmetry.validate(self)?;
+        let mut copy: BTreeSet<_> = joined.iter().map(|&[a, b]| key(a, b)).collect();
+        let (picked, mut all) = (copy.len(), copy.clone());
+        for _ in 1..symmetry.order() {
+            copy = copy.iter().map(|&(a, b)| Ok(key(symmetry.image(a)?, symmetry.image(b)?))).collect::<Result<_>>()?;
+            all.extend(&copy);
+        }
+        if all.len() == symmetry.order() * picked {
+            if !one_side(self, joined.iter().flatten().copied(), &symmetry.map()?)? {
+                return Err(bad(
+                    "this bridge would cross its mirror image in the mirror plane; select two runs on one side of it, or a run and its mirror image",
+                ));
+            }
+            return self.with_bridge_and_copies(strands, joined, faces, options, symmetry);
+        }
+        if all.len() != picked {
+            return Err(bad(
+                "with symmetry on, these two runs meet their copies only in part; select the edges of one side only, or the whole of both runs",
+            ));
+        }
+        let partners = with_rings(symmetry, strands, options.segments - 1, self.points.len())?;
+        if !own_copies(&faces, &partners)? {
+            return Err(bad(
+                "with symmetry on, this bridge would not be its own copy; give both runs the same number of edges, or turn symmetry off to bridge them",
+            ));
+        }
+        self.with_symmetric_bridge(strands, joined, faces, options, &partners)
+    }
+
+    /// This cage with the bridge of `strands` and `faces` ([`bridge_rows`]) and all its copies.
+    fn with_bridge_and_copies(
+        &self,
+        strands: &[[usize; 2]],
+        joined: &[[usize; 2]],
+        mut faces: Vec<Vec<usize>>,
+        options: BridgeOptions,
+        symmetry: &Symmetry,
+    ) -> Result<Self> {
+        // Told before the copies are made: of many copies of a long bridge there would be a lot.
+        if self.faces.len() + symmetry.order() * faces.len() > MAX_FACES {
+            return Err(bad("the bridge and its copies exceed the editing budget"));
+        }
+        let partners = with_rings(symmetry, strands, options.segments - 1, self.points.len())?;
         let mut copy = faces.clone();
         for _ in 1..symmetry.order() {
             copy = images(&copy, &partners)?;
             faces.extend(copy.iter().cloned());
         }
-        self.with_symmetric_bridge(&strands, faces, options, &partners)
+        self.with_symmetric_bridge(strands, joined, faces, options, &partners)
     }
 
     /// The bridge between two boundaries that are their own copies, or each other's: the shortest
@@ -207,14 +264,14 @@ impl Cage {
             let (mut first, mut second) = (a.to_vec(), b.to_vec());
             first.rotate_left(start);
             second.rotate_left(shift);
-            let (_, row) = bridge_rows(&first, &second, 1, first_new)?;
+            let (_, row) = bridge_rows(&first, &second, Sides::Rings, 1, first_new)?;
             if !own_copies(&row, symmetry)? {
                 return Ok(None);
             }
             if rings == 0 {
                 return Ok(Some((Vec::new(), row, symmetry.clone())));
             }
-            let (strands, faces) = bridge_rows(&first, &second, options.segments, first_new)?;
+            let (strands, faces) = bridge_rows(&first, &second, Sides::Rings, options.segments, first_new)?;
             let partners = with_rings(symmetry, &strands, rings, first_new)?;
             // A copy of a strand that is no strand of the bridge would have brought points of its own.
             let own = partners.partners.len() == first_new + rings * strands.len() && own_copies(&faces, &partners)?;
@@ -258,7 +315,7 @@ impl Cage {
                 twists.join(", ")
             )));
         };
-        self.with_symmetric_bridge(&strands, faces, options, &partners)
+        self.with_symmetric_bridge(&strands, &[], faces, options, &partners)
     }
 
     /// This cage with the `faces` of a bridge and of its copies, whose rings lie along `strands`
@@ -266,11 +323,18 @@ impl Cage {
     /// kernel places the rings along `strands`. Each ring point and its copies then lie exactly
     /// where the symmetry puts the first of them, and one that is its own copy on the plane or
     /// the axis.
-    fn with_symmetric_bridge(&self, strands: &[[usize; 2]], faces: Vec<Vec<usize>>, options: BridgeOptions, partners: &Symmetry) -> Result<Self> {
+    fn with_symmetric_bridge(
+        &self,
+        strands: &[[usize; 2]],
+        joined: &[[usize; 2]],
+        faces: Vec<Vec<usize>>,
+        options: BridgeOptions,
+        partners: &Symmetry,
+    ) -> Result<Self> {
         let map = partners.map()?;
         let first_new = self.points.len();
         let missing = || bad("invalid symmetry partner");
-        let mut points = self.bridge_rings(strands, options)?;
+        let mut points = self.bridge_rings(strands, joined, options)?;
         points.resize(partners.partners.len().checked_sub(first_new).ok_or_else(missing)?, Vec3::ZERO);
         for id in first_new..partners.partners.len() {
             let orbit = partners.orbit(id)?;

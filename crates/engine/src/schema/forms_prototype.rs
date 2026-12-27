@@ -776,6 +776,10 @@ pub struct Topology {
     /// openings, from 0 (straight lines between the openings) to 1 (the default).
     #[serde(default = "full_blend")]
     pub blend: f64,
+    /// Bridge: join only the picked rim `edges`, two separate runs on one opening or on two,
+    /// instead of the two whole openings they lie on.
+    #[serde(default)]
+    pub picked: bool,
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
     /// (only the picked `vertices` when there are any), instead of the picked points into one.
     pub within: Option<f64>,

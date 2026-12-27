@@ -48,6 +48,36 @@ impl Default for BridgeOptions {
         Self { segments: 1, offset: 0, blend: 1.0 }
     }
 }
+impl BridgeOptions {
+    /// Refuses a number of segments and a blend no bridge takes.
+    pub(super) fn check(&self) -> Result<()> {
+        if !(1..=MAX_BRIDGE_SEGMENTS).contains(&self.segments) {
+            return Err(bad(&format!("Bridge takes 1 to {MAX_BRIDGE_SEGMENTS} segments, not {}", self.segments)));
+        }
+        if !(0.0..=1.0).contains(&self.blend) {
+            return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", self.blend)));
+        }
+        Ok(())
+    }
+}
+
+/// What the two sides of a bridge are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Sides {
+    /// Whole openings, which close on themselves.
+    Rings,
+    /// Runs of rim edges, joined from end to end.
+    Runs,
+}
+impl Sides {
+    /// The cells of one row between sides of `first` and `second` points.
+    fn cells(self, first: usize, second: usize) -> Vec<[[usize; 2]; 2]> {
+        match self {
+            Self::Rings => bridge_cells(first, second),
+            Self::Runs => run_cells(first.saturating_sub(1), second.saturating_sub(1)),
+        }
+    }
+}
 
 /// One row of quads between two closed rings of `first` and `second` points, as the steps it takes
 /// along both: each cell is where it starts and where it ends, counted along the first ring and
@@ -74,11 +104,35 @@ pub(super) fn bridge_cells(first: usize, second: usize) -> Vec<[[usize; 2]; 2]> 
     cells
 }
 
-/// The faces of one row of quads between the rings `a` and `b`, appended to `faces`. Both rings
-/// run the same way round, against the winding of the new faces along `a` and with it along `b`.
-fn bridge_row(a: &[usize], b: &[usize], faces: &mut Vec<Vec<usize>>) {
+/// [`bridge_cells`] between two runs of `first` and `second` edges, from one end to the other. The
+/// cells of three corners are spread so that they lie the same counted from either end, but for an odd
+/// one among an even number of cells, which has no middle to lie in.
+fn run_cells(first: usize, second: usize) -> Vec<[[usize; 2]; 2]> {
+    let fewer = first.min(second);
+    let wide = first.abs_diff(second) / 2;
+    let count = fewer + wide;
+    let place = |i: usize| (2 * i + 1) * count / (2 * wide);
+    let places: BTreeSet<usize> = (0..wide).map(|i| if 2 * i < wide { place(i) } else { count - 1 - place(wide - 1 - i) }).collect();
+    let mut at = [0, 0];
+    (0..count)
+        .map(|cell| {
+            let start = at;
+            let [i, j] = start;
+            at = match places.contains(&cell) {
+                false => [i + 1, j + 1],
+                true if first > second => [i + 2, j],
+                true => [i, j + 2],
+            };
+            [start, at]
+        })
+        .collect()
+}
+
+/// The faces of one row of quads between the sides `a` and `b`, appended to `faces`. Both run the
+/// same way, against the winding of the new faces along `a` and with it along `b`.
+fn bridge_row(a: &[usize], b: &[usize], sides: Sides, faces: &mut Vec<Vec<usize>>) {
     let (on_a, on_b) = (|i: usize| a[i % a.len()], |j: usize| b[j % b.len()]);
-    for [[i, j], [next_i, next_j]] in bridge_cells(a.len(), b.len()) {
+    for [[i, j], [next_i, next_j]] in sides.cells(a.len(), b.len()) {
         faces.push(match (next_i - i, next_j - j) {
             (2, _) => vec![on_a(next_i), on_a(i + 1), on_a(i), on_b(j)],
             (_, 2) => vec![on_a(i), on_b(j), on_b(j + 1), on_b(next_j)],
@@ -87,15 +141,17 @@ fn bridge_row(a: &[usize], b: &[usize], faces: &mut Vec<Vec<usize>>) {
     }
 }
 
-/// The strands along which the rings of a bridge lie, between openings of `first` and `second`
-/// points: one for each point of the opening with fewer points, in its order, as the place of its
-/// point in the first opening and in the second. A point faces the point it shares an edge with in
-/// [`bridge_cells`], or the middle one of the points that cells of three corners join it to.
-pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 2]>> {
+/// The strands along which the rings of a bridge lie, between sides of `first` and `second`
+/// points: one for each point of the side with fewer points, in its order, as the place of its
+/// point in the first side and in the second. A point faces the point it shares an edge with in
+/// the cells of a row, or the middle one of the points that cells of three corners join it to. The
+/// ends of a run face the ends of the other.
+pub(super) fn bridge_strands(first: usize, second: usize, sides: Sides) -> Result<Vec<[usize; 2]>> {
     let first_has_fewer = first <= second;
     // For each point of the opening with fewer points, the first and last point it is joined to.
     let mut joined: Vec<Option<[usize; 2]>> = vec![None; first.min(second)];
-    for [[i, j], _] in bridge_cells(first, second) {
+    let ends = (sides == Sides::Runs).then_some([first.saturating_sub(1), second.saturating_sub(1)]);
+    for [i, j] in sides.cells(first, second).into_iter().map(|[start, _]| start).chain(ends) {
         let (own, other) = if first_has_fewer { (i, j) } else { (j, i) };
         let slot = joined.get_mut(own).ok_or_else(|| bad("bridge pairing left its opening"))?;
         *slot = Some(slot.map_or([other, other], |[low, high]| [low.min(other), high.max(other)]));
@@ -105,7 +161,11 @@ pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 
         .enumerate()
         .map(|(own, span)| {
             let [low, high] = span.ok_or_else(|| bad("bridge pairing skipped a point"))?;
-            let other = (low + high) / 2;
+            let other = match sides {
+                Sides::Runs if own == 0 => low,
+                Sides::Runs if own + 1 == first.min(second) => high,
+                _ => (low + high) / 2,
+            };
             Ok(if first_has_fewer { [own, other] } else { [other, own] })
         })
         .collect()
@@ -119,16 +179,16 @@ pub(super) fn bridge_turn(count: usize, offset: i64) -> Result<usize> {
     usize::try_from(turn).map_err(|_| bad("invalid bridge offset"))
 }
 
-/// The faces of a bridge of `segments` rows from ring `a` to ring `b`, both running the same way
+/// The faces of a bridge of `segments` rows from side `a` to side `b`, both running the same way
 /// round, and the strands its rings lie along, as the two points each strand joins. The rows of
-/// points are the two rings and between them `segments - 1` rings of new points, which have as
-/// many points as the ring with fewer: ring `r` is the points `first_new + r * strands + s`, one
+/// points are the two sides and between them `segments - 1` rings of new points, which have as
+/// many points as the side with fewer: ring `r` is the points `first_new + r * strands + s`, one
 /// on each strand `s`, counted from `a`. One row of faces has no strands.
-pub(super) fn bridge_rows(a: &[usize], b: &[usize], segments: usize, first_new: usize) -> Result<(Vec<[usize; 2]>, Vec<Vec<usize>>)> {
+pub(super) fn bridge_rows(a: &[usize], b: &[usize], sides: Sides, segments: usize, first_new: usize) -> Result<(Vec<[usize; 2]>, Vec<Vec<usize>>)> {
     let mut strands = Vec::new();
     let mut rows = vec![a.to_vec()];
     if segments > 1 {
-        strands = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
+        strands = bridge_strands(a.len(), b.len(), sides)?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
         for ring in 0..segments - 1 {
             rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
         }
@@ -136,7 +196,7 @@ pub(super) fn bridge_rows(a: &[usize], b: &[usize], segments: usize, first_new: 
     rows.push(b.to_vec());
     let mut faces = Vec::new();
     for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
-        bridge_row(near, far, &mut faces);
+        bridge_row(near, far, sides, &mut faces);
     }
     Ok((strands, faces))
 }
@@ -711,8 +771,8 @@ impl Cage {
     pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
         let (a, mut b) = self.bridge_loops(vertices, options)?;
         self.bridge_paired(&a, &mut b, options.offset)?;
-        let (strands, faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
-        self.with_bridge(self.bridge_rings(&strands, options)?, faces)
+        let (strands, faces) = bridge_rows(&a, &b, Sides::Rings, options.segments, self.points.len())?;
+        self.with_bridge(self.bridge_rings(&strands, &[], options)?, faces)
     }
     /// The two boundaries a bridge joins, the second one against its winding. Refuses what
     /// `options` cannot be.
@@ -732,12 +792,7 @@ impl Cage {
                 b.len()
             )));
         }
-        if !(1..=MAX_BRIDGE_SEGMENTS).contains(&options.segments) {
-            return Err(bad(&format!("Bridge takes 1 to {MAX_BRIDGE_SEGMENTS} segments, not {}", options.segments)));
-        }
-        if !(0.0..=1.0).contains(&options.blend) {
-            return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", options.blend)));
-        }
+        options.check()?;
         b.reverse();
         Ok((a, b))
     }
@@ -761,12 +816,13 @@ impl Cage {
         Ok(())
     }
     /// Where the points of a bridge's rings lie, ring by ring and in each ring strand by strand
-    /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings.
-    pub(super) fn bridge_rings(&self, strands: &[[usize; 2]], options: BridgeOptions) -> Result<Vec<Vec3>> {
+    /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings. `joined` are
+    /// the picked edges of a bridge between runs, and empty between whole openings.
+    pub(super) fn bridge_rings(&self, strands: &[[usize; 2]], joined: &[[usize; 2]], options: BridgeOptions) -> Result<Vec<Vec3>> {
         if strands.is_empty() {
             return Ok(Vec::new());
         }
-        solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, strands, options.segments, options.blend)
+        solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, strands, joined, options.segments, options.blend)
             .map_err(|error| bad(&error.to_string()))
     }
     /// This cage with more points after its own, and more faces.

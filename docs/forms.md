@@ -297,6 +297,20 @@ faces run around the opening that holds the lowest point number. Bridge
 cannot reverse the direction in which the two openings are paired, because
 the faces' orientation fixes it.
 
+**Join: Picked edges** joins only the selected edges, not the whole openings they
+lie on: the end of one strip to another, or the two sides of a notch. Select two
+separate runs of edges on the open boundary, on one opening or on two. Their numbers
+of edges are both even or both odd. The direction of the faces gives the pairing, so
+there is no Twist, and two pieces that face opposite ways are refused. At the end of
+a run the new faces go straight on from the boundary beside it. To close a notch, use
+one segment: with more, the new points lie beside the bottom of the notch and leave a
+slit there. With symmetry on, select the edges of one side and the copies are bridged
+too; a bridge from a run to its own mirror image stays one. A bridge that lies across
+the mirror plane needs a pairing that is its own mirror image: the same number of edges
+on both sides always has one, three edges to one has none. This choice needs a Form
+without local refinement or dissolved seams. The tool starts with it where two or more
+edges are selected and all lie on one opening. Scripts add `picked: true`.
+
 Bridge keeps the points and creases of both openings, gives the new edges no
 creases, leaves frozen points frozen and is one Undo step. Apply keeps it,
 Cancel restores the Form. On a refined Form it first converts local
