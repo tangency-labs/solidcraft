@@ -330,6 +330,7 @@ pub(crate) fn settle(design: &mut Document) -> Vec<String> {
         match settle_one(feature, earlier) {
             Some(dropped) => {
                 said.push(format!("{}: {dropped}", feature.name));
+                feature.param_names.truncate(feature.kind.inputs().len());
                 lose(&mut lost, i, inputs.as_ref());
             }
             None if own(feature, earlier).is_some() => kept.extend(inputs.map(|inputs| (i, inputs))),
