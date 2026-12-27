@@ -1637,11 +1637,29 @@ fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: 
 /// the point the name found, and that point.
 fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
+    let located = |edge_name: &str| locate_sheet_edge_hit(body, edge_name, near);
+    let saved = (!name.is_empty()).then(|| located(name)).flatten();
+    // Tab rims were saved by bend role (`far`, `past0`); they now follow the tab sketch (#40861).
+    let at_pick = sk.free_edge_at(near).ok().flatten().is_some().then(|| {
+        crate::naming::edge_names_at(body, &[near]).into_iter().next().filter(|n| !n.is_empty())
+    }).flatten();
+    let fresh = at_pick.as_ref().and_then(|n| located(n));
+    let hit = match (saved, fresh) {
+        (Some(s), Some(f)) if s.2 != f.2 => f,
+        (Some(s), _) => s,
+        (_, Some(f)) => f,
+        _ => return None,
+    };
+    Some((hit.0, hit.1))
+}
+
+/// [`named_edge_at`]'s locate: the edge's middle when the hit lies on the edge, and the hit.
+fn locate_sheet_edge_hit(body: &ModelBody, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3, usize)> {
     let hit = crate::naming::locate_edge(body, name, near).ok()?;
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
     let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();
-    Some((mid, hit.point))
+    Some((mid, hit.point, hit.edge))
 }
 
 /// Rebuild a sheet body's solid from its model.

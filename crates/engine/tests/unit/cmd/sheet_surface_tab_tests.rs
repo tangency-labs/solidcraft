@@ -616,3 +616,59 @@ fn an_edge_flange_on_a_tab_tip_stays_on_the_tab_when_the_tab_moves() {
     assert!((after - before).abs() < 0.1, "moving the tab must not jump the tip flange onto the wall: before {before} mm³, after {after} mm³");
     assert!(contains(&s, [40.0, y0 + 1.0, tip_z]), "after the tab moves −60 mm in X the tip flange should follow the tab");
 }
+
+/// Before #40861, a flange on a tab's rim was saved with a bend role (`far`) instead of the tab
+/// sketch line (`side:F<tab>/<curve>`).
+fn bend_role_instead_of_tab_sketch_edge_name(saved: &str) -> String {
+    let mut out = String::with_capacity(saved.len());
+    let mut rest = saved;
+    while let Some(i) = rest.find("side:F") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 5..];
+        let Some(slash) = rest.find('/') else {
+            out.push_str("side:F");
+            out.push_str(rest);
+            return out;
+        };
+        let end = rest[slash..].find(['|', ':']).map(|j| slash + j).unwrap_or(rest.len());
+        out.push_str("far");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A tip flange saved before #40861's tab sketch rim names still builds on the tab at its pick.
+#[test]
+fn a_tab_tip_flange_saved_with_a_bend_role_name_opens_on_the_tab() {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.4", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 200]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 200, 0]], "height": 60}));
+    let b = bbox(&mut s);
+    let (y0, top) = (b["min"][1].as_f64().unwrap_or(f64::NAN), b["max"][2].as_f64().unwrap_or(f64::NAN));
+    face_rectangle(&mut s, "Tab", [100.0, y0, top - 7.5], [85.0, y0, top], [115.0, y0, top + 15.0]);
+    run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100.0, y0, top + 15.0]], "height": 15}));
+    let want = volume(&mut s);
+    let tip_z = top + 15.0 + 7.0;
+    let mut doc = solidcraft_doc::Document::from_json(s.doc.to_json().as_str()).unwrap();
+    let flange = doc
+        .features
+        .iter()
+        .rev()
+        .find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFlange { .. }))
+        .map(|f| f.id)
+        .expect("tip flange");
+    let saved = doc.feature(flange).unwrap().edge_names[0].clone();
+    let legacy = bend_role_instead_of_tab_sketch_edge_name(&saved);
+    assert_ne!(legacy, saved, "the test needs a pre-#40861 edge name: {saved}");
+    doc.feature_mut(flange).unwrap().edge_names[0] = legacy;
+    let mut reopened = crate::session_new(doc);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
+    assert!((volume(&mut reopened) - want).abs() < 0.1, "volume {}", volume(&mut reopened));
+    assert!(contains(&reopened, [100.0, y0 + 1.0, tip_z]), "tip flange should stay on the tab");
+}
