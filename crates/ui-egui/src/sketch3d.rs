@@ -386,7 +386,7 @@ fn axis_dir(app: &SolveApp, label: &str) -> Option<Vec3> {
 /// The 3D Line tool's axis snap: the point under the cursor on the X, Y or Z line through `last`
 /// that passes nearest the cursor on screen, within [`AXIS_REACH`], with the axis's label. None
 /// while the suppress-snap keys are held, and for an axis seen end on.
-fn axis_point(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3) -> Option<(Vec3, &'static str)> {
+pub(crate) fn axis_point(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3) -> Option<(Vec3, &'static str)> {
     if crate::drag_snap::suppressed() {
         return None;
     }
