@@ -2104,32 +2104,53 @@ fn bands_meet_at(s: &mut Session, body: &str, at: f64, top: f64) {
     assert!(is.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6), "{is:?}, not {want:?}");
 }
 
+/// The sheet `Skin`, a loft between two cubics at z = 0 and z = 30: straight up, from 0 to 1 both
+/// ways, its body using the face backward.
+fn skin_straight_up(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"}));
+    let mut through = Vec::new();
+    for (plane, name, points) in [("XY", "Low", [[0, 0], [10, 10], [20, -10], [30, 0]]), ("Upper", "High", [[0, 6], [10, -4], [20, 12], [30, 2]])] {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let r = run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        through.push(json!({"sketch": name, "curves": [r["curves"][0]]}));
+    }
+    run(s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+}
+
 /// #35415: a Rebuild before the split that is edited to trade its spans, or its degrees, makes a net
-/// that reads as the old one with u and v swapped. Nothing was swapped, and the split stays level
-/// at z = 5, a quarter of the wall's height, where it would run up the wall for u taken as v.
+/// that reads as the old one with u and v swapped, knots included. Nothing was swapped, and the split
+/// stays level at z = 7.5, a quarter of the height, where it would run up the skin for u taken as v.
 #[test]
 fn a_split_keeps_its_direction_when_a_rebuild_before_it_trades_u_and_v() {
-    for (degree, spans) in [([3, 3], [2, 1]), ([2, 1], [1, 1])] {
+    for (degree, spans) in [([3, 3], [2, 1]), ([3, 2], [2, 2])] {
         let mut s = Session::default();
-        wall(&mut s, "Wall", 0);
-        let rebuild = |[a, b]: [i32; 2], [m, n]: [i32; 2]| json!({"body": "Wall", "faces": [[0, 0, 1]], "degree": {"u": a, "v": b}, "spans": {"u": m, "v": n}, "tolerance": 20});
+        skin_straight_up(&mut s);
+        let rebuild = |[a, b]: [i32; 2], [m, n]: [i32; 2]| json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": a, "v": b}, "spans": {"u": m, "v": n}, "tolerance": 20});
         run(&mut s, "surface.rebuild", rebuild(degree, spans));
         let feature = s.doc.features.last().map(|f| f.id);
-        let r = run(&mut s, "model.control_net", json!({"body": "Wall", "face": {"index": 0}}));
+        let net = |s: &mut Session| run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+        let r = net(&mut s);
         let corner = |i: usize, j: usize| r["control_points"][i][j][2].as_f64().unwrap_or_else(|| panic!("no point: {r}"));
         // the way the heights run, whatever its degree is now
         let up = usize::from((corner(0, 0) - corner(1, 0)).abs() < 1e-9);
         let way = ["u", "v"][up];
-        let end = |i: usize| r["domain"][way][i].as_f64().unwrap_or_else(|| panic!("no domain: {r}"));
-        let share = if corner(0, 0) < 10.0 { 0.25 } else { 0.75 };
-        let value = end(0) + share * (end(1) - end(0));
-        run(&mut s, "surface.split_at_knot", json!({"body": "Wall", "face": [0, 0, 1], "direction": way, "value": value}));
-        bands_meet_at(&mut s, "Wall", 5.0, 20.0);
+        let value = if corner(0, 0) < 15.0 { 0.25 } else { 0.75 };
         let traded = |[a, b]: [i32; 2]| [b, a];
-        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.rebuild", "params": rebuild(traded(degree), traded(spans))}));
+        let trade = json!({"feature": feature, "command": "surface.rebuild", "params": rebuild(traded(degree), traded(spans))});
+        run(&mut s, "timeline.redefine", trade.clone());
+        let now = net(&mut s);
+        for what in ["degree", "count", "knots"] {
+            assert_eq!([&now[what]["u"], &now[what]["v"]], [&r[what]["v"], &r[what]["u"]], "{what}: the net reads as swapped");
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.rebuild", "params": rebuild(degree, spans)}));
+
+        run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": [0, 0, 0], "direction": way, "value": value}));
+        bands_meet_at(&mut s, "Skin", 7.5, 30.0);
+        run(&mut s, "timeline.redefine", trade);
         let r = run(&mut s, "timeline.compute_all", json!({}));
         assert_eq!(r["errors"], json!(0), "{r}");
-        bands_meet_at(&mut s, "Wall", 5.0, 20.0);
+        bands_meet_at(&mut s, "Skin", 7.5, 30.0);
     }
 }
 
@@ -2139,15 +2160,7 @@ fn a_split_keeps_its_direction_when_a_rebuild_before_it_trades_u_and_v() {
 #[test]
 fn a_split_follows_its_face_when_a_trim_before_it_swaps_u_and_v() {
     let mut s = Session::default();
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Top"}));
-    let mut through = Vec::new();
-    for (plane, name, points) in [("XY", "Low", [[0, 0], [10, 10], [20, -10], [30, 0]]), ("Top", "High", [[0, 6], [10, -4], [20, 12], [30, 2]])] {
-        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
-        let r = run(&mut s, "sketch.spline.control_point", json!({"points": points}));
-        run(&mut s, "sketch.finish", json!({}));
-        through.push(json!({"sketch": name, "curves": [r["curves"][0]]}));
-    }
-    run(&mut s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+    skin_straight_up(&mut s);
     let net = |s: &mut Session| run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
     let before = net(&mut s);
     let way = if before["degree"]["u"] == json!(1) { "u" } else { "v" };

@@ -169,7 +169,7 @@ impl NetMadeOn {
         let counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
         let [u, v] = net.knots.clone();
         let runs = || {
-            let surface = kernel::probe::surface_eval(&mb.body.record().faces.get(face)?.surface)?;
+            let surface = kernel::probe::surface_eval(&mb.body.try_record().ok()?.faces.get(face)?.surface)?;
             let reach = crate::appearance::pick_tolerance(mb);
             let [u, v] = kernel::probe::surface_project(&surface, [at.x, at.y, at.z], reach)?;
             let (_, u, v) = kernel::probe::surface_derivs(&surface, u, v)?;
@@ -332,7 +332,10 @@ mod tests {
         let square = net(three, three, true, along(x, y));
         let uneven = net(half, quarter, true, along(x, y));
         // u and v 10 degrees apart: half of that is 5
-        let at = |degrees: f64| [degrees.to_radians().cos(), degrees.to_radians().sin()];
+        let at = |degrees: f64| {
+            let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+            [cos, sin]
+        };
         let skew = net(three, three, true, along(x, at(10.0)));
         for (what, then, now, want) in [
             ("the loft as it was", &loft, loft.clone(), as_made),
