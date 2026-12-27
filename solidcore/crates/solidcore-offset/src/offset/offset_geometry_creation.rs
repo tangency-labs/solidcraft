@@ -4637,6 +4637,53 @@ fn covers_curve(a: f64, b: f64, ivl: &Extent1d) -> bool {
     (lo < ivl.min() || near(lo, ivl.min())) && (hi > ivl.max() || near(hi, ivl.max()))
 }
 
+/// Not upstream (solidcraft#41710): whether `curve` lies on the plane `surface` (over `domain`)
+/// from one of `ends` (each a parameter and the surface's parameters there) to the other, within
+/// `tol`, and each end is where the curve ends or where `domain` does. A plane goes on past its
+/// domain, so such an end is no place where the plane cuts the curve or leaves it: how far the
+/// neighbour's plane was carried on decides where it is. `false` for a surface of another kind.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn runs_along_plane(
+    k: &Kernel,
+    curve: &Curve,
+    ends: [(f64, Point2); 2],
+    surface: &Surface,
+    domain: &Extent2d,
+    tol: f64,
+) -> Result<bool> {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::Plane(_) | SurfaceKind::BSpline(_)
+    ) || !surface.is_planar(k, tol)?.is_planar
+    {
+        return Ok(false);
+    }
+    let ivl = curve.natural_interval();
+    for (t, uv) in ends {
+        let at = curve.evaluate_point(k, t)?;
+        let mut over = false;
+        for end in [ivl.min(), ivl.max()] {
+            over |= distance(at, curve.evaluate_point(k, end)?) <= tol;
+        }
+        for side in [
+            Point2::new(domain.min().x, uv.y),
+            Point2::new(domain.max().x, uv.y),
+            Point2::new(uv.x, domain.min().y),
+            Point2::new(uv.x, domain.max().y),
+        ] {
+            // the solver's end is up to `tol` past the domain
+            over |= distance(at, surface.evaluate_point(k, side)?) <= 2.0 * tol;
+        }
+        if !over {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (#40370): where `curve` touches `surface` (over `domain`) between `ends` (each a
 /// parameter and the surface's parameters there), a stretch on which it stays within `tol` of
 /// the surface: it comes up to the surface, or dips through it, and turns back. `None` where
@@ -8303,6 +8350,18 @@ impl OffsetGeometryCreation {
                         };
                         let ends = [at(&sol.start)?, at(&sol.end)?];
                         stretches.push((ext_surface, ext_domain, tol_3d, ends));
+                        // Not upstream (solidcraft#41710): nor is a line that runs along a plane as
+                        // far as both reach cut by it
+                        if runs_along_plane(
+                            k,
+                            curve_of(brep, curve_3d)?,
+                            ends,
+                            surface_of(brep, ext_surface)?,
+                            &ext_domain,
+                            tol_3d,
+                        )? {
+                            continue;
+                        }
                     }
                     // (neither status is checked upstream: a failed evaluation leaves its
                     // output at SmPoint3d's SM_UNDEF_DOUBLE default; passed on here, WR-658)
