@@ -229,7 +229,6 @@ pub use blend::hold_line_radii;
 pub use blend::largest_that_fits;
 pub use blend::largest_that_fits_near;
 pub use blend::lost_beside;
-pub use blend::open_over_feet;
 pub use blend::plane_face_survives;
 pub use blend::raised_ordered;
 pub use blend::rolled_off_other_face;

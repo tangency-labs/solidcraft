@@ -865,15 +865,6 @@ fn carried_on_round(
             }
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
             Ok(solidcore_ops::OverHoles::No) => {}
-            // beside what covers a part of a leaning hole: the round made with the hole open, unless it
-            // is open over all of it
-            Ok(solidcore_ops::OverHoles::Beside(f)) => {
-                let made = carried_on_found(body, (&found, &rec, e), (reach, beside), &blend).ok().flatten();
-                return match made {
-                    Some(made) if !solidcore_ops::open_over_feet(&steps, body, &found, body.size(), &made) => Ok(Some(made)),
-                    _ => Err(carried_on_failure(failed_step(f))),
-                };
-            }
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
     }
