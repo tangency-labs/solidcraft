@@ -941,6 +941,18 @@ impl ContactReadings {
         !self.all_over
     }
 
+    /// `ask`, a question whose answer places no face: that such a pair was in doubt in it is not
+    /// noted, as the operation comes out the same with [`Self::along_all_over`] (#42255).
+    pub(crate) fn only_asking<R>(&self, ask: impl FnOnce() -> R) -> R {
+        let noted = self.along_in_part();
+        let answer = ask();
+        if !noted {
+            self.given
+                .fetch_and(!(Note::AlongInPart as u32), Ordering::Relaxed);
+        }
+        answer
+    }
+
     /// Whether some such pair was in doubt, so an operation that failed with these may succeed
     /// with [`Self::along_all_over`].
     #[must_use]
@@ -4679,6 +4691,17 @@ mod tests {
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// #42255: a doubt met while only asking is no doubt of the operation; one met before stays.
+    #[test]
+    fn a_doubt_met_while_only_asking_is_not_noted() {
+        let readings = ContactReadings::default();
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(!readings.along_in_part());
+        assert!(readings.coincides_in_part());
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(readings.along_in_part());
     }
 
     #[test]
