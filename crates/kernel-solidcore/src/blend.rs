@@ -730,10 +730,12 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
     match instead() {
         Ok(Some(built)) => Ok(built),
         _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => {
+        Err(failed @ KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => {
             // The size is not the last word where the fallback failed without the proofs: with
-            // them it can build, so the evaluation must still run the blend again (#39163).
-            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            // them it can build, so the evaluation must still run the blend again (#39163), unless
+            // it was stopped at a limit the proofs do not change (#42380).
+            let stopped = crate::failure::code_for(&failed).is_some_and(|code| crate::failure::stopped_at_its_limit(&code));
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast && !stopped {
                 crate::rigor::worded_by_rigor();
             }
             Err(crate::failure::remember(e, code))

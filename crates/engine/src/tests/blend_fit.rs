@@ -594,6 +594,21 @@ fn a_round_at_the_foot_of_a_boss_as_wide_as_the_flat_is_right_or_refused() {
     assert!(rel(narrower, 129.4552) < 5e-3, "{narrower}");
 }
 
+/// #42380: the same plate and boss ten times as large, rounded by 10: the two sides take too long to
+/// join, so the round is refused, as it was before they were joined, and the part stays as it was.
+#[test]
+fn a_round_at_a_foot_whose_sides_take_too_long_to_join_leaves_the_part_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 600, "width": 800, "height": 200, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[600, 400, 200], [0, 400, 200]], "radius": 50}));
+    run(&mut s, "solid.cylinder", json!({"base": [300, 400, 200], "radius": 250, "height": 150, "operation": "join", "targets": ["A"]}));
+    let is = |s: &mut Session| (volume(s), run(s, "model.faces", json!({"body": "A"})), s.model.state().bodies.len());
+    let before = is(&mut s);
+    let refused = s.execute("solid.fillet", &json!({"body": "A", "edges": [[300, 650, 200]], "radius": 10})).unwrap_err().to_string();
+    assert!(refused.contains("the flat face beside the edge ends at (50, 400, 200) mm, where the edge touches its rim"), "{refused}");
+    assert_eq!(is(&mut s), before);
+}
+
 /// #42380: the rounds on the two sides of a boss as wide as its flat have names of their own, and
 /// every face the part had keeps its name. A later feature on the round of one side stays on that
 /// side when the boss's height changes: an offset by 0.5 of each round, the front one's middle
