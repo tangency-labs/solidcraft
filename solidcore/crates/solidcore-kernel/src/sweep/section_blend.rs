@@ -559,6 +559,13 @@ pub const STRIPS_BEND_APART: &str = "the faces beside the chain bend differently
 pub const STRIPS_BEND_CHANGE_APART: &str =
     "the bend of the faces beside the chain changes differently where they meet";
 
+/// The furthest apart (mm) two strips may put the corner they share, which both read off the same
+/// chain at the same share of its length.
+const SAME_CORNER: f64 = 1e-6;
+
+/// Rounding in a share of a length, as that of `1 - (1 - s)`.
+const SHARE_ROUNDING: f64 = 1e-12;
+
 /// Shares of a length this close are one place: the same break worked out from two chains.
 const SAME_SHARE: f64 = 1e-6;
 
@@ -583,14 +590,13 @@ pub fn strip_parts(breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
         }
     };
     let (first, end) = (ordered(breaks[0], 0), ordered(breaks[1], last));
-    let mut cuts: Vec<[f64; 2]> = vec![[0.0, 0.0]];
-    if first.len() == end.len() {
-        cuts.extend(first.iter().zip(&end).map(|(&a, &b)| [a, b]));
-    } else {
+    // both ends' breaks in order, those within `same` of one another as one cut
+    let merged = |same: f64| -> Vec<[f64; 2]> {
+        let mut cuts = Vec::new();
         let (mut a, mut b) = (first.iter().peekable(), end.iter().peekable());
         loop {
             cuts.push(match (a.peek().copied(), b.peek().copied()) {
-                (Some(&x), Some(&y)) if (x - y).abs() <= SAME_SHARE => {
+                (Some(&x), Some(&y)) if (x - y).abs() <= same => {
                     a.next();
                     b.next();
                     [x, y]
@@ -603,9 +609,21 @@ pub fn strip_parts(breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
                     b.next();
                     [y, y]
                 }
-                _ => break,
+                _ => return cuts,
             });
         }
+    };
+    let increasing = |cuts: &[[f64; 2]]| {
+        let pairs = cuts.iter().zip(cuts.iter().skip(1));
+        pairs.into_iter().all(|(p, q)| p[0] < q[0] && p[1] < q[1])
+    };
+    let mut cuts: Vec<[f64; 2]> = vec![[0.0, 0.0]];
+    if first.len() == end.len() {
+        cuts.extend(first.iter().zip(&end).map(|(&a, &b)| [a, b]));
+    } else {
+        let near = merged(SAME_SHARE);
+        // (a face shorter than that share: every break is a cut of its own)
+        cuts.extend(if increasing(&near) { near } else { merged(0.0) });
     }
     cuts.push([1.0, 1.0]);
     turned
@@ -638,8 +656,8 @@ pub fn strip_parts(breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
 /// Gives the strips of one blend, side by side along its cross-sections, the same frame where
 /// they meet, so that neighbours have the same side curve: `strips[j][i]` is section `i` of strip
 /// `j`, and the first station of each strip takes the frame of the last station of the strip
-/// before it. The two may differ by rounding only: at the first and the last section, in what
-/// that end's order holds ([`EndOrder`]); directions by `angle` degrees at most, and bends
+/// before it. The two lie at one place, and at the first and the last section they agree in what
+/// that end's order holds ([`EndOrder`]): directions by `angle` degrees at most, and bends
 /// and their changes by as much (in radians) over the length `l` to the next section (`|b - b'| l` and
 /// `|c - c'| l^2`).
 ///
@@ -681,9 +699,14 @@ pub fn share_corners(
             };
             let l = kept.p.distance(beyond.p);
             let holds = order.conditions();
+            // written so that a value that is not a number is refused
+            let met = kept.p.distance(corner.p) <= SAME_CORNER;
+            if !met {
+                return Err(invalid("two strips of a blend do not meet at a corner"));
+            }
+            let lengths = kept.leave.length() * corner.leave.length();
             let apart = [
-                (1, kept.p.distance(corner.p) / l),
-                (2, kept.leave.cross(corner.leave).length()),
+                (2, kept.leave.cross(corner.leave).length() / lengths),
                 (
                     2,
                     if kept.leave.dot(corner.leave) > 0.0 {
@@ -1538,7 +1561,7 @@ impl Walk {
         let run = next.checked_sub(1).and_then(|at| runs.get(at));
         let run = run.ok_or_else(|| frames_invalid("a chain of no length"))?;
         let end = runs.get(next).map_or(1.0, |r| r.from);
-        let within = from >= run.from - SAME_SHARE && to <= end + SAME_SHARE;
+        let within = from >= run.from - SHARE_ROUNDING && to <= end + SHARE_ROUNDING;
         let first = self.runs.get(run.first);
         let first = first.ok_or_else(|| frames_invalid("a chain's run"))?;
         let middle = first.curve.evaluate_point(k, first.ivl.evaluate(0.5))?;

@@ -1365,3 +1365,35 @@ fn a_loft_leaves_an_edge_chain_over_several_faces_smoothly() {
         }
     }
 }
+
+/// #41717: a wall of two flat faces that meet at a right angle, and the same chain 30 below it. The
+/// loft goes on in both planes and has the wall's corner: 2 faces of 30 x 30, which stitch to the
+/// wall as 4 faces of 4 edges with 4 seams, 12 edges. Moved out by 5 the two faces would leave the
+/// corner in different directions, so that loft is refused.
+#[test]
+fn a_loft_goes_on_below_the_corner_of_a_wall_only_straight_on() {
+    let mut s = Session::default();
+    let chain = |s: &mut Session, name: &str, z: f64, d: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(s, "sketch.line", json!({"points": [[-d, -d], [30.0 + d, -d], [30.0 + d, 30.0 + d]]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    chain(&mut s, "Top", 0.0, 0.0);
+    run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["l1", "l2"], "distance": 20, "body_name": "Wall"}));
+    chain(&mut s, "Below", -30.0, 0.0);
+    chain(&mut s, "Wider", -30.0, 5.0);
+    let to = |sketch: &str| {
+        let wall = json!({"body": "Wall", "edges": [[15, 0, 0], [30, 15, 0]]});
+        json!({"sections": [wall, {"sketch": sketch, "curves": ["l1", "l2"]}], "continuity": ["g1", "g0"], "body_name": "Loft"})
+    };
+    let e = s.execute("surface.loft", &to("Wider")).unwrap_err().to_string();
+    assert!(e.contains("do not run smoothly into one another"), "{e}");
+    run(&mut s, "surface.loft", to("Below"));
+    let faces = run(&mut s, "model.faces", json!({"body": "Loft"}));
+    let areas: Vec<f64> = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["area"].as_f64()).collect();
+    assert!(areas.len() == 2 && areas.iter().all(|a| (a - 900.0).abs() < 1e-3), "{areas:?}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Loft"], "allow_open": true}));
+    let sewn = run(&mut s, "inspect.measure", json!({}));
+    let kernel = &sewn["bodies"][0]["kernel"];
+    assert_eq!((&kernel["faces"], &kernel["edges"]), (&json!(4), &json!(12)), "{sewn}");
+}

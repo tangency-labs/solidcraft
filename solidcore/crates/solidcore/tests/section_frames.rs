@@ -972,6 +972,14 @@ fn strips_share_the_frame_they_meet_at() {
     )
     .is_ok());
     assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.5, 0.0)], g1, angle).is_err());
+    // corners 0.0005 mm apart are two places, however far the next section is
+    assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.0005, 0.0)], g1, angle).is_err());
+    // the angle is judged whatever the length of the directions
+    let mut short = [strip(0.0, 0.0), strip(1.0, 0.1)];
+    for f in short.iter_mut().flatten().flatten() {
+        f.leave *= 0.01;
+    }
+    assert!(share_corners(&mut short, g1, angle).is_err());
 }
 
 /// Each section of a blend is cut at the ends' breaks, in its own direction. A wall broken at a
@@ -1013,6 +1021,13 @@ fn strips_are_cut_where_either_end_changes_face() {
     let parts = strip_parts([&[0.5], &[]], &[false; 2]);
     assert!(
         parts.iter().all(|p| close(p, &[[0.0, 0.5], [0.5, 1.0]])),
+        "{parts:?}"
+    );
+    // a face of half a millionth of the first chain, beside a break of the other end within a
+    // millionth of both its ends: every part still runs forward
+    let parts = strip_parts([&[0.5, 0.500_000_5], &[0.500_000_9]], &[false; 2]);
+    assert!(
+        parts.iter().flatten().all(|[from, to]| from < to),
         "{parts:?}"
     );
 }

@@ -3655,8 +3655,7 @@ fn loft_blend(
         // The way from one section to the next, between the middles of their evenly spaced
         // stations: the middle of a section's picks or of a curve's points lies towards where there
         // are more of them, and a loft straight on from the faces would leave at a slant.
-        let middle = |s: &Vec<kernel::Frame>| s.iter().fold(cad_values::Vec3::ZERO, |a, f| a + f.p) * (1.0 / s.len().max(1) as f64);
-        let centres: Vec<Vec3> = frames.iter().map(middle).collect();
+        let centres: Vec<Vec3> = frames.iter().map(|s| cad_geom::vector::mean_point(s.iter().map(|f| f.p.into())).into()).collect();
         let turned: Vec<bool> = (0..pieces.len()).map(|i| turns.get(i).copied().unwrap_or(false)).collect();
         let mut strips: Vec<Vec<Vec<kernel::Frame>>> = Vec::new();
         for (i, (parts, turn)) in kernel::loft_blend::strip_parts([&first_breaks, &last_breaks], &turned).iter().zip(&turned).enumerate() {
