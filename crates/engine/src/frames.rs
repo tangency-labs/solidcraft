@@ -380,13 +380,33 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
 /// (`Sheet`, `Sheet (Part:2)`), the edit's picks are read there and nowhere else ([`frame_at`]),
 /// so that placement is the only one, without the component's either: a point can be one pick
 /// through it and another through the next.
-pub(crate) fn saved_pick_frames(s: &Session, feature: &solidcraft_doc::Feature, body: Option<&str>, named: Option<&str>, on_body: bool) -> Vec<Mat> {
+///
+/// Without `body`, the body `first`, the feature's first saved pick, lies on comes before the others,
+/// at the placement its component is edited in: the feature found its body by that pick, and an edit
+/// that keeps none of the picks has nothing else to tell the placements apart by.
+pub(crate) fn saved_pick_frames(
+    s: &Session,
+    feature: &solidcraft_doc::Feature,
+    body: Option<&str>,
+    first: Option<Vec3>,
+    named: Option<&str>,
+    on_body: bool,
+) -> Vec<Mat> {
     let mut frames: Vec<Mat> = Vec::new();
     if on_body {
-        let mut placed = s.placed_document().body_frames_with_source(&s.model.state_before(feature.id));
+        let before = s.model.state_before(feature.id);
+        let mut placed = s.placed_document().body_frames_with_source(&before);
         placed.retain(|(world, own, ..)| body.is_none_or(|body| body == own || body == world));
         if let Some((.., m)) = placed.iter().find(|(world, ..)| Some(world.as_str()) == named) {
             return vec![*m];
+        }
+        if body.is_none()
+            && let Some(first) = first
+        {
+            let active = s.active_path();
+            let holds: std::collections::BTreeSet<&str> =
+                before.bodies.iter().filter(|b| body_distance(b, first).is_some()).map(|b| b.definition_name()).collect();
+            placed.sort_by_key(|(_, own, component, path, _)| (!holds.contains(own.as_str()), *component != s.active_component || *path != active));
         }
         for (.., m) in placed {
             if !frames.contains(&m) {

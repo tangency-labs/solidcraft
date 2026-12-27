@@ -10442,6 +10442,8 @@ mod tests {
     /// - face 2 picked at a new point instead of its old one: the box's 2, 440, with a warning
     ///   that says the face's 4 is dropped. Face 3 picked instead of face 2 says nothing: the user
     ///   took face 2 away. Faces 1 and 3 at 2, 10 · (20 + 20) = 400.
+    /// - face 2 alone keeps its 4, which the box then shows: 20 × 10 = 200. Picked at another point it
+    ///   goes by the box's 4, so nothing is dropped and nothing is said.
     #[cfg(feature = "solidcore")]
     #[test]
     fn offset_surface_edit_warns_when_a_face_picked_again_loses_its_distance() {
@@ -10473,6 +10475,16 @@ mod tests {
         let warning = reply["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("its own distance, 4 mm, is dropped for 2 mm"), "{reply}");
         is(&s, 440.0);
+        run(&mut s, "edit.undo", json!({}));
+        let reply = edit(&mut s, json!([near_two])).unwrap();
+        assert!(reply.get("warning").is_none(), "{reply}");
+        is(&s, 200.0);
+        let params = json!({"body": "U", "faces": [two], "distance": "4", "body_name": "O"});
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!(reply.get("warning").is_none(), "{reply}");
+        is(&s, 200.0);
+        let FeatureKind::SurfaceOffset { distance, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
+        assert_eq!(distance.as_str(), "4");
     }
 
     /// A flat wall on y = 0 of three faces, x = 0..40, 40..80 and 80..120, 40 high.
@@ -10560,7 +10572,9 @@ mod tests {
     /// A distance that varies is its own pick's even where every first distance is the same
     /// (#34045): with `long_wall`'s faces at 2, 2 rising to 4, and 2, moved apart, each pick's
     /// distance is saved. `timeline.edit` of `faces` alone, which would give the third face
-    /// the ramp of the second, is refused by the count and leaves the offset as it was.
+    /// the ramp of the second, is refused by the count and leaves the offset as it was. An edit in
+    /// the window's way that picks the middle face at another point moves all three by 2, 4800,
+    /// and says that its 2 to 4 is dropped.
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_varying_offset_distance_does_not_move_to_another_face() {
@@ -10577,6 +10591,14 @@ mod tests {
             let e = s.execute("timeline.edit", &json!({"feature": "Off", "set": {"faces": left}})).unwrap_err().to_string();
             assert!(e.contains(&format!("3 distances for {count} picked faces")), "{e}");
             assert!((area(&s, "O") - made).abs() < 1e-6, "{}", area(&s, "O"));
+        }
+        for (middle, want, dropped) in [([60, 0, 20], made, false), ([70, 0, 10], 4800.0, true)] {
+            let params = json!({"body": "W", "faces": [[20, 0, 20], middle, [100, 0, 20]], "distance": "2", "body_name": "O"});
+            let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            assert!((area(&s, "O") - want).abs() < 1e-6, "{middle:?}: {}", area(&s, "O"));
+            let warning = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(warning.contains("its own distance, 2 mm to 4 mm, is dropped for 2 mm"), dropped, "{middle:?}: {reply}");
+            assert_eq!(warning.contains("another point"), dropped, "{middle:?}: {reply}");
         }
     }
 
@@ -10669,8 +10691,10 @@ mod tests {
     /// keeps its own: with the picks as they were or in another order the area stays
     /// 3200 + 40·√(40² + 1.5²), and the name of the size at x = 80 still sets it: 2.5 there
     /// and on the third face gives 3200 + 40·√(40² + 0.5²). The middle pick alone is the leaning
-    /// face alone, and then the same face picked at another point goes by the box, flat, and says so.
-    /// A new box, 5, moves every face by it: 4800, and nothing varies.
+    /// face alone, and then the same face picked at another point goes by the box, flat, and says so;
+    /// so does the same edit of the first two. `timeline.edit` of `faces` keeps the distances in the
+    /// order of the list, so nothing is dropped. A new box, 5, moves every face by it: 4800, and
+    /// nothing varies.
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_varying_offset_distance_stays_with_its_pick_through_an_edit() {
@@ -10710,12 +10734,26 @@ mod tests {
         assert!(s.doc.find_feature("Off").unwrap().param_names.contains(&next), "the size at x = 80 keeps its name");
         // the leaning face is the only one left; picked at another point of it, it takes the box's
         // distance, as a pick of three does, and that is said
-        let reply = edit(&mut s, json!([at(70.0, 10.0)]), json!("3"));
+        let other = at(70.0, 10.0);
+        let says = |reply: &Value| reply["warning"].as_str().unwrap_or_default().contains("its own distance, 3 mm to 1.5 mm, is dropped for 3 mm");
+        let reply = edit(&mut s, json!([other]), json!("3"));
         is(&s, 1600.0, "the middle face picked at another point");
-        let warning = reply["warning"].as_str().unwrap_or_default();
-        assert!(warning.contains("is picked at another point now") && warning.contains("1.5"), "{reply}");
+        assert!(says(&reply), "{reply}");
         run(&mut s, "edit.undo", json!({}));
         is(&s, leaning(40.0, 1.5), "the middle pick alone, undone");
+        let reply = run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"faces": [other]}}));
+        is(&s, leaning(40.0, 1.5), "the point alone changed by timeline.edit");
+        assert!(!reply.to_string().contains("another point"), "{reply}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, made, "all three again");
+        let reply = edit(&mut s, json!([one, two]), json!("3"));
+        is(&s, 1600.0 + leaning(40.0, 1.5), "the first two");
+        assert!(!reply.to_string().contains("another point"), "{reply}");
+        let reply = edit(&mut s, json!([one, other]), json!("3"));
+        is(&s, 3200.0, "the first two, the middle face picked at another point");
+        assert!(says(&reply), "{reply}");
+        run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         edit(&mut s, json!([one, two, three]), json!("5"));
         is(&s, 4800.0, "a new distance");
@@ -10744,6 +10782,40 @@ mod tests {
         run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2}}));
         assert!((area(&s, "O") - 3200.0).abs() < 1e-6, "{}", area(&s, "O"));
         assert!(feature_in_file(&s, "Off").get("varying").is_none());
+    }
+
+    /// Edit Feature of a Surface Offset that names no body, made from the root before the wall's part
+    /// was moved and turned, with another body in the root: its saved picks and places are shown where
+    /// the wall is, also when every pick is a new one, so that no pick tells which placement that is.
+    /// `long_wall`'s first face at 1 at x = 0 rising to 4 at x = 120, 1 over 40, picked at another
+    /// point: still 40·√(40² + 1²). Its first and third at 2 and 4, both picked at other points: the
+    /// box's 2 for both, 3200, and the edit says that the third's 4 is dropped.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_offset_edit_without_a_body_reads_its_saved_places_where_its_sheet_is_shown() {
+        let picks = [[20.0, 0.0, 20.0], [100.0, 0.0, 20.0]];
+        let others = [[30.0, 0.0, 10.0], [110.0, 0.0, 10.0]];
+        for (count, distance, shown_box, want) in [(1, along_x(0.0, 1.0, 120.0, 4.0), "1", leaning(40.0, 1.0)), (2, json!([2, 4]), "2", 3200.0)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 500, 0], "body_name": "Box"}));
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            long_wall(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "surface.offset", json!({"faces": &picks[..count], "distance": distance, "body_name": "O", "name": "Off"}));
+            assert!((area(&s, "O") - want).abs() < 1e-6, "made: {}", area(&s, "O"));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [37, -12, 5]}));
+            let turn = json!({"occurrence": "Part:1", "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [37, -12, 5]});
+            run(&mut s, "occurrence.move", turn);
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let frame = s.active_component_frame();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let faces: Vec<Value> = others[..count].iter().map(|p| shown_at(&frame, *p)).collect();
+            let params = json!({"faces": faces, "distance": shown_box, "body_name": "O"});
+            let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            assert!((area(&s, "O") - want).abs() < 1e-6, "edited: {}, {reply}", area(&s, "O"));
+            let warning = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(warning.contains("its own distance, 4 mm, is dropped for 2 mm"), count == 2, "{reply}");
+        }
     }
 
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too

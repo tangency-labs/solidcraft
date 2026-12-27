@@ -6339,7 +6339,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let frames = if given == saved && solidcraft_doc::is_identity(&crate::frames::component_frame(s, old.component)) {
             vec![solidcraft_doc::IDENTITY]
         } else {
-            crate::frames::saved_pick_frames(s, &old, body.as_ref().map(|b| &**b), named.as_deref(), !shown_pick)
+            crate::frames::saved_pick_frames(s, &old, body.as_ref().map(|b| &**b), saved.first().copied(), named.as_deref(), !shown_pick)
         };
         let kept = crate::frames::match_saved_picks(&given, &saved, &frames);
         offset_box_kept = super::varying_size::is_stored_length(s, parameters.get("distance"), distance);
