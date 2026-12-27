@@ -108,8 +108,9 @@ on the navigation bar, press **S** and search for **Quick Measurement**, or use
 **Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
 
 Select an edge for its length, a circle for its diameter (⌀) and radius (R), a face for its area and
-perimeter, or a point for its position. Select two items for their distance or angle. Click the
-readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+perimeter, or a point for its position. Select a whole body, in the Browser or in the view, for its
+volume. Select two items for their distance or angle; either can be a whole body. Click the readout
+to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
 The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
