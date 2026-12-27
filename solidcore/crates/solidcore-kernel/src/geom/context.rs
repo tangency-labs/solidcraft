@@ -1387,6 +1387,11 @@ impl Context {
                 Standing::Refused => {}
                 Standing::Open => {
                     let running = HeldEdit::running(&held.edits);
+                    // (one may be refused on another thread since it was asked, and would be missing
+                    // from those that run: the calls go with it, #40645 review)
+                    if HeldEdit::standing(&held.edits) == Standing::Refused {
+                        continue;
+                    }
                     if held.observers.ptr_eq(&here)
                         && matches!(&ours, Some(ours) if HeldEdit::same(ours, &running))
                     {
