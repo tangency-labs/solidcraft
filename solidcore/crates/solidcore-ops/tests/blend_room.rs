@@ -1224,8 +1224,9 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
         );
         let polls = counted.polls().unwrap();
         let refusal_polls = polls.saturating_sub(seam_polls);
+        // (refused twice: once as asked, once with the cylinders' seams turned, #41231)
         assert!(
-            refusal_polls < 5_000,
+            refusal_polls < 10_000,
             "cyl+cyl refusal made {refusal_polls} polls beyond seam cleanup ({polls} total, {seam_polls} seam)"
         );
         assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
