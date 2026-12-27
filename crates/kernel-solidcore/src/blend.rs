@@ -1347,6 +1347,21 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn thicken_both_sides(&self, sheet: &Traced, thickness: f64) -> Result<Traced> {
+        // A foot as wide as the flat face parts it into pieces that meet only at the points it
+        // touches. Thicken takes such a sheet (#40594), but beyond those points the blend rolls over
+        // the faces beside the flat one, which the pieces' walls don't hold (#42380).
+        if let Some(v) = solidcore_ops::record_check::parts_meeting_at_a_vertex(sheet.body.record()) {
+            let at = sheet.body.record().vertices.get(v as usize).map(|v| v.point);
+            return Err(KernelError::Failed(match at {
+                Some([x, y, z]) => format!(
+                    "the flat face beside the edge ends at ({}, {}, {}) mm, where the edge touches its rim",
+                    trimmed_mm(x),
+                    trimmed_mm(y),
+                    trimmed_mm(z)
+                ),
+                None => "the flat face beside the edge ends where the edge touches its rim".into(),
+            }));
+        }
         crate::thicken(&sheet.body, thickness, true).map(Traced::made)
     }
 
