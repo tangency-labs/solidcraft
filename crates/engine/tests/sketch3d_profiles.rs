@@ -564,7 +564,7 @@ fn a_hole_close_to_a_bent_loops_curved_side_refuses_the_loft() {
         for k in 0..3 {
             run(&mut s, "sketch.line3d", json!({ "points": [c[k], c[k + 1]] }));
         }
-        let (y, x) = 92.5_f64.to_radians().sin_cos();
+        let (y, x) = cad_geom::det::sin_cos(92.5_f64.to_radians());
         let at = |out: f64, side: f64| [(9.0 - clear + out) * x - side * y, (9.0 - clear + out) * y + side * x, 0.0];
         run(&mut s, "sketch.arc3d", json!({ "start": at(0.0, -1.0), "through": at(1.0, 0.0), "end": at(0.0, 1.0) }));
         run(&mut s, "sketch.arc3d", json!({ "start": at(0.0, 1.0), "through": at(-1.0, 0.0), "end": at(0.0, -1.0) }));
