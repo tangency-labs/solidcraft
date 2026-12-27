@@ -99,7 +99,7 @@ fn bad_edges(locale: Locale, text: &str) -> Option<String> {
 }
 
 /// The English text of the message `id`, where this language has words of its own for it.
-fn own_words(locale: Locale, id: &'static str) -> Option<&'static str> {
+pub(super) fn own_words(locale: Locale, id: &'static str) -> Option<&'static str> {
     let english = Locale::new(&ENGLISH).text(id);
     (locale.text(id) != english).then_some(english)
 }
@@ -137,7 +137,7 @@ fn find<'a>(template: &'a str, text: &'a str) -> Option<Found<'a>> {
     Some(Found { before, values, after })
 }
 
-fn is_count(text: &str) -> bool {
+pub(super) fn is_count(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit())
 }
 
@@ -156,4 +156,4 @@ fn point(text: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 #[path = "mesh_messages_tests.rs"]
-mod tests;
+pub(super) mod tests;

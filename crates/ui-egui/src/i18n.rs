@@ -5,6 +5,7 @@
 use solidcraft_ui_text::{Catalog, Locale};
 
 mod mesh_messages;
+mod modeling_messages;
 
 /// A catalog's JSON, for the tests that read it (the catalogs' coverage and wording). The app
 /// reads every catalog but English from its table (`build.rs`, `numbered_tables`), embedded
@@ -895,7 +896,7 @@ impl LocaleNames for Locale {
         if let Some(message) = shared_edge_note(self, text) {
             return message;
         }
-        if let Some(message) = mesh_messages::translate(self, text) {
+        if let Some(message) = mesh_messages::translate(self, text).or_else(|| modeling_messages::translate(self, text)) {
             return message;
         }
         for id in [
@@ -999,6 +1000,7 @@ pub fn tr_engine_error(error: &str) -> String {
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
         .or_else(|| mesh_messages::translate(locale, text))
+        .or_else(|| modeling_messages::translate(locale, text))
     {
         return message;
     }
@@ -1876,8 +1878,9 @@ mod tests {
                 assert!(translated.contains(name), "{translated}");
             }
         }
-        let plain = "there is no body to cut or intersect";
-        assert_eq!(Locale::for_language("ja").diagnostic(plain), plain);
+        // Without a component it is a message of its own.
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.diagnostic("there is no body to cut or intersect"), japanese.text("diagnostic.model_nothing_to_cut"));
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn mesh_design(name: &str, facets: &[Facet]) -> Session {
     solidcraft_engine_app::session_new(doc)
 }
 
-fn refused(s: &mut Session, command: &str, params: Value) -> String {
+pub(in crate::i18n) fn refused(s: &mut Session, command: &str, params: Value) -> String {
     match s.execute(command, &params) {
         Ok(reply) => panic!("{command} {params} was not refused: {reply}"),
         Err(error) => error.to_string(),
@@ -71,7 +71,7 @@ fn refused(s: &mut Session, command: &str, params: Value) -> String {
 /// `english` as a command's error, a timeline error and a dialog's refusal show it in German, and
 /// unchanged in English.
 #[track_caller]
-fn assert_german(english: &str, german: &str) {
+pub(in crate::i18n) fn assert_german(english: &str, german: &str) {
     {
         let _scope = scope("de");
         assert_eq!(tr_engine_error(english), german, "{english}");
