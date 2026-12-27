@@ -84,7 +84,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The text it has now, kept for when the hole is lost.
     let style = crate::drawing_hardware_callout::style(s, &record);
-    let text = hardware_callout::text(&read, &style).map_err(|e| bad(ADD, e.to_string()))?.join("\n");
+    let text = hardware_callout::text(&read, crate::drawing_hardware_callout::kind_name(&record, read.kind), &style)
+        .map_err(|e| bad(ADD, e.to_string()))?
+        .join("\n");
     let mut note = Note {
         id: 0,
         anchor,
