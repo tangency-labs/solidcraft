@@ -138,16 +138,24 @@ pub(crate) fn then_group(app: &mut SolveApp, before: Option<u64>, params: Value)
 pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, String>) {
     let Some(at) = at(app, serial) else { return };
     let mut paste = app.pastes.remove(at);
-    let Ok(out) = result else {
-        // It has said why. Those after it are not pasted; those before it stay.
-        app.deferred_queue.retain(|(_, _, queued)| !paste.waiting.contains(queued));
-        return;
+    let out = match result {
+        Ok(out) => out,
+        Err(why) => {
+            // It has said why. Those after it are not pasted; those before it stay, and are selected
+            // and said with the reason.
+            app.deferred_queue.retain(|(_, _, queued)| !paste.waiting.contains(queued));
+            if !paste.made.is_empty() {
+                let id = if matches!(paste.what, What::Here) { HERE } else { FROM_DESIGN };
+                paste.report(app, Some(&crate::friendly_error(id, why)));
+            }
+            return;
+        }
     };
     paste.waiting.retain(|waiting| *waiting != serial);
     paste.pasted.extend(paste.names.iter().filter(|(of, _)| *of == serial).map(|(_, name)| name.clone()));
     paste.take(app, out);
     if paste.waiting.is_empty() {
-        paste.report(app);
+        paste.report(app, None);
     } else {
         app.pastes.insert(at, paste);
     }
@@ -161,7 +169,7 @@ pub(crate) fn forget_dropped(app: &mut SolveApp) {
         if !paste.waiting.is_empty() {
             app.pastes.push(paste);
         } else if !paste.made.is_empty() {
-            paste.report(app);
+            paste.report(app, None);
         }
     }
 }
@@ -190,8 +198,8 @@ impl Paste {
         }
     }
 
-    /// Select what was pasted and say it.
-    fn report(mut self, app: &mut SolveApp) {
+    /// Select what was pasted and say it, with what kept the next copy out where one `failed`.
+    fn report(mut self, app: &mut SolveApp, failed: Option<&str>) {
         let bodies: Vec<&str> = self.made.iter().filter_map(|made| if let Sel::Body { name } = made { Some(name.as_str()) } else { None }).collect();
         let done = match &self.what {
             What::Here => format!("Pasted a new copy of {}", self.pasted.join(", ")),
@@ -208,6 +216,8 @@ impl Paste {
                 self.notices.push(format!("They are not in the group: {why}"));
             }
         }
-        app.set_status(if self.notices.is_empty() { done } else { format!("{done}. {}", self.notices.join("; ")) }, false);
+        let said: Vec<&str> = failed.into_iter().chain([done.as_str()]).collect();
+        let said = said.join(". ");
+        app.set_status(if self.notices.is_empty() { said } else { format!("{said}. {}", self.notices.join("; ")) }, failed.is_some());
     }
 }

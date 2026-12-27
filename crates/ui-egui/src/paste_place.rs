@@ -55,9 +55,10 @@ pub(crate) fn menu_items(app: &SolveApp, into: Option<&Value>, enabled: bool) ->
         .into()
 }
 
-/// Whether copies can be taken in hand: an open tool or dialog has the clicks in the view.
+/// Whether copies can be taken in hand: an open tool or dialog has the clicks in the view, and an
+/// exploded view shows the parts where they are not, so a copy would not come where it was put.
 fn free(app: &SolveApp) -> bool {
-    app.dialog.is_none() && app.tool.is_none()
+    app.dialog.is_none() && app.tool.is_none() && app.session.exploded.is_empty()
 }
 
 /// Take the copied components in hand, to paste into `into` (the active component when none is
@@ -118,8 +119,9 @@ pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Respons
     if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()).filter(|p| response.contains_pointer() && proj.rect.contains(*p)) {
         let (origin, direction) = proj.ray(pointer);
         let by = cad_geom::view_plane::moved_on_facing_plane(origin, direction, middle, proj.cam.back());
+        // None where the pointer is over no point of that plane: nothing is shown, and a click pastes
+        // nothing.
         if let Some(placing) = app.placing_paste.as_mut()
-            && by.is_some()
             && placing.by != by
         {
             placing.by = by;

@@ -463,7 +463,12 @@ impl SolveApp {
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
-        crate::paste_job::prepare(self, serial)?;
+        if let Err(why) = crate::paste_job::prepare(self, serial) {
+            // One that waited its turn has a row: it says so there too (#41678).
+            let outcome = crate::operations::Outcome::Failed(crate::friendly_error(id, &why));
+            crate::operations::ended(self, &format!("history:{serial}"), outcome);
+            return Err(why);
+        }
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {

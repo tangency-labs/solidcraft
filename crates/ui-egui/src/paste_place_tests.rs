@@ -160,6 +160,27 @@ fn an_open_dialog_leaves_the_copies_alone() {
     assert_eq!(h.app.session.doc.occurrences.len(), 2);
 }
 
+/// An exploded view shows the parts away from their places, and a copy is moved from its original's
+/// place: it would not come where it was put. So it is not offered there, and one in hand ends.
+#[test]
+fn an_exploded_view_has_no_copies_in_hand() {
+    let (mut h, originals) = two_copied();
+    assert!(begin(&mut h.app, false, None));
+    let mut apart = h.app.session.occurrence_placement(&originals[..1]).unwrap().world;
+    for row in apart.iter_mut().take(3) {
+        row[3] += 40.0;
+    }
+    h.app.session.exploded.insert(originals[0], apart);
+    h.app.session.pending_moves.insert(originals[0], apart);
+    h.frames(2);
+    assert!(h.app.placing_paste.is_none());
+    assert!(menu_items(&h.app, None, true).iter().all(|item| !item.enabled));
+    assert!(!begin(&mut h.app, false, None));
+    h.app.session.exploded.clear();
+    h.app.session.pending_moves.clear();
+    assert!(menu_items(&h.app, None, true).iter().all(|item| item.enabled), "together again");
+}
+
 /// A design changed meanwhile ends it: what is in hand may be gone.
 #[test]
 fn an_undo_meanwhile_ends_it() {

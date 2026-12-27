@@ -4193,6 +4193,26 @@ fn a_copy_placed_with_a_click_is_refused_when_its_original_has_moved_since() {
     assert!(h.app.pastes.is_empty());
 }
 
+/// The same with the selection cleared meanwhile: the copy that came in is selected and named beside
+/// the reason, and the refused one's row in the operations panel says that it failed.
+#[test]
+fn a_refused_copy_leaves_the_one_before_it_selected_and_named() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    let copied = h.app.copied_placements.clone();
+    let right = copied[1][0];
+    assert!(crate::edit_clipboard::paste_moved(&mut h.app, copied, true, (0, Vec::new()), cad_values::Vec3::new(0.0, 200.0, 0.0)));
+    h.app.run("occurrence.move", json!({"occurrence": right, "translate": [0, 0, 50], "capture": true})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    let (said, error) = status(&h).unwrap();
+    assert!(error && said.contains("moved") && said.contains("Pasted a new copy of Left:1") && !said.contains("Right"), "{said}");
+    assert_eq!(h.app.session.selection.len(), 1, "the copy that is there");
+    let listed = h.call("ui.operations", json!({})).to_string();
+    assert!(listed.contains("The original has moved"), "{listed}");
+}
+
 /// Bodies copied in another design come in beside the window too, are selected, and go into the
 /// browser group whose menu pasted them. Copying something else meanwhile changes nothing.
 #[test]
