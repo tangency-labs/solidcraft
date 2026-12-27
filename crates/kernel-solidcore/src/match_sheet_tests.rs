@@ -656,6 +656,12 @@ fn edge_ends(e: &b::Edge) -> [Vec3; 2] {
 /// Three matches in a row on the round tube of [`a_full_round_kept_side_stays_joined`], its top to
 /// z = 15, 20 and 25: it stays on its disc, and the edge they share is never held wider than the
 /// first match sews (ten times the sheet's tolerance), so the distance does not grow match by match.
+///
+/// The disc is stitched first and faces up, so the wall sewn to it faces the axis: up over the disc
+/// and in from the wall are one side of the sheet. The target, a wall extruded alone round the same
+/// circle, faces out (0.74.0 offsets the three to those sides). The first match gives the wall the target's side,
+/// out, which turns the disc down, and says so. The next two find the wall facing out as their target
+/// does: the disc stays down, and there is nothing to say.
 #[test]
 fn matches_in_a_row_do_not_widen_the_kept_edge() {
     let circle = Loop2::circle(Vec2::new(0.0, 0.0), 10.0);
@@ -669,7 +675,10 @@ fn matches_in_a_row_do_not_widen_the_kept_edge() {
         let widest = out.record().edges.iter().filter(|e| e.uses.len() == 2 && e.uses[0].face != e.uses[1].face).map(|e| e.tolerance);
         let widest = widest.fold(0.0, f64::max);
         println!("top {top}: the shared edge is held within {widest:e}, the sheet within {:e}", out.tolerance());
-        assert_eq!(warning, None, "top {top}");
+        let first = top == 15.0;
+        assert_eq!(warning.as_deref(), first.then_some(TURNED), "top {top}");
+        let disc_up = |b: &Body| faces_up(b, b.face_at(v(3.0, 1.0, 0.0), 1e-6).expect("the disc"), v(3.0, 1.0, 0.0));
+        assert_eq!([disc_up(&sheet), disc_up(&out)], [first, false], "top {top}: the disc faces up before and after");
         assert_eq!(shared_count(&out), 1, "top {top}");
         assert!(widest <= d, "top {top}: {widest:e} over {d:e}");
         // 2π·10·top and the disc, the tube's curve within d of the circle (a turn of 2π)
