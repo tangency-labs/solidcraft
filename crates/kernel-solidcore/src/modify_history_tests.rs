@@ -592,6 +592,27 @@ fn a_piece_a_moved_face_or_its_wall_comes_to_touch_is_joined() {
     }
 }
 
+/// Expanding all six outer faces of the hollow inner block makes
+/// its skin coincide with the box's inner or outer skin. Only the
+/// original cubic void remains inside the combined outer box.
+#[test]
+fn offset_faces_onto_a_surrounding_skin_keeps_the_inner_cavity() {
+    let hollow = |origin: [f64; 3], size: [f64; 3], at: [f64; 3], cut: [f64; 3]| {
+        let block = |lo: [f64; 3], size: [f64; 3]| box_solid(Vec3::from(lo), Vec3::from(lo) + Vec3::from(size)).unwrap();
+        boolean(&block(origin, size), &block(at, cut), BoolOp::Cut).unwrap().unwrap()
+    };
+    let piece = hollow([0.; 3], [60., 50., 20.], [40., 34., 4.], [12.; 3]);
+    let walls = hollow([-10.; 3], [80., 70., 40.], [-4.; 3], [68., 58., 28.]);
+    let joined = boolean(&piece, &walls, BoolOp::Union).unwrap().unwrap();
+    let picks = [[2., 2., 20.], [2., 2., 0.], [0., 2., 2.], [60., 2., 2.], [2., 0., 2.], [2., 50., 2.]].map(Vec3::from);
+    for by in [4., 10.] {
+        let result = crate::offset_faces(&joined, &picks, by).unwrap();
+        let volume = result.measured_volume().unwrap();
+        assert!((volume - (80. * 70. * 40. - 12. * 12. * 12.)).abs() < 1e-6, "{by}: {volume}");
+        assert!(result.validity().is_empty());
+    }
+}
+
 /// #38507 review: in the 30 hollow of a 40 cube, an 8 x 13.5 post 6 deep has its face moved 18 over a
 /// 4 x 6 x 1 piece with two sides flush with the post's. The kernel's move refuses that; it is one bar
 /// of 24, which holds the piece whole.

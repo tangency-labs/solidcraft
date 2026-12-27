@@ -6796,6 +6796,218 @@ mod tests {
         }
     }
 
+    fn check_stepped_fan(s: Session, order: &[&str], expected: [f64; 2], symmetric: Option<f64>) {
+        check_stepped_fan_at(s, order, expected, symmetric, |source, f| source.point_inside_face(f).unwrap());
+    }
+
+    fn check_stepped_fan_at(
+        mut s: Session,
+        order: &[&str],
+        expected: [f64; 2],
+        symmetric: Option<f64>,
+        sample: impl Fn(&solidcraft_kernel::Body, usize) -> solidcraft_kernel::api::Vec3,
+    ) {
+        run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
+        let [back, front] = expected;
+        let cases = [(false, -0.5, false, back), (false, 0.5, false, front), (true, 0.5, false, back), (true, -0.5, false, front)];
+        for (reverse, thickness, both, want) in symmetric.map(|v| (false, 0.5, true, v)).into_iter().chain(cases) {
+            let mut model = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            if reverse {
+                run(&mut model, "surface.reverse_normal", json!({"body":"Z"}));
+            }
+            let source = model.world_state().unwrap().body("Z").unwrap().body.clone();
+            run(&mut model, "surface.thicken", json!({"bodies":["Z"], "thickness":thickness, "symmetric":both, "body_name":"T"}));
+            let state = model.world_state().unwrap();
+            let wall = state.body("T").unwrap();
+            assert!(wall.is_closed() && !wall.is_surface());
+            assert!(wall.body.validity().is_empty());
+            // Volumes alone cannot tell which side of each sheet was used.
+            for f in 0..source.face_count() {
+                use solidcraft_kernel::PointClass::{Inside, Outside};
+                let p = sample(&source, f);
+                let n = source.face_normal_at(f, p).unwrap().unwrap();
+                let probe = n * (thickness * 0.25);
+                assert_eq!(wall.body.classify_point(p + probe).unwrap(), Inside, "{order:?} face {f}");
+                assert_eq!(wall.body.classify_point(p - probe).unwrap(), if both { Inside } else { Outside }, "{order:?} face {f}");
+            }
+            let volume = solidcraft_kernel::measure(&wall.body).unwrap().volume;
+            assert!((volume - want).abs() < 0.0005, "{order:?} {thickness} reverse={reverse} symmetric={both}: {volume} vs {want}");
+        }
+    }
+
+    #[test]
+    fn thicken_stitched_curved_wall_under_a_sloping_plane() {
+        let mut s = Session::default();
+        for (name, end) in [("Arc", [7.046875, -15.066409]), ("Line", [21.956059, -10.207282])] {
+            let sketch = format!("S{name}");
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":sketch}));
+            let curve = if name == "Arc" {
+                run(&mut s, "sketch.arc.three_point", json!({"start":[0,0],"end":end,"through":[2.285968,-8.111995]}))["created"]["curves"][0].clone()
+            } else {
+                run(&mut s, "sketch.line", json!({"points":[[0,0],end]}));
+                json!("l1")
+            };
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch":sketch,"curves":[curve],"distance":20,"body_name":name}));
+            let plane = json!({"origin":[0,0,8],"normal":[-0.168768,0.168377,1]});
+            run(&mut s, "surface.trim", json!({"body":name,"plane":plane,"keep":[0,0,1]}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies":["Arc","Line"],"allow_open":true,"body_name":"Z"}));
+        run(&mut s, "surface.thicken", json!({"bodies":["Z"],"thickness":-0.5,"body_name":"T"}));
+        let state = s.world_state().unwrap();
+        let wall = state.body("T").unwrap();
+        assert!(wall.is_closed() && wall.body.validity().is_empty());
+        let volume = solidcraft_kernel::measure(&wall.body).unwrap().volume;
+        assert!((volume - 208.132).abs() < 0.0005, "{volume}");
+    }
+
+    /// Use the radial moment of the mitred strips as above, with W2 and W3
+    /// forming one flat strip. Add the last 35 degrees of W2 alone, a sector
+    /// of the annulus of radii 84.482 and 96.054, half a millimetre thick.
+    #[test]
+    fn thicken_stitched_fan_with_one_longer_arc() {
+        for order in [["W0", "W1", "W2", "W3"], ["W2", "W0", "W1", "W3"], ["W3", "W2", "W1", "W0"]] {
+            let s = fan_with_longer_arc();
+            check_stepped_fan(s, &order, [2427.395184, 2471.520109], Some(2449.492));
+        }
+    }
+
+    fn fan_with_longer_arc() -> Session {
+        let mut s = Session::default();
+        for (i, end) in [[97.681686448, 9.831935653], [82.790059907, 7.837452566], [96.054, 0.0], [72.897, 0.0]].into_iter().enumerate() {
+            let sketch = format!("SW{i}");
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}, "name":sketch}));
+            run(&mut s, "sketch.line", json!({"points":[[84.482,0],end]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let angle = if i == 2 { "95 deg" } else { "60 deg" };
+            run(&mut s, "surface.revolve", json!({"sketch":sketch,"curves":["l1"],"axis":"Z","angle":angle,"body_name":format!("W{i}")}));
+        }
+        s
+    }
+
+    /// Rotate before sewing. The flat pair has no smaller sector, so
+    /// its normal must follow the step through every placement.
+    #[test]
+    fn thicken_stitched_fan_with_one_longer_arc_rotated() {
+        let order = ["W0", "W1", "W2", "W3"];
+        for (axis, degrees) in
+            [[0, 0, 1], [1, 0, 0], [0, 1, 0]].into_iter().flat_map(|axis| [90, 180, 270].map(|angle| (axis, angle))).chain([([1, 2, 3], 37)])
+        {
+            let mut s = fan_with_longer_arc();
+            run(&mut s, "solid.move", json!({"bodies":order, "axis":axis, "angle":format!("{degrees} deg"), "origin":[0,0,0]}));
+            check_stepped_fan(s, &order, [2427.395184, 2471.520109], Some(2449.492));
+        }
+    }
+
+    /// Below the step, mitre W1/W2 and W3/W4 and clip their strips against
+    /// W0. The curved offsets are concentric circles of radius R ± 0.5.
+    /// Above the step only the annular sector of W0 continues for 7.792 mm.
+    #[test]
+    fn thicken_stitched_fan_with_one_taller_curved_wall() {
+        let rotated = json!({"origin":[3,-2,7],"x_dir":[1,0,0],"y_dir":[0,-1,0]});
+        let tilted = json!({"origin":[3,-2,7],"x_dir":[2,2,-1],"y_dir":[-1,2,2]});
+        for (plane, order) in [
+            (json!("XY"), ["W0", "W1", "W2", "W3", "W4"]),
+            (rotated, ["W2", "W0", "W4", "W1", "W3"]),
+            (tilted, ["W0", "W1", "W2", "W3", "W4"]),
+            (json!("XY"), ["W4", "W3", "W2", "W1", "W0"]),
+        ] {
+            let mut s = Session::default();
+            let ends = [[26.298453, -8.281269], [12.427114, 20.262936], [-26.203019, -4.427024], [-9.944828, -24.856447], [7.180197, -11.759097]];
+            let mids = [[14.198703, -0.807859], [8.253888, 8.880147]];
+            for (i, end) in ends.into_iter().enumerate() {
+                let sketch = format!("S{i}");
+                run(&mut s, "sketch.create", json!({"plane":plane,"name":sketch}));
+                let curve = if let Some(mid) = mids.get(i) {
+                    run(&mut s, "sketch.arc.three_point", json!({"start":[0,0],"end":end,"through":mid}))["created"]["curves"][0].clone()
+                } else {
+                    run(&mut s, "sketch.line", json!({"points":[[0,0],end]}));
+                    json!("l1")
+                };
+                run(&mut s, "sketch.finish", json!({}));
+                let height = if i == 0 { 27.272 } else { 19.48 };
+                run(&mut s, "surface.extrude", json!({"sketch":sketch,"curves":[curve],"distance":height,"body_name":format!("W{i}")}));
+            }
+            check_stepped_fan(s, &order, [1266.306761, 1275.624497], None);
+        }
+    }
+
+    // Integrate the union of the mitred strips below the step, using
+    // concentric circles for the arc offsets. Above it add only W3's strip.
+    // Check both pick directions through a full turn and on a tilted plane.
+    fn check_extruded_fan(walls: &[([f64; 2], Option<[f64; 2]>)], height: f64, tall: f64, expected: [f64; 2], symmetric: Option<f64>) {
+        let names: Vec<_> = (0..walls.len()).map(|i| format!("W{i}")).collect();
+        let mut order: Vec<_> = names.iter().map(String::as_str).collect();
+        for plane in [
+            json!("XY"),
+            json!({"origin":[0,0,0],"x_dir":[0,1,0],"y_dir":[-1,0,0]}),
+            json!({"origin":[0,0,0],"x_dir":[-1,0,0],"y_dir":[0,-1,0]}),
+            json!({"origin":[0,0,0],"x_dir":[0,-1,0],"y_dir":[1,0,0]}),
+            json!({"origin":[3,-2,7],"x_dir":[2,2,-1],"y_dir":[-1,2,2]}),
+        ] {
+            let mut s = Session::default();
+            for (i, &(end, through)) in walls.iter().enumerate() {
+                let sketch = format!("S{i}");
+                run(&mut s, "sketch.create", json!({"plane":plane,"name":sketch}));
+                let curve = if let Some(mid) = through {
+                    run(&mut s, "sketch.arc.three_point", json!({"start":[0,0],"end":end,"through":mid}))["created"]["curves"][0].clone()
+                } else {
+                    run(&mut s, "sketch.line", json!({"points":[[0,0],end]}));
+                    json!("l1")
+                };
+                run(&mut s, "sketch.finish", json!({}));
+                let distance = if i == 3 { tall } else { height };
+                run(&mut s, "surface.extrude", json!({"sketch":sketch,"curves":[curve],"distance":distance,"body_name":names[i]}));
+            }
+            // Near the seam the opposite side can be inside another
+            // wall. Project the centroid onto the extrusion to sample
+            // halfway along the line or arc, clear of the other walls.
+            let middle = |body: &solidcraft_kernel::Body, f| {
+                let (_, center) = body.face_centroid(f).unwrap().unwrap();
+                let p = body.face_surface_points(f, &[center.into()]).unwrap()[0].unwrap().into();
+                body.point_lies_on_face(f, p, 1e-6).unwrap().unwrap()
+            };
+            let copy = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check_stepped_fan_at(copy, &order, expected, symmetric, middle);
+            order.reverse();
+            check_stepped_fan_at(s, &order, expected, symmetric, middle);
+        }
+    }
+
+    /// Pair W3/W0, W2/W1 and W5/W4. Both cyclic pairings have acute
+    /// mitres. For ±0.25 the two areas are 62.4836343 and 5.9072559 mm².
+    #[test]
+    fn thicken_stepped_fan_six_walls() {
+        let walls = [
+            ([-12.109, -14.727], None),
+            ([-24.275, 9.700], Some([-11.375, 6.757])),
+            ([25.198, 11.415], Some([13.409, 3.920])),
+            ([11.813, 0.189], None),
+            ([21.254, -11.080], None),
+            ([-4.133, -18.089], None),
+        ];
+        check_extruded_fan(&walls, 17.646, 20.518, [1130.343569, 1107.551187], Some(1119.551850));
+    }
+
+    /// W3/W0 and W1/W2 avoid the nearly tangent W3/W2 corner.
+    #[test]
+    fn thicken_stepped_fan_three_arcs() {
+        let walls = [
+            ([-13.158, -18.588], Some([-5.129, -10.320])),
+            ([9.646, -22.915], None),
+            ([6.037, 11.847], Some([4.158, 5.343])),
+            ([16.523, 8.385], Some([7.515, 5.663])),
+        ];
+        check_extruded_fan(&walls, 14.387, 21.464, [617.606110, 620.238161], None);
+    }
+
+    /// W0/W1 form a flat strip facing away from the projecting arc W3.
+    #[test]
+    fn thicken_stepped_fan_flat_pair_away_from_step() {
+        let walls = [([0., 18.], None), ([0., -16.], None), ([12., -16.], None), ([20., 0.], Some([10., 2.])), ([16., -12.], None)];
+        check_extruded_fan(&walls, 15., 22., [748.035737, 796.133580], None);
+    }
+
     /// In each height interval take the union of the strips from the seam
     /// to the tips, mitred as above. A0/A1 continue above 9.787. Below it
     /// A3/A4 form the second corner and A2 ends square against the seam.

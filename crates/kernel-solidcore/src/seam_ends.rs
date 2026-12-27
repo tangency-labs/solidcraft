@@ -109,20 +109,74 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     Ok(Some(apart))
 }
 
-/// Separate the projecting part of a stepped planar crease. The normal
-/// sections on either side of the step are constant, so both cuts can
-/// be capped in the plane square to the crease.
+/// Each pair can store the same circular seam differently after a
+/// split. Use any analytic copy for the axis. Facing only needs the
+/// common sweep of the supports, whereas cutting a wall at the step
+/// also requires square trims.
+pub(crate) fn swept_fan(body: &Body, edge: usize) -> bool {
+    use crate::EdgeCurveKind::{Circle, Spline};
+
+    match body.edge_curve_kind(edge) {
+        Circle { center, axis, .. } => turns_about(body, center, axis.vec()),
+        Spline => crate::surface_kind::rim_circle(body, edge).is_ok_and(|circle| circle.is_some_and(|c| turns_about(body, c.center, c.axis.vec()))),
+        _ => swept_walls(body, edge),
+    }
+}
+
+fn turns_about(body: &Body, center: solidcore_record::Vec3, axis: solidcore_record::Vec3) -> bool {
+    body.record()
+        .faces
+        .iter()
+        .enumerate()
+        .all(|(i, f)| body.planar_face(i).is_some() || crate::surface_kind::turns_about(&f.surface, center, axis, body.tolerance(), body.size()))
+}
+
+/// A constant normal section needs both a swept support and square ends.
+/// For a turn, the longitudinal edges are coaxial circles and the ends
+/// lie in meridian planes. For an extrusion, a transverse arc has its
+/// axis along the extrusion. Leave other trims to the general offset.
+fn swept_walls(body: &Body, edge: usize) -> bool {
+    use crate::EdgeCurveKind::Circle;
+    use cad_geom::vector::{cross, distance_along, length, square_or_parallel_to_any};
+
+    let r = body.record();
+    let tol = body.tolerance();
+    let parallel = |a, b| length(cross(a, b)) <= 1e-12;
+    if let Circle { center, axis, .. } = body.edge_curve_kind(edge) {
+        let along = axis.vec().into();
+        return turns_about(body, center, axis.vec())
+            && r.edges.iter().enumerate().all(|(i, _)| {
+                if let Some(line) = body.edge_line(i) {
+                    // The line and the axis lie in a common plane.
+                    return distance_along(line.start.into(), center.into(), cross(along, line.direction.into())).abs() <= tol;
+                }
+                matches!(body.edge_curve_kind(i), Circle { center: c, axis: a, .. }
+                if parallel(along, a.vec().into()) && length(cross(along, (c - center).into())) <= tol)
+            });
+    }
+    let Some(line) = body.edge_line(edge) else { return false };
+    if r.faces.len() > 2 && (0..r.faces.len()).all(|f| body.planar_face(f).is_some()) {
+        return false;
+    }
+    let along = line.direction.into();
+    r.edges.iter().enumerate().all(|(i, _)| {
+        if let Some(line) = body.edge_line(i) {
+            return square_or_parallel_to_any(line.direction.into(), &[along], 1e-12);
+        }
+        matches!(body.edge_curve_kind(i), Circle { axis, .. } if parallel(along, axis.vec().into()))
+    }) && (0..r.faces.len()).all(|f| body.planar_face(f).is_some() || body.face_straying(f, along).is_ok_and(|d| d.is_some_and(|d| d <= tol)))
+}
+
+/// The tangent used by faces_running_on gives a transverse plane on an
+/// extrusion and a meridian through the axis on a circular sweep.
 pub(crate) fn stepped_wall_parts(body: &Body) -> Result<Option<[Body; 2]>> {
-    if body.face_count() != 2 || (0..2).any(|f| body.planar_face(f).is_none()) {
+    if body.face_count() != 2 {
         return Ok(None);
     }
     let r = body.record();
     let seams: BTreeSet<_> =
         r.edges.iter().enumerate().filter_map(|(i, e)| matches!(e.uses.as_slice(), [a,b] if a.face != b.face).then_some(i)).collect();
-    let Some(axis) = seams.first().and_then(|&e| body.edge_line(e)) else { return Ok(None) };
-    if !r.edges.iter().enumerate().all(|(i, _)| {
-        body.edge_line(i).is_some_and(|line| cad_geom::vector::square_or_parallel_to_any(line.direction.into(), &[axis.direction.into()], 1e-12))
-    }) {
+    if !seams.first().is_some_and(|&edge| swept_walls(body, edge)) {
         return Ok(None);
     }
     let Some(apart) = set_apart(body, seams)? else { return Ok(None) };

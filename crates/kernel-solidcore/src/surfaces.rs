@@ -2033,7 +2033,35 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         c.faces.iter().map(of).collect()
     });
     // Before the check left to the feature's end is kept with it: that check is of the body kept.
-    let kept = |body: Body| if stays_surface { kept_a_surface(body) } else { Ok(body) };
+    let kept = |mut body: Body, mut h: Option<History>| -> Result<_> {
+        let flip = if bodies.len() == 4 && inward_right_cross(&body) {
+            (0..body.face_count()).collect()
+        } else {
+            stepped_fan_facing(&body).unwrap_or_default()
+        };
+        if !flip.is_empty() {
+            let passed = body.known.lock().is_ok_and(|k| k.stitch_passed);
+            // Reversing by extracting the two pairs would split the shell
+            // at their shared vertices. Keep the shell and reindex its edges.
+            let mut record = body.record().clone();
+            for shell in &mut record.shells {
+                if let b::Shell::Faces { faces, .. } = shell {
+                    for side in faces {
+                        if flip.contains(&(side.face as usize)) {
+                            side.forward = !side.forward;
+                        }
+                    }
+                }
+            }
+            let (record, unchecked, history) = imp::canonical_sewn(record, &body.unchecked_faces(), h)?;
+            body = Body::from_smlib_record_unchecked(record, unchecked)?;
+            if passed {
+                crate::validation::know(&body, |k| k.stitch_passed = true);
+            }
+            h = history;
+        }
+        Ok((if stays_surface { kept_a_surface(body)? } else { body }, h))
+    };
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
     // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
     // sweep's or a boolean's does. The other modes check here.
@@ -2041,14 +2069,130 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         // A result the stitch's check passes as made is kept checked; only one it refuses is left
         // to the feature's end, where the carried-fault verdict judges it with its operands.
         let (body, h, valid) = imp::stitched_deferred(&c, tol, sew, rank.as_deref())?;
-        let body = kept(body)?;
+        let (body, h) = kept(body, h)?;
         (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
     } else {
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
-        (kept(body)?, h)
+        kept(body, h)?
     };
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok(body.with_checked_history(h, &record::counts(bodies)))
+}
+
+/// Orient independent swept sheets at a single step. Both sides of a
+/// mitre face out of its smaller sector. A free rim follows the positive
+/// turn about the seam toward the step. A flat pair through the step
+/// faces against that turn. Other flat pairs face away from the step.
+fn stepped_fan_facing(body: &Body) -> Option<BTreeSet<usize>> {
+    use cad_geom::vector::{dot, triple_product};
+
+    let r = body.record();
+    if r.faces.len() < 4 || !body.is_surface() {
+        return None;
+    }
+    let (seam, edge) = r.edges.iter().enumerate().find(|(_, e)| e.uses.len() == 2)?;
+    let [v, w] = edge.vertices;
+    let mut seams = Vec::new();
+    let mut runs = Vec::new();
+    for (i, e) in r.edges.iter().enumerate() {
+        if e.vertices != [v, w] && e.vertices != [w, v] {
+            if e.uses.len() != 1 {
+                return None;
+            }
+            continue;
+        }
+        seams.push((i, e));
+        runs.extend(solidcore_ops::seam_ends::faces_running_on(r, &BTreeSet::from([i])).into_iter().map(|run| (i, run)));
+    }
+    let [(rim, step)] = runs.as_slice() else { return None };
+    if !seams.iter().any(|&(i, _)| crate::seam_ends::swept_fan(body, i)) {
+        return None;
+    }
+    let mut flip = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for (i, e) in seams {
+        // A split arc and its rational spline can have different
+        // parameter midpoints. Check incidence on the common trim,
+        // then read the normal where edge_inward reads the binormal.
+        let curve = body.edge_curve(i)?;
+        let [a, b] = curve.interval();
+        let mid = curve.point(a.midpoint(b))?;
+        if i != seam && body.closest_to_point(&[], &[seam], a3(mid)).ok()??.distance > body.tolerance() {
+            return None;
+        }
+        let tangent = curve.tangent(a.midpoint(b))?;
+        let axis = if curve.point(a)?.dist(step.square.origin) < curve.point(b)?.dist(step.square.origin) { -tangent } else { tangent };
+        let mut faces = Vec::new();
+        for u in &e.uses {
+            let f = u.face as usize;
+            if !seen.insert(f) {
+                return None;
+            }
+            faces.push(f);
+        }
+        if faces.last() == Some(&step.face) {
+            faces.reverse();
+        }
+        let &f = faces.first()?;
+        let normal = body.face_normal_at(f, mid).ok()??.into();
+        let along = body.edge_inward(i, f).ok()?;
+        let turn = match faces.as_slice() {
+            [_, g] => {
+                let across = body.edge_inward(i, *g).ok()?;
+                let side = dot(normal, across);
+                if side.abs() > 1e-9 {
+                    side > 0.
+                } else {
+                    // A flat pair has no smaller sector. Use the step's
+                    // inward direction even when it belongs to another
+                    // pair. If tangent, use its positive turn instead.
+                    let toward = if f == step.face { along } else { body.edge_inward(*rim, step.face).ok()? };
+                    let side = dot(normal, toward);
+                    if side.abs() > 1e-9 { side > 0. } else { triple_product(axis.into(), toward, normal) > 0. }
+                }
+            }
+            [_] if f == step.face => triple_product(axis.into(), along, normal) < 0.,
+            _ => return None,
+        };
+        if turn {
+            flip.extend(faces);
+        }
+    }
+    (seen.len() == r.faces.len()).then_some(flip)
+}
+
+/// When all four sectors tie at a right angle there is no smaller
+/// sector to prefer. Keep the side used by saved crosses: negative
+/// thickness goes inside both corners. Leave stepped walls alone.
+fn inward_right_cross(body: &Body) -> bool {
+    use cad_geom::vector::dot;
+
+    let r = body.record();
+    if r.faces.len() != 4 || !body.is_surface() {
+        return false;
+    }
+    let mut seams = r.edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 2);
+    let (Some((i, first)), Some((j, second)), None) = (seams.next(), seams.next(), seams.next()) else { return false };
+    let [v, w] = first.vertices;
+    if second.vertices != [v, w] && second.vertices != [w, v] {
+        return false;
+    }
+    let rays = |edge, e: &b::Edge| {
+        body.edge_line(edge)?;
+        if !solidcore_ops::seam_ends::faces_running_on(r, &BTreeSet::from([edge])).is_empty() {
+            return None;
+        }
+        let [a, b] = e.uses.as_slice() else { return None };
+        let (a, b) = (a.face as usize, b.face as usize);
+        let normal = body.planar_face(a)?.normal();
+        body.planar_face(b)?;
+        let x = body.edge_inward(edge, a).ok()?;
+        let y = body.edge_inward(edge, b).ok()?;
+        (dot(x, y).abs() < 1e-9 && dot(normal.into(), y) > 0.).then_some((x, y))
+    };
+    let (Some((a, b)), Some((c, d))) = (rays(i, first), rays(j, second)) else { return false };
+    let opposite = |x, y| dot(x, y) < -1. + 1e-12;
+    (opposite(a, c) && opposite(b, d)) || (opposite(a, d) && opposite(b, c))
 }
 
 /// [`stitch`] at `tol` exactly, taking a result whose SMLib check fails no more tests than the
@@ -2114,8 +2258,15 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         // The mitre ends at the step. A wall ruled from the end of the
         // crease to the mitre overlaps the projecting sheet on an inward
         // turn. Cap each section at the step and remove their common area.
-        if let Some(parts) = crate::seam_ends::stepped_wall_parts(body)? {
-            return thicken_parts(body, parts.into_iter().map(Ok), thickness, symmetric, || failed("thicken: the walls at the step do not join"));
+        let stepped = crate::seam_ends::stepped_wall_parts(body).and_then(|parts| {
+            let Some(parts) = parts else { return Ok(None) };
+            thicken_parts(body, parts.into_iter().map(Ok), thickness, symmetric, || failed("thicken: the walls at the step do not join")).map(Some)
+        });
+        match stepped {
+            Ok(Some(wall)) => return Ok(wall),
+            Err(e) if matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() => return Err(e),
+            // A split or its union can fail on a trim the unsplit offset handles.
+            Err(_) | Ok(None) => {}
         }
     }
     imp::thicken(body, thickness, symmetric)
@@ -2301,23 +2452,28 @@ fn thicken_parts(
     for part in parts {
         let part = part?;
         let wall = if symmetric && part.face_count() == 2 {
-            // Offsetting an offset can move a curved mitre, or lose the
-            // intersection of nearly coplanar skins. Build both halves
-            // from the source for curves and when a straight mitre fails.
+            // A genuine curved crease needs both offsets built from the
+            // source. A seam between coplanar faces has no mitre to move.
+            // Joining half walls there can merge the two source skins
+            // before their offset history has been composed.
             let curved = part
                 .record()
                 .edges
                 .iter()
                 .enumerate()
                 .any(|(i, edge)| matches!(edge.uses.as_slice(), [a, b] if a.face != b.face) && part.edge_line(i).is_none());
-            if curved {
+            if curved && (part.planar_face(0).is_none() || part.planar_face(1).is_none()) {
                 thicken_opposite_sides(&part, thickness)?.0
             } else {
                 thicken(&part, thickness, true).or_else(|err| {
-                    if crate::watch::cancelled() {
+                    if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
                         return Err(err);
                     }
-                    thicken_opposite_sides(&part, thickness).map(|(wall, _)| wall).map_err(|_| err)
+                    match thicken_opposite_sides(&part, thickness) {
+                        Ok((wall, _)) => Ok(wall),
+                        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
+                        Err(_) => Err(err),
+                    }
                 })?
             }
         } else {
@@ -5312,10 +5468,7 @@ mod imp {
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
         accept(&brep, &made, h.as_ref())?;
         let (record, unchecked, h) = match (rank, h) {
-            (Some(rank), Some(h)) => {
-                let (record, unchecked, h) = ranked(record, &unchecked, h, rank)?;
-                (record, unchecked, Some(h))
-            }
+            (Some(rank), Some(h)) => ranked(record, &unchecked, h, rank)?,
             (_, h) => (record, unchecked, h),
         };
         Ok((Body::from_smlib_record_unchecked(record, unchecked)?, h))
@@ -5325,7 +5478,7 @@ mod imp {
     /// region's shells, are put in the order of the ranks of the faces they came from (`rank`,
     /// over the record `h` is a history over; faces of one rank as they were), with its unproved
     /// faces and its history numbered the same way.
-    fn ranked(mut record: Brep, unchecked: &[usize], h: History, rank: &[usize]) -> Result<(Brep, Vec<usize>, History)> {
+    fn ranked(mut record: Brep, unchecked: &[usize], h: History, rank: &[usize]) -> Result<(Brep, Vec<usize>, Option<History>)> {
         let of_face: Vec<usize> = h
             .faces
             .iter()
@@ -5354,9 +5507,15 @@ mod imp {
         if let Some(infinite) = record.regions.first_mut() {
             infinite.shells.sort_by_key(|s| of_shell.get(*s as usize).copied().unwrap_or(usize::MAX));
         }
+        canonical_sewn(record, unchecked, Some(h))
+    }
+
+    pub(super) fn canonical_sewn(record: Brep, unchecked: &[usize], h: Option<History>) -> Result<(Brep, Vec<usize>, Option<History>)> {
         let part = record.canonical().map_err(|e| failed(format!("the sewn faces in order: {e}")))?;
         let lost = || failed("the sewn faces in order: a face or an edge without its history");
         let faces: Vec<usize> = part.faces.iter().map(|f| *f as usize).collect();
+        let unchecked = unchecked_among(&faces, unchecked);
+        let Some(h) = h else { return Ok((part.brep, unchecked, None)) };
         let edges = part
             .edges
             .iter()
@@ -5365,8 +5524,7 @@ mod imp {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(lost)?;
         let kept = faces.iter().map(|f| h.faces.get(*f).cloned()).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
-        let unchecked = unchecked_among(&faces, unchecked);
-        Ok((part.brep, unchecked, History { operands: h.operands, faces: kept, edges }))
+        Ok((part.brep, unchecked, Some(History { operands: h.operands, faces: kept, edges })))
     }
 
     pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
@@ -8950,6 +9108,36 @@ mod tests {
         // A point on a round: refused.
         let err = check_round_picks(&rounded, Vec3::new(9.8, 5.0, 9.8), Vec3::new(10.0, 5.0, 3.0)).unwrap_err().to_string();
         assert!(err.contains("farther from the seam"), "{err}");
+    }
+
+    /// The arc leaves the seam along +X and runs above the other walls.
+    /// The wall towards (3, 8) makes the smaller angle with the arc
+    /// than the one towards (1, -8), in every placement.
+    #[test]
+    fn stitch_pairs_a_stepped_curved_fan_in_its_own_frame() {
+        let arc = Seg2::Arc { center: Vec2::new(0., 20.), radius: 20., start: -std::f64::consts::FRAC_PI_2, sweep: 0.5 };
+        let line = |x, y| Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) };
+        let walls: Vec<_> = [arc, line(3., 8.), line(-7., 1.), line(1., -8.)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| extrude_sheet(&Plane::XY, &[vec![s]], 0., if i == 0 { 15. } else { 10. }).unwrap())
+            .collect();
+        for (axis, angle) in [(Vec3::Z, 0.), (Vec3::Z, std::f64::consts::FRAC_PI_2), (Vec3::new(2., -1., 3.), 0.75)] {
+            let moved: Vec<_> = walls.iter().map(|w| crate::transform(w, Vec3::ZERO, Vec3::ZERO, axis, angle).unwrap()).collect();
+            let sewn = stitch(&moved.iter().collect::<Vec<_>>(), 0.).unwrap();
+            let groups = sheets_of(sewn.record());
+            let sheet: Vec<_> = moved
+                .iter()
+                .map(|wall| {
+                    let at = wall.point_inside_face(0).unwrap();
+                    let face = (0..sewn.face_count()).find(|&f| sewn.point_lies_on_face(f, at, 1e-6).unwrap().is_some()).unwrap();
+                    groups[face]
+                })
+                .collect();
+            assert_eq!(sheet[0], sheet[1]);
+            assert_eq!(sheet[2], sheet[3]);
+            assert_ne!(sheet[0], sheet[2]);
+        }
     }
 
     /// The top, the front and the right face of a box, and a square apart from them, sewn with a

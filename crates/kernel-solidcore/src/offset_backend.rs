@@ -732,6 +732,38 @@ pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRounds {
     KeptRounds { before: KEPT_ROUNDS.with(|r| r.replace(faces)) }
 }
 
+/// The material region whose entire outer shell is selected, if any.
+/// A region's other shells bound its cavities and stay where they are.
+fn whole_outer_shell(body: &Body, picked: &[usize]) -> Option<usize> {
+    let r = body.record();
+    let chosen: BTreeSet<_> = picked.iter().copied().collect();
+    r.material_regions().iter().position(|&region| {
+        let Some(&outer) = r.regions.get(region).and_then(|r| r.shells.first()) else { return false };
+        matches!(r.shells.get(outer as usize), Some(solidcore_record::brep::Shell::Faces { faces, .. })
+            if faces.len() == chosen.len() && faces.iter().all(|side| chosen.contains(&(side.face as usize))))
+    })
+}
+
+/// Grow a complete outer shell in its own region before uniting it with
+/// the other pieces. At exact contact two sets of walls can coincide
+/// everywhere. Sewing them all at once leaves no radial sector to tell
+/// the material from the void. The solid union cancels common walls and
+/// keeps a single copy of coincident outside faces.
+fn grow_piece(body: &Body, region: usize, at: &[Vec3], distance: f64) -> Result<Body> {
+    let rest = (0..body.material_region_count()).filter(|&i| i != region).collect();
+    let parts = body.parts(&[vec![region], rest])?;
+    let [piece, other] = parts.as_slice() else { return Err(KernelError::Internal("offset faces: missing piece".into())) };
+    if piece.material_region_count() != 1 {
+        return Err(KernelError::Internal("offset faces: the selected piece is not one material region".into()));
+    }
+    let grown = crate::offset_faces(piece, at, distance)?;
+    let counts = record::counts(&[body]);
+    let grown = record::after(grown, piece, &counts);
+    let joined = crate::boolean(&grown, other, crate::BoolOp::Union)?.ok_or_else(|| KernelError::Failed("offset faces: empty union".into()))?;
+    let history = joined.history().cloned().and_then(|h| crate::boolean_record::composed(h.over(&[grown.history()?, other.history()?])));
+    Ok(joined.with_checked_history(history, &counts))
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -741,8 +773,15 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
-    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let kept: Vec<usize> = KEPT_ROUNDS.with(|r| r.borrow().iter().copied().filter(|&f| f < b.face_count()).collect());
+    if distance > 0.
+        && b.material_region_count() > 1
+        && kept.is_empty()
+        && let Some(region) = whole_outer_shell(b, &picked.input)
+    {
+        return Ok((grow_piece(b, region, at, distance)?, picked.input));
+    }
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let kept = match order.as_ref() {
         Some(order) => in_smlib_order(NAME, &kept, order)?,
         // An import whose topology was shared again has no numbering to name them by: they roll past.
