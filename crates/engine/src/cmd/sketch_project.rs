@@ -1384,6 +1384,9 @@ fn add_link_unless_present(
     let frame = sketch_frame(s, &doc, id);
     let r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
         Ok(r) => r,
+        Err(solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) if matches!(src, LinkSource::Spun { .. }) => {
+            return Err(EngineError::Cancelled("sketch.spun_profile".into()));
+        }
         Err(e) if skip_present && solidcraft_doc::project::plane_has_no_trace(&doc, &vals, &st, &plane, &src, frame.as_ref()) => {
             return Ok(Added::NoTrace(e.into()));
         }
@@ -1807,7 +1810,10 @@ pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, sr
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| match e {
+            EngineError::Cancelled(_) => e,
+            _ => bad(cmd, format!("{what}: {e}")),
+        })?;
         let (curves, points) = link_parts(sk, &l);
         let wires: Vec<String> = sk.link_wires(&l).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         Ok((LinkMade { link: l, curves, points, wires }, cut))

@@ -3049,6 +3049,20 @@ fn spun_profile_of_an_offset_sphere_is_its_outer_half_circle() {
 }
 
 #[test]
+fn spun_profile_stops_without_adding_a_sketch_link() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [20, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let params = json!({"body": "Ball", "axis": "Z"});
+    let result = stop.within(|| s.execute("sketch.spun_profile", &params));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))), "{result:?}");
+    let st = s.model.state();
+    assert!(st.sketch(s.active_sketch.unwrap()).unwrap().sketch.links.is_empty());
+}
+
+#[test]
 fn spun_profile_keeps_a_collar_between_the_regular_stations() {
     use cad_values::Vec2;
     use solidcraft_sketch::Shape;

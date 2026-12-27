@@ -4544,6 +4544,9 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                 }
             }
+            Err(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_))) if matches!(l.source, LinkSource::Spun { .. }) => {
+                return Err(e);
+            }
             // The outline of the face the sketch is attached to that can't be read again fails the
             // sketch, as a projection lost by its name does: kept at its last geometry, it would
             // hand the features after it the face as it was, not as it is. A sketch saved without

@@ -2888,8 +2888,8 @@ impl Body {
         let form = self.exact_form("Spun Profile")?;
         guard("Spun Profile", || {
             let (body, _) = &*form;
-            let profile =
-                body.radial_profile(origin.into(), direction.into(), intervals, self.tolerance()).map_err(|e| ops_failure("Spun Profile", e))?;
+            let profile = crate::watch::under_stop(|| body.radial_profile(origin.into(), direction.into(), intervals, self.tolerance()))
+                .map_err(|e| ops_failure("Spun Profile", e))?;
             Ok(profile.unwrap_or_default().into_iter().map(|run| run.into_iter().map(&place).collect()).collect())
         })
     }
@@ -7505,6 +7505,17 @@ mod section_tests {
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
         let made = stop.within(|| body.area_samples(0.5, 1000));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
+    }
+
+    #[test]
+    fn spun_profile_stops_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let ask = || body.spun_profile(Vec3::ZERO, Vec3::Z, &Plane::XZ, 240);
+        assert!(!ask().unwrap().is_empty());
+        stop.stop();
+        let made = stop.within(ask);
         assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
