@@ -4513,3 +4513,51 @@ fn a_profile_saved_to_my_library_is_offered_in_every_design() {
     assert_eq!(offered, [copy.id], "the copy, once");
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// A library profile's default point sits on the line and takes no offsets: they are hidden and not
+/// read. Once a drag moves the section, Point shows the origin the offsets are measured from, and
+/// choosing Default again puts the default point back on the line.
+#[test]
+fn a_library_profiles_default_point_takes_no_offsets() {
+    let mut app = frame_app();
+    app.run(
+        "frame.library.add",
+        json!({"name": "L50", "profile": {"kind": "angle", "width": 50, "height": 50, "thickness": 5}, "default_point": "heel"}),
+    )
+    .unwrap();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let inputs = d.inputs.clone();
+    let extra = Map::new();
+    let placement = |app: &SolveApp, d: &Dialog| {
+        let p = apply_commands(app, d).unwrap()[0].1.clone();
+        ["anchor", "point", "offset", "locate"].map(|key| p.get(key).cloned())
+    };
+    let shown = |app: &SolveApp, m: &Member| {
+        let (_, _, labels, index) = point_choices(app, m, false);
+        labels[index].clone()
+    };
+    let m = member(&mut d);
+    m.library = Some("lp1".into());
+    m.offset = ["5 mm".into(), String::new()];
+    assert_eq!(shown(&app, m), "Default (Heel)");
+    assert_eq!(placement(&app, &d), [None, None, None, None], "typed before the profile was picked: not read");
+    let m = member(&mut d);
+    sync_offset(&app, m, &inputs, &extra);
+    assert!(m.offset == [String::new(), String::new()] && m.locate.is_none() && m.from_anchor.is_none(), "{m:?}");
+
+    // What a drag in the view leaves.
+    let view = base_view(&app, m, &inputs, &extra).unwrap();
+    m.locate = locate_for(&view, 0, [5.0, 0.0]);
+    m.from_anchor = Some([5.0, 0.0]);
+    sync_offset(&app, m, &inputs, &extra);
+    assert_eq!((shown(&app, m).as_str(), m.offset[0].as_str()), ("Origin", "5 mm"));
+    assert_eq!(placement(&app, &d), [None, None, Some(json!([5.0, 0.0])), None]);
+
+    let m = member(&mut d);
+    let (names, offset, _, before) = point_choices(&app, m, false);
+    choose_point(m, &names, offset, 0, before);
+    sync_offset(&app, m, &inputs, &extra);
+    assert_eq!(shown(&app, m), "Default (Heel)");
+    assert_eq!(placement(&app, &d), [None, None, None, None]);
+}

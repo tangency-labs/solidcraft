@@ -1611,7 +1611,7 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
     let (names, offset, point_labels, mut point_index) = point_choices(app, m, picked || m.whole.is_some());
     let point_before = point_index;
     let shown: Vec<&str> = point_labels.iter().map(String::as_str).collect();
-    let named = m.point.is_some();
+    let named = m.point.is_some() || default_point_holds(app, m, inputs);
     let [a, b] = &mut m.offset;
     if let Some(group) = m.groups.get(m.current) {
         let title = tr!("ui.frame_member.group", number = &(m.current + 1).to_string());
@@ -1628,7 +1628,7 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
         ]);
         enter |= render(host, [Field::reference_card(&id, &title, "frame_member", true, fields)]);
     }
-    choose_point(app, m, &names, offset, point_index, point_before);
+    choose_point(m, &names, offset, point_index, point_before);
     let ups: Vec<&str> = UP_AXES.iter().map(|a| a.1).collect();
     render(host, [Field::choice("frame_up", "Up Axis", &mut m.up, &ups)]);
     render(host, [Field::toggle("ghost_frame_members", "Ghost Frame Members", &mut m.ghost)]);
@@ -1647,6 +1647,14 @@ const FINISHING: [&str; 6] = ["corner", "corners", "flip", "coped", "gap", "fit_
 /// script, another group shown) shows as the offsets from the anchor. A click on a hot point
 /// empties both.
 fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<String, Value>) {
+    if default_point_holds(app, m, inputs) {
+        // The profile's own point sits on the line: there is no anchor to measure from.
+        m.offset = Default::default();
+        m.offset_applied = Default::default();
+        m.locate_written = None;
+        m.params_applied = base_key(app, m, inputs, extra);
+        return;
+    }
     let held = m.locate;
     // A saved offset not shown yet (Edit Feature, another group shown): applied like a typed one.
     if m.offset == m.offset_applied
@@ -1711,6 +1719,23 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
     m.offset_applied = m.offset.clone();
     m.locate_written = m.locate;
     m.params_applied = key;
+}
+
+/// Whether a library profile's default point, one other than its origin, is what sits on the line:
+/// no point or anchor chosen, and the section not moved by an offset or a `locate`, which are
+/// measured from the origin instead.
+fn default_point_holds(app: &SolveApp, m: &Member, inputs: &[SelInput]) -> bool {
+    let sketch_section = m.whole.is_some() || !crate::selection::items(inputs, 1).is_empty();
+    !sketch_section
+        && m.point.is_none()
+        && m.anchor == 0
+        && m.locate.is_none()
+        && m.from_anchor.is_none()
+        && m.library
+            .as_ref()
+            .and_then(|id| library_profile(app, id))
+            .and_then(|e| e.default_point.as_deref())
+            .is_some_and(|point| !point.eq_ignore_ascii_case("origin"))
 }
 
 /// Two `locate`s within [`SAME_LOCATE`] of each other.
@@ -2123,14 +2148,17 @@ fn point_label(name: &str) -> String {
 fn point_choices(app: &SolveApp, m: &Member, sketch_section: bool) -> (Vec<String>, usize, Vec<String>, usize) {
     let names = point_names(app, m, sketch_section);
     let mut labels: Vec<String> = Vec::new();
-    if let Some(e) = m.library.as_ref().and_then(|id| library_profile(app, id)) {
+    if let Some(e) = m.library.as_ref().filter(|_| !sketch_section).and_then(|id| library_profile(app, id)) {
         let default = e.default_point.as_deref().unwrap_or("origin");
         labels.push(format!("{} ({})", tr("Default"), point_label(default)));
     }
     let offset = labels.len();
     labels.extend(names.iter().map(|n| point_label(n)));
-    // A library member placed by an anchor (no named point) shows that anchor, not Default.
-    let anchor_entry = || ANCHORS.get(m.anchor).filter(|_| m.anchor != 0).and_then(|a| names.iter().position(|x| x == a.0)).map(|i| i + offset);
+    // A library member placed by an anchor (no named point) shows that anchor, not Default: the
+    // origin too, once an offset or a `locate` is measured from it.
+    let moved = m.locate.is_some() || m.from_anchor.is_some();
+    let anchor_entry =
+        || ANCHORS.get(m.anchor).filter(|_| m.anchor != 0 || moved).and_then(|a| names.iter().position(|x| x == a.0)).map(|i| i + offset);
     let index = match &m.point {
         Some(n) => names.iter().position(|x| x == n).map_or(0, |i| i + offset),
         None if offset > 0 => anchor_entry().unwrap_or(0),
@@ -2141,12 +2169,13 @@ fn point_choices(app: &SolveApp, m: &Member, sketch_section: bool) -> (Vec<Strin
 
 /// Takes the Point row's entry: only a choice the user makes moves the member (drawing the row
 /// changes nothing), and a named point the profile no longer has is let go, as before.
-fn choose_point(app: &SolveApp, m: &mut Member, names: &[String], offset: usize, index: usize, before: usize) {
+fn choose_point(m: &mut Member, names: &[String], offset: usize, index: usize, before: usize) {
     let stale = m.point.as_ref().is_some_and(|n| !names.contains(n));
     if index == before && !stale {
         return;
     }
-    let library = m.library.as_ref().and_then(|id| library_profile(app, id)).is_some();
+    // Only a library profile's Default comes before the names.
+    let library = offset > 0;
     match index.checked_sub(offset).and_then(|i| names.get(i)) {
         // With a library profile, any point it names wins over its default.
         Some(name) if library => (m.anchor, m.point) = (0, Some(name.clone())),
@@ -2155,6 +2184,12 @@ fn choose_point(app: &SolveApp, m: &mut Member, names: &[String], offset: usize,
             None => (m.anchor, m.point) = (0, Some(name.clone())),
         },
         None => (m.anchor, m.point) = (0, None),
+    }
+    if library {
+        // The point chosen sits on the line, so what an offset moved the section by goes.
+        m.offset = Default::default();
+        m.offset_applied = Default::default();
+        (m.locate, m.locate_written, m.from_anchor) = (None, None, None);
     }
 }
 
@@ -2199,7 +2234,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
     // Offset A and B typed for the group shown are applied as the values are now; a named placement
     // point hides them and takes none, so what they hold is neither read nor checked.
     let applied;
-    let offsets = if m.point.is_some() { None } else { offset_mm(app, m)? };
+    let offsets = if m.point.is_some() || default_point_holds(app, m, inputs) { None } else { offset_mm(app, m)? };
     let m = match offsets {
         Some(off) => {
             let at = applied_locate(app, m, inputs, extra, off)?;

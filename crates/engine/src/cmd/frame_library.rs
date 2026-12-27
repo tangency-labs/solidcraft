@@ -260,16 +260,10 @@ fn apply(s: &Session, cmd: &str, e: &mut LibraryProfile, c: &Changes) -> Result<
     let r = e
         .resolve(|label, ex, kind| value(s, ex, kind).map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{label}`: {err}"))))
         .map_err(|err| bad(cmd, err.to_string()))?;
-    if r.regions.len() != 1 {
-        return Err(bad(
-            cmd,
-            format!("the section is {} separate pieces: a member's section is one piece (pick one with `profiles`)", r.regions.len()),
-        ));
-    }
-    if let Some(name) = &e.default_point {
-        library::find_point(&r.points, name).map_err(|err| bad(cmd, format!("`default_point`: {err}")))?;
-    }
-    Ok(())
+    e.check_member_section(&r).map_err(|err| match r.regions.len() {
+        1 => bad(cmd, err.to_string()),
+        _ => bad(cmd, format!("{err} (pick one with `profiles`)")),
+    })
 }
 
 /// The name is free in the library (ignoring case), apart from entry `except`.

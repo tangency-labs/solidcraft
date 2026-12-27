@@ -202,6 +202,28 @@ impl LibraryProfile {
         if let Some(name) = self.references().first() {
             return Err(invalid(format!("a library's profile can't use the design parameter `{name}`: give its sizes as numbers")));
         }
+        // Its sizes are numbers, so what a member needs of it can be checked here too.
+        let none = std::collections::BTreeMap::new();
+        let size = |label: &str, e: &Expr, kind| crate::eval::val(&none, e, kind).map_err(|err| invalid(format!("profile `{label}`: {err}")));
+        if let Some(e) = &self.stock_length
+            && !(size("Stock length", e, crate::expr::Kind::Length)? > 0.0)
+        {
+            return Err(invalid("`stock_length` must be a positive length"));
+        }
+        let resolved = self.resolve(size)?;
+        self.check_member_section(&resolved)
+    }
+
+    /// Checks that a member can be made from this profile, worked out as `resolved`: its section is
+    /// one piece, and its default point is one it has.
+    pub fn check_member_section(&self, resolved: &ResolvedProfile) -> Result<()> {
+        let pieces = resolved.regions.len();
+        if pieces != 1 {
+            return Err(invalid(format!("the section is {pieces} separate pieces: a member's section is one piece")));
+        }
+        if let Some(name) = &self.default_point {
+            find_point(&resolved.points, name).map_err(|err| invalid(format!("`default_point`: {err}")))?;
+        }
         Ok(())
     }
 
@@ -437,6 +459,19 @@ impl crate::Document {
     /// The library profile with id `id`.
     pub fn library_profile(&self, id: &str) -> Option<&LibraryProfile> {
         self.frame_profiles.iter().find(|p| p.id == id)
+    }
+
+    /// The built-in profile a member's section is made from, given directly or through the profile
+    /// library; none for a sketch, a drawn library section or a library profile that is gone.
+    pub fn built_in_profile<'a>(&'a self, profile: &'a frame::MemberProfile) -> Option<&'a ProfileSpec> {
+        match profile {
+            frame::MemberProfile::Library { profile } => Some(profile),
+            frame::MemberProfile::LibraryProfile { id } => match &self.library_profile(id)?.section {
+                LibrarySection::BuiltIn { profile } => Some(profile),
+                LibrarySection::Drawn { .. } => None,
+            },
+            frame::MemberProfile::Sketch { .. } => None,
+        }
     }
 
     /// The ids of the features whose members are made from library profile `id`.

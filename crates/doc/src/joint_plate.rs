@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, btree_map};
 
 use crate::expr::{Kind, Value};
-use crate::frame::{MemberProfile, Profile};
+use crate::frame::Profile;
 use crate::gusset::{Member, free_name, length};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result};
 use cad_values::Vec3;
@@ -289,7 +289,7 @@ fn member<'a>(
         return Err(invalid("not supported yet: a joint plate on members of another component"));
     }
     let rhs = || invalid("not supported yet: a joint plate takes rectangular hollow sections");
-    let MemberProfile::Library { profile } = profile else { return Err(rhs()) };
+    let Some(profile) = doc.built_in_profile(profile) else { return Err(rhs()) };
     let profile = profile.resolve(|name, e, kind| crate::eval::val(vals, e, kind).map_err(|err| invalid(format!("profile `{name}`: {err}"))))?;
     let Profile::RectTube { width, height, outer_radius: Some(outer_radius), .. } = profile.filled() else { return Err(rhs()) };
     let lines = match segments.entry(source.id) {

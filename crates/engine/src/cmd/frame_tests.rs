@@ -13670,3 +13670,62 @@ fn a_gap_to_a_slanted_sheet_with_a_sharp_corner_is_off_the_face() {
     let volume = f(&bar["volume_mm3"]);
     assert!((volume - 2025.0 * (200.0 - 10.0 * std::f64::consts::SQRT_2)).abs() < 1.0, "volume {volume}");
 }
+
+/// Members made from library profiles with the sections of `s`'s built-in ones, in their place.
+fn through_the_library(s: &mut Session) {
+    use solidcraft_doc::{FeatureKind, frame::MemberProfile};
+    let members: Vec<(u64, Value)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } => Some((f.id, serde_json::to_value(profile).unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert!(!members.is_empty());
+    for (feature, mut profile) in members {
+        // A standard size's name stands for its dimensions, which are given here.
+        profile.as_object_mut().unwrap().remove("size");
+        let r = run(s, "frame.library.add", json!({"name": format!("Stock {feature}"), "profile": profile}));
+        let id = r["profile"]["id"].as_str().unwrap().to_string();
+        if let Some(FeatureKind::FrameMember { profile, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) {
+            *profile = MemberProfile::LibraryProfile { id };
+        }
+    }
+    s.refresh();
+}
+
+/// A joint plate takes a rectangular hollow section from the profile library as it takes the same
+/// built-in one.
+#[test]
+fn joint_plate_takes_library_hollow_sections() {
+    let plates = |library: bool| {
+        let (mut s, mut members) = joint_plate_k("SHS 80x80x5");
+        if library {
+            through_the_library(&mut s);
+            members = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        }
+        let p = joint_plate_args(&s, &members);
+        let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+        joint_plate_bodies(&s, id)
+    };
+    assert_same_bodies(&plates(true), &plates(false));
+}
+
+/// A round tube from the profile library is coped as the same built-in one is.
+#[test]
+fn a_library_round_tube_is_coped() {
+    let coped = |library: bool| {
+        let mut s = Session::default();
+        round_stock(&mut s, "Tube", [0., 0., 0.], [200., 0., 0.], json!(40));
+        round_stock(&mut s, "Mate", [0., -100., 0.], [0., 100., 0.], json!(60));
+        if library {
+            through_the_library(&mut s);
+        }
+        run(&mut s, "frame.cope", json!({"member": "Tube", "tools": ["Mate"], "end": "start"}));
+        s.model.state().bodies.iter().map(|b| b.mesh().measure().volume).collect::<Vec<_>>()
+    };
+    let (library, built_in) = (coped(true), coped(false));
+    assert!(library.len() == 2 && library.iter().zip(&built_in).all(|(a, b)| rel(*a, *b) < 1e-9), "{library:?} vs {built_in:?}");
+}

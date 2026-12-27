@@ -240,6 +240,7 @@ fn prune_params(doc: &mut Document) {
             used.extend(m.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(solidcraft_doc::text_params::references));
         }
         used.extend(doc.sheet.rules.iter().flat_map(|r| r.fields()).flat_map(|(f, e, _)| solidcraft_doc::sheet::rule_references(f, e)));
+        used.extend(doc.frame_profiles.iter().flat_map(|p| p.references()));
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -2462,6 +2463,30 @@ mod tests {
         let cable = row(&mut new);
         assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
         assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
+    /// The sizes of a library profile its members are made from name parameters too.
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_library_profiles_name() {
+        let dir = folder("profile-parameters");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "deep", "expression": "10 mm"}));
+        run(&mut s, "frame.library.add", json!({"name": "Flat", "profile": {"kind": "bar", "width": 20, "height": "deep"}}));
+        let post = run(&mut s, "component.create", json!({"name": "Post"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch": "Path", "library": "Flat"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("post.solidcraft");
+        run(&mut s, "component.extract", json!({"component": post, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        // 20 x 10 x 100 mm, in thousandths of a mm³; it still follows the parameter there.
+        assert_eq!(volumes(&new).into_values().collect::<Vec<_>>(), [20_000_000]);
+        run(&mut new, "parameters.change", json!({"name": "deep", "expression": "15 mm"}));
+        assert_eq!(volumes(&new).into_values().collect::<Vec<_>>(), [30_000_000]);
     }
 
     /// Motion study curves and parameter keys name parameters too.

@@ -161,7 +161,8 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   Point is one of the bounding-box anchors (origin, centre, centroid, a corner or an edge middle):
   a named placement point (an angle's heel_inside, a channel's web_back, a library profile's
   default point) sits on the line exactly and hides them, so choose an anchor in Point to use
-  offsets again. Clicking or dragging a hot point in the view drops a named point the same way. The offsets are
+  offsets again. With a library profile every point in the list is a named one: drag the section in
+  the view to offset it, and Point then shows the anchor the offsets are measured from. Clicking or dragging a hot point in the view drops a named point the same way. The offsets are
   your intention: once typed (or set by an arrow or the marker in the view), changing a
   dimension of the profile, the **Point**, **Mirror** or **Angle** keeps them and moves the
   member to keep them (Bottom Middle with Offset B `50 mm` on a 40 mm tube, then a height of

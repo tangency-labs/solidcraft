@@ -3604,6 +3604,7 @@ fn group_bases(kind: &FeatureKind, default: &str, count: usize) -> Vec<String> {
 
 /// Nominal section and terminal datums, from the same transport the sweep uses.
 fn round_record(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     profile: &MemberProfile,
     at: Vec2,
@@ -3611,7 +3612,7 @@ fn round_record(
     path: &[solidcraft_feature_frames::frame_data::PieceData],
     straight_frame: Option<(Plane, f64)>,
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
-    let Some(tube) = round_tube(vals, profile)? else { return Ok(None) };
+    let Some(tube) = round_tube(doc, vals, profile)? else { return Ok(None) };
     tube_record(tube, at, turn, path, straight_frame)
 }
 
@@ -3623,9 +3624,10 @@ thread_local! {
     pub(crate) static TUBE_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The diameter and wall of `profile` when it is a library round tube; none for any other profile.
-fn round_tube(vals: &BTreeMap<String, Value>, profile: &MemberProfile) -> Result<Option<(f64, f64)>> {
-    let MemberProfile::Library { profile } = profile else { return Ok(None) };
+/// The diameter and wall of `profile` when it is a round tube, given directly or through the
+/// design's profile library; none for any other profile.
+fn round_tube(doc: &Document, vals: &BTreeMap<String, Value>, profile: &MemberProfile) -> Result<Option<(f64, f64)>> {
+    let Some(profile) = doc.built_in_profile(profile) else { return Ok(None) };
     #[cfg(test)]
     TUBE_RESOLVES.set(TUBE_RESOLVES.get() + 1);
     let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
@@ -3777,7 +3779,7 @@ fn stock_records(
         return vec![None; ids.len()];
     }
     // No other profile has a record, whatever its members' sections.
-    let Ok(Some(tube)) = round_tube(vals, profile) else { return vec![None; ids.len()] };
+    let Ok(Some(tube)) = round_tube(doc, vals, profile) else { return vec![None; ids.len()] };
     // One answer per line asked, in order: each member takes its own.
     let mut sections = untrimmed_member_sections(doc, vals, f, st, &lines).into_iter();
     ids.iter()
