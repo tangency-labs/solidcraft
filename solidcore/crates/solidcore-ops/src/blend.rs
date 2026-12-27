@@ -11495,8 +11495,12 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
-    /// Those of them that lie in part on a cone and in part on the cylinder above it.
-    pub open_cones: Vec<solidcore::blend::carried_face::ConeMouth>,
+    /// Those of them that lie in part on a cone and in part on the cylinder above it, each with its
+    /// outline as in `open_aside`.
+    pub open_cones: Vec<(
+        solidcore::blend::carried_face::ConeMouth,
+        Option<(solidcore_record::Plane, solidcore_record::Region2)>,
+    )>,
     /// The outlines on the face of what covers some of those: the blend is not open over them.
     pub aside_feet: Vec<solidcore_record::Region2>,
     /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
@@ -11557,6 +11561,15 @@ pub fn raised_ordered(
             .iter()
             .map(|f| mapped.faces.iter().position(|g| g == f))
             .collect();
+        let aside = |([x, y], region): &([Vec3; 2], _)| {
+            let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+            let plane = solidcore_record::Plane {
+                origin: r(carried.origin),
+                x: r(*x),
+                y: r(*y),
+            };
+            (plane, solidcore_convert::record_region2(region))
+        };
         Ok(raised
             .rims
             .iter()
@@ -11581,20 +11594,12 @@ pub fn raised_ordered(
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
-                open_aside: raised
-                    .open_aside
+                open_aside: raised.open_aside.iter().map(aside).collect(),
+                open_cones: raised
+                    .open_cones
                     .iter()
-                    .map(|([x, y], region)| {
-                        let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
-                        let plane = solidcore_record::Plane {
-                            origin: r(carried.origin),
-                            x: r(*x),
-                            y: r(*y),
-                        };
-                        (plane, solidcore_convert::record_region2(region))
-                    })
+                    .map(|(cone, outline)| (*cone, outline.as_ref().map(aside)))
                     .collect(),
-                open_cones: raised.open_cones.clone(),
                 aside_feet: raised
                     .aside_feet
                     .iter()

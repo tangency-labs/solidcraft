@@ -449,8 +449,13 @@ pub fn blend_over_holes<O: CarryOnOps>(
     // which leaves a ledge no wider than the hole leans over its mouth
     if made.is_err() && faces.iter().any(|(_, r)| !r.open_cones.is_empty()) {
         for (_, r) in &mut faces {
-            for cone in &mut r.open_cones {
-                cone.narrow = cone.radius;
+            for (mut cone, outline) in std::mem::take(&mut r.open_cones) {
+                if let Some(outline) = outline {
+                    r.open_aside.push(outline);
+                } else {
+                    cone.narrow = cone.radius;
+                    r.open_cones.push((cone, None));
+                }
             }
         }
         made = over_holes(ops, body, &faces, size, &blend);
@@ -632,7 +637,7 @@ fn opened<O: CarryOnOps>(
             }
             aside.extend(leaning);
         }
-        for cone in &raised.open_cones {
+        for (cone, _) in &raised.open_cones {
             let (plane, region) = cone_column(cone, room.below, room.room);
             aside.extend(ops.turned(&plane, &region).map_err(failed(what))?);
         }

@@ -645,8 +645,9 @@ pub struct Raised {
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
     pub open_aside: Vec<([Vec3; 2], Region2)>,
-    /// Those of them that lie in part on a cone and in part on the cylinder above it.
-    pub open_cones: Vec<ConeMouth>,
+    /// Those of them that lie in part on a cone and in part on the cylinder above it, each with its
+    /// outline as in `open_aside`, for a blend it can't be cut out of as it is.
+    pub open_cones: Vec<(ConeMouth, Option<([Vec3; 2], Region2)>)>,
     /// The outlines, square to the face, of what stands beside those holes and covers some of them
     /// ([`leaning_beside_a_foot`]): the blend is not open over these.
     pub aside_feet: Vec<Region2>,
@@ -1094,7 +1095,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         };
         if let Some(axis) = leans {
             if let Some(cone) = cone_mouth(k, b, piece, rim, axis, tol)? {
-                out.open_cones.push(cone);
+                out.open_cones.push((cone, outer));
                 continue;
             }
         }
