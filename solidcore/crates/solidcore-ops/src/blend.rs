@@ -5713,7 +5713,12 @@ fn blend_routes(
         // local models, and nothing else is tried; on any other edges the plan does not apply
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
-            wall_carried_down::round_ending_under_a_wall(body, asked, options)
+            wall_carried_down::round_ending_under_a_wall(
+                body,
+                asked,
+                options,
+                wall_carried_down::When::First,
+            )
         })? {
             return Ok(made);
         }
@@ -6064,6 +6069,57 @@ fn blend_routes(
                 }
             }
             last
+        }
+        other => other,
+    };
+    // the refusal of a round under a wall, where that construction does not build either
+    let mut under_a_wall = None;
+    let blended = match blended {
+        // (not upstream, #29160) a round refused whose contact point is off its face past the
+        // edge that touches a taller wall, though not under the wall's face at the touch point:
+        // it may be under the face that carries that wall on, so the round is trimmed by the wall
+        // carried down, as where that is certain ([`wall_carried_down::When`]). Before the
+        // attempts below, which know nothing of that wall
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.round_off_its_face_at_a_wall", || {
+                wall_carried_down::round_ending_under_a_wall(
+                    body,
+                    asked,
+                    options,
+                    wall_carried_down::When::BlendRefused,
+                )
+            }) {
+                Ok(Some(made)) => return Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Err(under) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    under_a_wall = Some(under);
+                    Err(refused)
+                }
+                Ok(None) => Err(refused),
+            }
         }
         other => other,
     };
@@ -6812,7 +6868,7 @@ fn blend_routes(
         }
         other => other,
     };
-    match blended {
+    let blended = match blended {
         // (not upstream) an outside and an inside round that overrun each other, one side
         // first. Bands that overlap on the wall between two edges closed on themselves (a low
         // round step's top edge and its foot) have no free ends to cross past, so
@@ -6908,6 +6964,21 @@ fn blend_routes(
             }
         }
         other => other,
+    };
+    match (blended, under_a_wall) {
+        // refused as too large, so that a caller that reduces the size looks for one that fits
+        (Err(refused), Some(under))
+            if !matches!(
+                refused,
+                Error::TooLarge { .. }
+                    | Error::Cancelled
+                    | Error::OutOfFuel { .. }
+                    | Error::ChangedMeanwhile
+            ) =>
+        {
+            Err(under)
+        }
+        (blended, _) => blended,
     }
 }
 
@@ -10855,6 +10926,10 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
+    pub unopened: bool,
+    /// The lids of the holes that something standing beside them covers in part.
+    pub covered: Vec<solidcore_record::Region2>,
     /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
     /// own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
@@ -10944,6 +11019,12 @@ pub fn raised_ordered(
                         };
                         (plane, solidcore_convert::record_region2(region))
                     })
+                    .collect(),
+                unopened: raised.unopened,
+                covered: raised
+                    .covered
+                    .iter()
+                    .map(solidcore_convert::record_region2)
                     .collect(),
                 open_wider: raised
                     .open_wider
