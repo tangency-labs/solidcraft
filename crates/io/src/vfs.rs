@@ -457,7 +457,36 @@ thread_local! {
 
 /// `dir` resolved, if it exists.
 fn canonical(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    std::fs::canonicalize(dir).ok()
+    canonicalize(dir).ok()
+}
+
+/// `std::fs::canonicalize`, with one spelling for a network share: Windows keeps the server and
+/// the share as they were typed, whatever their case, and compares them exactly.
+fn canonicalize(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    std::fs::canonicalize(path).map(one_share_spelling)
+}
+
+/// `p` with its server and share in lower case, when it is on a network share.
+fn one_share_spelling(p: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(text) = p.to_str() else { return p };
+    match share_of(text) {
+        Some((server, share, rest)) => std::path::PathBuf::from(format!(r"\\?\UNC\{}\{}\{rest}", server.to_lowercase(), share.to_lowercase())),
+        None => p,
+    }
+}
+
+/// The server, the share and the path below it of a network path (`\\server\share\x` or
+/// `\\?\UNC\server\share\x`), from its text alone; `None` for any other path and for one that
+/// names no server or share.
+fn share_of(path: &str) -> Option<(String, String, String)> {
+    let norm = path.replace('/', "\\");
+    let body = match norm.get(..8) {
+        Some(start) if start.eq_ignore_ascii_case(r"\\?\UNC\") => norm.get(8..)?,
+        _ => norm.strip_prefix(r"\\")?,
+    };
+    let mut parts = body.splitn(3, '\\');
+    let named = |s: Option<&str>| s.filter(|s| !matches!(*s, "" | "." | ".." | "?")).map(str::to_string);
+    Some((named(parts.next())?, named(parts.next())?, parts.next().unwrap_or("").to_string()))
 }
 
 /// The user's home folder, resolved.
@@ -673,7 +702,7 @@ impl PathScope {
     pub fn new_reporting(roots: impl IntoIterator<Item = std::path::PathBuf>) -> (PathScope, Vec<RejectedRoot>) {
         let mut out = PathScope::default();
         for r in roots {
-            match std::fs::canonicalize(&r) {
+            match canonicalize(&r) {
                 Ok(c) => {
                     if !out.roots.contains(&c) {
                         out.roots.push(c);
@@ -934,9 +963,10 @@ impl PathScope {
         };
         let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
         // Judged from the text before any filesystem call: resolving a UNC path would already
-        // make Windows connect out, and a device name opens the device.
+        // make Windows connect out, and a device name opens the device. Only a share that holds a
+        // folder of the scope is connected to: the user named it.
         if cfg!(windows)
-            && let Some(why) = windows_refusal(path)
+            && let Some(why) = self.text_refusal(path)
         {
             return Err(windows(why));
         }
@@ -951,8 +981,8 @@ impl PathScope {
         };
         // Judged again once resolved: a link or junction inside an allowed folder may lead to a
         // network share or a device even though the path given looked local.
-        if cfg!(windows) && !local_drive_path(&resolved) {
-            return Err(windows("only paths on a local drive"));
+        if cfg!(windows) && !local_drive_path(&resolved) && self.text_refusal(&resolved.to_string_lossy()).is_some() {
+            return Err(windows(OTHER_SHARE));
         }
         if !self.contains(&resolved) {
             return Err(refused());
@@ -961,6 +991,17 @@ impl PathScope {
             return Err(self.read_only_refusal(path, &resolved));
         }
         Ok(())
+    }
+
+    /// [`windows_refusal`], but for a path on a network share that holds a folder of the scope only
+    /// its names are judged (#28204). Text only: which folder of that share it is in is asked once
+    /// it is resolved.
+    fn text_refusal(&self, path: &str) -> Option<&'static str> {
+        let why = windows_refusal(path)?;
+        let Some((server, share, rest)) = share_of(path) else { return Some(why) };
+        let same = |(s, h, _): (String, String, String)| s.eq_ignore_ascii_case(&server) && h.eq_ignore_ascii_case(&share);
+        let named = self.roots.iter().filter_map(|r| share_of(r.to_str()?)).any(same);
+        if named { names_refusal(&rest) } else { Some(OTHER_SHARE) }
     }
 
     /// Whether the resolved path `p` lies inside a folder of the scope that may be written: one
@@ -993,7 +1034,7 @@ impl PathScope {
         let mut missing = given.parent()?;
         let existing = loop {
             let here = if missing.as_os_str().is_empty() { std::path::Path::new(".") } else { missing };
-            if let Ok(c) = std::fs::canonicalize(here) {
+            if let Ok(c) = canonicalize(here) {
                 break c;
             }
             if std::fs::symlink_metadata(here).is_ok() {
@@ -1012,6 +1053,9 @@ impl PathScope {
         })
     }
 }
+
+/// Why a path on a network share no folder of the scope is on is refused.
+const OTHER_SHARE: &str = "a network share is reached only through a folder on it that the user allowed, by the same server name";
 
 /// Whether a resolved path is on a local drive (`C:\…` or `\\?\C:\…`) with no `:` or device
 /// name in it. Always true off Windows, where these rules don't apply.
@@ -1055,6 +1099,12 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
     } else {
         &norm
     };
+    names_refusal(body)
+}
+
+/// Why Windows would not treat one of the names of `body` (a path below its drive or share, with
+/// `\` between them) as a plain file or folder.
+fn names_refusal(body: &str) -> Option<&'static str> {
     for name in body.split('\\').filter(|n| !n.is_empty()) {
         if name.contains(':') {
             return Some("`:` in a file name (alternate data streams)");
@@ -1514,12 +1564,12 @@ pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
 /// folder, which must exist; a symlink whose target is missing is refused (writing through it
 /// would land wherever it points).
 fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
-    match std::fs::canonicalize(path) {
+    match canonicalize(path) {
         Ok(p) => Ok(p),
         Err(e) if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(e) };
             let parent = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
-            Ok(std::fs::canonicalize(parent)?.join(name))
+            Ok(canonicalize(parent)?.join(name))
         }
         Err(e) => Err(e),
     }
@@ -1540,7 +1590,7 @@ fn resolve_new(path: &std::path::Path) -> Result<std::path::PathBuf> {
     let mut at = path;
     let mut missing = Vec::new();
     loop {
-        match std::fs::canonicalize(at) {
+        match canonicalize(at) {
             Ok(root) => return Ok(missing.iter().rev().fold(root, |root, name| root.join(name))),
             Err(error) if error.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(at).is_err() => {
                 let (Some(parent), Some(std::path::Component::Normal(name))) = (at.parent(), at.components().next_back()) else {
@@ -2238,6 +2288,83 @@ mod tests {
             assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{bad}: {e}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #28204: a folder on a network share that the user named lets paths on that share through to
+    /// the check of the folder, in any spelling of the server's and share's case. Any other share is
+    /// refused from the text, so nothing connects to it. Text only, so tested on every system.
+    #[test]
+    fn a_share_is_reached_only_through_a_folder_on_it() {
+        let scope = super::PathScope { roots: vec![r"\\?\UNC\nas\cad\jobs".into(), r"\\?\C:\work".into()], ..Default::default() };
+        for on_it in [r"\\nas\cad\jobs\x.sc", r"\\NAS\Cad\jobs\deep\x.sc", "//nas/cad/jobs/x.sc", r"\\?\UNC\nas\cad\jobs\x.sc", r"C:\work\x.sc"] {
+            assert_eq!(scope.text_refusal(on_it), None, "{on_it}");
+        }
+        for elsewhere in [
+            r"\\nas\private\x.sc",
+            r"\\nas.evil.example\cad\jobs\x.sc",
+            r"\\evil.example\cad\jobs\x.sc",
+            r"\\nas@80\cad\jobs\x.sc",
+            r"\\nas \cad\jobs\x.sc",
+            r"\\nas\..\cad\jobs\x.sc",
+            r"\\nas\\cad\jobs\x.sc",
+            r"\\nas",
+            r"\\.\UNC\nas\cad\jobs\x.sc",
+            r"\??\UNC\nas\cad\jobs\x.sc",
+            r"\\nas\cad\jobs\NUL",
+            r"\\nas\cad\jobs\x.sc:stream",
+            r"\\nas\cad\JOBS~1\x.sc",
+        ] {
+            assert!(scope.text_refusal(elsewhere).is_some(), "{elsewhere}");
+        }
+        // Without a folder on a share, no share at all.
+        let local = super::PathScope { roots: vec![r"\\?\C:\work".into()], ..Default::default() };
+        assert!(local.text_refusal(r"\\nas\cad\jobs\x.sc").is_some());
+        // A folder of a design joins on its own and opens no share.
+        let design = super::PathScope { design_roots: vec![r"\\?\UNC\nas\cad\jobs".into()], ..Default::default() };
+        assert!(design.text_refusal(r"\\nas\cad\jobs\x.sc").is_some());
+    }
+
+    /// #28204 on a real share, this computer's own: a folder named in the scope is read and written
+    /// by its share name in any case, while its neighbour and the same file by the server's
+    /// other name are refused. Skipped where the drive's share can't be reached.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_named_on_a_network_share_is_read_and_written() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-share-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("jobs")).unwrap();
+        std::fs::create_dir_all(base.join("private")).unwrap();
+        std::fs::write(base.join("jobs").join("a.sc"), "a").unwrap();
+        std::fs::write(base.join("private").join("b.sc"), "b").unwrap();
+        let text = base.to_string_lossy().to_string();
+        let (drive, below) = (&text[..1], &text[3..]);
+        let share = |server: &str, drive: &str, rest: &str| format!(r"\\{server}\{drive}$\{below}\{rest}");
+        let jobs = share("localhost", drive, "jobs");
+        if std::fs::read_dir(&jobs).is_err() {
+            eprintln!("skipped: {jobs} can't be reached");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let scope = super::PathScope::new([jobs.clone().into()]);
+        assert!(scope.rejected().is_empty(), "{:?}", scope.rejected());
+        let other_case = share("LOCALHOST", &drive.to_lowercase(), "jobs");
+        for path in [format!(r"{jobs}\a.sc"), format!(r"{other_case}\a.sc"), format!(r"{jobs}\new.sc")] {
+            scope.check(&path).and_then(|()| scope.check_write(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+        scope.check_new(&format!(r"{jobs}\new\deep.sc")).unwrap();
+        super::scoped(Some(scope.clone()), || {
+            super::write(&format!(r"{jobs}\new.sc"), b"new").unwrap();
+            assert_eq!(super::read(&format!(r"{jobs}\new.sc"), 100).unwrap(), b"new");
+        });
+        let outside = [
+            share("localhost", drive, r"private\b.sc"),
+            format!(r"{jobs}\..\private\b.sc"),
+            format!(r"\\127.0.0.1\{drive}$\{below}\jobs\a.sc"),
+            base.join("private").join("b.sc").to_string_lossy().to_string(),
+        ];
+        for path in outside {
+            assert_eq!(scope.check(&path).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A plugin names a file in a granted folder by the grant's name, judged from the text alone.
