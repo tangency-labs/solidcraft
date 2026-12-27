@@ -7598,7 +7598,7 @@ fn a_mirrored_copy_of_the_new_body_does_not_start_in_the_old_ones_material() {
 /// for a new body and for a rename: the history is rolled on a copy.
 #[test]
 fn moving_a_body_aside_leaves_driven_parts_where_they_are() {
-    for rename in [false, true] {
+    for rename in [true, false] {
         let (mut s, _) = spacer_gone(false);
         for (part, x) in [("A", 200), ("B", 230)] {
             run(&mut s, "component.create", json!({"name": part}));
