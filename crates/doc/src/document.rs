@@ -4002,6 +4002,10 @@ pub enum FeatureKind {
         bends: Vec<Position>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
+        /// When set, each bend modelled with its radius keeps it, in place of the rule's: a part
+        /// whose corners are bent at several radii unfolds each at its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_radii: bool,
     },
     /// Plastic boss: a round post on a face (draft, root fillet, hole, ribs).
     Boss {
@@ -4293,6 +4297,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A surface body turned about an axis from open curve chains and the boundaries of
     /// profiles: walls only, no caps; a full turn that closes them is a closed surface body
@@ -4516,6 +4524,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature
@@ -4588,6 +4600,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -5040,19 +5056,28 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
+        /// Keep the mesh body beside the solid instead of the solid taking its place
+        /// (`format/pending/mesh-replace-source.rs`). Off in designs from before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_mesh: bool,
         /// Parts of the mesh that run through each other keep their own faces instead of being
         /// united: the conversion of designs from before format 101, whose features name those
         /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         parts_apart: bool,
     },
-    /// Derive a reduced mesh without changing its upstream source.
+    /// A reduced mesh. The source's own feature is never changed.
     MeshReduce {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         triangle_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
+        /// The reduced mesh takes the source body's place and name, the source left in the timeline
+        /// only; otherwise it is a copy beside the source (`format/pending/mesh-replace-source.rs`).
+        /// Off in designs from before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_source: bool,
     },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
@@ -6835,7 +6860,7 @@ impl FeatureKind {
         }
     }
 
-    /// Short type name (timeline tooltip, `inspect`).
+    /// Short type name, as scripts read it (`inspect`); tooltips show a label in words instead.
     pub fn type_name(&self) -> &'static str {
         match self {
             FeatureKind::NewerFileFeature { .. } => "NewerFileFeature",

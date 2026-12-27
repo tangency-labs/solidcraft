@@ -281,6 +281,26 @@ fn an_extension_follows_a_curve_in_a_moved_part() {
     is(&opened, 640.0, "opened");
 }
 
+/// The other way about: the sheet lies in the part `Part`, moved after it was extended from the root up to the
+/// curve there. Its edge stays the one picked and its new edge stays on the curve, x = 27: 540, then with the
+/// sheet from x = -3 on 30 x 20 = 600, and from x = 2 on 25 x 20 = 500, and the same opened.
+#[test]
+fn an_extension_stays_up_to_the_curve_as_its_sheets_part_moves() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    sheet(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    line_at_l(&mut s, 0.0);
+    run(&mut s, "surface.extend", extend(json!({})));
+    is(&s, 540.0, "as made");
+    for (by, want) in [(-3, 600.0), (5, 500.0)] {
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [by, 0, 0]}));
+        is(&s, want, "the part moved");
+        let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        is(&opened, want, "opened");
+    }
+}
+
 /// `extend-up-to-curve-0.72.0.sc` was saved by SolidCraft 0.72.0: the sheet's edge x = 20 extended up to the
 /// plane x = 27, 540, and a sketch `Curve` with a line on x = 31, before Extend took a curve. Opened and
 /// rebuilt it is that 540 still, and its edge, now at x = 27, extends up to the line: 31 · 20 = 620.
