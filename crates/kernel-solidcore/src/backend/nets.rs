@@ -238,8 +238,8 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
 
 /// `body` with its cut faces on surfaces of their own ([`ControlNets::own_surfaces`]): the record
 /// solidcore makes taken back as a body, its history the identity with those faces modified. The
-/// faces keep their places, so what the body says of itself by face, and the lines it was split
-/// along, stay; a face on a new surface no longer has the source its old one was made from.
+/// faces keep their places, so the body's colour and paint, its unchecked faces and the lines it was
+/// split along stay; a face on a new surface no longer has the source its old one was made from.
 fn own_surfaces(body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
     if body.is_mesh() {
         return Ok((None, OwnSurfaces::default()));
@@ -259,7 +259,13 @@ fn own_surfaces(body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces
         let kept = sources.iter().enumerate().map(|(i, s)| if done.made.contains(&i) { None } else { s.clone() });
         std::sync::Arc::new(kept.collect())
     });
-    let result = result.with_face_sources(sources).inherit_regularization_protection(body).inherit_split_lines(&[body]);
+    let result = result
+        .with_unchecked_faces(body.unchecked_faces())
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_face_sources(sources)
+        .inherit_regularization_protection(body)
+        .inherit_split_lines(&[body]);
     Ok((Some(result), done))
 }
 
@@ -734,6 +740,46 @@ mod tests {
         assert_eq!(Solidcore.face_net(&b, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
         assert_eq!(Solidcore.face_net(&c, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
         assert!(Solidcore.face_net(&c, 0, MAX_NET_POINTS).is_ok());
+    }
+
+    /// A cubic wall 10 mm high split level at z = 4: a sheet of two faces, both trims of the wall.
+    fn split_wall() -> crate::Body {
+        let wave = [[0.0, 0.0], [10.0, 10.0], [20.0, -10.0], [30.0, 0.0]];
+        let net = solidcraft_kernel_api::nets::NetInput {
+            degree: [3, 1],
+            knots: None,
+            points: wave.iter().map(|&[x, y]| vec![[x, y, 0.0], [x, y, 10.0]]).collect(),
+            weights: None,
+        };
+        let (wall, _) = Solidcore.sheet_from_net(&net).unwrap();
+        let level = solidcore_record::Plane::new(Vec3::new(0.0, 0.0, 4.0), Vec3::X, Vec3::Y).unwrap();
+        let split = crate::split_faces(&wall, &[0], &crate::SplitTool::Plane(level)).unwrap();
+        assert_eq!(split.face_count(), 2);
+        split
+    }
+
+    /// Giving faces surfaces of their own changes no more than the surfaces: the body's colour, its
+    /// paint (the opacity, the names and each face's own colour), its split lines and its unchecked
+    /// faces are the input's.
+    #[test]
+    fn own_surfaces_keep_the_body_s_colour_and_paint() {
+        let face = |face, color| crate::FacePaint { face, color, opacity: 0.8, name: Some("Accent".into()) };
+        let paint = crate::Paint {
+            opacity: 0.5,
+            faces: vec![face(0, [1.0, 0.0, 0.0]), face(1, [0.0, 0.0, 1.0])],
+            name: Some("Body grey".into()),
+            layer: Some("Walls".into()),
+        };
+        let b = split_wall().with_color(Some([0.25, 0.5, 0.75])).with_paint(Some(paint)).with_unchecked_faces(vec![1]);
+        let (own, done) = Solidcore.own_surfaces(&b, &[0, 1]).unwrap();
+        assert_eq!((done.made, done.left), (vec![0, 1], vec![]));
+        let own = own.unwrap();
+        assert_eq!(own.color(), Some([0.25, 0.5, 0.75]));
+        assert!(b.paint().is_some_and(|p| p.faces.len() == 2));
+        assert_eq!(own.paint(), b.paint());
+        assert_eq!(own.unchecked_faces(), vec![1]);
+        assert_eq!(own.split_lines(), b.split_lines());
+        assert!((0..2).all(|f| Solidcore.face_net(&own, f, MAX_NET_POINTS).is_ok_and(|net| !net.trimmed)));
     }
 
     /// solidcraft#32946's review: a cancelled or out-of-fuel sheet is passed on as stopped work,

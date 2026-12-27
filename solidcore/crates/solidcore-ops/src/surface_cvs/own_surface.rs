@@ -5,7 +5,7 @@
 //! ([`solidcore::eval::own_surface`]: the same surface at every parameter) and the face is then
 //! the whole of its surface. Only the face's own surface, box and pcurves change: every edge with
 //! its curve, every vertex, the other faces and the topology are the record's. Ops picks the faces,
-//! has the kernel prove every moved pcurve on its edge ([`GapFace`]) and puts the answer in the
+//! has the kernel prove every pcurve on its edge ([`GapFace`]) and puts the answer in the
 //! record. Which faces a cut made is the caller's to say, from its history: two faces with the same
 //! numbers may be two faces all the same, and one moved and moved back may have others.
 
@@ -18,7 +18,7 @@ use solidcore::eval::Curve2 as KernelCurve2;
 use solidcore_convert::{curve2, record_curve2, record_surface, surface};
 use solidcore_record::brep::{Brep, Face, Loop};
 
-use super::{solid_verdict, stays_solid, untrimmed_face, Direction, Surface};
+use super::{clamped, solid_verdict, stays_solid, untrimmed_face, Direction, Surface};
 use crate::body::{backward_sheet_faces, Body};
 use crate::curve_gap::{stated_gap_floor, GapFace};
 use crate::sweep::Curve;
@@ -30,8 +30,9 @@ use crate::{Error, Result};
 pub struct OwnSurfaces {
     /// The faces put on a surface of their own.
     pub made: Vec<usize>,
-    /// The trimmed spline faces left on their whole surface: the face has a hole, or an edge that
-    /// is not proved to follow a parameter line within its tolerance.
+    /// The trimmed spline faces left on their whole surface: the face has a hole, an edge that is
+    /// not proved to follow a parameter line within its tolerance, or a whole direction of a
+    /// surface on periodic (or other unclamped) knots, which no net edit takes.
     pub left: Vec<usize>,
 }
 
@@ -90,11 +91,44 @@ fn trimmed_spline(face: &Face) -> bool {
         && untrimmed_face(face).is_err()
 }
 
+/// Whether `surface` is a spline whose knots are clamped both ways, as every net edit asks
+/// ([`super::FaceNet::edit_refusal`]; periodic knots are not clamped).
+fn clamped_both_ways(surface: &Surface) -> bool {
+    let (u, v, rows, cols) = match surface {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (
+            u_knots,
+            v_knots,
+            points.len(),
+            points.first().map_or(0, Vec::len),
+        ),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (
+            u_knots,
+            v_knots,
+            homogeneous.len(),
+            homogeneous.first().map_or(0, Vec::len),
+        ),
+        _ => return false,
+    };
+    [(u, rows), (v, cols)].into_iter().all(|(knots, count)| {
+        let degree = knots.len().checked_sub(count + 1);
+        degree.is_some_and(|degree| clamped(knots, degree))
+    })
+}
+
 /// `body` with each of its faces `cut` that is a trimmed spline face, and whose loop runs once
 /// round a box of its surface's parameters, on the surface over that box: the same points at the
 /// same parameters, a net of the face's own. Faces, edges, vertices and loops keep their places,
 /// and every edge its curve and tolerance: a face with a pcurve that would lie off its edge on the
-/// new surface keeps its trim. A face of `cut` on any other surface, or the whole of its own, is
+/// new surface keeps its trim, and so does one whose net would still have periodic knots (a closed
+/// surface cut across only). A face of `cut` on any other surface, or the whole of its own, is
 /// left as it is; every other one is in the answer, made or left. No other face changes.
 ///
 /// # Errors
@@ -139,7 +173,8 @@ fn not_cancelled() -> Result<()> {
 }
 
 /// `face` of `body` on the surface over its own box; `None` where its loop is no such box (it has a
-/// hole, or no loop of edges), or a pcurve put on its side is not proved to stay on its edge.
+/// hole, or no loop of edges), its net would not be clamped both ways, or a pcurve is not proved on
+/// its edge.
 ///
 /// # Errors
 /// Those of [`own_surfaces`].
@@ -155,15 +190,18 @@ fn on_its_own(body: &Brep, face: &Face) -> Result<Option<Face>> {
     let mut made = face.clone();
     made.surface = record_surface(own.surface).map_err(|_| Error::Argument)?;
     made.domain = own.domain;
+    // The kernel keeps the knots of a direction the face has the whole of.
+    if !clamped_both_ways(&made.surface) {
+        return Ok(None);
+    }
     // The kernel bounds how far the move takes a pcurve's image, and not how far that was from its
-    // edge: the two add up, and the edge's tolerance holds their sum or the face stays a trim.
+    // edge: the two add up, and the edge's tolerance holds their sum or the face stays a trim. A
+    // pcurve that did not move is proved too: the cut net's points are rounded, so its image is not
+    // the old one to the last digit. Asked only of the faces cut, once for each of their edges.
     let mut on_new = None;
     if let [Loop::Edges { edges }] = made.loops.as_mut_slice() {
         for (used, pcurve) in edges.iter_mut().zip(own.pcurves) {
             let pcurve = record_curve2(pcurve);
-            if pcurve == used.pcurve {
-                continue;
-            }
             let edge = usize::try_from(used.edge)
                 .ok()
                 .and_then(|e| body.edges.get(e))

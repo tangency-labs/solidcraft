@@ -91,7 +91,7 @@ fn on_own_surfaces(mb: &ModelBody, body: Body) -> ModelBody {
 }
 
 /// Why a face keeps the whole surface.
-const WHY: &str = "a face keeps the whole surface unless one loop bounds it, each edge along a parameter line of the surface within its tolerance";
+const WHY: &str = "a face keeps the whole surface unless one loop bounds it, each edge along a parameter line of the surface within its tolerance, and its net has no periodic knots left";
 
 /// What to say of `left` pieces of a Split at Knot that keep the whole surface: that command has no
 /// option that shrinks one.

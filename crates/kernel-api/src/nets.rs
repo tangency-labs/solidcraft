@@ -834,8 +834,9 @@ impl NetSheetRefused {
 pub struct OwnSurfaces {
     /// The faces put on a surface of their own.
     pub made: Vec<usize>,
-    /// The trimmed B-spline faces left on their whole surface: the face has a hole, or an edge
-    /// that is not proved to follow a parameter line of it within its tolerance.
+    /// The trimmed B-spline faces left on their whole surface: the face has a hole, an edge that
+    /// is not proved to follow a parameter line of it within its tolerance, or a whole direction of
+    /// a surface on periodic (or other unclamped) knots, which no net edit takes.
     pub left: Vec<usize>,
 }
 
