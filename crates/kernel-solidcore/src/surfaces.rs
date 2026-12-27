@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{FurtherSide, KernelError, OffsetKeptApart, OtherThere, Result, ShortSides, record};
+use crate::{FurtherSide, KernelError, OffsetKeptApart, Result, ShortSides, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),

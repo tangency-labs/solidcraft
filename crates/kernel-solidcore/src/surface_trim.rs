@@ -1178,9 +1178,10 @@ fn other_cut_by(
 /// ([`left_short`]): one neither of whose surfaces runs on (`runs`, [`tool_runs_on`]: the other of
 /// one that does is trimmed by all of it, wherever its sheet ends, as it always was). Where only
 /// one of the two stopped short (`both` false), one of `further` left short names such a side
-/// already. Nor where the nearest side alone is asked for.
+/// already, but for an end that couldn't be extended alone ([`left_alone`]), which this may tell
+/// better. Nor where the nearest side alone is asked for.
 fn asks_left_short([a_runs, b_runs]: [bool; 2], both: bool, further: &[FurtherSide], sides: ShortSides) -> bool {
-    sides == ShortSides::Every && !a_runs && !b_runs && (both || further.iter().all(|side| side.left_short.is_none()))
+    sides == ShortSides::Every && !a_runs && !b_runs && (both || further.iter().all(|side| side.left_short.is_none() || left_alone(side)))
 }
 
 /// Whether a trim extended a surface at a side besides the nearest.
@@ -1471,8 +1472,8 @@ pub(crate) fn near_reach([a, b]: [&Body; 2]) -> f64 {
 /// note for each. It is told by extending it, so a side that only leans toward the other says
 /// nothing. Not of the sides at `told`, which the trim says itself. Of `further`, one that couldn't
 /// be extended alone ([`left_alone`]) but would meet a side of the other, both extended, is said
-/// here instead, and taken out of it. Only a stop is an error: the trim stands, and what can't be
-/// measured is said.
+/// here instead, and marked so in it ([`OtherThere::Free`]). Only a stop is an error: the trim
+/// stands, and what can't be measured is said.
 fn left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut Vec<FurtherSide>) -> Result<Vec<String>> {
     match sides_left_short(bodies, one, now, told, further) {
         Err(e) if !halted(&e) => Ok(vec![format!("whether another side of the surfaces is left short can't be measured: {}", said(&e))]),
@@ -1501,7 +1502,9 @@ fn sides_left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &
         match met {
             Ok(Some(_)) => {
                 say("first", "second", &at_a, None);
-                further.retain(|side| !left_alone(side) || !side.at.is_some_and(|p| at_a.contains(&p) || at_b.contains(&p)));
+                for side in further.iter_mut().filter(|side| left_alone(side) && side.at.is_some_and(|p| at_a.contains(&p) || at_b.contains(&p))) {
+                    side.there = OtherThere::Free;
+                }
             }
             Err(e) if halted(&e) => return Err(e),
             Ok(None) | Err(_) => {
@@ -5004,7 +5007,15 @@ mod tests {
         let (ka, kb) = (TrimKeep::Side(Vec3::new(0.0, 8.0, 5.0)), TrimKeep::Side(Vec3::new(0.0, 0.0, 5.0)));
         let (tb, ta, also, swapped) = mutual_trim_noted(&b, &a, kb, ka, true, ShortSides::Every, false).unwrap();
         let (sa, sb, further, note) = mutual_trim_noted(&a, &b, ka, kb, true, ShortSides::Every, false).unwrap();
-        assert!(further.is_empty() && also.is_empty(), "said once, in the note: {further:?} {also:?}");
+        // It is told as a side of the arch too, but said once, in the note. A trim of more surfaces,
+        // which doesn't show those notes, says it by the bodies' names.
+        for (told, name) in [(further, "first"), (also, "second")] {
+            let [side] = told.as_slice() else { panic!("{told:?}") };
+            assert_eq!((side.surface, side.there, side.note()), (name, OtherThere::Free, None));
+            assert!(side.at.is_some_and(|p| near(p, Vec3::new(-5.0, 2.0, 5.0))), "{side:?}");
+            let named = side.note_between("`Arch`", "`Floor`").unwrap();
+            assert!(named.contains("(-5.000, 2.000, 5.000) heads toward `Floor` too, as `Floor` does there"), "{named}");
+        }
         for (ta, tb, note, at) in [(sa, sb, note, "(-5.000, 2.000, 5.000)"), (ta, tb, swapped, "(-3.000, 0.000, 5.000)")] {
             assert!(rel(area(&ta), 240.0) < 1e-6 && rel(area(&tb), 80.0) < 1e-6, "{} {}", area(&ta), area(&tb));
             let note = note.join("; ");

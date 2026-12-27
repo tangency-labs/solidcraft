@@ -12839,6 +12839,57 @@ mod tests {
         one_surface(&s, "Arch", 5, 10.0 * (2.0 * (8.0 - y(5.0)) + 10.0 + 250.0 * (g(0.24) - g(0.2))), "three sheets");
     }
 
+    /// Three sheets trimmed by each other, y = 2…8, one of which an end is left short of another and
+    /// joined to none (#36989, #37815): in x and z, `Hook` from (−7, 1) to (0, 8) and on along the arc
+    /// about (3, 5) of radius 3√2 to (6, 2), whose circle stays above z = 5 − 3√2 > 0; the ground
+    /// z = 0, x −20…20; and the shelf x = −4, z −5…10. Kept are the hook right of the shelf,
+    /// 6 (4√2 + 3√2 π), the ground there, 6 · 24, and the shelf between the two, 6 · 4. The warning
+    /// says once, though each two are trimmed twice, that the hook's end at (6, 5, 2) hangs over the
+    /// ground, by the bodies' names; whether stitched or not, and whichever is first.
+    #[test]
+    fn a_trim_of_three_sheets_says_which_end_is_left_short_of_which() {
+        let areas = [6.0 * 2.0_f64.sqrt() * (4.0 + 3.0 * std::f64::consts::PI), 144.0, 24.0];
+        let keeps = [json!([0, 5, 8]), json!([0, 5, 0]), json!([-4, 5, 2])];
+        let names = ["Hook", "Ground", "Shelf"];
+        for order in [[0, 1, 2], [1, 0, 2]] {
+            for stitch in [false, true] {
+                let mut s = Session::default();
+                let plane = json!({"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+                run(&mut s, "sketch.create", json!({"name": "SH", "plane": plane}));
+                run(&mut s, "sketch.line", json!({"points": [[-7, 1], [0, 8]], "ids": ["h1"]}));
+                run(&mut s, "sketch.arc.center_point", json!({"center": [3, 5], "start": [0, 8], "sweep": -180, "id": "h2"}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "SH", "curves": ["h1", "h2"], "distance": 6, "body_name": "Hook"}));
+                for (name, ends) in [("Ground", [[-20, 0], [20, 0]]), ("Shelf", [[-4, -5], [-4, 10]])] {
+                    run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": plane}));
+                    run(&mut s, "sketch.line", json!({"points": ends, "ids": ["g1"]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["g1"], "distance": 6, "body_name": name}));
+                }
+                let [body, with @ ..] = order;
+                let params = json!({
+                    "body": names[body], "keep": keeps[body], "with": with.map(|k| names[k]), "keep_with": with.map(|k| keeps[k].clone()),
+                    "extend": true, "stitch": stitch,
+                });
+                let out = run(&mut s, "surface.trim", params);
+                let case = format!("{} first, stitch {stitch}", names[body]);
+                if stitch {
+                    one_surface(&s, names[body], 4, areas.iter().sum(), &case);
+                } else {
+                    for (name, want) in names.iter().zip(areas) {
+                        assert!((area(&s, name) - want).abs() < 1e-6 * want, "{case}: {name} {} against {want}", area(&s, name));
+                    }
+                }
+                let warning = out["warning"].as_str().unwrap_or_default();
+                assert!(
+                    warning.contains("`Hook` is not extended at every side: its side at (6.000, 5.000, 2.000) heads toward `Ground` too"),
+                    "{case}: {out}"
+                );
+                assert_eq!(warning.matches("left short").count(), 1, "{case}: {out}");
+            }
+        }
+    }
+
     /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else
     /// longer) and an arch whose ends stop short of it by very different amounts: radius 5 about
     /// z = 4, from −50° (z = 4 − 5 sin 50° ≈ 0.17) over the top to 150° (z = 6.5), along
