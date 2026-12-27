@@ -199,7 +199,7 @@ impl RepairedImports {
             let left = kernel::ImportReport { issues, ..(**report).clone() };
             let warning = crate::eval::import_warning(&left.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
             // A check still running is kept: it is settled into the import as read.
-            let left = (!left.issues.is_empty() || !left.checks.is_empty()).then(|| Arc::new(left));
+            let left = (left.says_something() || !left.checks.is_empty()).then(|| Arc::new(left));
             let was = (std::mem::replace(&mut r.warning, warning), std::mem::replace(&mut r.import_report, left));
             self.read.entry(id).or_insert(was);
         }
@@ -339,8 +339,7 @@ mod tests {
         assert!(body_issues(&model, &body).is_empty());
     }
 
-    #[test]
-    fn kernel_body_import_issues_attributes_each_lump_separately() {
+    fn two_parts_with_one_note(kind: IssueKind, faces: usize, detail: &str) -> Model {
         use kernel::api::Vec3;
         use std::sync::Arc;
 
@@ -352,13 +351,13 @@ mod tests {
                 name: "Defective".into(),
                 body: &defective,
                 issues: vec![ImportIssue {
-                    kind: IssueKind::FaceLeftOut,
+                    kind,
                     item: Some(2),
                     part: "Defective".into(),
                     paths: Vec::new(),
-                    faces: 1,
+                    faces,
                     times: 1,
-                    detail: "solid 'Defective': left out 1 face".into(),
+                    detail: detail.into(),
                 }],
             },
         ];
@@ -377,6 +376,52 @@ mod tests {
         let mut model = Model::default();
         model.evaluate(&doc);
         assert_eq!(model.state().bodies.len(), 2);
+        model
+    }
+
+    #[test]
+    fn repairing_the_only_part_with_a_note_keeps_the_other_parts_file_hole() {
+        use kernel::api::import::BodyHoles;
+        use kernel::api::record::step::holes::{HoleKind, HoleSize, StatedHole};
+
+        let mut model = two_parts_with_one_note(IssueKind::NeedsRepair, 0, "solid 'Defective': needs repair");
+        let result = &mut model.results[0];
+        assert!(result.warning.is_some());
+        let report = Arc::make_mut(result.import_report.as_mut().unwrap());
+        assert!(report.checks.is_empty());
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].item, Some(2));
+        let hole = StatedHole {
+            id: 201,
+            name: "B1".into(),
+            record: "BASIC_ROUND_HOLE".into(),
+            kind: HoleKind::Simple,
+            diameter: Some(HoleSize { value: 4.0, tolerance: None }),
+            depth: None,
+            through: Some(true),
+            bottom: None,
+            steps: vec![],
+            cone: None,
+            taper: None,
+            placement: None,
+            faces: vec![],
+            findings: vec![],
+        };
+        let other = BodyHoles { index: 0, item: 1, holes: vec![hole] };
+        report.holes.bodies.push(other.clone());
+
+        let mut repaired = RepairedImports::default();
+        repaired.parts.insert((result.id, 2), true);
+        repaired.apply(std::slice::from_mut(result));
+        assert!(result.warning.is_none());
+        let left = result.import_report.as_ref().expect("the file still describes a hole on part 1");
+        assert!(left.issues.is_empty());
+        assert_eq!(left.holes.bodies, [other]);
+    }
+
+    #[test]
+    fn kernel_body_import_issues_attributes_each_lump_separately() {
+        let model = two_parts_with_one_note(IssueKind::FaceLeftOut, 1, "solid 'Defective': left out 1 face");
         let b0 = &model.state().bodies[0].body;
         let b1 = &model.state().bodies[1].body;
 
