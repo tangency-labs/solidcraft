@@ -425,6 +425,18 @@ along x and y and differ only along the diagonal. A sampled check is not a proof
 definitions (two quadrics by their coefficients, a definition against its own copy by identity, a
 B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
 
+**Walls a hair apart.** Two parallel planes, or the walls of two cylinders of about one radius on
+parallel axes, that stand farther apart than the coincidence tolerance are two places, but some steps
+still take what lies within the sum of both operands' tolerances for one. Before the faces are paired,
+both operands are read at an eighth of that distance, where each passes its check there
+(`distinct_parallel_planes`, `distinct_parallel_cylinders`, `boolean/operand_tolerances.rs`). Two such
+cylinders, as a rod through a bore of its own radius, cross in two lines and leave a crescent on
+either side, whose thickness is the distance taken. The lines run nearly along both walls, so where a
+seam lies beside one of them the finer tolerance parts what the wider one took for one line, and the
+boolean is refused. It then runs once more at the operands' own tolerances (`without_the_gap`,
+`solidcore-ops/src/boolean.rs`), and only that entry point reads the cylinders' distance (test
+`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`).
+
 **Near-coincident strips.** Two planar faces crossing at a small angle θ meet in a line fixed only
 to tol / sin θ. The crossing is no event when, on each side of it, one of the two faces lies over its
 whole boundary within the intersection tolerance of the other face's plane. Then the two faces lie

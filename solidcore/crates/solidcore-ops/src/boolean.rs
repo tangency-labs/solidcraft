@@ -20,8 +20,8 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, matched_tolerances_or_without_planes, sized_tolerances, CoarserTolerance,
-    WithoutPlanes,
+    matched_tolerances, matched_tolerances_or_without_gap, sized_tolerances, CoarserTolerance,
+    WithoutGap,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -382,12 +382,12 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
+        let without_gap = matched_tolerances_or_without_gap(k, &mut ca, &mut cb)?;
         let mut done = matched_pair(k, ca, cb, op, expect, contract);
-        // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
+        // (#37439) A gap of theirs tightened both bodies and that boolean is refused, or its body
         // is not sound: once more without it. Only a sound body with every piece is taken. Not
         // inside a later try of another kind, or the tries would multiply.
-        if let Some(without) = without_planes {
+        if let Some(without) = without_gap {
             if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
                 match without_the_gap(k, without, op, expect) {
                     Ok(Some(body)) => done = Ok(body),
@@ -435,8 +435,8 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
     })
 }
 
-/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
-/// tightened them, where that gives a body that is proved and passes the check
+/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes or
+/// two cylinder walls tightened them, where that gives a body that is proved and passes the check
 /// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
 /// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
 /// tolerance the boolean can miss a wedge that starts a hair inside the tool.
@@ -445,7 +445,7 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
 /// The kernel's, from the matching, the boolean and the checks.
 fn without_the_gap(
     k: &mut Kernel,
-    operands: WithoutPlanes,
+    operands: WithoutGap,
     op: BooleanOp,
     expect: Expect,
 ) -> KernelResult<Option<Done>> {

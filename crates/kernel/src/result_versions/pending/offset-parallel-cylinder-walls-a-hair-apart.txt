@@ -1,0 +1,1 @@
+offset: two cylinder walls of one radius whose parallel axes are more than 0.00001 and under 0.00008 mm apart are two walls (tangency-labs/solidcore#3745)
