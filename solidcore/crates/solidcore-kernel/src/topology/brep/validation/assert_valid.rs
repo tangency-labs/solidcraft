@@ -75,6 +75,37 @@ use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
+/// Gather independent geometry checks in input order. A missing result falls
+/// back to the serial walk. Ordinary failures are reported at the entity's
+/// position in that walk. An unported step is left to it too, so that whatever
+/// the walk finds or fails on first still comes first; only a cancel stops here.
+fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
+    k: &Kernel,
+    work: &[T],
+    check: impl Fn(&Kernel, &T) -> (Id, Result<Value>) + Sync,
+) -> Result<BTreeMap<Id, Result<Value>>> {
+    let mut out = BTreeMap::new();
+    if work.len() < 4 {
+        return Ok(out);
+    }
+    if let Some(results) = crate::beside::work_beside(k, work.len(), |wk, i| {
+        work.get(i).map(|item| check(wk, item))
+    }) {
+        for (result, counted) in results {
+            k.work_counters.add_counted(&counted);
+            let Some((id, result)) = result else { continue };
+            match result {
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(err) if err.is_unported_or_cancelled() => {}
+                other => {
+                    out.insert(id, other);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The existing virtual curve check for owned geometry outside an edge or UV trim.
 /// A curve-bounded surface uses it for its contained 3D and UV boundary curves.
 pub(crate) fn standalone_curve_assert_valid(
@@ -519,7 +550,7 @@ pub fn check_brep_local(
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
     for f in face_list {
         k.check_cancelled(OP)?;
-        ok &= face::face(k, b, &mut cx, f)?;
+        ok &= face::face(k, b, &mut cx, f, None)?;
     }
     for l in loop_list {
         k.check_cancelled(OP)?;
@@ -527,7 +558,7 @@ pub fn check_brep_local(
     }
     for e in edge_list {
         k.check_cancelled(OP)?;
-        ok &= edge::edge(k, b, &mut cx, e)?;
+        ok &= edge::edge(k, b, &mut cx, e, None)?;
     }
     for v in vertex_list {
         k.check_cancelled(OP)?;
