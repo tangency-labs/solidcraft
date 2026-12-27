@@ -17,6 +17,7 @@ Before the first build call, write a table: what must be true, the command that 
 - `expect {bodies, bbox}` on `batch` (a one-step `batch` for a single command; `call_command` does not take it): the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
 - `measure {}` per body: bbox, face count, `closed`. `inspect.measure {"within":{...}}` measures only what lies in a box.
 - `body_topology {"body":...,"faces":"cylinders"}`: each round hole or boss with `radius`, `origin` and `axis`. `inspect.holes {"body":...}` lists every hole with `center`, `axis`, `diameter`, `depth`, `through` and its thread.
+- `inspect.check_body {"bodies":[...], "tiny_mm":0.05}`: is the body sound? `verdict` is `sound`, `usable` (notes only) or `errors`; each finding has a `kind` (`invalid`, `crossing`, `open_edge`, `crowded_edge`, `short_edge`), `why` and, where one is known, the `edge` or `face` and a point `at` (`invalid` has none). `complete: false` with `verdict: null` means something was not checked (`not_checked` says what, a mesh body for one): that is no pass.
 - `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values.
 
 **Degrees of freedom and motion**
