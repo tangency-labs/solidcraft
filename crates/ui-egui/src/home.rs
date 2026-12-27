@@ -313,9 +313,9 @@ fn pictures_dir() -> Option<std::path::PathBuf> {
 /// and the closing app share it, so a mark is never written, or left behind, once the app is closing.
 #[cfg(not(target_arch = "wasm32"))]
 struct ColdPictures {
-    /// Apart from the rest, which is locked while a mark is written or deleted: the closing window must not wait for
-    /// a slow drive.
-    closing: std::sync::atomic::AtomicBool,
+    /// When the app began to close. Apart from the rest, which is locked while a mark is written or deleted: the closing
+    /// window must not wait for a slow drive.
+    closing: std::sync::OnceLock<std::time::Instant>,
     cold: std::sync::Mutex<Cold>,
     /// How many times another window was found building the design: a test waits for the first.
     #[cfg(test)]
@@ -412,7 +412,7 @@ impl Mark {
             if matches!(held.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
                 return Err(NotBuilt::Elsewhere);
             }
-            if is_at(&held, &path) {
+            if solidcraft_engine::io::vfs::is_at(&held, &path) {
                 let started = held.metadata().map_or(0, |m| m.len());
                 if started >= TRIES {
                     return Err(NotBuilt::Done);
@@ -449,14 +449,6 @@ impl Mark {
     }
 }
 
-/// Whether the open file `held` is the one at `path`, and not one deleted or replaced since. A drive that can't tell
-/// files apart is taken at its word.
-#[cfg(not(target_arch = "wasm32"))]
-fn is_at(held: &std::fs::File, path: &std::path::Path) -> bool {
-    let Ok(there) = same_file::Handle::from_path(path) else { return false };
-    held.try_clone().and_then(same_file::Handle::from_file).map_or(true, |held| held == there)
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for ColdPictures {
     fn default() -> Self {
@@ -475,7 +467,7 @@ impl Cold {
 impl ColdPictures {
     fn lasting(left: std::time::Duration) -> Self {
         Self {
-            closing: std::sync::atomic::AtomicBool::new(false),
+            closing: std::sync::OnceLock::new(),
             cold: std::sync::Mutex::new(Cold { left, until: None, shared: false, mark: None }),
             #[cfg(test)]
             elsewhere: std::sync::atomic::AtomicUsize::new(0),
@@ -487,14 +479,21 @@ impl ColdPictures {
     }
 
     fn closing(&self) -> bool {
-        self.closing.load(std::sync::atomic::Ordering::Acquire)
+        self.closing.get().is_some()
     }
 
-    /// A list of designs begins now, and has what is left of the time.
-    fn begin_list(&self) -> std::time::Duration {
+    /// Whether the app began to close before the time was up: that cut the design being built off, and says nothing of it.
+    /// Told by when each happened, as the thread that stops the build ([`Self::time_up`]) can come after the close, and
+    /// the one that deals with the mark then ([`Self::close`]) after the time.
+    fn cut_off(&self, cold: &Cold) -> bool {
+        self.closing.get().is_some_and(|closed| cold.until.is_none_or(|until| *closed < until))
+    }
+
+    /// A list of designs begins now, and has what is left of the time: until when.
+    fn begin_list(&self) -> Option<std::time::Instant> {
         let mut cold = self.lock();
         cold.until = std::time::Instant::now().checked_add(cold.left);
-        cold.left
+        cold.until
     }
 
     #[cfg(test)]
@@ -532,9 +531,13 @@ impl ColdPictures {
         begins
     }
 
-    /// The renderer failed on the picture of the design started last, or its file can't be read just now.
+    /// The renderer failed on the picture of the design started last, or its file can't be read just now. After the time it
+    /// is the time that says what is known of the design, as when nothing had failed ([`Self::built`]).
     fn not_drawn(&self) {
-        if let Some(mark) = &mut self.lock().mark {
+        let mut cold = self.lock();
+        if !cold.time_is_up()
+            && let Some(mark) = &mut cold.mark
+        {
             mark.open.get_or_insert(Open::NotDrawn);
         }
     }
@@ -543,7 +546,7 @@ impl ColdPictures {
     /// time, or that the closing app cut off, leaves the mark as it was ([`Mark::take_back`]). Done under the lock, so [`Self::close`] is not done before it is.
     fn built(&self, picture: bool) {
         let mut cold = self.lock();
-        let time_is_up = cold.time_is_up();
+        let (time_is_up, cut_off) = (cold.time_is_up(), self.cut_off(&cold));
         let Some(mut mark) = cold.mark.take() else { return };
         // The build can end before the thread that stops it has said that its time is up ([`Self::time_up`]).
         if time_is_up && !mark.whole {
@@ -551,7 +554,7 @@ impl ColdPictures {
         }
         if picture {
             mark.delete();
-        } else if !mark.begun || self.closing() && !mark.answers {
+        } else if !mark.begun || cut_off && !mark.answers {
             mark.take_back();
         } else {
             match mark.open.filter(|_| !mark.answers) {
@@ -572,25 +575,27 @@ impl ColdPictures {
     }
 
     /// The time is up: the design being built stops. If it had all of the time its mark is the answer; one that had the rest
-    /// that others left is tried again ([`Open::ShortOfTime`]). Neither when the app is closing already: that cut the design
-    /// off before its time was up, however long the mark waits to be deleted.
+    /// that others left is tried again ([`Open::ShortOfTime`]). Neither when the app began to close before that
+    /// ([`Self::cut_off`]), however long the mark waits to be deleted.
     fn time_up(&self, stop: &solidcraft_engine::doc::progress::Progress) {
         let mut cold = self.lock();
         cold.left = std::time::Duration::ZERO;
         stop.cancel();
-        if !self.closing()
+        if !self.cut_off(&cold)
             && let Some(mark) = cold.mark.as_mut().filter(|m| m.begun)
         {
             if mark.whole {
                 mark.no_picture();
             } else {
-                mark.open = Some(Open::ShortOfTime);
+                mark.open.get_or_insert(Open::ShortOfTime);
             }
         }
     }
 
-    /// Waits for the designs of one list to be done (`end` closes), for as long as is `left` for them.
-    fn watch_time(&self, left: std::time::Duration, end: &std::sync::mpsc::Receiver<()>, stop: &solidcraft_engine::doc::progress::Progress) {
+    /// Waits for the designs of one list to be done (`end` closes), and no longer than `until`: the time it took to
+    /// start the thread that waits is a part of theirs.
+    fn watch_time(&self, until: Option<std::time::Instant>, end: &std::sync::mpsc::Receiver<()>, stop: &solidcraft_engine::doc::progress::Progress) {
+        let left = until.map_or(std::time::Duration::MAX, |until| until.saturating_duration_since(std::time::Instant::now()));
         if end.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
             self.time_up(stop);
         }
@@ -606,15 +611,22 @@ impl ColdPictures {
     /// The app is closing. That says nothing about a design cut off before its time was up, so its mark is taken back now: the
     /// build may outlast the process (a file being read does not notice that it is stopped). On a thread of its own,
     /// which the closing window waits for as long as it can spare: the channel closes once that is done. A mark the
-    /// app leaves behind because its drive took longer than that counts as one build not finished ([`TRIES`]).
+    /// app leaves behind because its drive took longer than that counts as one build not finished ([`TRIES`]). A design
+    /// whose time was up before the close keeps what that says of it ([`Self::time_up`]), whichever thread comes first.
     fn close(self: &std::sync::Arc<Self>) -> std::sync::mpsc::Receiver<()> {
-        self.closing.store(true, std::sync::atomic::Ordering::Release);
+        self.closing.get_or_init(std::time::Instant::now);
         let (done, gone) = std::sync::mpsc::channel();
         let this = self.clone();
         let _ = std::thread::Builder::new().name("thumbnails mark".into()).spawn(move || {
-            if let Some(mark) = this.lock().mark.take_if(|m| !m.answers) {
+            let mut cold = this.lock();
+            let cut_off = this.cut_off(&cold);
+            if let Some(mark) = cold.mark.as_mut().filter(|m| !cut_off && m.begun && m.whole) {
+                mark.no_picture();
+            }
+            if let Some(mark) = cold.mark.take_if(|m| !m.answers) {
                 mark.take_back();
             }
+            drop(cold);
             drop(done);
         });
         gone
@@ -962,10 +974,13 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool, begin: &dyn Fn() -> bool, 
         // refusal says nothing of the design.
         None if too_big_for_a_picture(key) || past_the_size_limit(key) => false,
         None => {
-            let read = begin() && s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok();
-            // A file that can't be read at all just now (its drive is away, another program has it) says nothing of the design.
+            let open = || begin() && s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok();
+            let (read, unread) = solidcraft_engine::io::vfs::noting_unread(open);
+            #[cfg(target_arch = "wasm32")]
+            let _ = unread;
+            // A file that could not be read just then (its drive is away, another program has it) says nothing of the design.
             #[cfg(not(target_arch = "wasm32"))]
-            if !read && std::fs::File::open(key).is_err() {
+            if !read && (unread || std::fs::File::open(key).is_err()) {
                 not_drawn();
             }
             read
@@ -1003,6 +1018,14 @@ fn too_big_for_a_picture(key: &str) -> bool {
 /// told by its name as `doc.open` tells it.
 fn past_the_size_limit(key: &str) -> bool {
     use solidcraft_engine::io::{self, limits::Kind};
+    // A board has a limit of its own, and a KiCad project is opened as the board beside it. That one's size is not a part
+    // of the project's mark, so a mark would answer for the project after its board was made smaller.
+    if io::is_kicad_path(key)
+        && let Ok(board) = io::kicad_board_path(std::path::Path::new(key))
+        && io::vfs::len(&board.to_string_lossy()).is_ok_and(|size| size > io::MAX_KICAD_BYTES as u64)
+    {
+        return true;
+    }
     let kind = if io::is_design_path(key) || io::is_drawing_path(key) {
         Kind::Design
     } else if io::is_point_cloud_path(key) {
@@ -1099,11 +1122,11 @@ fn build_cold(
     // The time is for the designs: a slow graphics start must not use it up.
     solidcraft_engine::capture::wait_for_renderer_unless(std::time::Duration::from_secs(60), &|| stop.is_cancelled());
     let started = std::time::Instant::now();
-    let left = budget.begin_list();
+    let until = budget.begin_list();
     let (ended, end) = std::sync::mpsc::channel::<()>();
     let limit = {
         let (budget, stop) = (budget.clone(), stop.clone());
-        std::thread::Builder::new().name("thumbnails limit".into()).spawn(move || budget.watch_time(left, &end, &stop))
+        std::thread::Builder::new().name("thumbnails limit".into()).spawn(move || budget.watch_time(until, &end, &stop))
     };
     let mut left: std::collections::VecDeque<_> = cold.into();
     while let Some(key) = left.pop_front() {
@@ -2752,7 +2775,7 @@ mod tests {
             let cold = std::sync::Arc::new(ColdPictures::lasting(std::time::Duration::from_secs(600)));
             assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin() && mark.exists());
             // as `close` does before its thread gets to the mark
-            cold.closing.store(true, std::sync::atomic::Ordering::Release);
+            cold.closing.set(std::time::Instant::now()).unwrap();
             let stop = solidcraft_engine::doc::progress::Progress::default();
             cold.time_up(&stop);
             assert!(stop.is_cancelled() && cold.left().is_zero(), "the time is up all the same");
@@ -2763,6 +2786,58 @@ mod tests {
                 assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
             }
             assert!(!mark.exists(), "{name}: the mark answers for a design that was cut off");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The other way round: the time was up, and the app closed before the thread that stops the build had said so (#36829
+    /// review). A design that had the whole time has its answer, as when that thread comes first, whether the closing
+    /// app or the build's end gets to the mark; one that had the rest of it is tried again. Before, both were.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_close_after_the_time_keeps_what_the_time_says() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-late-then-close-{}", std::process::id()));
+        for (shared, build_ends_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mark = dir.join(format!("{shared}-{build_ends_first}.none"));
+            let cold = std::sync::Arc::new(ColdPictures::lasting(std::time::Duration::from_secs(600)));
+            cold.lock().shared = shared;
+            assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin());
+            cold.lock().until = Some(std::time::Instant::now());
+            if build_ends_first {
+                cold.closing.set(std::time::Instant::now()).unwrap();
+                cold.built(false);
+            } else {
+                let gone = cold.close().recv_timeout(std::time::Duration::from_secs(60));
+                assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+            }
+            cold.time_up(&solidcraft_engine::doc::progress::Progress::default());
+            cold.built(false);
+            let counted = std::fs::metadata(&mark).map(|m| m.len()).ok();
+            assert_eq!(counted, (!shared).then_some(TRIES), "shared {shared}, the build ended first {build_ends_first}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A renderer that fails after the time, on a design with only the rest of it, is no failed build (#36829 review): the
+    /// time says that the design is tried again, though the thread that stops it has not come yet. Before, that build
+    /// was counted, and with one before it the design was never tried again. A failure within the time counts.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_that_fails_after_the_time_is_judged_by_the_time() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-late-failure-{}", std::process::id()));
+        for (name, late, counted) in [("late.none", true, None), ("in-time.none", false, Some(1))] {
+            let mark = dir.join(name);
+            let cold = ColdPictures::default();
+            cold.lock().shared = true;
+            assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin());
+            let over = || cold.lock().until = Some(std::time::Instant::now());
+            if late {
+                over();
+            }
+            cold.not_drawn();
+            over();
+            cold.built(false);
+            assert_eq!(std::fs::metadata(&mark).map(|m| m.len()).ok(), counted, "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2845,6 +2920,19 @@ mod tests {
             let made = make_unless(path.to_str().unwrap(), &|| false, &|| true, &|| said.set(true));
             assert!(made.1.is_none());
             assert_eq!(said.get(), told, "{}", path.display());
+        }
+        // Another program holds the file, which opens and can't be read: opened again, it says nothing of that failure. (Only
+        // Windows keeps a reader out of a locked file.)
+        #[cfg(windows)]
+        for name in ["held.sc", "held.step", "held.kicad_pcb"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"no design").unwrap();
+            let other = std::fs::File::options().write(true).open(&path).unwrap();
+            other.lock().unwrap();
+            assert!(std::fs::File::open(&path).is_ok(), "{name}");
+            let said = std::cell::Cell::new(false);
+            let made = make_unless(path.to_str().unwrap(), &|| false, &|| true, &|| said.set(true));
+            assert!(made.1.is_none() && said.get(), "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3036,7 +3124,7 @@ mod tests {
             let stop = solidcraft_engine::doc::progress::Progress::default();
             let (ended, end) = std::sync::mpsc::channel();
             let list = (!done_first).then_some(ended);
-            cold.watch_time(left, &end, &stop);
+            cold.watch_time(cold.begin_list(), &end, &stop);
             drop(list);
             (stop.is_cancelled(), cold.left())
         };
@@ -3169,6 +3257,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_the_file_at_the_path_is_the_mark() {
+        use solidcraft_engine::io::vfs::is_at;
         let dir = std::env::temp_dir().join(format!("solidcraft-mark-at-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("design.none");
@@ -3284,6 +3373,28 @@ mod tests {
             }
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    /// A board is read under a limit of its own, below that of other imports, and a KiCad project is opened as the board
+    /// beside it (#36829 review): over that limit neither is begun, so no mark answers for the project once its board is
+    /// smaller. Before, both were begun, and the refusal was taken for the answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_board_over_its_own_limit_is_not_begun() {
+        use solidcraft_engine::io::{MAX_KICAD_BYTES, limits::Kind};
+        let dir = std::env::temp_dir().join(format!("solidcraft-large-board-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [project, board] = ["board.kicad_pro", "board.kicad_pcb"].map(|n| dir.join(n));
+        std::fs::write(&project, b"{}").unwrap();
+        let limit = MAX_KICAD_BYTES as u64;
+        assert!(limit < Kind::Step.limit());
+        for (size, over) in [(limit + 1, true), (limit, false)] {
+            std::fs::File::create(&board).unwrap().set_len(size).unwrap();
+            for key in [&project, &board] {
+                assert_eq!(past_the_size_limit(key.to_str().unwrap()), over, "{}, {size} bytes", key.display());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Too little memory just now says nothing about the design (#36829 review): it is not built, and not marked, so a
