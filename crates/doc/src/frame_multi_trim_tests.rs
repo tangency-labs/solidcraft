@@ -202,7 +202,7 @@ fn auto_groups_sharing_a_point_fit_across() {
     };
     let drawn: Vec<usize> = (0..segs.len()).collect();
     let built = {
-        let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &[]).unwrap();
+        let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &|_, _| true, &[]).unwrap();
         crate::eval::frame_member::auto_members(
             &segs,
             &box_tube(),

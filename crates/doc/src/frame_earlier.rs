@@ -353,13 +353,13 @@ impl Members {
         let FeatureKind::FrameMember { corner, corners, gap: own_gap, .. } = &g.kind else {
             return Err(DocError::Invalid("not a frame member feature".into()));
         };
-        let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, .. } = layout(doc, vals, g, st)?;
+        let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } = layout(doc, vals, g, st)?;
         let own_gap = gap_value(vals, own_gap.as_ref(), "`gap`")?;
         let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((vals, own_gap)))?;
         // ponytail: an earlier frame's corner or chain corner that its own Fit Ends left Free is cut here as jointed
         // (finding it would build the tools of the frames before that one too); the tool then reaches on inside the
         // tube that corner lies in, which the fitted end is cut by anyway.
-        let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn)?;
+        let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn, &boxes)?;
         let overlaps = overlap_overrides(*corner, &segments, &planes, corners);
         // Where crossings cut its lines its members are their pieces, as `member_line_ids` lists them.
         // Its members turned by its Rotate steps (#15070), as it built them.

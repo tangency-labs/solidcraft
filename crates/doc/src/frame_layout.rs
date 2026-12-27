@@ -524,13 +524,16 @@ pub struct Piece {
     pub id: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     /// Every member is a piece: a line with no cut is one piece, from 0 to 1, with the line's id. Every member index
     /// in the plan (ranks, corners, fits, chained) indexes these.
     pub pieces: Vec<Piece>,
-    /// The points where a line was cut in two.
+    /// The points where lines cross, whether or not one was cut in two there.
     pub crossings: Vec<Vec3>,
+    /// The lines (indices into `segments`) that pass whole at a crossing, no tube there covering their side: (m, x), m
+    /// giving way to x where their tubes overlap.
+    pub passing: Vec<(usize, usize)>,
     /// The overrides (indices into `overrides`) that match a crossing: only their Flip counts.
     pub crossing_overrides: Vec<usize>,
     pub ranks: Vec<Rank>,
@@ -562,7 +565,8 @@ type End = (usize, usize, bool);
 ///
 /// Crossings come first, decided on the whole lines: where two or more of one group's lines pass through a point,
 /// the earliest stays whole (the second-earliest when a crossing override with Flip matches) and every other is cut
-/// there. Each line is then one or more [`Piece`]s, the members of everything after; a piece takes its line's place
+/// there by the first before it that covers its whole side (`covers(x, m)`: line x's tube, line m's); one that none
+/// covers stays in one piece, to be notched where they overlap ([`Plan::passing`], #42185). Each line is then one or more [`Piece`]s, the members of everything after; a piece takes its line's place
 /// in the laying order and counts as long or short by its line's length.
 ///
 /// Then at each point: with a group tube passing through, each group end there fits it and the ends laid earlier
@@ -572,15 +576,17 @@ type End = (usize, usize, bool);
 ///
 /// An override matches the point whose ending lines, or whose crossing lines, are exactly its `members` (line ids,
 /// never piece ids; decision 3); one that matches nothing fails. Of three or more, its first two are the two that
-/// make the corner, or that a crossing's Flip chooses between ([`pair_first`]). `same_section` takes two line indices.
+/// make the corner, or that a crossing's Flip chooses between ([`pair_first`]). `same_section` and `covers` take two
+/// line indices.
 pub fn plan(
     segments: &[(String, Vec3, Vec3)],
     planes: &[MemberPlane],
     drawn: &[usize],
     same_section: &dyn Fn(usize, usize) -> bool,
+    covers: &dyn Fn(usize, usize) -> bool,
     overrides: &[Override],
 ) -> Result<Plan> {
-    let (plan, matched) = planned(segments, planes, drawn, same_section, overrides);
+    let (plan, matched) = planned(segments, planes, drawn, same_section, covers, overrides);
     if matched.contains(&false) {
         return Err(DocError::Invalid("A corner override is not at a corner of the frame".into()));
     }
@@ -588,9 +594,10 @@ pub fn plan(
 }
 
 /// The [`Piece`]s [`plan`] cuts the lines into, whether or not every override matches: for naming the members where
-/// only some of them are known (a sketch's lines, without the pairs).
+/// only some of them are known (a sketch's lines, without the pairs). Where the tubes lie isn't known here, so a line
+/// that passes a crossing whole ([`Plan::passing`]) is listed with the pieces it would have; no body is made for them.
 pub fn pieces(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[usize], overrides: &[Override]) -> Vec<Piece> {
-    planned(segments, planes, drawn, &|_, _| true, overrides).0.pieces
+    planned(segments, planes, drawn, &|_, _| true, &|_, _| true, overrides).0.pieces
 }
 
 /// [`plan`], and whether each override matched.
@@ -599,6 +606,7 @@ pub(crate) fn planned(
     planes: &[MemberPlane],
     drawn: &[usize],
     same_section: &dyn Fn(usize, usize) -> bool,
+    covers: &dyn Fn(usize, usize) -> bool,
     overrides: &[Override],
 ) -> (Plan, Vec<bool>) {
     let (laid, xs) = laying(segments, planes, drawn);
@@ -638,7 +646,7 @@ pub(crate) fn planned(
         }
     }
     let mut cuts: Vec<HashMap<usize, usize>> = vec![HashMap::new(); segments.len()];
-    let (mut crossings, mut crossing_overrides) = (Vec::new(), Vec::new());
+    let (mut crossings, mut passing, mut crossing_overrides) = (Vec::new(), Vec::new(), Vec::new());
     // Each overridden crossing's weld gap, by node: its pieces' ends there stand off by it.
     let mut crossing_gaps: HashMap<usize, f64> = HashMap::new();
     for (&n, ms) in &through {
@@ -649,7 +657,7 @@ pub(crate) fn planned(
                 sets.entry(r.group).or_default().push(m);
             }
         }
-        let mut cut = false;
+        let mut crossed = false;
         for mut set in sets.into_values() {
             set.sort_by_key(|&m| pos(m));
             set.dedup();
@@ -662,17 +670,25 @@ pub(crate) fn planned(
             if let Some(o) = o {
                 crossing_gaps.insert(n, o.gap);
             }
-            let set = pair_first(set, o, |&m| id(m));
-            let flip = o.is_some_and(|o| o.flip);
-            let Some(&whole) = set.get(usize::from(flip)) else { continue };
-            for &m in set.iter().filter(|&&m| m != whole) {
-                if let Some(c) = cuts.get_mut(m) {
-                    c.insert(n, whole);
-                    cut = true;
+            let mut set = pair_first(set, o, |&m| id(m));
+            if o.is_some_and(|o| o.flip) {
+                set.swap(0, 1);
+            }
+            crossed = true;
+            for (k, &m) in set.iter().enumerate().skip(1) {
+                let before = set.get(..k).unwrap_or_default();
+                // The first that covers m is itself whole here: one covering that would cover m too.
+                match before.iter().find(|&&x| covers(x, m)) {
+                    Some(&x) => {
+                        if let Some(c) = cuts.get_mut(m) {
+                            c.insert(n, x);
+                        }
+                    }
+                    None => passing.extend(before.iter().map(|&x| (m, x))),
                 }
             }
         }
-        if cut && let Some(&p) = points.at.get(n) {
+        if crossed && let Some(&p) = points.at.get(n) {
             crossings.push(p);
         }
     }
@@ -832,7 +848,7 @@ pub(crate) fn planned(
         }
     }
     fits.sort_by_key(|f| (at(f.member), f.member));
-    (Plan { pieces, crossings, crossing_overrides, ranks, corners, fits, chained }, used)
+    (Plan { pieces, crossings, passing, crossing_overrides, ranks, corners, fits, chained }, used)
 }
 
 /// `items` (in laying order) with the two that override `o`'s first two lines name (`id`) first, in laying order, and

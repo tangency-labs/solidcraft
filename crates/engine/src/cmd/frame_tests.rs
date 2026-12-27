@@ -2885,7 +2885,7 @@ fn cross_member_frame(s: &mut Session) {
 }
 
 /// #42185: where a crossing cuts a line, and at a T, its pieces end at the sides of a tube offset from its own line,
-/// with Auto and with Butt; a tube that passes over them leaves them whole.
+/// with Auto and with Butt.
 #[test]
 fn crossed_tubes_end_at_a_tube_offset_from_its_line() {
     let cross = [("a", [0.0, 0.0], [600.0, 0.0]), ("b", [300.0, -200.0], [300.0, 200.0])];
@@ -2902,8 +2902,74 @@ fn crossed_tubes_end_at_a_tube_offset_from_its_line() {
             let (tubes, over) = offset_corner(corner, 40.0, [off, 0.0], &tee);
             assert!(over.abs() < 1e-3 && (tubes[1].0[1] - sides[1]).abs() < 1e-6, "{what}: {over} {tubes:?}");
         }
-        let (tubes, over) = offset_corner(corner, 40.0, [0.0, 50.0], &cross);
-        assert!(over.abs() < 1e-3 && tubes[1].1[1].abs() < 1e-6 && tubes[2].0[1].abs() < 1e-6, "{corner}: {over} {tubes:?}");
+    }
+}
+
+/// #42185: a tube another passes over, or only partly in line with it, stays one tube at their crossing: notched where
+/// they overlap, whole where they are clear. One that covers its whole side cuts it in two, as ever.
+#[test]
+fn a_crossing_notches_a_tube_only_partly_in_line_and_leaves_a_clear_one_whole() {
+    let cross = [("a", [0.0, 0.0], [600.0, 0.0]), ("b", [300.0, -200.0], [300.0, 200.0])];
+    let solid = 400.0 * (40.0 * 40.0 - 34.0 * 34.0);
+    for corner in ["auto", "butt", "mitre"] {
+        for (side, up) in [(60.0, 4.0), (60.0, -4.0), (0.0, 0.5), (0.0, 38.0), (60.0, 45.0), (0.0, 40.0), (0.0, -45.0)] {
+            let what = format!("{corner} {side} {up}");
+            let (tubes, over) = offset_corner(corner, 40.0, [side, up], &cross);
+            assert!(over.abs() < 1e-3 && tubes.len() == 2, "{what}: {over} {tubes:?}");
+            let b = tubes[1];
+            assert!((b.0[1] + 200.0).abs() < 1e-6 && (b.1[1] - 200.0).abs() < 1e-6, "{what}: {tubes:?}");
+            let whole = (b.2 - solid).abs() < 1e-3;
+            assert_eq!(whole, f64::abs(up) >= 40.0, "{what}: {tubes:?}");
+        }
+        assert_eq!(offset_corner(corner, 40.0, [60.0, 0.0], &cross).0.len(), 3, "{corner}");
+        // A third tube through the point, level with the second: they still cross each other.
+        let three = [cross[0], cross[1], ("c", [100.0, -200.0], [500.0, 200.0])];
+        for up in [4.0, 45.0] {
+            let (tubes, over) = offset_corner(corner, 40.0, [0.0, up], &three);
+            assert!(over.abs() < 1e-3 && tubes.len() == 4, "{corner} {up}: {over} {tubes:?}");
+        }
+        // And one ending there.
+        let ending = [cross[0], cross[1], ("c", [300.0, 0.0], [500.0, 200.0])];
+        for up in [4.0, 45.0] {
+            let (tubes, over) = offset_corner(corner, 40.0, [0.0, up], &ending);
+            assert!(over.abs() < 1e-3 && tubes.len() == 3, "{corner} {up}: {over} {tubes:?}");
+        }
+    }
+}
+
+/// #42185: Flip at a crossing of tubes only partly in line notches the other one, a clear crossing keeps its override,
+/// and the tubes keep their names as the offset moves them in and out of line.
+#[test]
+fn a_notched_crossing_flips_and_keeps_its_names() {
+    for corner in ["auto", "butt"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[300, -200], [300, 200]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
+        let r = run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": corner}));
+        let split = bodies(&mut s);
+        assert_eq!(split.len(), 3, "{corner}: {split:?}");
+        let (a, b) = (split[0].0.clone(), split[1].0.clone());
+        // Moved up its profile by a Rotate step, the crossing tube is one tube.
+        let face = face_pick(&s, &b, [320.0, -150.0, 0.0], [1.0, 0.0, 0.0]);
+        let turn = run(&mut s, "frame.rotate_member", json!({"face": face, "angle": "0 deg", "move_up": "10"}));
+        let notched = bodies(&mut s);
+        assert_eq!(notched.iter().map(|t| &t.0).collect::<Vec<_>>(), [&a, &b], "{corner}");
+        assert!(overlap_all(&mut s).abs() < 1e-3, "{corner}");
+        assert!((notched[0].1 - 600.0 * 444.0).abs() < 1e-3 && notched[1].1 < 400.0 * 444.0 - 1.0, "{corner}: {notched:?}");
+        run(&mut s, "frame.multi_trim", json!({"feature": r["feature"], "members": ["a", "b"], "flip": true}));
+        let flipped = bodies(&mut s);
+        assert!(flipped.len() == 2 && overlap_all(&mut s).abs() < 1e-3, "{corner}: {flipped:?}");
+        assert!((flipped[1].1 - 400.0 * 444.0).abs() < 1e-3 && flipped[0].1 < 600.0 * 444.0 - 1.0, "{corner}: {flipped:?}");
+        let id = &turn["feature"];
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"move_up": "45"}}));
+        let clear: Vec<f64> = bodies(&mut s).iter().map(|t| t.1).collect();
+        assert!(clear.len() == 2 && (clear[0] - 600.0 * 444.0).abs() < 1e-3 && (clear[1] - 400.0 * 444.0).abs() < 1e-3, "{corner}: {clear:?}");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"move_up": "0"}}));
+        run(&mut s, "frame.multi_trim", json!({"feature": r["feature"], "members": ["a", "b"], "remove": true}));
+        assert_eq!(bodies(&mut s), split, "{corner}");
     }
 }
 
