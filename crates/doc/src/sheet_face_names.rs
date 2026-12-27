@@ -686,9 +686,7 @@ fn rim_edge_at_segment(
         .collect();
     match bend_making(sheet, r).or_else(|| contour_bend(sheet, recipes, r)) {
         None => sketch_line(sheet, curves, r, a, b),
-        Some((an, span)) => {
-            sketch_line(sheet, curves, r, a, b).or_else(|| edge_of_bend(sheet, &outline_lines, an, span, a, b))
-        }
+        Some((an, span)) => sketch_line(sheet, curves, r, a, b).or_else(|| edge_of_bend(sheet, &outline_lines, an, span, a, b)),
     }
 }
 

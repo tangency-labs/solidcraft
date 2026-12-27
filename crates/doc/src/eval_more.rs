@@ -1814,12 +1814,7 @@ fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Ve
 }
 
 /// Bend-role edge names saved before tab sketch curves renamed rims (#40861).
-fn legacy_tab_flange_edge_hit(
-    sk: &crate::SurfaceSheet,
-    body: &ModelBody,
-    saved: &str,
-    near: Vec3,
-) -> Option<(Option<Vec3>, Vec3)> {
+fn legacy_tab_flange_edge_hit(sk: &crate::SurfaceSheet, body: &ModelBody, saved: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     if saved.is_empty() {
         return None;
     }
