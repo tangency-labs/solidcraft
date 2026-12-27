@@ -2310,6 +2310,40 @@ fn a_radius_of_nothing_is_refused_on_an_arc_a_hair_long() {
     assert_eq!(s.undo.len(), undo);
 }
 
+/// The length of arc `arc` in the evaluated sketch `feature`.
+fn evaluated_arc_length(s: &Session, feature: u64, arc: &str) -> f64 {
+    let state = s.model.state();
+    let sk = &state.sketch(feature).unwrap().sketch;
+    match sk.segs(sk.curve_index(arc).unwrap()).first() {
+        Some(cad_values::Seg2::Arc { radius, sweep, .. }) => radius * sweep,
+        other => panic!("{arc} is no arc: {other:?}"),
+    }
+}
+
+/// #40435: designs saved by SolidCraft 0.72.0, before #35313 refused an arc length of nothing.
+/// The issue's sketch, a quadrilateral and a separate arc of radius 2.08 closed by `al` = 0 to
+/// about 1e-8 turn; and the same quadrilateral with its first corner filleted (radius 2.26,
+/// tangent to both sides), `al` = 0 turning the two sides almost straight (3.9e-7 rad).
+const SAVED_ARC_OF_NOTHING: &str = r#"{"features":[{"id":1,"name":"S","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","p":0,"q":1,"type":"coincident"},{"id":"k2","l":2,"param":"d1","type":"length","value":76.29},{"id":"k3","l":3,"param":"d2","type":"length","value":33.21},{"c":4,"id":"k4","param":"d3","type":"arc_length","value":0.0}],"counters":{"a":1,"k":4},"curves":[{"a":1,"b":2,"construction":false,"id":"a","type":"line"},{"a":2,"b":3,"construction":false,"id":"b","type":"line"},{"a":3,"b":4,"construction":false,"id":"c","type":"line"},{"a":4,"b":1,"construction":false,"id":"d","type":"line"},{"a":6,"b":7,"c":5,"construction":false,"id":"a1","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"a.start","pos":[0.0,0.0]},{"fixed":false,"id":"a.end","pos":[55.85,0.0]},{"fixed":false,"id":"b.end","pos":[75.84848446285173,25.000164041661407]},{"fixed":false,"id":"c.end","pos":[0.0015155444764677023,33.20999996541887]},{"fixed":false,"id":"a1.center","pos":[199.77105530733462,29.77063597369446]},{"fixed":false,"id":"a1.start","pos":[201.2444723930199,31.24468196670304]},{"fixed":false,"id":"a1.end","pos":[201.24447229994163,31.244682060181084]}]},"suppressed":false,"type":"sketch"},{"body_names":["B"],"extent":{"convention":"total_distance","direction":"positive","distance":"th"},"id":2,"name":"Extrude1","operation":"new_body","param_names":["d4"],"profiles":{"type":"all"},"requested_body_names":["B"],"sketch":1,"suppressed":false,"type":"extrude"}],"format":"solidcraft/101","name":"arc","next_component_color_index":0,"next_id":3,"params":[{"expr":"33.21 mm","model":false,"name":"hh","unit":"mm"},{"expr":"76.29 mm","model":false,"name":"lc","unit":"mm"},{"expr":"5 mm","model":false,"name":"th","unit":"mm"},{"expr":"0 mm","model":false,"name":"al","unit":"mm"},{"expr":"lc","model":true,"name":"d1","unit":"mm"},{"expr":"hh","model":true,"name":"d2","unit":"mm"},{"expr":"al","model":true,"name":"d3","unit":"mm"}],"units":"mm"}"#;
+const SAVED_FILLET_OF_NOTHING: &str = r#"{"features":[{"id":1,"name":"S","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","p":0,"q":1,"type":"coincident"},{"a":0,"b":4,"id":"k2","type":"tangent"},{"a":1,"b":4,"id":"k3","type":"tangent"},{"c":4,"id":"k4","param":"d1","type":"radius","value":2.26},{"id":"k5","l":2,"param":"d2","type":"length","value":76.29},{"id":"k6","l":3,"param":"d3","type":"length","value":33.21},{"c":4,"id":"k7","param":"d4","type":"arc_length","value":0.0}],"counters":{"a":1,"k":7,"p":2},"curves":[{"a":1,"b":4,"construction":false,"id":"a","type":"line"},{"a":5,"b":2,"construction":false,"id":"b","type":"line"},{"a":2,"b":3,"construction":false,"id":"c","type":"line"},{"a":3,"b":1,"construction":false,"id":"d","type":"line"},{"a":4,"b":5,"c":6,"construction":false,"id":"a1","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"a.start","pos":[9.843397464379847e-15,-6.900777458196305e-14]},{"fixed":false,"id":"b.end","pos":[79.68040385144998,12.341097360462841]},{"fixed":false,"id":"c.end","pos":[6.139803986569378,32.63750767148899]},{"fixed":false,"id":"p1","pos":[51.971824562363466,8.049517158630774]},{"fixed":false,"id":"p2","pos":[51.97182542401214,8.049517292085401]},{"fixed":false,"id":"a1.center","pos":[51.62591484799336,10.282888258449189]}]},"suppressed":false,"type":"sketch"},{"body_names":["B"],"extent":{"convention":"total_distance","direction":"positive","distance":"th"},"id":2,"name":"Extrude1","operation":"new_body","param_names":["d5"],"profiles":{"type":"all"},"requested_body_names":["B"],"sketch":1,"suppressed":false,"type":"extrude"}],"format":"solidcraft/101","name":"fillet","next_component_color_index":0,"next_id":3,"params":[{"expr":"33.21 mm","model":false,"name":"hh","unit":"mm"},{"expr":"76.29 mm","model":false,"name":"lc","unit":"mm"},{"expr":"5 mm","model":false,"name":"th","unit":"mm"},{"expr":"0 mm","model":false,"name":"al","unit":"mm"},{"expr":"2.26","model":true,"name":"d1","unit":"mm"},{"expr":"lc","model":true,"name":"d2","unit":"mm"},{"expr":"hh","model":true,"name":"d3","unit":"mm"},{"expr":"al","model":true,"name":"d4","unit":"mm"}],"units":"mm"}"#;
+
+/// #40435: giving such an arc a normal length again was refused as "its constraints would
+/// conflict": the solver read the length's slope across the sweep's jump from nothing to a full
+/// turn. The arc now takes 3 mm, and the design rebuilds.
+#[test]
+fn an_arc_saved_with_a_length_of_nothing_takes_a_normal_length_again() {
+    for (case, saved) in [("on its own", SAVED_ARC_OF_NOTHING), ("rounding a corner", SAVED_FILLET_OF_NOTHING)] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(saved).unwrap());
+        let feature = s.doc.find_feature("S").map(|f| f.id).unwrap();
+        let before = evaluated_arc_length(&s, feature, "a1");
+        assert!(before < 1e-6, "{case}: the arc opens {before} long");
+        let r = s.execute("parameters.change", &json!({"name": "al", "expression": "3 mm"})).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(r["errors"].as_array().is_none_or(Vec::is_empty), "{case}: {r}");
+        let after = evaluated_arc_length(&s, feature, "a1");
+        assert!((after - 3.0).abs() < 1e-6, "{case}: {after} {r}");
+    }
+}
+
 /// A sketch as an edit can leave it: the vertical line `l2` is stored 30 mm long, but both its
 /// ends lie on the slanted fixed line `l1`, so it solves (and shows) with no length. `l3` and
 /// `l4` are free lines that nothing ties to it.
@@ -4351,6 +4385,192 @@ fn grouped_text_refuses_direct_edits_while_closed_and_allows_them_when_open() {
     assert!(at.dist(Vec2::new(35.0, 15.0)) < 1e-4, "closed edited text moved cleanly: {at:?}");
 }
 
+/// Text on a circle in a closed sketch group turns with its group across every turn, copy/paste,
+/// save/reopen, free-scale transform, and Edit Group Contents, while ungrouped text on the same
+/// circle stays at the top and Ungroup returns grouped text to the top (#36957).
+#[test]
+fn grouped_text_on_a_closed_curve_turns_with_its_group_and_returns_to_top_on_ungroup() {
+    let text_points = |s: &Session, link: &str| -> Vec<Vec2> {
+        let sk = sketch(s);
+        sk.link_points(link).into_iter().filter_map(|i| sk.point(i)).collect()
+    };
+    let text_mid_angle_deg = |pts: &[Vec2], center: Vec2| -> f64 {
+        let sum = pts.iter().fold(Vec2::ZERO, |acc, p| acc + (*p - center));
+        let mean = sum / (pts.len().max(1) as f64);
+        mean.y.det_atan2(mean.x).to_degrees().rem_euclid(360.0)
+    };
+    let rotate_pt = |p: Vec2, center: Vec2, deg: f64| -> Vec2 { center + cad_geom::rigid::Rigid2::turn(deg.to_radians()).vector(p - center) };
+    let max_rot_err = |got: &[Vec2], base: &[Vec2], center: Vec2, deg: f64| -> f64 {
+        assert!(!base.is_empty());
+        assert_eq!(got.len(), base.len());
+        got.iter().zip(base).map(|(p, p0)| p.dist(rotate_pt(*p0, center, deg))).fold(0.0_f64, f64::max)
+    };
+
+    // Exact #36957 reproduction: circle r=20 at origin, radius line along +X, "AB" on c1.
+    let mut s = new_sketch();
+    let c1 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}))["curves"])[0].clone();
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"])[0].clone();
+    let txt = run(&mut s, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": 5, "path": &c1}));
+    let link = txt["link"].as_str().unwrap().to_string();
+    let first_text_curve = ids(&txt["curves"])[0].clone();
+
+    // Ungrouped text on the same circle must stay at the top when the group turns.
+    let free_txt = run(&mut s, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": 5, "path": &c1}));
+    let free_link = free_txt["link"].as_str().unwrap().to_string();
+
+    let made = run(&mut s, "sketch.group.make", json!({"curves": [&c1, &l1, &first_text_curve], "name": "Dial"}));
+    let group = made["group"].as_str().unwrap().to_string();
+
+    let base_pts = text_points(&s, &link);
+    assert!(!base_pts.is_empty());
+    let base_mid = text_mid_angle_deg(&base_pts, Vec2::ZERO);
+    assert!((base_mid - 74.0).abs() < 2.0, "initial circle text midpoint near 74 deg: {base_mid}");
+
+    // Turn through 30, 90, 180 and back to 0: every outline point matches the exact turn.
+    let mut total_deg = 0.0;
+    for step_deg in [30.0, 60.0, 90.0, -180.0] {
+        let moved = run(&mut s, "sketch.move", json!({"entities": [&l1], "angle": step_deg, "center": [0, 0]}));
+        assert!(moved["sketch"]["solved"].as_bool().unwrap(), "{moved}");
+        total_deg += step_deg;
+        let pts = text_points(&s, &link);
+        let err = max_rot_err(&pts, &base_pts, Vec2::ZERO, total_deg);
+        assert!(err < 1e-9, "turn {total_deg} deg outline max error: {err}");
+        let mid = text_mid_angle_deg(&pts, Vec2::ZERO);
+        let expected_mid = (base_mid + total_deg).rem_euclid(360.0);
+        let ang_diff = ((mid - expected_mid + 540.0).rem_euclid(360.0) - 180.0).abs();
+        assert!(ang_diff < 1e-6, "turn {total_deg} deg midpoint {mid} vs {expected_mid}");
+
+        let free_err = max_rot_err(&text_points(&s, &free_link), &base_pts, Vec2::ZERO, 0.0);
+        assert!(free_err < 1e-9, "ungrouped text stayed at top: {free_err}");
+    }
+
+    // Turn 90 deg, save/reopen, Edit Group Contents (edit text and close), and copy/paste.
+    run(&mut s, "sketch.move", json!({"entities": [&l1], "angle": 90.0, "center": [0, 0]}));
+    let turned_90 = text_points(&s, &link);
+    assert!(max_rot_err(&turned_90, &base_pts, Vec2::ZERO, 90.0) < 1e-9);
+
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    reopened.refresh();
+    let sid = s.active_sketch.unwrap();
+    let reopened_state = reopened.model.state();
+    let reopened_sk = &reopened_state.sketch(sid).unwrap().sketch;
+    let reopened_pts: Vec<Vec2> = reopened_sk.link_points(&link).into_iter().filter_map(|i| reopened_sk.point(i)).collect();
+    assert!(max_rot_err(&reopened_pts, &base_pts, Vec2::ZERO, 90.0) < 1e-9, "reopened design keeps turned circle text");
+
+    // Copy/paste whole turned group keeps the pasted text turned 90 deg at the pasted circle.
+    let all_members = sketch(&s).groups[0].curves.clone();
+    run(&mut s, "sketch.copy", json!({"entities": all_members}));
+    let pasted = run(&mut s, "sketch.paste", json!({"at": [80, 0]}));
+    assert!(pasted["sketch"]["solved"].as_bool().unwrap(), "{pasted}");
+    assert_eq!(sketch(&s).groups.len(), 2);
+    let pasted_link = sketch(&s).groups[1].texts[0].link.clone();
+    let pasted_circle_id = match &sketch(&s).link(&pasted_link).unwrap().source {
+        solidcraft_sketch::LinkSource::Text { style, .. } => style.path.clone().unwrap(),
+        _ => panic!("expected pasted text link"),
+    };
+    let pasted_center = at(&s, &format!("{pasted_circle_id}.center"));
+    let pasted_mid = text_mid_angle_deg(&text_points(&s, &pasted_link), pasted_center);
+    let expected_90 = (base_mid + 90.0).rem_euclid(360.0);
+    assert!(((pasted_mid - expected_90 + 540.0).rem_euclid(360.0) - 180.0).abs() < 1e-4, "pasted text mid {pasted_mid} vs {expected_90}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Move with copy and an extra 90 deg turn (total 180 deg) keeps the copied group turned 180 deg.
+    let all_members = sketch(&s).groups[0].curves.clone();
+    run(&mut s, "sketch.move", json!({"entities": all_members, "translate": [0, 80], "angle": 90.0, "center": [0, 0], "copy": true}));
+    assert_eq!(sketch(&s).groups.len(), 2);
+    let moved_copy_link = sketch(&s).groups[1].texts[0].link.clone();
+    let moved_copy_circle = match &sketch(&s).link(&moved_copy_link).unwrap().source {
+        solidcraft_sketch::LinkSource::Text { style, .. } => style.path.clone().unwrap(),
+        _ => panic!("expected move-copied text link"),
+    };
+    let moved_copy_center = at(&s, &format!("{moved_copy_circle}.center"));
+    let moved_copy_mid = text_mid_angle_deg(&text_points(&s, &moved_copy_link), moved_copy_center);
+    let expected_180 = (base_mid + 180.0).rem_euclid(360.0);
+    assert!(
+        ((moved_copy_mid - expected_180 + 540.0).rem_euclid(360.0) - 180.0).abs() < 1e-4,
+        "move-copy text mid {moved_copy_mid} vs {expected_180}"
+    );
+    run(&mut s, "edit.undo", json!({}));
+
+    // Edit Group Contents keeps the text at 90 deg while open, during edit_text, and after close.
+    run(&mut s, "sketch.group.open", json!({"group": &group}));
+    assert!(max_rot_err(&text_points(&s, &link), &base_pts, Vec2::ZERO, 90.0) < 1e-9, "open group keeps circle text in place");
+    run(&mut s, "sketch.edit_text", json!({"link": &link, "text": "CD"}));
+    let edited_open_mid = text_mid_angle_deg(&text_points(&s, &link), Vec2::ZERO);
+    assert!((edited_open_mid - expected_90).abs() < 4.0, "edited text in open group stays near 90 deg turn: {edited_open_mid}");
+    run(&mut s, "sketch.group.close", json!({}));
+    let edited_closed_mid = text_mid_angle_deg(&text_points(&s, &link), Vec2::ZERO);
+    assert!((edited_closed_mid - edited_open_mid).abs() < 1e-6, "close group keeps edited circle text: {edited_closed_mid}");
+
+    // Ungroup returns the text to the top of the circle, and undo restores the turned group.
+    run(&mut s, "sketch.group.ungroup", json!({"group": &group}));
+    let ungrouped_mid = text_mid_angle_deg(&text_points(&s, &link), Vec2::ZERO);
+    assert!((ungrouped_mid - base_mid).abs() < 4.0, "ungroup returns circle text to top: {ungrouped_mid} vs {base_mid}");
+    run(&mut s, "edit.undo", json!({}));
+    let restored_mid = text_mid_angle_deg(&text_points(&s, &link), Vec2::ZERO);
+    assert!((restored_mid - edited_closed_mid).abs() < 1e-6, "undo restores turned circle text: {restored_mid}");
+
+    // Free-scale group: transform with both rotation and uniform scale keeps text rotated and scaled.
+    let mut s = new_sketch();
+    let c1 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}))["curves"])[0].clone();
+    let txt = run(&mut s, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": 5, "path": &c1}));
+    let link = txt["link"].as_str().unwrap().to_string();
+    let t_curve = ids(&txt["curves"])[0].clone();
+    run(&mut s, "sketch.group.make", json!({"curves": [&c1, &t_curve], "scale": "free"}));
+    let base_mid = text_mid_angle_deg(&text_points(&s, &link), Vec2::ZERO);
+    let tr = run(&mut s, "sketch.transform", json!({"entities": [&c1], "angle": 90.0, "factor": 1.5, "center": [0, 0]}));
+    assert!(tr["sketch"]["solved"].as_bool().unwrap(), "{tr}");
+    let sk = sketch(&s);
+    let solidcraft_sketch::LinkSource::Text { height, .. } = &sk.link(&link).unwrap().source else { panic!("text") };
+    assert!((height - 7.5).abs() < 1e-4, "free transform scaled circle text height: {height}");
+    let scaled_mid = text_mid_angle_deg(&text_points(&s, &link), Vec2::ZERO);
+    let expected = (base_mid + 90.0).rem_euclid(360.0);
+    assert!(((scaled_mid - expected + 540.0).rem_euclid(360.0) - 180.0).abs() < 1.0, "scaled+turned mid {scaled_mid} vs {expected}");
+}
+
+/// `text-on-a-circle-in-a-turned-group-0.72.0.sc`, written by the 0.72.0 release CLI: a circle of
+/// radius 20, a line from its centre and an "I" 10 mm tall centred on the circle in one group,
+/// the group turned by 90 degrees, and the letter extruded 3 mm as `Mark`. 0.72.0 left the
+/// letter at the top of the circle; this build turns it with the group. The letter's middle is
+/// half its height outside the circle, 25 from the centre: on +Y as saved, on -X as rebuilt. The
+/// volume is the same, so only the place tells them apart. The window shows the design as saved
+/// and says that Mark came out differently, and Undo shows the rebuilt one. An edit made before
+/// the rebuild ends is kept on the rebuilt body, with the same words.
+#[test]
+fn text_on_a_circle_in_a_turned_group_saved_by_0_72_0_opens_as_saved_and_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/text-on-a-circle-in-a-turned-group-0.72.0.sc");
+    let open = || {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": &path}));
+        s
+    };
+    // The letter's middle within 0.2 mm of `at` (its side bearings are not equal), and its height.
+    let mark_is_at = |s: &mut Session, at: [f64; 2], height: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Mark"]}));
+        let c = &m["bodies"][0]["center_of_mass"];
+        let (x, y, z) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
+        assert!((x - at[0]).abs() < 0.2 && (y - at[1]).abs() < 0.2, "{when}: {c}");
+        assert!((z - height / 2.0).abs() < 1e-9, "{when}: {c}");
+    };
+    let (top, turned) = ([0.0, 25.0], [-25.0, 0.0]);
+
+    let mut s = open();
+    mark_is_at(&mut s, top, 3.0, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Mark came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    mark_is_at(&mut s, top, 3.0, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    mark_is_at(&mut s, turned, 3.0, "rebuilt");
+
+    let mut s = open();
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "4 mm"}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Mark came out differently") && said.contains("edited before that was known"), "{said}");
+    mark_is_at(&mut s, turned, 4.0, "edited");
+    crate::wait_for_kept_designs();
+}
+
 #[test]
 fn detach_point_uses_real_curve_arc_length_and_propagates_mirror_symmetry() {
     let mut s = new_sketch();
@@ -4893,4 +5113,14 @@ fn constraints_project_preselected_external_edges_and_vertices() {
     } else {
         panic!("expected spline");
     }
+}
+
+#[test]
+fn cut_with_nothing_selected_names_itself_and_points_to_trim() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    s.execute("select.clear", &json!({})).unwrap();
+    let said = s.execute("sketch.cut", &json!({})).unwrap_err().to_string();
+    assert!(said.starts_with("Cut: select") && said.contains("Trim") && !said.contains("sketch.copy"), "{said}");
 }
