@@ -298,7 +298,7 @@ fn the_hollows_end_over_the_ledge_carries_the_ledges_attributes() {
     let marks = |b: &Brep, e: EntityRef| -> Vec<i64> {
         let of = b.entity_attributes(e).into_iter().map(|(_, a)| a);
         of.filter(|a| a.attribute_id() == MARK)
-            .filter_map(|a| a.long_value())
+            .filter_map(Attribute::long_value)
             .collect()
     };
     // the marks of the edge between two points, and of its ends in that order
