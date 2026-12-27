@@ -468,11 +468,12 @@ pub struct Stepped {
 
 /// `polygon` with parts of side `edge` (from its corner `edge` to the next) moved onto other
 /// lines, each as its [`Contact`] says, in order along the side; the rest of the side stays where
-/// it is. `None` when that makes no outline: no contact, a side of no length, corners all on the
-/// side's line, a line the side is not parallel to within the angular tolerance, a part both of
-/// whose ends its line leaves where they are (within the zone tolerance of the side's line), a
-/// step that crosses the side past its ends or not at all, contacts out of order, or an outline
-/// folded over or crossing itself. Where a line's stored point lies along it makes no difference.
+/// it is. So does a part that lies on its line already (both its ends stay within the zone
+/// tolerance of the side's line): it is not cut out of the side, nor among [`Stepped::parts`].
+/// `None` when no part moves, or when that makes no outline: a side of no length, corners all on
+/// the side's line, a line the side is not parallel to within the angular tolerance, a step that
+/// crosses the side past its ends or not at all, contacts out of order, or an outline folded over
+/// or crossing itself. Where a line's stored point lies along it makes no difference.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners (the new
@@ -587,45 +588,58 @@ pub fn step_side(
             let to = crossing(kernel, (far, out), target)?;
             Ok(to.filter(|to| (*to - far).dot(out) >= -zone))
         };
-        let start = if let Some(line) = &contact.ends[0] {
+        // Where the part's ends are cut on the side (nowhere at the side's own corners), and where
+        // they go.
+        let (from, start) = if let Some(line) = &contact.ends[0] {
             let Some((on, to)) = step(line)?.filter(|(on, _)| along(*on) > reached + zone) else {
                 return Ok(None);
             };
             reached = along(on);
-            cuts.extend([on, on]);
-            stand.extend([on, to]);
-            parts.push(edge + cuts.len());
-            to
+            (Some(on), to)
         } else {
             // Only the first part starts at the side's own corner.
             let Some(to) = slide(a, p)?.filter(|_| i == 0) else {
                 return Ok(None);
             };
-            new_a = to;
-            parts.push(edge);
-            to
+            (None, to)
         };
-        let end = if let Some(line) = &contact.ends[1] {
+        let (until, end) = if let Some(line) = &contact.ends[1] {
             let Some((on, to)) = step(line)?.filter(|(on, _)| along(*on) > reached + zone) else {
                 return Ok(None);
             };
             reached = along(on);
-            cuts.extend([on, on]);
-            stand.extend([to, on]);
-            to
+            (Some(on), to)
         } else {
             let Some(to) = slide(b, q)? else {
                 return Ok(None);
             };
-            (new_b, ended) = (to, true);
-            to
+            ended = true;
+            (None, to)
         };
         if (end - start).dot(u) <= zone {
             return Ok(None);
         }
+        // A part that lies on its line already stays a stretch of the side, uncut.
         if [start, end].iter().all(|to| off(*to).length() <= zone) {
-            return Ok(None);
+            continue;
         }
+        if let Some(on) = from {
+            cuts.extend([on, on]);
+            stand.extend([on, start]);
+            parts.push(edge + cuts.len());
+        } else {
+            new_a = start;
+            parts.push(edge);
+        }
+        if let Some(on) = until {
+            cuts.extend([on, on]);
+            stand.extend([end, on]);
+        } else {
+            new_b = end;
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
     }
     if !ended && along(b) <= reached + zone {
         return Ok(None);
@@ -2620,7 +2634,8 @@ mod tests {
             assert!(close(&s.corners, &want), "{x}: {s:?}");
             assert!((area(&s.corners) - 801.875).abs() < 1e-9, "{x}: {s:?}");
         }
-        // A line that leaves the part where it is steps nothing, whichever contact it is of.
+        // A part its line leaves where it is stays in the side, whichever contact it is, and the
+        // other is stepped: 800 + 10 * 2 and 800 + 5 * 2. With neither moved nothing is stepped.
         let part = |y: f64, from: f64, to: f64| Contact {
             line: level(y),
             ends: [Some(upright(from)), Some(upright(to))],
@@ -2629,11 +2644,34 @@ mod tests {
             let contacts = [part(first, 5.0, 10.0), part(second, 20.0, 30.0)];
             step_side(&k, &plate(), 0, &contacts).unwrap()
         };
-        assert_eq!(both(0.0, -2.0), None);
-        assert_eq!(both(-2.0, 0.0), None);
-        // 800 + 5 * 2 + 10 * 2.
-        let s = both(-2.0, -2.0).unwrap();
-        assert!((area(&s.corners) - 830.0).abs() < 1e-9, "{s:?}");
+        for (first, second, want, parts) in [
+            (0.0, -2.0, 820.0, vec![2]),
+            (-2.0, 0.0, 810.0, vec![2]),
+            (-2.0, -2.0, 830.0, vec![2, 6]),
+        ] {
+            let s = both(first, second).unwrap();
+            assert!((area(&s.corners) - want).abs() < 1e-9, "{s:?}");
+            assert_eq!((s.cuts.len(), &s.parts), (4 * parts.len(), &parts));
+        }
+        assert_eq!(both(0.0, 0.0), None);
+        // The same where the part left in place runs to the side's own end: x 30..40 stays and
+        // 5..10 goes down, then 0..10 stays and 20..40 goes down with the side's last corner.
+        let to_end = Contact {
+            line: level(0.0),
+            ends: [Some(upright(30.0)), None],
+        };
+        let s = step_side(&k, &plate(), 0, &[part(-2.0, 5.0, 10.0), to_end]);
+        assert!((area(&s.unwrap().unwrap().corners) - 810.0).abs() < 1e-9);
+        let from_start = Contact {
+            line: level(0.0),
+            ends: [None, Some(upright(10.0))],
+        };
+        let last = Contact {
+            line: level(-2.0),
+            ends: [Some(upright(20.0)), None],
+        };
+        let s = step_side(&k, &plate(), 0, &[from_start, last]);
+        assert!((area(&s.unwrap().unwrap().corners) - 840.0).abs() < 1e-9);
         // Corners all on the side's line span no plane to step in.
         let flat = [v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(20.0, 0.0, 0.0)];
         let one = [part(-2.0, 5.0, 10.0)];

@@ -1833,6 +1833,36 @@ fn a_plate_past_a_wall_of_two_thicknesses_reaches_the_sheets_of_both() {
     assert_joined_whole(&mut part(10.0, 110.0), "the last pair first", json!({"max_thickness": "6 mm", "pairs": pairs}), want(110.0));
 }
 
+/// Two tabs 20 wide lean out 30 degrees from the end x = 0 of a plate 60 x 100 x 4, their inner
+/// faces from its top edge up to z = 24. At the plate's halfway plane, 2 below that edge, the halfway
+/// plane of a tab `t` thick is at x = t / (2 cos 30) - 2 tan 30 = (t - 2) tan 30. So the plate's sheet
+/// goes 20 tan 30 further under the tab 3 thick, and it already ends on the other's line, 2 thick:
+/// that part of its side stays, and doesn't keep the first from being joined, whichever comes first
+/// along the side. Each tab's own sheet is 20 by 22 / cos 30.
+#[test]
+fn a_part_of_a_side_that_lies_on_its_line_leaves_the_others_to_be_joined() {
+    let lean = 30.0_f64.to_radians();
+    let (tan, cos) = (lean.det_tan(), lean.det_cos());
+    let tab = |name: &str, t: f64, y: f64| {
+        let x = |z: f64, off: f64| (z - 4.0) * tan + off / cos;
+        let points = json!([[x(0.0, 0.0), 0], [x(0.0, t), 0], [x(24.0, t), 24], [x(24.0, 0.0), 24]]);
+        [
+            ("sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": [0, y + 20.0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})),
+            ("sketch.line", json!({"points": points, "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": format!("S{name}"), "distance": 20, "operation": "new", "body_name": name})),
+        ]
+    };
+    let want = 6_000.0 + 2.0 * 20.0 * 22.0 / cos + 20.0 * tan;
+    for (what, thick, thin) in [("the part to move first", 10.0, 60.0), ("the part on its line first", 60.0, 10.0)] {
+        let mut commands = vec![("solid.box", json!({"corner": [-60, 0, 0], "length": 60, "width": 100, "height": 4, "body_name": "Part"}))];
+        commands.extend(tab("Thick", 3.0, thick));
+        commands.extend(tab("Thin", 2.0, thin));
+        commands.push(("solid.combine", json!({"target": "Part", "tools": ["Thick", "Thin"], "operation": "join"})));
+        assert_joined_whole(&mut design(&commands), what, json!({"max_thickness": "6 mm"}), want);
+    }
+}
+
 /// Two walls of different thickness go down from the plate's end x = 0, 4 thick from y = 60 on and
 /// 3 up to y = 20, with nothing under the plate between them. Up to y = 30 the plate's sheet is
 /// moved to the halfway plane of one of them, x = 2 or 1.5 (which one is the order of the pairs), and
