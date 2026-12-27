@@ -562,6 +562,7 @@ pub(super) fn solve_info(rep: &SolveReport) -> SketchSolve {
         dof: rep.shown_dof(),
         planar_dof: (rep.wires.is_some() || rep.sliding > 0).then_some(rep.dof),
         wires_solved: rep.wires.is_some().then(|| rep.wires_ok()),
+        released: rep.released.clone(),
     }
 }
 
@@ -640,6 +641,12 @@ pub(super) fn preview_edit<T>(
     Ok(Some((out, rep.as_ref().map_or(Value::Null, report_json))))
 }
 
+/// Design sketch `id` as an edit would start from it, its links refreshed: what a command must
+/// look at to choose between two edits.
+pub(super) fn as_edited(s: &Session, id: u64) -> Result<Sketch> {
+    EditSteps::start(s, &s.doc, id, false, false).map(|(sk, _)| sk)
+}
+
 /// The steps of an edit of design sketch `id` around the change itself, shared by
 /// [`edit_solved`] and [`preview_edit`] so a preview runs the same code as the edit (#27954):
 /// [`EditSteps::start`] gives the sketch the change starts from, and [`EditSteps::finish`]
@@ -651,6 +658,11 @@ struct EditSteps {
     pre: Vec<String>,
     before: Option<Unedited>,
     guard: Option<super::sketch_group::GroupGuard>,
+    /// The pieces of projected curves that follow nothing since the links were refreshed.
+    released: Vec<String>,
+    /// The pieces whose ends what holds them had brought together before the edit, and the sketch
+    /// they have a shape in; `None` where there are none.
+    met: Option<(Vec<String>, Sketch)>,
 }
 
 /// What a strict edit compares the changed sketch with, to tell what it changed (see [`Strict`]).
@@ -674,8 +686,13 @@ impl EditSteps {
         if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
             doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
         }
+        // Pieces whose projected curve the model no longer gives go on as ordinary splines.
+        let mut released = Vec::new();
         if !links_fresh {
+            let live = |sk: &Sketch, id: &String| sk.curve_index(id).is_some_and(|c| sk.cut_spline_source(c).is_some());
+            let pieces: Vec<String> = sk.cut_splines().into_iter().filter_map(|(c, _)| Some(sk.curves.get(c)?.id.clone())).collect();
             super::sketch_project::refresh(s, doc, id, &mut sk);
+            released.extend(pieces.into_iter().filter(|piece| !live(&sk, piece)));
         }
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
@@ -701,14 +718,15 @@ impl EditSteps {
         });
         // A closed group keeps its shape, and an open one keeps everything outside it still.
         let guard = super::sketch_group::GroupGuard::new(&sk);
-        Ok((sk, EditSteps { id, live_driven, stored, pre, before, guard }))
+        let met = s.model.state().sketch(id).map(|k| k.report.met.clone()).filter(|met| !met.is_empty()).map(|met| (met, sk.clone()));
+        Ok((sk, EditSteps { id, live_driven, stored, pre, before, guard, released, met }))
     }
 
     /// The changed sketch `sk` solved as `left` asks, settled, and checked as the design would
     /// keep it. When it returns [`Left::Solved`] (and offsets need not be recomputed) the sketch
     /// is not solved again and the report is `None`.
     fn finish(self, doc: &solidcraft_doc::Document, sk: &mut Sketch, left: Left, analysis: Analysis) -> Result<Option<SolveReport>> {
-        let EditSteps { id, live_driven, stored, pre, before, guard } = self;
+        let EditSteps { id, live_driven, stored, pre, before, guard, mut released, met } = self;
         if let Some(guard) = &guard {
             guard.check(sk, "")?;
         }
@@ -717,12 +735,18 @@ impl EditSteps {
         if !matches!(left, Left::MovedFrom(_)) {
             sk.prune_groups_and_axes();
         }
+        // A piece whose end the edit let off its projected curve is an ordinary spline from here.
+        released.extend(sk.settle_cut_pieces());
+        if let Some(why) = sk.cut_piece_misuse(&pre) {
+            return Err(EngineError::Other(why));
+        }
         let strictness = match before {
             Some(Unedited { points, curves, constraints, groups, wires, wire_constraints, held, was_big }) => Strict {
                 planar: sk.points != points || sk.curves != curves || sk.constraints != constraints || sk.groups != groups,
                 wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
                 held,
                 was_big,
+                met: met.as_ref().map(|(ids, _)| ids.clone()).unwrap_or_default(),
             },
             None => Strict::default(),
         };
@@ -730,8 +754,9 @@ impl EditSteps {
         sk.detach_offset_points()?;
         let offsets = !sk.offsets.is_empty() || sk.has_freeform_offsets();
         let mut rep = match left {
-            // A drag step solved it (held, with the dimensions' values applied).
-            Left::Solved if !offsets => None,
+            // A drag step solved it (held, with the dimensions' values applied). Pieces that the
+            // edit took off their curve are named in a report, so it needs one of its own.
+            Left::Solved if !offsets && released.is_empty() => None,
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
             Left::MovedFrom(last) => {
@@ -748,11 +773,14 @@ impl EditSteps {
                     if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
                         rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
                     }
+                    rep.met = sk.refresh_cut_pieces();
                     Ok(rep)
                 };
                 // Whether `settle` keeps what the solve made of `before`.
-                let keeps =
-                    |rep: &SolveReport, before: &Sketch, sk: &Sketch| rep.keeps_orientation() && !flung(before, sk) && shrunk(before, sk).is_none();
+                let keeps = |rep: &SolveReport, before: &Sketch, sk: &Sketch| {
+                    let had_met = |id: &String| met.as_ref().is_some_and(|(ids, _)| ids.contains(id));
+                    rep.keeps_orientation() && rep.met.iter().all(had_met) && !flung(before, sk) && shrunk(before, sk).is_none()
+                };
                 let mut unsolved = sk.clone();
                 let mut rep = solve(sk)?;
                 // `settle` would store the placed step as it is. The last solved state, solved, goes
@@ -783,6 +811,15 @@ impl EditSteps {
         };
         if let Some(r) = rep.as_mut() {
             doc.discount_traces(id, sk, r);
+            r.released = released;
+        }
+        // The other pieces, where the solve left their ends. One whose ends had met before keeps the
+        // shape and the ends it had, also where a drag's own steps solved the sketch.
+        if (rep.is_some() || met.is_some()) && rep.as_ref().is_none_or(SolveReport::keeps_orientation) {
+            let still = sk.refresh_cut_pieces();
+            if let Some((_, found)) = &met {
+                sk.restore_met_pieces(found, &still);
+            }
         }
         // What `sketch_store::write` checks too.
         sketch_store::checked(sk)?;
@@ -825,7 +862,7 @@ fn shown_if_shrunk(
 /// The 3D constraints (#10608) are settled apart, see [`Strict`]. A 3D group that fails moves
 /// none of its curves; a planar solve that fails keeps the 3D curves as the 3D solve left them.
 fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketch, pre: &[String]) -> Result<SolveReport> {
-    let Strict { planar: strict, wires: strict_wires, held, was_big } = strict;
+    let Strict { planar: strict, wires: strict_wires, held, was_big, met } = strict;
     let collapse = wire_collapse(&unsolved, sk);
     if strict_wires && let Some(why) = collapse.clone() {
         return Err(EngineError::Other(why));
@@ -888,7 +925,15 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
     if strict && let Some(curve) = &gone {
         return Err(EngineError::Other(shrink_message(sk, curve)));
     }
-    if !rep.keeps_orientation() || far || gone.is_some() {
+    // So did one that brought the ends of a piece of a projected spline together. Those that had met
+    // before the edit don't count: `finish` puts them back where they last had a shape.
+    let met = rep.met.iter().find(|id| !met.contains(id));
+    if strict && let Some(piece) = met {
+        return Err(EngineError::Other(format!(
+            "that would bring the ends of {piece} together on the projected curve it is cut from: its constraints can only be met without it"
+        )));
+    }
+    if !rep.keeps_orientation() || far || gone.is_some() || met.is_some() {
         let (wires, wire_constraints) = (std::mem::take(&mut sk.wires), std::mem::take(&mut sk.wire_constraints));
         *sk = unsolved;
         (sk.wires, sk.wire_constraints) = (wires, wire_constraints);
@@ -905,6 +950,8 @@ pub(super) struct Strict {
     wires: bool,
     held: std::collections::HashSet<String>,
     was_big: bool,
+    /// Pieces of projected splines whose ends had met before the edit.
+    met: Vec<String>,
 }
 
 /// Why solving `before` into `after` collapsed a drawn 3D curve (#10608), as `shrunk` and
@@ -1251,8 +1298,11 @@ fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[us
     if !bool_(p, "connect").unwrap_or(true) {
         return Ok(Vec::new());
     }
-    // The existing points by x, for a range lookup per new point.
-    let mut old: Vec<(Vec2, usize)> = (0..first.min(sk.points.len())).filter_map(|i| Some((sk.point(i)?, i))).collect();
+    // The existing points by x, for a range lookup per new point. None behind a piece of a
+    // projected curve: nobody sees that something is there.
+    let mut behind = vec![false; sk.points.len()];
+    sk.mark_points_behind_pieces(&mut behind);
+    let mut old: Vec<(Vec2, usize)> = (0..first).zip(&behind).filter(|(_, behind)| !**behind).filter_map(|(i, _)| Some((sk.point(i)?, i))).collect();
     old.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
     let mut ties = Vec::new();
     for q in first..sk.points.len() {
@@ -3949,6 +3999,7 @@ fn replace_held_point(sk: &mut Sketch, q: usize, at: Vec2, exprs: Option<PointEx
             ),
         ));
     }
+    super::sketch_modify::refuse_cut_spline_point(sk, q, cmd)?;
     let placed = exprs.is_some();
     if let Some(pt) = sk.points.get_mut(q) {
         pt.pos = at;
@@ -5768,6 +5819,8 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
                 curves.push(sk.curve_index(r).ok_or_else(|| bad(cmd, format!("unknown entity `{r}`")))?);
             }
         }
+        // The points between a cut piece's ends are computed from its projected curve.
+        pts.iter().try_for_each(|q| super::sketch_modify::refuse_cut_spline_point(sk, *q, cmd))?;
         // Only projections (not text): say why nothing changes rather than nothing at all.
         let projection = |link: Option<&str>| link.and_then(|l| sk.link(l)).is_some_and(|l| l.kind != solidcraft_sketch::LinkKind::Text);
         let only_projected = pts.iter().all(|q| projection(sk.points.get(*q).and_then(|x| x.link.as_deref())))
@@ -7149,6 +7202,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }
+        // A piece deleted whole takes its points along; one of them alone has nothing to delete.
+        let deleted = |q: usize| curves.iter().any(|c| sk.curves.get(*c).is_some_and(|c| c.kind.uses(q)));
+        points.iter().filter(|q| !deleted(**q)).try_for_each(|q| super::sketch_modify::refuse_cut_spline_point(sk, *q, cmd))?;
         super::sketch_group::refuse_open_axis(sk, &curves, &points, cmd)?;
         // A group whose axis goes is ungrouped first, while its axis still gives its size.
         let ungrouping: Vec<String> = sk
@@ -7458,6 +7514,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
         if sk.is_linked_curve(ci) {
             return Err(bad(cmd, "cannot detach a projected or linked curve; break its link first"));
         }
+        super::sketch_modify::refuse_cut_spline_point(sk, pi, cmd)?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
         let in_offset = sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.is_freeform_offset_output(&curve_id);
         if in_offset {
@@ -7482,6 +7539,8 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(cu) = sk.curves.get_mut(ci) {
                 cu.kind.map_points(&|x| if x == pi { new_idx } else { x });
             }
+            // The end of a piece of a projected spline is held on that curve by a constraint of its own.
+            sk.tie_cut_ends(ci)?;
             // Mirror detachment across any active Symmetry constraints so mirrored lines stay
             // mirrored and separate from the shared corner cleanly.
             let mut seen_curves = std::collections::HashSet::from([ci]);
@@ -7662,6 +7721,9 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         if moves.len() > sk.points.len().max(1) {
             return Err(bad(cmd, "`moves` lists more moves than the sketch has points"));
         }
+        // `near` finds only points that show.
+        let mut behind = vec![false; sk.points.len()];
+        sk.mark_points_behind_pieces(&mut behind);
         // Every point is found before any moves, so `near` reads the sketch as it was.
         let mut picked = Vec::with_capacity(moves.len());
         for (k, m) in moves.iter().enumerate() {
@@ -7671,7 +7733,11 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(v) => {
                     let at =
                         vec2(v).ok_or_else(|| bad(cmd, format!("moves[{k}]: `near` must be a point [x, y] of numbers (each below 1e9 in size)")))?;
-                    let mut d: Vec<(f64, usize)> = (0..sk.points.len()).filter_map(|i| Some((sk.point(i)?.dist(at), i))).collect();
+                    let mut d: Vec<(f64, usize)> = (0..sk.points.len())
+                        .zip(&behind)
+                        .filter(|(_, behind)| !**behind)
+                        .filter_map(|(i, _)| Some((sk.point(i)?.dist(at), i)))
+                        .collect();
                     d.sort_by(|a, b| a.0.total_cmp(&b.0));
                     match d.as_slice() {
                         [(best, q), rest @ ..] if *best <= tol => {

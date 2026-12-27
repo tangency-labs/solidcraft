@@ -855,14 +855,47 @@ pub(crate) fn validate_design_value(v: &Value) -> Result<()> {
 }
 
 /// Clear a `cut_from` (#8979) that names no curve, or a curve that is not linked: the piece
-/// stays where it is as an ordinary curve.
-pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
+/// stays where it is as an ordinary curve. A piece of a spline, ellipse or conic is put right after
+/// an older release edited it ([`solidcraft_sketch::Sketch::repair_cut_splines`]). Says what changed.
+pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) -> Vec<String> {
     let linked: std::collections::BTreeSet<String> = sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
     for curve in &mut sketch.curves {
-        if curve.cut_from.as_ref().is_some_and(|id| !linked.contains(id)) {
+        if !matches!(curve.kind, solidcraft_sketch::CurveKind::Spline { .. }) && curve.cut_from.as_ref().is_some_and(|id| !linked.contains(id)) {
             curve.cut_from = None;
         }
     }
+    if sketch.curves.iter().all(|c| c.cut_from.is_none()) {
+        return Vec::new();
+    }
+    let repair = sketch.repair_cut_splines();
+    let mut notes = Vec::new();
+    if !repair.released.is_empty() {
+        notes.push(released_pieces_note(&repair.released));
+    }
+    if !repair.dropped.is_empty() {
+        notes.push(format!(
+            "removed constraints on points inside a piece of a projected curve, which are computed from that curve ({})",
+            repair.dropped.join(", ")
+        ));
+    }
+    if !repair.guides.is_empty() {
+        notes.push(format!("removed the control polygon of a piece of a projected curve ({})", repair.guides.join(", ")));
+    }
+    if !repair.parted.is_empty() {
+        notes.push(format!(
+            "no longer joined to a point inside a piece of a projected curve, which is computed from that curve: {}",
+            repair.parted.join(", ")
+        ));
+    }
+    if !repair.restored.is_empty() {
+        notes.push(format!("computed again from the projected curve they were cut from: {}", repair.restored.join(", ")));
+    }
+    notes
+}
+
+/// What is said of pieces that no longer follow the projected curve they were cut from.
+pub(crate) fn released_pieces_note(ids: &[String]) -> String {
+    format!("no longer on the projected curve they were cut from, ordinary splines now: {}", ids.join(", "))
 }
 
 /// Restore display guides without changing tangent points. A failed candidate loses only
@@ -1322,7 +1355,9 @@ fn finish_decode(
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
-            repair_cut_pieces(sketch);
+            for note in repair_cut_pieces(sketch) {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
             for note in repair_spline_handles(sketch)? {
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
@@ -1733,7 +1768,7 @@ mod tests {
         let text = serde_json::to_string(&sketch).unwrap();
         let back: solidcraft_sketch::Sketch = serde_json::from_str(&text).unwrap();
         assert_eq!(back.curves.iter().find(|c| c.id == "live").unwrap().cut_from.as_deref(), Some("src"));
-        repair_cut_pieces(&mut sketch);
+        assert!(repair_cut_pieces(&mut sketch).is_empty());
         let by = |id: &str| sketch.curves.iter().find(|c| c.id == id).unwrap().cut_from.clone();
         assert_eq!(by("piece"), None);
         assert_eq!(by("live").as_deref(), Some("src"));

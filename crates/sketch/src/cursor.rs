@@ -159,6 +159,7 @@ fn move_cursor_towards(
         if !in_range(&best) || !valid(&problem, &best) {
             return false;
         }
+        best.refresh_cut_pieces();
     }
     let mut gain = 1.0_f64;
     for _ in 0..MAX_STEPS {
@@ -249,6 +250,8 @@ fn move_cursor_towards(
                 if !in_range(&candidate) || !valid(&best, &candidate) {
                     continue;
                 }
+                // Pieces cut from linked splines follow each step, so the next one is told from here.
+                candidate.refresh_cut_pieces();
                 accepted = Some((trial, candidate, ((if probe { 1.0 } else { scale }) * alpha * 1.5).clamp(1e-8, 1e8)));
                 break 'search;
             }

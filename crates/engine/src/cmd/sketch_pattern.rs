@@ -131,6 +131,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions.insert("spacing2".into(), e);
         }
         let (mut cs, mut ps) = entities(sk, &params, cmd)?;
+        super::refuse_cut_splines(sk, &cs, &ps, cmd)?;
         if !sk.groups_touching(&cs, &ps).is_empty() {
             return Err(bad(cmd, "not supported yet: patterns of a group's curves (ungroup the group to pattern its curves)"));
         }

@@ -733,7 +733,8 @@ pub struct SketchBreakLinkParams {
     /// A link's id (`j1`). Text only; anything else is read as left out.
     #[serde(default)]
     pub link: Option<String>,
-    /// The ids of linked curves or points: each one's whole link is broken. Default: none.
+    /// The ids of linked curves or points, or of pieces cut from a linked curve: each one's whole
+    /// link is broken. Default: none.
     #[serde(default)]
     pub entities: Option<EntityIds>,
 }

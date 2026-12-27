@@ -653,7 +653,10 @@ impl Sketch {
         Some(report)
     }
 
+    /// Compute every offset again from its sources, the pieces cut from linked splines first
+    /// ([`Sketch::refresh_cut_pieces`]), which may be sources themselves.
     pub fn refresh_offsets(&mut self) -> Result<(), SketchError> {
+        self.refresh_cut_pieces();
         if self.offsets.is_empty() && self.freeform_offsets.is_empty() && self.freeform_chain_offsets.is_empty() {
             return Ok(());
         }

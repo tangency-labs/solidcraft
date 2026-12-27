@@ -66,6 +66,7 @@ fn divide(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
             let curve = sk.curves.get(c).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+            super::sketch_modify::refuse_cut_spline(sk, c, cmd, None)?;
             if curve.infinite {
                 return Err(bad(cmd, format!("`{id}` is an infinite line: it has no length to divide")));
             }

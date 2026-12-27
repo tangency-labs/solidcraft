@@ -691,6 +691,10 @@ pub struct SketchSolve {
     /// For a sketch with drawn 3D curves: whether its 3D constraints hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wires_solved: Option<bool>,
+    /// Pieces the edit took off the projected spline, ellipse or conic they were cut from, by id:
+    /// they are ordinary splines now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<String>,
 }
 
 /// What `frame.profile.insert` returns.

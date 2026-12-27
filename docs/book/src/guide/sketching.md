@@ -391,6 +391,15 @@ line, a hole of the same size), so the constraints and dimensions on them stay; 
 geometry that is gone, such as a corner cut away, are removed and the sketch's warning names
 them.
 
+**Cutting a projected curve.** Trim and Break work on a projected curve, and its pieces stay
+linked: each follows the source and ends on what cut it. The ends of a piece of a projected
+spline, ellipse or conic also drag along the curve, unless something else holds them. An end that
+nothing else holds keeps its share of the curve's length when the source changes. The points
+between the ends come from the source, so they can't be moved, constrained or joined to. To extend,
+fillet, mirror or pattern such a piece, use Break Link first. Moving or scaling a whole piece
+takes it off the curve too. Where nothing crosses a projected curve, Trim removes it whole,
+as it does the last piece that is left.
+
 **Projecting from another part.** Geometry picked on another component is read from the exact
 placement it was picked on: an edge of the second copy of a part (`A:2`) follows `A:2` when
 it is moved or turned, and moving `A:1` changes nothing. The projection is worked out in the

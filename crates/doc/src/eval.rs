@@ -5980,6 +5980,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "sketch-curves-unnamed".hash(&mut h);
     }
+    // A projection whose new ids the rest of the design names is made anew rather than kept
+    // ([`crate::projected_ids`]): a sketch that may do so is another result.
+    if let Some(ids) = steps.projection_ids.get(&f.id) {
+        ("projection-ids-named", ids).hash(&mut h);
+    }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
     // a plane rebuilds once, so a design saved before opens showing its saved model and says what
@@ -6320,6 +6325,9 @@ struct ImportDigests {
     /// evaluations, only those with no result of their own. Not in a fingerprint: the file is the
     /// same.
     last: std::collections::HashMap<u64, LastImport>,
+    /// The sketches with a projection that may be made anew, and the ids the design names in them
+    /// ([`Document::named_in_projections`]).
+    projection_ids: Arc<BTreeMap<u64, std::collections::BTreeSet<String>>>,
     /// The texts the evaluator's features were last written out as ([`FingerprintTexts`]),
     /// carried from one evaluation's digests to the next and shared with the evaluator's copies.
     texts: Arc<FingerprintTexts>,
@@ -6518,6 +6526,7 @@ impl ImportDigests {
             heals: std::collections::HashMap::new(),
             heal_off: false,
             last: std::collections::HashMap::new(),
+            projection_ids: Arc::default(),
             texts,
         }
     }
@@ -6525,12 +6534,13 @@ impl ImportDigests {
     /// No digests (as [`ImportDigests::default`]), with these texts: for a fingerprint taken
     /// without the imports' digests, which still finds the features written out already.
     fn texts_only(&self) -> ImportDigests {
-        ImportDigests::with_texts(self.texts.clone())
+        ImportDigests { projection_ids: self.projection_ids.clone(), ..ImportDigests::with_texts(self.texts.clone()) }
     }
 
     fn of(doc: &Document, known: &ImportDigests, heal: bool) -> ImportDigests {
         known.texts.forget_removed(doc);
-        let mut out = ImportDigests { heal_off: !heal, ..ImportDigests::with_texts(known.texts.clone()) };
+        let mut out =
+            ImportDigests { heal_off: !heal, projection_ids: Arc::new(doc.named_in_projections()), ..ImportDigests::with_texts(known.texts.clone()) };
         for f in &doc.features {
             match &f.kind {
                 FeatureKind::Import { step, records, body_index, .. } => {
@@ -6927,10 +6937,10 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
 }
 
 /// Store in `stored` the solution `solved` holds for it: the positions, the circle and ellipse
-/// radii, the arcs' end order and orientation (a signed sweep can swap them) and the
-/// constraints' values. Nothing else: what evaluation derives for its own copy (an offset's
-/// upgraded topology, refreshed links) stays out of the stored sketch. A `solved` that does not
-/// match `stored` entity for entity is not adopted.
+/// radii, the arcs' end order and orientation (a signed sweep can swap them), the knots of pieces
+/// cut from linked splines and the constraints' values. Nothing else: what evaluation derives for
+/// its own copy (an offset's upgraded topology, refreshed links) stays out of the stored sketch. A
+/// `solved` that does not match `stored` entity for entity is not adopted.
 fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
     // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
     adopt_wires(stored, solved);
@@ -6986,6 +6996,12 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
                 c.reversed = d.reversed;
             }
             _ => {}
+        }
+    }
+    // The points of a piece cut from a linked spline are one value with its knots, weights and span.
+    for ci in 0..stored.curves.len() {
+        if let Some(d) = solved.curves.get(ci).filter(|d| d.cut_from.is_some()) {
+            stored.adopt_cut_piece(ci, d);
         }
     }
     for (c, d) in stored.constraints.iter_mut().zip(&solved.constraints) {
@@ -43391,6 +43407,10 @@ fn eval_sketch(
     } else {
         // The solve may have moved the curve a text runs along.
         warns.extend(crate::project::relay_path_texts(&mut sk));
+    }
+    // Of a solved sketch every piece cut from a projected curve is up to date but these.
+    if report.keeps_orientation() && !report.met.is_empty() {
+        warns.push(format!("the ends of {} met on the projected curve; it keeps its last shape", report.met.join(", ")));
     }
     // 3D constraints that fail leave the 3D curves where they were (#10608).
     if let Some(w) = report.wires.as_ref().filter(|w| !w.ok) {

@@ -2904,16 +2904,12 @@ fn group_items(app: &SolveApp, sketch: u64, group: &str, editing: bool) -> Vec<I
     ]
 }
 
-/// The links (projections, not text) owning the selected sketch entities.
+/// The links (projections, not text) owning the selected sketch entities, and those that the
+/// selected pieces cut from a projected curve follow.
 fn selected_links(sk: &solidcraft_engine::sketch::Sketch, ents: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in ents {
-        let link = sk
-            .curves
-            .iter()
-            .find(|c| c.id == *e)
-            .and_then(|c| c.link.clone())
-            .or_else(|| sk.points.iter().find(|p| p.id == *e).and_then(|p| p.link.clone()));
+        let link = sk.link_of_entity(e).map(str::to_string);
         if let Some(link) = link.filter(|l| sk.link(l).is_some_and(|l| l.kind != solidcraft_engine::sketch::LinkKind::Text))
             && !out.contains(&link)
         {
@@ -3196,11 +3192,15 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         {
             v.push(act("ui.repairLink", "Repair Link…", "project").with(json!({"link": link})));
         }
-        v.push(cmd(app, "sketch.link_visibility", "Hide Projection").with(json!({"links": links, "visible": false})));
-        v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(p));
+        // A piece cut from a projected curve stands for it: these two would leave the piece there.
+        if ss.sketch.curves.iter().all(|c| c.cut_from.is_none() || !ents.contains(&c.id)) {
+            v.push(cmd(app, "sketch.link_visibility", "Hide Projection").with(json!({"links": links, "visible": false})));
+            v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(p));
+        }
         // Break Link frees every member of the projection, not only the ones selected.
         let partial = links.iter().any(|l| ss.sketch.link_curves(l).iter().filter_map(|c| ss.sketch.curves.get(*c)).any(|c| !ents.contains(&c.id)));
-        v.push(cmd(app, "sketch.break_link", if partial { "Break Link (whole projection)" } else { "Break Link" }).with(json!({"entities": ents})));
+        let linked: Vec<&String> = ents.iter().filter(|e| ss.sketch.link_of_entity(e).is_some()).collect();
+        v.push(cmd(app, "sketch.break_link", if partial { "Break Link (whole projection)" } else { "Break Link" }).with(json!({"entities": linked})));
         v.push(Item::sep());
     }
     if curves.len() == 1 && ss.sketch.offset_distance(&curves[0]).is_some() {
@@ -3217,13 +3217,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         v.push(cmd(app, "sketch.spline.insert_point", "Add Spline Point").with(json!({"curve": curve, "at": [at.x, at.y]})));
     }
-    // #8224: any spline of the sketch's own runs the other way.
+    // #8224: any spline of the sketch's own runs the other way. A piece cut from a projected one
+    // (#40069) runs as that does.
     if let [curve] = curves.as_slice()
         && ss
             .sketch
             .curve_index(curve)
             .and_then(|i| ss.sketch.curves.get(i))
-            .is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }) && c.link.is_none())
+            .is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }) && c.link.is_none() && c.cut_from.is_none())
     {
         v.push(cmd(app, "sketch.spline.reverse", "Reverse Spline Direction").with(json!({ "curve": curve })));
     }
@@ -3232,7 +3233,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             .sketch
             .curve_index(curve)
             .and_then(|index| ss.sketch.curves.get(index))
-            .is_some_and(|c| c.link.is_none() && matches!(c.kind, CurveKind::Spline { control: true, .. }))
+            .is_some_and(|c| c.link.is_none() && c.cut_from.is_none() && matches!(c.kind, CurveKind::Spline { control: true, .. }))
         && !ss.sketch.curves.iter().any(|c| c.spline_control_polygon_of.as_deref() == Some(curve.as_str()))
     {
         v.push(cmd(app, "sketch.spline.control_polygon", tr!("cmd.sketch_spline_control_polygon")).with(json!({ "curve": curve })));
@@ -3255,7 +3256,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             .sketch
             .curves
             .iter()
-            .filter(|c| c.link.is_none() && matches!(&c.kind, CurveKind::Spline { pts, .. } if pts.contains(&at)))
+            .filter(|c| c.link.is_none() && c.cut_from.is_none() && matches!(&c.kind, CurveKind::Spline { pts, .. } if pts.contains(&at)))
             .collect::<Vec<_>>()
             .as_slice()
     {
@@ -5662,6 +5663,44 @@ mod tests {
             h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().find(|c| c.id == edge).is_some_and(|c| c.link.is_none());
         assert!(unlinked, "Break Link makes the edge normal sketch geometry");
         h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
+    }
+
+    /// #40069: a piece of a projected spline, right-clicked, has the Projection section of the curve it
+    /// is cut from, with one Break Link, which frees it. Hide and Remove Projection would leave the
+    /// piece where it is, so they are not offered. The line that cut the curve has no such section.
+    #[test]
+    fn a_piece_of_a_projected_spline_offers_break_link() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].clone();
+        let poles = json!([[-30, 0], [-20, -20], [0, 0], [20, 20], [30, 0]]);
+        h.app.run("sketch.spline.control_point", json!({"points": poles})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.project", json!({"refs":[{"sketch":source,"curve":"s1"}]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[-10,-30],[-10,30]],"ids":["cut"],"connect":false,"infer":false})).unwrap();
+        // The curve is y = x - x³/900.
+        let y = |x: f64| x - x * x * x / 900.0;
+        let cut = h.app.run("sketch.trim", json!({"curve":"s1","at":[-20.0, y(-20.0)]})).unwrap();
+        let piece = cut["result"]["pieces"][0].as_str().unwrap().to_owned();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 120.0;
+        h.settle();
+        h.step(&json!({"click":{"world":[-10, 20, 0]},"button":"right"})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::SketchCurve { id: "cut".into(), sketch: None }]);
+        assert!(!items(&h.app, &Target::Viewport).iter().any(|item| item.id == "sketch.break_link"));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.step(&json!({"click":{"world":[10.0, y(10.0), 0]},"button":"right"})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::SketchCurve { id: piece.clone(), sketch: None }]);
+        let menu = items(&h.app, &Target::Viewport);
+        let of = |id: &str| menu.iter().filter(|item| item.id == id).collect::<Vec<_>>();
+        assert!(matches!(of("sketch.break_link")[..], [item] if item.enabled && item.params == Some(json!({"entities":[piece]}))));
+        assert_eq!(["sketch.freeze_link", "sketch.link_visibility", "sketch.remove_link"].map(|id| of(id).len()), [1, 0, 0]);
+        h.step(&json!({"click":{"handle":"menu:sketch.break_link"}})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert!(sk.links.is_empty() && sk.curves[sk.curve_index(&piece).unwrap()].cut_from.is_none());
     }
 
     /// #6533: a right-click on a fit point spline offers Add Spline Point at the clicked spot, and

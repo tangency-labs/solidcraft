@@ -2059,12 +2059,9 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for e in crate::params::string_list(cmd, p, "entities")? {
             let l = sk
-                .curves
-                .iter()
-                .find(|c| c.id == e)
-                .and_then(|c| c.link.clone())
-                .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
-                .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
+                .link_of_entity(&e)
+                .or_else(|| sk.wires.iter().find(|w| w.id == e)?.link.as_deref())
+                .map(str::to_string)
                 .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
             if !links.contains(&l) {
                 links.push(l);

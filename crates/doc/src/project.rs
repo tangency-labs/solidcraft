@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{
-    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, WireCurve,
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SourceOrder, SurfaceDirection,
+    WireCurve,
 };
 
 use crate::eval::ModelState;
@@ -2155,6 +2156,27 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
     }
 }
 
+/// The order in which the curve of another sketch that `source` is runs through its points in `st`
+/// ([`SourceOrder`]). Where that is a projection itself, the order of the curve at the end of the chain:
+/// a projection keeps the ids of its own points whichever way it is read. `None` for any other
+/// source, for a curve that hangs on a projection by its points ([`Sketch::point_order`]), and where a projection on the way is frozen or lost, which is as its source was before.
+pub fn source_order(st: &ModelState, source: &LinkSource) -> Option<SourceOrder> {
+    let LinkSource::SketchCurve { sketch, curve } = source else { return None };
+    let (mut from, mut curve, mut replaced) = (*sketch, curve.as_str(), Vec::new());
+    // No longer than there are sketches: each is before the one that projects it.
+    for _ in 0..=st.sketches.len() {
+        let sketch = &st.sketch(from)?.sketch;
+        replaced.push(sketch.replaced);
+        let Some(link) = sketch.curve_index(curve).and_then(|c| sketch.curves.get(c)?.link.as_deref()) else {
+            return Some(SourceOrder { replaced, ..sketch.point_order(curve)? });
+        };
+        let link = sketch.link(link).filter(|l| !l.frozen && !l.lost)?;
+        let LinkSource::SketchCurve { sketch: next, curve: of } = &link.source else { return None };
+        (from, curve) = (*next, of.as_str());
+    }
+    None
+}
+
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
 /// moved onto it, the body named), the size of the face's body, the placement solved for the
 /// helix ([`cad_geom::helix::place_helix`]) and its exact curve on its interval. The face is
@@ -3658,7 +3680,7 @@ pub fn refresh_face_anchor_links(
     sk: &mut Sketch,
     anchor: &crate::FaceAnchor,
 ) -> Result<Vec<String>> {
-    refresh_links_in(doc, vals, st, plane, sk, Some(anchor), LostNames::Fail, None)
+    refresh_links_in(doc, vals, st, plane, sk, Some(anchor), LostNames::Fail, None, None)
 }
 
 /// What a link kept by the name of a face or edge does when the name finds nothing any more.
@@ -3673,7 +3695,9 @@ pub(crate) enum LostNames {
 }
 
 /// [`refresh_links`] (or [`refresh_face_anchor_links`] with `anchor`) for a sketch evaluated in
-/// `frame`, as [`resolve_at`] takes it.
+/// `frame`, as [`resolve_at`] takes it. It is a copy of the design's sketch `sketch_id`, and its
+/// links are read as evaluation reads them, with the ids they get there ([`refresh_sketch_links`]).
+#[allow(clippy::too_many_arguments)]
 pub fn refresh_links_at(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -3682,8 +3706,9 @@ pub fn refresh_links_at(
     sk: &mut Sketch,
     anchor: Option<&crate::FaceAnchor>,
     frame: Option<&(u64, crate::Mat)>,
+    sketch_id: u64,
 ) -> Result<Vec<String>> {
-    refresh_links_in(doc, vals, st, plane, sk, anchor, LostNames::Fail, frame)
+    refresh_links_in(doc, vals, st, plane, sk, anchor, LostNames::Fail, frame, Some(sketch_id))
 }
 
 /// [`refresh_sketch_links_with`] for a caller that has only the model before the sketch: a link
@@ -3698,9 +3723,10 @@ fn refresh_links_in(
     anchor: Option<&crate::FaceAnchor>,
     lost_names: LostNames,
     frame: Option<&(u64, crate::Mat)>,
+    sketch_id: Option<u64>,
 ) -> Result<Vec<String>> {
     let placed = Placed { raw: st, component: frame.map_or(0, |(component, _)| *component) };
-    refresh_sketch_links_with(doc, vals, placed, st, plane, sk, anchor, lost_names, frame, None)
+    refresh_sketch_links_with(doc, vals, placed, st, plane, sk, anchor, lost_names, frame, sketch_id)
 }
 
 /// Remove degree-two straight stations introduced by coplanar face subdivision.
@@ -3773,9 +3799,11 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
 /// model before the sketch and its component's view of it. Returns warnings for lost, moved or
 /// rebuilt links; lost links keep their last geometry. A link kept by the name of a face or edge
 /// that no longer finds exactly that face or edge is not lost: the sketch fails, naming every such
-/// link ([`DocError::LostProjections`]).
+/// link ([`DocError::LostProjections`]). For a sketch of the design, [`refresh_links_at`] or
+/// [`refresh_sketch_links`], which are told which one it is: only so do its curves get the ids they
+/// have when it is evaluated.
 pub fn refresh_links(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, plane: &Plane, sk: &mut Sketch) -> Result<Vec<String>> {
-    refresh_links_in(doc, vals, st, plane, sk, None, LostNames::Fail, None)
+    refresh_links_in(doc, vals, st, plane, sk, None, LostNames::Fail, None, None)
 }
 
 /// Lay every text that runs along a curve of its sketch along that curve as the solve left it.
@@ -4150,7 +4178,9 @@ fn map_wires(r: &mut Resolved, m: &Mat) {
 /// by a face or edge name that finds nothing fails the sketch ([`LostNames::Fail`]). `sketch_id`,
 /// the sketch's feature, lets a face link whose curves nothing outside the sketch names be read
 /// again from the piece of its face it was read at, or made again from an outline it cannot be
-/// matched to, as evaluation does ([`sketch_curves_unnamed`]).
+/// matched to, as evaluation does ([`sketch_curves_unnamed`]). A projected spline gets the new ids
+/// that the rest of the design names only with it too ([`Document::named_outside`]). So a caller that
+/// reads a sketch of the design always gives it.
 #[allow(clippy::too_many_arguments)]
 pub fn refresh_sketch_links(
     doc: &Document,
@@ -4184,6 +4214,9 @@ pub(crate) fn refresh_sketch_links_with(
     let mut lost_by_name = Vec::new();
     let links = sk.links.clone();
     let sketch_plane = plane;
+    // What the rest of the design names of this sketch: the same for every link of it.
+    let named_outside = std::cell::OnceCell::new();
+    sk.forget_source_orders();
     for l in &links {
         if l.frozen {
             continue;
@@ -4459,6 +4492,14 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     let geom = saved_spline_copies(sk, &l.id, geom);
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
+                    // A spline with other points than before may be named by a new id elsewhere.
+                    if matches!(l.source, LinkSource::SketchCurve { .. })
+                        && let Some(id) = sketch_id
+                        && sk.link_spline_changes(&l.id, &geom)
+                    {
+                        sk.named_outside = named_outside.get_or_init(|| doc.named_outside(id)).clone();
+                    }
+                    sk.note_source_order(&l.id, source_order(st, &l.source));
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
                     if renew {
@@ -4516,16 +4557,15 @@ pub(crate) fn refresh_sketch_links_with(
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
-                            for i in sk.link_points(&l.id) {
-                                if let Some(p) = sk.points.get_mut(i) {
-                                    p.pos = m.point(p.pos);
-                                }
-                            }
+                            sk.move_link_points(&l.id, |p| m.point(p));
                         }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
                             && let Some(placement) = link.placement.as_mut()
                         {
                             placement.seen = Some(now);
+                        }
+                        if !update.released.is_empty() {
+                            warn.push(crate::format::released_pieces_note(&update.released));
                         }
                         if update.rebuilt && !update.dropped.is_empty() {
                             warn.push(format!(

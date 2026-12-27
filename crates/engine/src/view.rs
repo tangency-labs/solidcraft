@@ -1185,8 +1185,9 @@ impl<'a> SketchPointVisibility<'a> {
             .collect();
         // A projected (linked) control point spline is fixed to its source and its control points
         // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
-        // and its two ends.
-        let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
+        // and its two ends. So does a piece cut from one, whose points between are computed from it.
+        let projected =
+            |c: &&solidcraft_sketch::Curve| (c.link.is_some() || c.cut_span.is_some()) && matches!(c.kind, CurveKind::Spline { control: true, .. });
         for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));

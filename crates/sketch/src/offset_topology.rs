@@ -627,6 +627,8 @@ impl Sketch {
                     spline_handle_of: None,
                     spline_control_polygon_of: None,
                     cut_from: None,
+                    cut_span: None,
+                    cut_order: None,
                 });
                 outputs.push(output);
             }
@@ -785,6 +787,8 @@ impl Sketch {
                         spline_handle_of: None,
                         spline_control_polygon_of: None,
                         cut_from: None,
+                        cut_span: None,
+                        cut_order: None,
                     });
                 }
                 outputs.push(role.output.clone());

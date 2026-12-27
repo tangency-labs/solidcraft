@@ -123,12 +123,9 @@ fn named_links(sk: &Sketch, p: &Value, cmd: &str) -> Result<Vec<String>> {
     }
     for e in string_list(cmd, p, "entities")?.into_iter().take(10_000) {
         let l = sk
-            .curves
-            .iter()
-            .find(|c| c.id == e)
-            .and_then(|c| c.link.clone())
-            .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
-            .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
+            .link_of_entity(&e)
+            .or_else(|| sk.wires.iter().find(|w| w.id == e)?.link.as_deref())
+            .map(str::to_string)
             .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
         add(l, &mut out);
     }
@@ -906,13 +903,18 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.curve_edges.clear();
     }
     sk.set_link_wires(&link, &wires)?;
+    let order = sk.link(&link).and_then(|l| solidcraft_doc::project::source_order(&s.model.state_before(id), &l.source));
+    sk.note_source_order(&link, order);
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
+    // The points of the new source go under the ids of the link's, for what is projected from those.
+    sk.replaced = sk.replaced.wrapping_add(1);
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;
     let curves: Vec<String> = sk.link_curves(&link).iter().filter_map(|c| sk.curves.get(*c)).map(|c| c.id.clone()).collect();
     let points: Vec<String> = sk.link_points(&link).iter().filter_map(|q| sk.points.get(*q)).map(|q| q.id.clone()).collect();
-    reply(RepairLinkResult { link, rebuilt: update.rebuilt, dropped_constraints: update.dropped, curves, points, param_warnings: Vec::new() })
+    let (rebuilt, dropped_constraints, released) = (update.rebuilt, update.dropped, update.released);
+    reply(RepairLinkResult { link, rebuilt, dropped_constraints, released, curves, points, param_warnings: Vec::new() })
 }
 
 fn remove_link(s: &mut Session, p: &Value) -> Result<Value> {

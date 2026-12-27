@@ -172,6 +172,17 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
+    // The pieces of projected splines whose ends what holds them has brought together already.
+    let met: &[String] = solved.map(|ss| ss.report.met.as_slice()).unwrap_or_default();
+    // A piece of a projected spline is that curve: only its ends move, along it.
+    if with.is_empty()
+        && match e {
+            Ent::Curve(c) => sk.cut_spline_source(c).is_some(),
+            Ent::Point(q) => sk.cut_piece_of_inner_point(q).is_some(),
+        }
+    {
+        return (Dragged::default(), Left::Unsolved);
+    }
     // With its radius held the edge can only move with the centre: the drag is a drag of the
     // centre, by the pointer's way, so the grabbed place stays under the pointer. Chosen here,
     // once for all the drag's steps.
@@ -252,9 +263,11 @@ pub(super) fn drag_entity(
             Step::Failed
         } else if last.sweep_wrapped(sk) {
             Step::Wrapped
-        } else if last.flung(sk, reach) || as_found.squashed(sk) {
+        } else if last.flung(sk, reach) || as_found.squashed(sk) || sk.cut_pieces_met(&last.pos, met) {
             Step::Failed
         } else {
+            // Pieces of projected splines follow each step: the next is told from their ends here.
+            sk.refresh_cut_pieces();
             return Step::Solved;
         };
         last.restore(sk);
@@ -427,6 +440,7 @@ pub(super) fn drag_entity(
                 && !geometry.shrank(after)
                 && !geometry.flung(after, reach)
                 && !as_found.squashed(after)
+                && !after.cut_pieces_met(&geometry.pos, met)
                 && solidcraft_sketch::fillets_kept(before, after)
         };
         let followed = match (e, line_grab) {
@@ -692,7 +706,7 @@ impl LineGrab {
 #[derive(Default)]
 pub(in crate::cmd) struct Geometry {
     pub(super) pos: Vec<Vec2>,
-    curves: Vec<(CurveKind, bool)>,
+    curves: Vec<(CurveKind, bool, Option<[f64; 2]>)>,
 }
 
 impl Geometry {
@@ -700,16 +714,17 @@ impl Geometry {
         self.pos.clear();
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
-        self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
+        self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed, c.cut_span)));
     }
 
     pub(super) fn restore(&self, sk: &mut Sketch) {
         for (p, at) in sk.points.iter_mut().zip(&self.pos) {
             p.pos = *at;
         }
-        for (c, (kind, reversed)) in sk.curves.iter_mut().zip(&self.curves) {
+        for (c, (kind, reversed, span)) in sk.curves.iter_mut().zip(&self.curves) {
             c.kind = kind.clone();
             c.reversed = *reversed;
+            c.cut_span = *span;
         }
     }
 
@@ -717,7 +732,7 @@ impl Geometry {
     /// geometry was taken? A line with no length has no direction left for the constraints on
     /// it, so an end dragged past the point where its line would have to turn over stops there.
     fn squashed(&self, sk: &Sketch) -> bool {
-        self.curves.iter().any(|(kind, _)| {
+        self.curves.iter().any(|(kind, ..)| {
             let CurveKind::Line { a, b } = *kind else { return false };
             let (Some(a0), Some(b0)) = (self.pos.get(a), self.pos.get(b)) else { return false };
             let before = a0.dist(*b0);
@@ -743,7 +758,7 @@ impl Geometry {
         let was = |q: usize| self.pos.get(q).copied();
         let now = |q: usize| sk.point(q);
         let clear = |s: f64| (SWEEP_EPS..=TAU - SWEEP_EPS).contains(&s);
-        self.curves.iter().any(|(kind, _)| {
+        self.curves.iter().any(|(kind, ..)| {
             let CurveKind::Arc { c, a, b } = *kind else { return false };
             let (Some(s0), Some(s1)) = (sweep(was(c), was(a), was(b)), sweep(now(c), now(a), now(b))) else { return false };
             (s1 - s0).abs() >= PI - SWEEP_EPS || (clear(s0) && !clear(s1))
@@ -756,7 +771,7 @@ impl Geometry {
     /// couldn't reach on the line, and the construction line it was on vanished (#9062).
     fn shrank(&self, sk: &Sketch) -> bool {
         let was = |q: usize| self.pos.get(q).copied();
-        self.curves.iter().zip(&sk.curves).any(|((kind, _), now)| match (kind, &now.kind) {
+        self.curves.iter().zip(&sk.curves).any(|((kind, ..), now)| match (kind, &now.kind) {
             (CurveKind::Line { a, b }, _) => match (was(*a).zip(was(*b)), sk.point(*a).zip(sk.point(*b))) {
                 (Some((a0, b0)), Some((a1, b1))) => a0.dist(b0) > SHRINK_FROM && !(a1.dist(b1) >= SHRINK_TO),
                 _ => false,

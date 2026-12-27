@@ -2067,6 +2067,7 @@ fn sketch_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
 /// The two editable curves that meet at sketch point `pi`, in curve order, which is the order
 /// the corner commands resolve them in from a `point` parameter. An ellipse's axis is never a
 /// side (the engine refuses it), and construction curves are ignored when more than two meet.
+/// A piece cut from a projected spline is no side either: no corner can shorten it.
 /// Each side must be a line, or for a fillet (`curves_ok`) an arc, a conic or an open control
 /// point spline (#9178).
 pub(crate) fn corner_curves(sk: &solidcraft_engine::sketch::Sketch, pi: usize, curves_ok: bool) -> Option<(usize, usize)> {
@@ -2076,7 +2077,12 @@ pub(crate) fn corner_curves(sk: &solidcraft_engine::sketch::Sketch, pi: usize, c
         .iter()
         .enumerate()
         // The cheap end test first: the axis test scans the constraints.
-        .filter(|(ci, c)| c.kind.ends().is_some_and(|(a, b)| a == pi || b == pi) && !sk.is_linked_curve(*ci) && !sk.is_ellipse_axis(*ci));
+        .filter(|(ci, c)| {
+            c.kind.ends().is_some_and(|(a, b)| a == pi || b == pi)
+                && !sk.is_linked_curve(*ci)
+                && sk.cut_spline_source(*ci).is_none()
+                && !sk.is_ellipse_axis(*ci)
+        });
     let mut curves: Vec<_> = candidates.clone().take(3).collect();
     // Center rectangles have construction diagonals at their corners. Match the engine's
     // corner selection: when more than two curves meet, use the profile sides.
@@ -3771,6 +3777,7 @@ fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, 
     }
     let mut offset_pinned = vec![false; sk.points.len()];
     sk.mark_offset_pinned_points(&mut offset_pinned);
+    sk.mark_cut_piece_points(&mut offset_pinned);
     for (pi, pt) in sk.points.iter().enumerate() {
         if pi != 0
             && pt.fixed

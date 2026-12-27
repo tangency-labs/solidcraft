@@ -10,7 +10,7 @@ use std::f64::consts::TAU;
 use cad_values::{Vec2, Vec3};
 
 /// Polyline samples per spline span / conic / ellipse quarter.
-const SPAN_SAMPLES: usize = 24;
+pub(crate) const SPAN_SAMPLES: usize = 24;
 /// The length a handle at fit point `i` is measured against: a third of the mean of the chords on
 /// either side of it (of the one chord at an open spline's end). A handle stores the curve's
 /// derivative per unit chord times this length, so scaling a spline's points and handles scales

@@ -276,10 +276,14 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
         }
         Ok(())
     };
+    // Points behind a piece of a projected curve show nowhere and are placed by that curve: they
+    // take no relation and need none.
+    let mut behind = vec![false; sk.points.len()];
+    sk.mark_points_behind_pieces(&mut behind);
+    let shown: Vec<usize> = behind.iter().enumerate().filter(|(_, behind)| !**behind).map(|(i, _)| i).collect();
     // Coincident points.
-    let np = sk.points.len();
-    for i in 0..np {
-        for j in (i + 1)..np {
+    for (k, &i) in shown.iter().enumerate() {
+        for &j in shown.iter().skip(k + 1) {
             let (Some(a), Some(b)) = (sk.point(i), sk.point(j)) else { continue };
             if a.dist(b) <= tol {
                 attempt(sk, doc, Coincident { p: i, q: j }, false, &mut dof)?;
@@ -341,7 +345,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
         }
         // Positions from the datum.
         let d = sk.point(datum).unwrap_or_default();
-        for i in 0..sk.points.len() {
+        for i in shown {
             if i == datum {
                 continue;
             }
@@ -804,8 +808,10 @@ fn snap(s: &mut Session, p: &Value) -> Result<Value> {
     let ss = st.sketch(id).ok_or_else(|| EngineError::Other("the sketch is not evaluated".into()))?;
     let sk = &ss.sketch;
     let mut out: Vec<(f64, Snap)> = Vec::new();
-    // Points (end points, centres, the origin).
-    for q in &sk.points {
+    // Points (end points, centres, the origin), not those behind a piece of a projected curve.
+    let mut behind = vec![false; sk.points.len()];
+    sk.mark_points_behind_pieces(&mut behind);
+    for q in sk.points.iter().zip(&behind).filter(|(_, behind)| !**behind).map(|(q, _)| q) {
         let d = q.pos.dist(at);
         if d <= r {
             out.push((d * 0.5, Snap::Coincident { point: q.id.clone(), at: [q.pos.x, q.pos.y] }));

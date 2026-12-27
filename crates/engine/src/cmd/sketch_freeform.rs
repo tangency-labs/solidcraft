@@ -174,15 +174,20 @@ fn cuts(sk: &Sketch, ci: usize, geo: &Geometry, cmd: &str) -> Result<Vec<Boundar
     let own_axes = [major.map(|(l, _)| l), minor.map(|(l, ..)| l)];
     let mut budget = 1_000_000usize;
     let mut records = None;
+    let hidden = sk.cut_sources();
     for (oi, curve) in sk.curves.iter().enumerate() {
         if oi == ci
+            || hidden.get(oi).copied().unwrap_or(false)
             || (shape.is_some() && !curve.kind.is_freeform())
             || own_axes.contains(&Some(oi))
             || curve.spline_guide_owner() == Some(target.id.as_str())
         {
             continue;
         }
-        let mut found = if let Some(support) = &shape {
+        let mut found = if shape.is_none() && sk.on_same_linked_curve(ci, oi) {
+            // One curve projected twice, or two pieces of it: the other cuts where it ends.
+            Vec::new()
+        } else if let Some(support) = &shape {
             support_hits(&Geometry::new(sk, oi, cmd)?, support, target.infinite, &mut budget, cmd)?
         } else if let Some(support) = sk.shape(oi) {
             support_hits(geo, &support, curve.infinite, &mut budget, cmd)?
@@ -222,8 +227,14 @@ pub(super) fn extension_hits(sk: &Sketch, ci: usize, seg: &Seg2, cmd: &str) -> R
     let record = recorded(seg, cmd)?;
     let mut budget = 1_000_000usize;
     let mut out = Vec::new();
+    // The rest of a cut projected curve shows nowhere, so nothing stops there.
+    let hidden = sk.cut_sources();
     for (oi, curve) in sk.curves.iter().enumerate() {
-        if oi == ci || curve.spline_guide_owner() == Some(own.as_str()) || curve.spline_guide_owner().is_some() {
+        if oi == ci
+            || hidden.get(oi).copied().unwrap_or(false)
+            || curve.spline_guide_owner() == Some(own.as_str())
+            || curve.spline_guide_owner().is_some()
+        {
             continue;
         }
         let mut found = match sk.shape(oi) {
@@ -325,6 +336,14 @@ fn add_pieces(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
         prev = to;
     }
     Ok(made)
+}
+
+/// Whether nothing cuts free-form curve `ci`, so that a trim takes all of it.
+pub(super) fn uncut(sk: &Sketch, ci: usize, cmd: &str) -> Result<bool> {
+    let geo = Geometry::new(sk, ci, cmd)?;
+    let closed = geo.closed(sk, ci);
+    // One cut of a closed curve leaves it in one piece.
+    Ok(trim_cuts(sk, ci, &geo, closed, cmd)?.len() < if closed { 2 } else { 1 })
 }
 
 /// Trim (`remove`) or break a free-form curve at the crossings around `at`.
@@ -478,6 +497,89 @@ impl FreeformTrim {
     }
 }
 
+/// A projected spline, ellipse or conic being cut, or a piece of one being cut again. Its pieces
+/// are computed from the projected curve and follow it ([`Sketch::add_cut_piece`]).
+struct Projected {
+    source: usize,
+    /// The shares of the source's length the curve being cut runs from and to.
+    span: [f64; 2],
+    /// Its length up to each of its spans' ends, for a curve of several.
+    lengths: Vec<f64>,
+}
+
+impl Projected {
+    /// `None` for a curve that isn't one.
+    fn of(sk: &Sketch, ci: usize, geo: &Geometry, cmd: &str) -> Result<Option<Self>> {
+        let (source, span) = match sk.cut_spline_source(ci) {
+            Some(source) => (source, sk.curves.get(ci).and_then(|c| c.cut_span).ok_or_else(|| bad(cmd, "the piece is not on its projected curve"))?),
+            None if sk.is_linked_curve(ci) => (ci, [0.0, 1.0]),
+            None => return Ok(None),
+        };
+        let mut lengths = vec![0.0];
+        let mut so_far = 0.0;
+        for record in geo.records(cmd)? {
+            so_far += solidcraft_kernel::curves::arc_length(&record, None).map_err(|e| bad(cmd, e.to_string()))?;
+            lengths.push(so_far);
+        }
+        if !(so_far > 0.0) {
+            return Err(bad(cmd, "the curve has no length"));
+        }
+        Ok(Some(Self { source, span, lengths }))
+    }
+
+    /// The share of the source's length at `u` along the curve being cut, which may run past the
+    /// end of a closed one.
+    fn share(&self, geo: &Geometry, u: f64, cmd: &str) -> Result<f64> {
+        let n = geo.limit();
+        let turns = if u > n { (u / n).floor() } else { 0.0 };
+        let u = u - turns * n;
+        let part = |record: &RecordCurve, to: f64| -> Result<f64> {
+            if to <= 0.0 {
+                return Ok(0.0);
+            }
+            solidcraft_kernel::curves::arc_length(record, Some([0.0, to])).map_err(|e| bad(cmd, e.to_string()))
+        };
+        let along = match geo {
+            Geometry::Rational(curve) => part(curve, u)?,
+            Geometry::Spans(segs) => {
+                let k = u.floor();
+                let before = self.lengths.get(k as usize).copied().unwrap_or(0.0);
+                match segs.get(k as usize) {
+                    Some(seg) => before + part(&recorded(seg, cmd)?, u - k)?,
+                    None => before,
+                }
+            }
+        };
+        let whole = self.lengths.last().copied().unwrap_or(1.0);
+        Ok(self.span[0] + (self.span[1] - self.span[0]) * (turns + along / whole))
+    }
+
+    /// Make the pieces of the curve between `bounds` (place along it and point), all but the one
+    /// from `removed`. An end that was never cut has no point yet: it gets one on the source, free
+    /// to drag along it.
+    fn cut(&self, sk: &mut Sketch, geo: &Geometry, bounds: &[(f64, Option<usize>)], removed: Option<f64>, cmd: &str) -> Result<Vec<usize>> {
+        let whole = sk.curves.get(self.source).and_then(|c| c.kind.ends());
+        let mut made = Vec::new();
+        for pair in bounds.windows(2) {
+            let [(a, start), (b, end)] = pair else { continue };
+            if removed == Some(*a) {
+                continue;
+            }
+            let own_end = |sk: &mut Sketch, given: Option<usize>, end: Option<usize>| -> Result<usize> {
+                if let Some(p) = given {
+                    return Ok(p);
+                }
+                let at = end.and_then(|e| sk.point(e)).ok_or_else(|| bad(cmd, "the projected curve has no end there"))?;
+                Ok(sk.add_point(at, None)?)
+            };
+            let p = own_end(sk, *start, whole.map(|e| e.0))?;
+            let q = own_end(sk, *end, whole.map(|e| e.1))?;
+            made.push(sk.add_cut_piece(self.source, [p, q], [self.share(geo, *a, cmd)?, self.share(geo, *b, cmd)?])?);
+        }
+        Ok(made)
+    }
+}
+
 fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[Vec2]>, cmd: &str) -> Result<Value> {
     let geo = Geometry::new(sk, ci, cmd)?;
     if geo.limit() == 0.0 {
@@ -527,7 +629,12 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
         pair.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
         pair
     };
+    let projected = Projected::of(sk, ci, &geo, cmd)?;
+    let linked = sk.is_linked_curve(ci);
     if cs.is_empty() {
+        if remove && linked {
+            return Err(bad(cmd, "nothing crosses the projected curve: delete it instead"));
+        }
         if remove {
             sk.remove_curves(&[ci]);
             return Ok(json!({"deleted": true}));
@@ -536,8 +643,10 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
         return Err(if points.is_some() { bad(cmd, "nothing to break at there") } else { super::sketch_modify::no_break_place(cmd, closed) });
     }
     let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
-    let ends = curve.kind.ends();
+    // The ends of a projected curve are its link's: its pieces get their own.
+    let ends = curve.kind.ends().filter(|_| !linked);
     let construction = curve.construction;
+    let id = curve.id.clone();
     // Each kept interval is one curve: a spline's spans join into one spline, and an ellipse's
     // quarters (conics) into one rational spline. An interval inside one quarter of an ellipse
     // stays the conic it is.
@@ -566,8 +675,16 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     } else {
         bounds.push((n, ends.map(|e| e.1)));
     }
-    let mut made = Vec::new();
-    for pair in bounds.windows(2) {
+    let mut made = match &projected {
+        Some(projected) => projected.cut(sk, &geo, &bounds, removed_interval.map(|(from, _)| from), cmd)?,
+        None => Vec::new(),
+    };
+    for c in &made {
+        if let Some(piece) = sk.curves.get_mut(*c) {
+            piece.construction = construction;
+        }
+    }
+    for pair in bounds.windows(2).filter(|_| projected.is_none()) {
         let [(a, start), (b, end)] = pair else { continue };
         if removed_interval.is_some_and(|(from, _)| from == *a) {
             continue;
@@ -597,7 +714,8 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
         }
     }
     for c in &made {
-        if held.is_empty() {
+        // What is held on a projected curve stays held on it.
+        if held.is_empty() || linked {
             break;
         }
         let piece = Geometry::new(sk, *c, cmd)?;
@@ -617,10 +735,26 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
         }
         held.retain(|p, _| !belongs.contains(p));
     }
-    let ids: Vec<String> = made.iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
+    let mut ids: Vec<String> = made.iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
     // The removed piece, for previews (`sketch.trim.path`).
     let removed = removed_interval.map(|(a, b)| geo.path(a, b, cmd)).transpose()?.unwrap_or_default();
     let removed: Vec<[f64; 2]> = removed.into_iter().map(|q| [q.x, q.y]).collect();
-    sk.remove_curves(&[ci]);
+    if linked {
+        // It stays whole in its link, hidden: its pieces stand for it.
+        if let Some(source) = sk.curves.get_mut(ci) {
+            source.construction = true;
+        }
+    } else {
+        sk.remove_curves(&[ci]);
+        // The first piece left of a cut piece is that piece: features that use it keep it, as they
+        // keep a trimmed line.
+        if projected.is_some()
+            && let Some(first) = ids.first_mut()
+            && let Some(piece) = sk.curve_index(first).and_then(|c| sk.curves.get_mut(c))
+        {
+            piece.id.clone_from(&id);
+            *first = id;
+        }
+    }
     Ok(json!({"curves": ids, "removed": removed}))
 }

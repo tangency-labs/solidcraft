@@ -27,7 +27,8 @@ const REACH: f64 = 3.0;
 /// when `ci` is not an open spline.
 pub fn spline_end_at(sk: &Sketch, ci: usize, at: Vec2) -> Option<bool> {
     let curve = sk.curves.get(ci)?;
-    if !matches!(curve.kind, CurveKind::Spline { periodic: false, .. }) {
+    // A piece of a projected spline doesn't extend: its ends drag along that curve.
+    if !matches!(curve.kind, CurveKind::Spline { periodic: false, .. }) || sk.cut_spline_source(ci).is_some() {
         return None;
     }
     let (a, b) = curve.kind.ends()?;

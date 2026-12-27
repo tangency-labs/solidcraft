@@ -80,6 +80,19 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
     Some(q)
 }
 
+/// The closed control spline of `degree` over `ctrl` as an open B-spline over its points wrapped
+/// round ([`closed_control_beziers`]): one turn runs over `[degree, n + degree]`. `None` for fewer
+/// than `degree + 1` points.
+pub(crate) fn closed_control(ctrl: &[Vec2], degree: u8) -> Option<(Vec<f64>, Vec<HPoint>)> {
+    let d = usize::from(degree);
+    let n = ctrl.len();
+    if d == 0 || n < d + 1 {
+        return None;
+    }
+    let wrapped: Vec<HPoint> = ctrl.iter().cycle().take(n + d).map(|p| HPoint { x: p.x, y: p.y, z: 0.0, w: 1.0 }).collect();
+    Some(((0..=n + 2 * d).map(|i| i as f64).collect(), wrapped))
+}
+
 /// The Bézier pieces of the closed control spline of `degree` over `ctrl`: the closed uniform
 /// B-spline with one piece per control point. The wrap takes the first `degree` points again
 /// after the last, so the open uniform knot vector `0, 1, …, n + 2·degree` covers the `n` spans
@@ -87,13 +100,8 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
 /// `degree + k`, so the pieces join with the spline's own continuity around the closing point.
 /// `None` for fewer than `degree + 1` points.
 pub(crate) fn closed_control_beziers(ctrl: &[Vec2], degree: u8) -> Option<Vec<Vec<Vec2>>> {
-    let d = usize::from(degree);
-    let n = ctrl.len();
-    if d == 0 || n < d + 1 {
-        return None;
-    }
-    let wrapped: Vec<HPoint> = (0..n + d).map(|i| ctrl.get(i % n).map(|p| HPoint { x: p.x, y: p.y, z: 0.0, w: 1.0 })).collect::<Option<_>>()?;
-    let knots: Vec<f64> = (0..=n + 2 * d).map(|i| i as f64).collect();
+    let (d, n) = (usize::from(degree), ctrl.len());
+    let (knots, wrapped) = closed_control(ctrl, degree)?;
     let spans = bezier_spans(&knots, &wrapped, d, (d as f64, (n + d) as f64))?;
     let mut pieces: Vec<Vec<Vec2>> =
         spans.iter().map(|span| span.iter().map(|q| q.project().map(|v| Vec2::new(v.x, v.y))).collect::<Option<Vec<_>>>()).collect::<Option<_>>()?;
@@ -144,7 +152,7 @@ impl Nurbs {
     }
 
     /// The control points with a common homogeneous weight normalization.
-    fn homogeneous(&self, p: &[Vec2]) -> Vec<HPoint> {
+    pub(crate) fn homogeneous(&self, p: &[Vec2]) -> Vec<HPoint> {
         solidcraft_kernel::curves::homogeneous_controls(p, &self.weights)
             .unwrap_or_default()
             .into_iter()

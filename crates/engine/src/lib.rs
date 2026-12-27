@@ -5967,7 +5967,10 @@ impl Session {
 
     /// Show the sketch a live frame changed, leaving the features after it as they were last
     /// evaluated (marked stale); a full `refresh` when the model cannot show it that way.
-    fn refresh_live(&mut self, edit: LiveEdit) {
+    fn refresh_live(&mut self, mut edit: LiveEdit) {
+        // What this frame released its own reply said. The next frame answers with the report kept
+        // here where it needs none of its own.
+        edit.report.released.clear();
         // design-only: a live drag shows the design's sketch in the model.
         let sketch = self.doc.sketch(edit.sketch).ok().cloned();
         if sketch.is_some_and(|sketch| self.model.show_live_sketch(edit.sketch, sketch, edit.report)) {

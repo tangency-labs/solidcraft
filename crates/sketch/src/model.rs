@@ -387,6 +387,17 @@ pub struct Curve {
     /// by constraints and follows it when the link rebuilds; the source is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_from: Option<String>,
+    /// Of a piece cut from a linked spline, ellipse or conic (#40069), where on it the piece runs
+    /// from and to, as shares of its length: `[0.2, 0.6]`, backwards where the second is less, and
+    /// past 1 where it runs over the start of a closed curve. The piece's end points say where it
+    /// ends; this only tells which pass, turn or side of the source is meant ([`crate::cut_piece`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_span: Option<[f64; 2]>,
+    /// The points of the source by their ids, in the order it ran through them when `cut_span` was
+    /// taken, for a source that is a curve of another sketch. Read again, they tell whether it was
+    /// reversed since. Of a projection of a projection those of the curve that was drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_order: Option<crate::source_order::CutOrder>,
 }
 
 impl Curve {
@@ -1105,6 +1116,19 @@ impl PartialEq for SketchFrame {
     }
 }
 
+/// The ids that the rest of a design names in a sketch and the sketch doesn't have
+/// ([`Sketch::named_outside`]). A projection that releases up to 0.74.0 made anew had such ids
+/// ([`Sketch::update_link`]). Read from the design, not a part of the sketch, so two sketches
+/// compare equal whatever they are.
+#[derive(Clone, Debug, Default)]
+pub struct NamedOutside(pub std::collections::BTreeSet<String>);
+
+impl PartialEq for NamedOutside {
+    fn eq(&self, _: &NamedOutside) -> bool {
+        true
+    }
+}
+
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
 #[cfg_attr(not(test), derive(Clone))]
@@ -1237,6 +1261,18 @@ pub struct Sketch {
     /// Not saved; set when the sketch's links are refreshed.
     #[serde(skip)]
     pub frame: SketchFrame,
+    /// The ids of splines and points that this sketch doesn't have but that the rest of the design
+    /// names in it, for the next [`Sketch::update_link`], which takes them.
+    /// Not saved: whoever updates a link of a design's sketch reads them from the design then.
+    #[serde(skip)]
+    pub named_outside: NamedOutside,
+    /// How many times other points were put under the ids of this sketch: by Replace Sketch with the
+    /// ids kept, and by Repair Link. What keeps ids of its points ([`Curve::cut_order`]) compares it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replaced: u32,
+    /// The order in which each link's source ran through its points when the link was read. Not saved.
+    #[serde(skip)]
+    pub source_orders: crate::source_order::SourceOrders,
     /// Curves drawn from formulas (#8352): the fit point splines they place, with their formulas.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::equation::saved_equations")]
     pub equations: Vec<crate::equation::EquationCurve>,
@@ -1268,6 +1304,9 @@ impl Sketch {
             wire_constraints,
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
+            named_outside: _,     // Taken when a link is updated, before the solve.
+            replaced: _,          // Compared when a link is updated, before the solve.
+            source_orders: _,     // As `replaced`.
             equations,
             counters: _,
             view: _,
@@ -1277,6 +1316,10 @@ impl Sketch {
             "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
         )
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_default_view(v: &SketchView) -> bool {
@@ -1325,6 +1368,9 @@ impl Sketch {
             wires_joined: false,
             plane_translation: None,
             frame: SketchFrame(None),
+            named_outside: NamedOutside::default(),
+            replaced: 0,
+            source_orders: crate::source_order::SourceOrders::default(),
             equations: Vec::new(),
             counters: Default::default(),
             view: SketchView::default(),
@@ -1574,6 +1620,8 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            cut_span: None,
+            cut_order: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1629,6 +1677,8 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            cut_span: None,
+            cut_order: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1667,6 +1717,8 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            cut_span: None,
+            cut_order: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -2939,6 +2991,8 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            cut_span: None,
+            cut_order: None,
         });
         Ok(self.curves.len() - 1)
     }

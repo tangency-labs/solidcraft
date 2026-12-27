@@ -367,7 +367,7 @@ impl<'a> MemberCheck<'a> {
         if self.owner.get(id).is_some_and(|b| b.axis == id) {
             return Err(SketchError::Invalid(format!("`{id}` is the group's own axis")));
         }
-        if sk.is_linked_curve(c) && !sk.is_text_curve(c) {
+        if (sk.is_linked_curve(c) && !sk.is_text_curve(c)) || sk.cut_spline_source(c).is_some() {
             return Err(SketchError::Invalid(format!("`{id}` is projected from the model: break the link before making a group of it")));
         }
         if sk.offset_distance(id).is_some() {

@@ -1644,6 +1644,13 @@ pub enum TrimOutcome {
         trimmed: String,
         /// The ids of the pieces that are left; `null` when nothing was left to cut at.
         pieces: Option<Vec<String>>,
+        /// The projected curve the pieces follow when the model changes (it stays, hidden, in its
+        /// link).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follows: Option<String>,
+        /// The ends of the pieces of a projected curve.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        ends: Vec<PieceEnd>,
         /// Single-line offsets whose linked extents the trim released.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         offset_released: Vec<String>,
@@ -1662,6 +1669,17 @@ pub enum TrimOutcome {
     },
 }
 
+/// An end of a piece cut from a projected spline, ellipse or conic. It is held on that curve, and
+/// drags along it unless something else holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PieceEnd {
+    /// The end point.
+    pub point: String,
+    /// The curves it ends on (what cut it there), where it stays when they or the projected curve
+    /// move. Empty: it is free to drag along the projected curve.
+    pub held_on: Vec<String>,
+}
+
 impl TrimOutcome {
     /// The outcome with the offsets whose linked extents the trim released.
     pub fn released(mut self, ids: Vec<String>) -> Self {
@@ -1677,7 +1695,7 @@ impl TrimOutcome {
 
     /// The outcome with the projected curve the kept piece follows.
     pub fn following(mut self, source: Option<String>) -> Self {
-        if let TrimOutcome::Trimmed { follows, .. } = &mut self {
+        if let TrimOutcome::Trimmed { follows, .. } | TrimOutcome::Freeform { follows, .. } = &mut self {
             *follows = source;
         }
         self
@@ -1734,6 +1752,9 @@ pub struct BreakResult {
     /// The projected curve the pieces follow when the model changes (it stays, hidden, in its link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<String>,
+    /// Of a projected spline, ellipse or conic: the ends of its pieces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<PieceEnd>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
