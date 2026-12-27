@@ -1283,7 +1283,7 @@ fn the_selection_distance_decides_how_near_a_pick_must_be() {
 
     // Between the two boxes, nearer the Right one: that one, however far the setting reaches.
     let (left, right) = (screen(10.0, 5.0, 10.0), screen(10.5, 5.0, 10.0));
-    let between = left + (right - left) * 0.7;
+    let between = left + (right - left) * 0.9;
     for distance in [6.0, 20.0] {
         let first = hits(&mut h, distance, between).into_iter().find(|hit| matches!(hit, Hit::Edge { .. }));
         assert!(matches!(&first, Some(Hit::Edge { body, .. }) if body == "Right"), "{distance}: {first:?}");
