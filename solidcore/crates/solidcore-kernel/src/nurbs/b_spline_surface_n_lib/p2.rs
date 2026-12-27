@@ -113,7 +113,9 @@ use crate::nurbs::crv_tool::p2::KnotMap;
 use crate::nurbs::geom::Rectangle;
 use crate::nurbs::index::at;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::{gamma, srf_power_basis_eval_derivs, MAX_DERIVATIVE, UNIT};
+use crate::nurbs::math::{
+    gamma, srf_power_basis_eval_derivs, MAX_DERIVATIVE, MODEL_TOL, NOW, UNIT,
+};
 use crate::nurbs::srf_adv::p1::{create_skin_spine, SkinDerivs, SkinSpineOptions, SpineAlignment};
 use crate::nurbs::srf_adv::p5::{
     create_skin_srf_boundary_continuity_mapped, BoundaryContinuity, SkinBoundaryOptions,
@@ -1660,13 +1662,37 @@ impl BSplineSurface {
     fn tangent_repair_lengths(&self, uv: Point2, limit: f64, su: Vec3, sv: Vec3) -> Vec2 {
         let domain = self.natural_uv_domain();
         let span = tangent_repair_scale(&domain);
-        let mut lengths = Vec2::new(su.length() * span.x, sv.length() * span.y);
+        let speed = Vec2::new(su.length(), sv.length());
+        let mut lengths = Vec2::new(speed.x * span.x, speed.y * span.y);
         if self.form == BSplineSurfaceForm::Polynomial {
             return lengths;
         }
         let Some(s) = self.gw_nurb() else {
             return lengths;
         };
+        // A slow tangent can be real on a long interval, even close to a pole.
+        // But if every control polygon along it fits in a ball of diameter
+        // MODEL_TOL, the whole direction is unresolved. With constant weights
+        // along each polygon, the other parameter blends those polygons with
+        // the same convex coefficients at both ends of any displacement.
+        let collapsed = |along_u: bool| {
+            s.rows().enumerate().all(|(i, row)| {
+                row.iter().enumerate().all(|(j, p)| {
+                    let first = if along_u { s.cpt(0, j) } else { s.cpt(i, 0) };
+                    first.is_ok_and(|q| {
+                        p.w == q.w
+                            && (p.w == NOW || p.w > 0.0)
+                            && p.to_euclid().distance(q.to_euclid()) < 0.5 * MODEL_TOL
+                    })
+                })
+            })
+        };
+        if speed.x < limit && lengths.x >= limit && collapsed(true) {
+            lengths.x = 0.0;
+        }
+        if speed.y < limit && lengths.y >= limit && collapsed(false) {
+            lengths.y = 0.0;
+        }
         let (n, m) = (s.n(), s.m());
         let lo = domain.min();
         let hi = domain.max();
@@ -1708,8 +1734,9 @@ impl BSplineSurface {
     /// `j <= highest_v_deriv` ([`BSplineSurface::evaluate_simple`] semantics: `uv` is
     /// clamped to the natural domain unless out-of-bounds evaluation is enabled or the
     /// surface is in power-basis form). With `flags.non_zero_tangents` a tangent
-    /// along a collapsed boundary or below `10 * SM_EFF_ZERO * (1 + max|P|)` both
-    /// per parameter unit and across its interval is replaced using the second derivatives
+    /// along a collapsed boundary or an unresolved net direction needs repair.
+    /// Otherwise a tangent below `10 * SM_EFF_ZERO * (1 + max|P|)` both per
+    /// parameter unit and across its interval is replaced using the second derivatives
     /// (`Suv`, else `Suu` / `Svv`), or else by the direction of a
     /// good first derivative at a nearby point (stepping `1e-5 .. 0.1` towards the
     /// middle of the domain and diagonally), scaled to `1.1` times that limit.
@@ -2142,7 +2169,7 @@ impl BSplineSurface {
 
             // Ok, now we have at least two derivatives.
             let lnv = highest_v_deriv;
-            // Discard pole residuals before the second-derivative test.
+            // Discard residuals in collapsed directions before testing second derivatives.
             let mut su = if lengths.x == 0. { Vec3::ZERO } else { orig_du };
             let mut sv = if lengths.y == 0. { Vec3::ZERO } else { orig_dv };
             let ok = super::p1::check_zero_surface_derivs(
@@ -4320,6 +4347,24 @@ mod tests {
         v.extend(vec![1.0; q + 1]);
         let s = Surface::new(net, p, q, u, v).unwrap();
         BSplineSurface::from_nurb(s, false)
+    }
+
+    #[test]
+    fn a_slow_tangent_needs_resolvable_motion_across_the_net() {
+        // Both patches have speed 1e-12. Only the longer interval spans
+        // a full unit. The other moves just 1e-9 everywhere.
+        for (span, width) in [(1e3, 1e-9), (1e12, 1.)] {
+            let row = |x| vec![CPoint::new(x, 0., 0., NOW), CPoint::new(x, 1., 0., NOW)];
+            let u = vec![0., 0., span, span];
+            let v = vec![0., 0., 1., 1.];
+            let mut net = Surface::new(vec![row(0.), row(width)], 1, 1, u, v).unwrap();
+            for uv in [Point2::new(span / 2., 0.5), Point2::new(0.5, span / 2.)] {
+                let s = BSplineSurface::from_nurb(net.clone(), false);
+                let d = s.evaluate(uv, 2, 2, EvaluateFlags::default());
+                assert_eq!(d.is_ok(), width == 1., "{d:?}");
+                net.swap_uv();
+            }
+        }
     }
 
     #[test]

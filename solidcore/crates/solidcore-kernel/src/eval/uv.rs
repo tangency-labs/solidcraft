@@ -192,25 +192,35 @@ impl Domain {
 /// Damped Gauss–Newton (Levenberg–Marquardt) for the parameters nearest to `p`, from `start`.
 /// Returns the parameters and their distance to `p`.
 fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f64; 2], f64)> {
-    // Measure steps in fractions of the knot intervals.
+    const INITIAL_DAMPING: f64 = 1e-6;
+    // Measure convergence in fractions of the intervals so a large u
+    // coordinate cannot hide a step in v.
     let [du, dv] = s.spline_spans();
     let mut uv = dom.clamp(start);
     let (mut q, mut su, mut sv) = s.derivs(uv[0], uv[1])?;
     let mut dist = q.dist(p);
-    let mut lambda = 1e-6;
+    let mut lambda = INITIAL_DAMPING;
     for _ in 0..60 {
         let r = p - q;
-        let (tu, tv) = (su * du, sv * dv);
-        let (a, b, c) = (tu.len2(), tu.dot(tv), tv.len2());
-        let (g0, g1) = (tu.dot(r), tv.dot(r));
+        let (a, b, c) = (su.len2(), su.dot(sv), sv.len2());
+        let (g0, g1) = (su.dot(r), sv.dot(r));
         let scale = a + c;
         if !(scale > 0.0) || !scale.is_finite() {
             break;
         }
-        // Marquardt scaling damps each direction by its own squared speed.
-        // A zero column contributes no step, but still needs a positive pivot
-        // so the other direction can move at a pole.
-        let damp = |x: f64| x + lambda * if x > 0.0 { x } else { scale };
+        // Keep the isotropic step in native parameters. On a long knot
+        // interval one column can be so slow that even the minimum damping
+        // overwhelms it. Cap its initial damping at its own squared speed,
+        // letting later changes of lambda scale both penalties together.
+        // A zero column needs a positive pivot to move away from a pole.
+        let damp = |x: f64| {
+            let weight = if x > 0.0 {
+                scale.min(x / INITIAL_DAMPING)
+            } else {
+                scale
+            };
+            x + lambda * weight
+        };
         let (a2, c2) = (damp(a), damp(c));
         let det = a2 * c2 - b * b;
         if !(det.abs() > 0.0) {
@@ -219,7 +229,7 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         let [u, v] = uv;
         let step_u = (c2 * g0 - b * g1) / det;
         let step_v = (a2 * g1 - b * g0) / det;
-        let next @ [nu, nv] = dom.clamp([u + step_u * du, v + step_v * dv]);
+        let next @ [nu, nv] = dom.clamp([u + step_u, v + step_v]);
         let Some((nq, nsu, nsv)) = s.derivs(nu, nv) else {
             break;
         };
