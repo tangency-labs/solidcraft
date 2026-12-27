@@ -6234,6 +6234,48 @@ mod tests {
         assert!(bb.min.y < 1e-9 && bb.max.y > 20.0 - 1e-9, "{bb:?}");
     }
 
+    /// Several chains, and strips along a direction, never run through a face they meet first
+    /// (#41766), as one chain at an angle never does: a body with a wedge in front of its wall
+    /// x = 40, the wedge's face from (30, 5) to (25, 11), whose plane crosses the picked edge x = 20
+    /// itself (at y = 17), and an arm round to a wall x = −10 on the square's other side.
+    /// - The wall up to y = 22 stops all of the strip off x = 20, on the wedge where that is nearer:
+    ///   6 × 7.5 + 14 × 20 = 325 seen from above. At 0° off both edges, with 20 × 10 on the other
+    ///   side: 400 + 325 + 200 = 925. Along (1, 0, 1), at 45° to the sheet: 400 + 325 √2.
+    /// - The wall up to y = 18 leaves part of the strip to run past, so its plane would stop it, behind
+    ///   the wedge: refused, not 1000 and 400 + 400 √2 through the wedge.
+    #[test]
+    fn strips_of_two_chains_or_along_a_direction_never_run_through_a_face_met_first() {
+        let s = square20();
+        let round_to = |top: f64| {
+            let outer = [
+                (-15.0, -40.0),
+                (45.0, -40.0),
+                (45.0, top),
+                (40.0, top),
+                (40.0, 11.0),
+                (25.0, 11.0),
+                (30.0, 5.0),
+                (40.0, 5.0),
+                (40.0, -35.0),
+                (-10.0, -35.0),
+                (-10.0, 22.0),
+                (-15.0, 22.0),
+            ];
+            let r = Region2 { outer: Loop2::polygon(&outer.map(|(x, y)| Vec2::new(x, y))), holes: vec![] };
+            crate::extrude(&Plane::XY, &[r], -2.0, 60.0).unwrap().remove(0)
+        };
+        let two_chains = |b: &Body| extend_surface(&s, &OPPOSITE, &law(0.0, ExtendLimit::UpToBody(b)));
+        let along = |b: &Body| extend_surface(&s, &OPPOSITE[..1], &law_along(Vec3::new(1.0, 0.0, 1.0), ExtendLimit::UpToBody(b)));
+        let (whole, part) = (round_to(22.0), round_to(18.0));
+        for (out, want) in [(two_chains(&whole).unwrap(), 925.0), (along(&whole).unwrap(), 400.0 + 325.0 * std::f64::consts::SQRT_2)] {
+            assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+        }
+        for refused in [two_chains(&part), along(&part)] {
+            let e = refused.map(|out| area(&out)).unwrap_err();
+            assert!(e.to_string().contains("cuts the surface itself"), "{e}");
+        }
+    }
+
     /// The issue's (b): 10 mm at 30° off the adjacent edges x = 20 and y = 20 with round corners:
     /// the square, two strips and a quarter cone (its apex the corner, its slant 10, its radius
     /// 10 cos 30°): 400 + 2 · 200 + π · 10 cos 30° · 10 / 4 = 868.017 mm², four faces. Up to the
