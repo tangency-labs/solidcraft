@@ -1072,3 +1072,47 @@ fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved(
     }
     crate::wait_for_kept_designs();
 }
+
+/// A sketch `name` on the plane `offset` mm over XY of one cubic control spline, closed by a line.
+fn closed_cubic(s: &mut Session, name: &str, offset: f64, points: [[f64; 2]; 4]) {
+    let plane = if offset == 0.0 { json!({"plane": "XY", "name": name}) } else { json!({"plane": "XY", "offset": offset.to_string(), "name": name}) };
+    run(s, "sketch.create", plane);
+    run(s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+    run(s, "sketch.line", json!({"points": [points[3], points[0]], "infer": false}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A spline whose loop meets itself at 9.4° extrudes: over the loop as one closed wall, which turns
+/// back there by more than 170°, SMLib's check refused the body ("Bad NonMonotonic CPts"). The
+/// volumes are the curve's integrals between its passes of the crossing and of the line.
+#[test]
+fn a_spline_whose_loop_closes_narrowly_extrudes_every_region() {
+    let mut s = crate::session();
+    closed_cubic(&mut s, "S", 0.0, [[0.157, 19.669], [18.314, -3.433], [-29.985, -9.685], [1.686, -1.327]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "B", "operation": "new"}));
+    let got: Vec<f64> = measured(&mut s).iter().map(|b| b.0).collect();
+    let want = [6.914172, 85.720397, 415.323017];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}, wanted {want:?}");
+}
+
+/// The same for other features from such a loop alone. It is x = 20 + 2 (t^3 - t),
+/// y = k (1/4 - t^2) for t from -1 to 1, which closes at 9.4° and has an area of 16/15 k:
+/// extruded, lofted straight up to the same loop, and revolved about Y, 20 mm from its middle.
+#[test]
+fn a_loop_that_closes_narrowly_extrudes_lofts_and_revolves() {
+    let points = [[19.538, -23.353412], [23.395333, 15.893295], [16.604667, 15.893295], [20.462, -23.353412]];
+    let area = 25.948236;
+    let at = json!([{"point": [20, 0]}]);
+    for (feature, params, want) in [
+        ("solid.extrude", json!({"sketch": "S", "profiles": at, "distance": 10}), 10.0 * area),
+        ("solid.loft", json!({"sections": [{"sketch": "S", "profiles": at}, {"sketch": "T", "profiles": at}], "operation": "new"}), 10.0 * area),
+        ("solid.revolve", json!({"sketch": "S", "profiles": at, "axis": "Y"}), 40.0 * std::f64::consts::PI * area),
+    ] {
+        let mut s = crate::session();
+        closed_cubic(&mut s, "S", 0.0, points);
+        closed_cubic(&mut s, "T", 10.0, points);
+        run(&mut s, feature, params);
+        let got = measured(&mut s);
+        assert!(got.len() == 1 && (got[0].0 - want).abs() < 1e-5 * want, "{feature}: {got:?}, wanted {want}");
+    }
+}

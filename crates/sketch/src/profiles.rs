@@ -789,8 +789,11 @@ fn restore_exact(
             }
         }
     }
+    // A closed curve that is the loop from end to end stays the one piece it was drawn as.
+    let part_of_one = matches!(&runs[..], [Run::Exact { t0, t1, .. }] if *t0 > 0.0 || *t1 < 1.0);
+    let whole_loop = |segs: Vec<Seg2>| if part_of_one { halved_where_narrow(segs) } else { segs };
     let Some((by_chords, at)) = corners else {
-        return (runs.into_iter().flat_map(|r| r.into_segs(false)).collect(), Vec::new());
+        return (whole_loop(runs.into_iter().flat_map(|r| r.into_segs(false)).collect()), Vec::new());
     };
     // Pieces that end within the tolerance of a corner share it: in every loop its chords end at
     // one point.
@@ -811,7 +814,7 @@ fn restore_exact(
     let fell = |i: usize| was_exact.get(i) == Some(&true) && matches!(runs.get(i), Some(Run::Plain(_)));
     without.extend(joined.into_iter().filter(|&a| fell(a) || fell((a + 1) % m)));
     let corners = without.iter().filter_map(|a| ends_at.get(*a).copied().flatten()).filter(|n| !by_chords.contains(n)).collect();
-    (runs.into_iter().flat_map(|r| r.into_segs(true)).collect(), corners)
+    (whole_loop(runs.into_iter().flat_map(|r| r.into_segs(true)).collect()), corners)
 }
 
 /// The crossing `(p, ta, tb)` found for the end of `a` and the start of `b`; where the search
@@ -981,6 +984,27 @@ impl Run {
             }
         }
     }
+}
+
+/// How narrow a loop made of one piece of a curve may be where it meets itself before it goes on as
+/// two pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
+/// turn, and SMLib's check refuses a wall that turns back by more than 170°
+/// (`Bad NonMonotonic CPts`), extruded, revolved or lofted.
+const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
+
+/// `segs`, the loop a part of a curve makes from its crossing back to it, in two halves where it
+/// meets itself more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls.
+fn halved_where_narrow(segs: Vec<Seg2>) -> Vec<Seg2> {
+    let [seg] = segs[..] else { return segs };
+    if matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) || seg.start().dist(seg.end()) > MERGE_TOL {
+        return segs;
+    }
+    let between = (seg.start_tangent().angle() - (-seg.end_tangent()).angle()).rem_euclid(TAU);
+    if between.min(TAU - between) > NARROW_CLOSE {
+        return segs;
+    }
+    let (first, second) = seg.split_at(0.5);
+    vec![first, second]
 }
 
 /// The part of `seg` between parameters `t0` and `t1`.
@@ -5273,6 +5297,26 @@ mod tests {
                 }
                 spline = raised(&spline);
             }
+        }
+    }
+
+    /// A loop that meets itself more narrowly than 10.1° is two pieces of the curve, and one just
+    /// wider is one: over one closed piece, SMLib's check refuses the wall. The curves are
+    /// x = 40 (t^3 - t) and y = k (1/4 - t^2) with t from -1.1 to 1.1, which cross themselves at
+    /// t = 1 and -1 at the angle 2 atan(40 / k). The loop has an area of 8/15 of 40 k.
+    #[test]
+    fn a_loop_that_closes_narrowly_is_two_pieces() {
+        for (degrees, pieces) in [(1.5_f64, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 1), (15.0, 1), (60.0, 1)] {
+            let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
+            // Bézier points of the cubic from t = -1.1 to 1.1: x is odd and y even about t = 0.
+            let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+            let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+            let spline = vec![(-end, edge), (-inner, top), (inner, top), (end, edge)];
+            let sk = with_double_points(std::slice::from_ref(&spline), &[vec![spline[3], spline[0]]]);
+            let found = find_profiles(&sk);
+            let area = 64.0 / 3.0 * k;
+            let of_loop: Vec<usize> = found.iter().filter(|p| (p.area - area).abs() < 1e-6 * area).map(|p| p.region.outer.segs.len()).collect();
+            assert_eq!((found.len(), of_loop), (2, vec![pieces]), "{degrees}: {:?}", found.iter().map(|p| p.area).collect::<Vec<_>>());
         }
     }
 
