@@ -149,6 +149,24 @@ pub fn toggle_maximize(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized(ctx)));
 }
 
+pub type BarDoubleClickSetting = fn() -> Option<WindowAction>;
+
+fn bar_double_click_setting_id() -> Id {
+    Id::unique("titlebar-double-click-setting")
+}
+
+/// Read at each double-click, so a change in the system's setting applies at once.
+pub fn set_bar_double_click_setting(ctx: &egui::Context, read: BarDoubleClickSetting) {
+    ctx.data_mut(|d| d.insert_temp(bar_double_click_setting_id(), read));
+}
+
+fn bar_double_clicked(ctx: &egui::Context) {
+    let read = ctx.data(|d| d.get_temp::<BarDoubleClickSetting>(bar_double_click_setting_id()));
+    if let Some(action) = read.map_or(Some(WindowAction::Toggle), |read| read()) {
+        action.send(ctx);
+    }
+}
+
 /// How the window's title bar behaves: which of the OS's controls share the bar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct TitleBar {
@@ -202,8 +220,8 @@ impl TitleBar {
 }
 
 /// The bar's background: a press-and-drag on empty space moves the window, a double-click
-/// toggles maximize. Call it before laying out the bar so its buttons, registered later, take
-/// their clicks.
+/// does what the system's setting says. Call it before laying out the bar so its buttons,
+/// registered later, take their clicks.
 ///
 /// Where the system answers for the window ([`caption`]) it does both itself, from the first
 /// pixel: the bar laid out here is what the window hands it.
@@ -232,7 +250,7 @@ pub fn drag_area(ui: &Ui, rect: Rect) {
     #[cfg(target_os = "macos")]
     let double_click = mac_title_bar_double_click(&resp);
     if double_click {
-        toggle_maximize(ctx);
+        bar_double_clicked(ctx);
     } else if resp.drag_started_by(PointerButton::Primary) && ctx.data(|d| d.get_temp(resp.id).unwrap_or(false)) {
         hand_press_to_os(ctx, ViewportCommand::StartDrag);
     }
