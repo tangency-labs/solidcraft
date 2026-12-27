@@ -2089,7 +2089,7 @@ struct ParameterRename<'a> {
     numeric: &'a dyn Fn(&str) -> String,
 }
 
-fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &str) -> Result<()> {
+pub(crate) fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &str) -> Result<()> {
     if after != before && after.len() > 4096 {
         return Err(DocError::Invalid(format!("renaming `{old}` to `{new}` makes {what} longer than 4096 bytes")));
     }
@@ -2782,6 +2782,23 @@ impl Document {
         let ParameterRename { old, new, lookup, numeric } = *plan;
         let next = self;
         let mut n = 0;
+        let renamed: BTreeMap<String, String> = next
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(next.text_params.iter().map(|p| p.name.as_str()))
+            .chain(next.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
+            .chain([old])
+            .filter_map(|name| Some((name.to_owned(), lookup(name)?.to_owned())))
+            .collect();
+        next.note_param_renames(renamed);
+        // The sketches on the drawings' sheets and views (#39397); a drawing without the name keeps
+        // its `Arc`.
+        for d in &mut next.drawings {
+            let Some((renamed, count)) = crate::drawing::with_params_renamed(d, old, new, numeric)? else { continue };
+            *d = std::sync::Arc::new(renamed);
+            n += count;
+        }
         // Numeric configuration cells and motion overrides never read a text
         // parameter, even when an unrelated token has the same spelling.
         let renamed_texts: HashSet<_> = next.text_params.iter().filter(|p| lookup(&p.name).is_some()).map(|p| p.name.clone()).collect();

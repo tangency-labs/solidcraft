@@ -245,6 +245,8 @@ pub struct ModelBody {
     /// Unresolved repair defect on a body produced by [`FeatureKind::Repair`] while SMLib still
     /// refuses it or its check still fails (`FaceSource::Imported` is cleared by repair).
     pub(crate) repair_issue: Option<Arc<kernel::ImportIssue>>,
+    /// For a mesh Reduce Mesh made: what it was made from.
+    pub(crate) mesh_inputs: Option<Arc<crate::lineage::MeshInputs>>,
     /// Counts `ModelBody::clone` calls in evaluation-cost tests.
     #[cfg(test)]
     _clone_counter: cost_tests::CountedBodyClone,
@@ -665,6 +667,7 @@ impl ModelBody {
             cuts: Default::default(),
             sections: Default::default(),
             repair_issue: None,
+            mesh_inputs: None,
             #[cfg(test)]
             _clone_counter: Default::default(),
         }
@@ -5698,6 +5701,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved contour flanges predating a chain that runs the same way in whatever order its
         // curves were picked rebuild once, so a design that comes out differently says so.
         "sheet-contour-chain-as-drawn".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { profile: Some(_), .. }) {
+        // Saved flanges with a profile sketch, refused where its sides leaned across the bend
+        // (#34079), are tried again.
+        "profile-flange-leaning-sides-34079".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
@@ -16561,8 +16569,11 @@ fn absorb_sheet_cuts(
         // would hold as another shape (a leaning hole, which a sheet has square to it) it doesn't take.
         let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved)
             || matches!(&absorbed, crate::sheet_surface_cuts::Absorbed::Read(read) if read.0.side_moved);
+        // Nor does it take a piece Split Body left that it would hold as another shape: what a sheet
+        // squares off a slanted end is on neither piece (#38785).
+        let exact = stays || matches!(&f.kind, FeatureKind::Split { .. });
         let same = match (&absorbed, after.surface_sheets.get(i).and_then(|sk| after.body(&sk.body))) {
-            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if stays => {
+            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if exact => {
                 crate::sheet_surface_sides::same_solid(&read.1, &cut.body, crate::sheet_surface_cuts::tolerance(&cut.body))?
             }
             _ => true,
@@ -27666,7 +27677,7 @@ pub(crate) fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consum
 /// A sketch's plane and its 3D wires in the frame they are read in: the relative frame of the
 /// sketch's component in the consumer's, and the consumer's own frame inverted for the wires
 /// that are in the world.
-fn path_with_frame<'a>(sketch: &'a SolvedSketch, relative: &Mat, inverse: &Mat) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
+pub(crate) fn path_with_frame<'a>(sketch: &'a SolvedSketch, relative: &Mat, inverse: &Mat) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
     use std::borrow::Cow;
     let mut mapped = sketch.clone();
     mapped.plane = Plane::new(
@@ -31399,13 +31410,20 @@ fn is_hole_target(st: &ModelState, f: &Feature, b: &ModelBody) -> bool {
 /// the history does not trace, or a face it traces to anything else (a tool's face, edge,
 /// profile or cap), says nothing.
 fn no_face_from_tools(mb: &ModelBody) -> bool {
+    faces_from_tools(mb).is_some_and(|mut faces| faces.next().is_none())
+}
+
+/// The faces of `mb`, in face order, that the feature that made it does not trace to `mb` as it
+/// was before the feature alone ([`no_face_from_tools`]). `None` for a body the history does not
+/// trace face for face.
+fn faces_from_tools(mb: &ModelBody) -> Option<impl Iterator<Item = usize> + '_> {
     use solidcraft_kernel::history::FaceOrigin;
-    let crate::lineage::Made::Traced(lineage) = &mb.made else { return false };
+    let crate::lineage::Made::Traced(lineage) = &mb.made else { return None };
     if lineage.history.faces.len() != mb.body.face_count() {
-        return false;
+        return None;
     }
     let own: Vec<bool> = lineage.operands.iter().map(|op| matches!(op.as_ref(), crate::lineage::Operand::Body(n) if *n == mb.name)).collect();
-    lineage.history.faces.iter().all(|face| {
+    let from_itself = move |face: &solidcraft_kernel::history::FaceProv| {
         !face.origins.is_empty()
             && face.origins.iter().all(|origin| match *origin {
                 FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => {
@@ -31413,6 +31431,24 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
                 }
                 _ => false,
             })
+    };
+    Some(lineage.history.faces.iter().enumerate().filter(move |(_, face)| !from_itself(face)).map(|(fi, _)| fi))
+}
+
+/// The most faces [`a_tool_face_lies_off`] asks about.
+const TOOL_FACES_ASKED: usize = 8;
+
+/// Whether a face a tool left on `new` lies off the boundary of `old`, the body before the
+/// feature, proved at one point inside the face ([`Body::classify_point`], at the body's own
+/// tolerance): the boundary of the material is now where it was not, so `new` is not the same
+/// material. `false` proves nothing: the faces asked about lie on `old`'s own faces, or the
+/// kernel places no point.
+fn a_tool_face_lies_off(old: &Body, new: &ModelBody) -> bool {
+    use kernel::PointClass as P;
+    faces_from_tools(new).is_some_and(|faces| {
+        faces
+            .take(TOOL_FACES_ASKED)
+            .any(|fi| new.body.point_inside_face(fi).and_then(|p| old.classify_point(p)).is_ok_and(|class| matches!(class, P::Inside | P::Outside)))
     })
 }
 
@@ -31564,7 +31600,9 @@ fn new_surface_test<'a>(old: &'a Body, new: &'a Body, hints: &'a [Option<usize>]
 /// Whether a cut left every body in `before` with the same material as before: identical body,
 /// or no new face surface and either every face traced to the body itself or the exact same
 /// volume (#9969, #18825). Measuring volumes takes far longer than the cut, so it runs only when
-/// a body was rebuilt without a new surface and with a tool-traced face.
+/// a body was rebuilt without a new surface and with a tool-traced face, and no such face proves
+/// the change by itself (#35894): a slot in line with an earlier one has its walls in the earlier
+/// slot's planes, but where there was material before ([`a_tool_face_lies_off`]).
 fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
     if before.is_empty() || st.bodies.len() != before.len() {
         return false;
@@ -31586,7 +31624,7 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
                 && !old.is_mesh()
                 && !has_a_new_surface(old, &b.body, &own_face_hints(b))
                 && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
-                    || same_volume(old, &b.body)))
+                    || !a_tool_face_lies_off(old, b) && same_volume(old, &b.body)))
     })
 }
 
@@ -33099,7 +33137,9 @@ fn farthest_from(doc: &Document, st: &ModelState, own: u64, at: Vec3) -> Option<
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
 fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, plane: &PlaneRef) -> Result<Mat> {
     let plane = match plane {
-        PlaneRef::Face { anchor: Some(anchor), plane: saved, .. } => doc.resolve_face_anchor_saved(anchor, f.component, st, Some(saved))?.0,
+        PlaneRef::Face { anchor: Some(anchor), plane: saved, at, .. } => {
+            doc.resolve_face_anchor_saved(anchor, f.component, st, Some((saved, *at)))?.0
+        }
         _ => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
     };
     Ok(mirror_matrix(&plane))
@@ -37183,7 +37223,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 mod surface;
 pub use surface::boundary_notice;
 pub use surface::refined_symmetric_uses_half_walls;
-pub use surface::surface_edge_names;
+pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -42793,7 +42833,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, parts_apart } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, named_by_inputs, parts_apart } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -42801,6 +42841,7 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let inputs = crate::lineage::MeshInputs::of_conversion(source, tolerance, *method, *repair);
             // Repair first, when asked, then convert the repaired mesh by either method. The mesh as
             // given is only borrowed, for the Standard method to fall back on.
             let given = (positions, triangles);
@@ -42910,7 +42951,7 @@ fn eval_feature_kind(
                 Some(stored) => unique_body_name(st, stored),
                 None => source.name.clone(),
             };
-            let result = ModelBody::traced_new(name, converted, f.id);
+            let result = ModelBody::traced_new(name, converted.with_mesh_inputs(inputs.as_deref(), *named_by_inputs), f.id);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
             Ok(())
@@ -42923,9 +42964,12 @@ fn eval_feature_kind(
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
             let original = triangles.len();
-            let target = match (triangle_count, percentage) {
-                (Some(n), None) if *n > 0 => *n,
-                (None, Some(p)) if p.is_finite() && *p > 0.0 && *p < 100.0 => ((original as f64 * p / 100.0).floor() as usize).max(1),
+            use crate::lineage::ReducedTo;
+            let (target, amount) = match (triangle_count, percentage) {
+                (Some(n), None) if *n > 0 => (*n, ReducedTo::Triangles(*n)),
+                (None, Some(p)) if p.is_finite() && *p > 0.0 && *p < 100.0 => {
+                    (((original as f64 * p / 100.0).floor() as usize).max(1), ReducedTo::Percentage(*p))
+                }
                 _ => return Err(DocError::Invalid("specify exactly one positive triangle_count or percentage between 0 and 100".into())),
             };
             if target >= original {
@@ -42969,11 +43013,15 @@ fn eval_feature_kind(
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
             // A stored placement for the new body takes precedence. Otherwise materialize the
             // source offset in its geometry: no new document placement is needed.
-            let result = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
+            let offset = source_offset.filter(|_| !doc.body_offsets.contains_key(&name));
+            let result = match offset {
                 Some(offset) => kernel::transform_matrix(&result, offset)?,
                 None => result,
             };
-            st.bodies.push(ModelBody::new(name, result, f.id));
+            let inputs = crate::lineage::MeshInputs::of_reduction(source, amount, offset.as_ref(), &result);
+            let mut reduced = ModelBody::new(name, result, f.id);
+            reduced.mesh_inputs = inputs.map(Arc::new);
+            st.bodies.push(reduced);
             Ok(())
         }
         FeatureKind::Repair { body, gap, patch_holes } => {

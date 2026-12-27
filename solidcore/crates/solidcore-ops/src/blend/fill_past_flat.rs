@@ -77,7 +77,10 @@ pub(super) fn plan(
 }
 
 /// `body` copied, with `order` on the copy and how often the body had been open to change.
-fn copied(body: &Body, order: Option<&crate::Order>) -> Result<(Body, Option<crate::Order>, u64)> {
+pub(super) fn copied(
+    body: &Body,
+    order: Option<&crate::Order>,
+) -> Result<(Body, Option<crate::Order>, u64)> {
     Ok(if let Some(o) = order {
         let (copy, order, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(order), seen)
