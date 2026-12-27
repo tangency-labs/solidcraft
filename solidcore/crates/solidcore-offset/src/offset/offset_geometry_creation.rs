@@ -8563,29 +8563,32 @@ impl OffsetGeometryCreation {
             if edges.len() != 4 {
                 continue;
             }
-            if let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? {
-                match Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? {
-                    ByTurns::Untold => return Ok(None),
-                    ByTurns::Creases(convex) => {
-                        first.push((other, Self::of_kind(&edges, &ends, !convex)));
-                    }
-                    ByTurns::Other => {
-                        // of one edge unlike the three others, the one across from it ends last
-                        let count = ends.iter().filter(|&&(convex, _)| convex).count();
-                        let odd = match count {
-                            1 | 3 => Self::of_kind(&edges, &ends, count == 1).first().copied(),
-                            _ => None,
-                        };
-                        if let Some(odd) = odd {
-                            let faces = brep.edge_faces(odd)?;
-                            let mut beside = vec![odd];
-                            for &e in edges.iter().filter(|&&e| e != odd) {
-                                if brep.edge_faces(e)?.iter().any(|f| faces.contains(f)) {
-                                    beside.push(e);
-                                }
+            // a fold there that is all but flat is not told as a crease, so that corner is cut as
+            // upstream cuts it: this one has to be too, or the edge between them ends by both
+            let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? else {
+                return Ok(None);
+            };
+            match Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? {
+                ByTurns::Untold => return Ok(None),
+                ByTurns::Creases(convex) => {
+                    first.push((other, Self::of_kind(&edges, &ends, !convex)));
+                }
+                ByTurns::Other => {
+                    // of one edge unlike the three others, the one across from it ends last
+                    let count = ends.iter().filter(|&&(convex, _)| convex).count();
+                    let odd = match count {
+                        1 | 3 => Self::of_kind(&edges, &ends, count == 1).first().copied(),
+                        _ => None,
+                    };
+                    if let Some(odd) = odd {
+                        let faces = brep.edge_faces(odd)?;
+                        let mut beside = vec![odd];
+                        for &e in edges.iter().filter(|&&e| e != odd) {
+                            if brep.edge_faces(e)?.iter().any(|f| faces.contains(f)) {
+                                beside.push(e);
                             }
-                            first.push((other, beside));
                         }
+                        first.push((other, beside));
                     }
                 }
             }
