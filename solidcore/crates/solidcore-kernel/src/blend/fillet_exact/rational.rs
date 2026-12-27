@@ -1811,7 +1811,6 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
-                level: None,
             };
             let kc =
                 plane_section(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), &q).unwrap();
@@ -2027,7 +2026,6 @@ mod tests {
             angle: PI / 4.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let normal = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let near = det::powi(2.0_f64, -26);
@@ -2056,7 +2054,6 @@ mod tests {
                 angle: cone_angle,
                 side: 1.0,
                 tube: 0.0,
-                level: None,
             };
             let plane_normal = Vec3::new(det::cos(alpha), det::sin(alpha), 0.0)
                 .unitize()
@@ -2070,7 +2067,6 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
-                level: None,
             };
             let conic = plane_section(plane_point, plane_normal, &cone).unwrap();
             assert_eq!(conic.kind, ConicKind::Parabola, "deg={deg}");
@@ -2173,7 +2169,6 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
-                level: None,
             };
             let cone = BlendQuadric {
                 kind: QuadricKind::Cone,
@@ -2183,7 +2178,6 @@ mod tests {
                 angle: 0.3,
                 side: 1.0,
                 tube: 0.0,
-                level: None,
             };
             for (q, radius) in [(cylinder, 4.0), (cone, 5.0 * det::tan(0.3_f64))] {
                 let kc = plane_section(plane_point, normal, &q).unwrap();
@@ -2222,7 +2216,6 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let normal = Vec3::new(0.0, 1.0, 0.0);
         for ball in [0.3, 0.966, 1.4] {
@@ -2264,7 +2257,6 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let q = face.offset(-0.3, 1e-12);
         let (at, normal) = (Point3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 1.0, 0.0));
@@ -2329,7 +2321,6 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let missed = plane_section(
             Point3::new(0.0, 0.0, 10.0),
@@ -2527,7 +2518,6 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let a = cyl(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0), 3.5);
         let b = cyl(Point3::new(0.0, 2.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.5);
@@ -2599,7 +2589,6 @@ mod tests {
                     angle: 0.0,
                     side: 1.0,
                     tube: 0.0,
-                    level: None,
                 };
                 for (r, rho) in [(3.5, 1.5), (7.0, 1.0)] {
                     let a = cylinder(origin, Vec3::new(0.0, 0.0, 1.0), r * size);
@@ -2980,7 +2969,6 @@ mod tests {
             angle: PI / 6.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let plane = BlendQuadric {
             kind: QuadricKind::Plane,
@@ -2990,7 +2978,6 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
-            level: None,
         };
         let at = |z: f64| {
             let x = -1.0 + z * sb / cb;

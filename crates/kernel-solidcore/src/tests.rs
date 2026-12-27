@@ -3553,6 +3553,62 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #38141: a disc ramped along the floor or roof of a screwed groove, 1e-5 wider than the
+/// groove, takes the half of its sweep that lies in the sector's material: `pi r^2` times half its
+/// rise over the sector's angle. The part came back uncut, with no error. The disc's width past
+/// the groove takes under 1e-3 of that more. The issue's own part, of 30 degrees, is cut; it may be
+/// refused with the disc only half the tolerance wider, and so may the wider sectors: right or
+/// refused, never left uncut.
+#[test]
+fn a_disc_a_hair_wider_than_a_screwed_groove_is_cut_out_of_it() {
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    // the sector's degrees, inner and outer radius and half height; the groove's middle, half
+    // width, half height (negative: the disc runs along the floor), lead, turns and start direction
+    #[rustfmt::skip]
+    let parts = [
+        (30.0_f64, [9.680638456021594, 13.769695881784383, 1.9593416240348198],
+         [12.049, 1.159572859528498, -0.30465925996406107, 3.633, 0.412], [0.2686680881338935, -0.96323281631103]),
+        (60.0, [6.674785495038945, 12.200974237289977, 4.206176000652755],
+         [9.107, 1.4017114475247115, -0.7841081640228005, 4.008, 0.366], [0.12016411124236773, -0.9927540412253842]),
+        (120.0, [5.535381280235801, 10.287033567340535, 4.877513920172873],
+         [8.177, 0.9391020311477716, 0.7703333180134722, 4.262, 0.552], [0.29656504804290107, -0.9550126555597637]),
+    ];
+    for (degrees, [inner, outer, half], [middle, width, wall, lead, turns], [c, s]) in parts {
+        let angle = degrees.to_radians();
+        let (x, y) = (Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0));
+        let lift = lead * s.det_atan2(c) / (2.0 * PI);
+        // (a sketch on x and Z turns about Z towards its back: from half the angle to minus it)
+        let from = angle / 2.0;
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(from.det_cos(), from.det_sin(), 0.0), y: Vec3::Z };
+        let whole = revolve(&xz, &[rect(inner, outer, -half, half)], Vec2::ZERO, Vec2::new(0.0, 1.0), angle).unwrap().pop().unwrap();
+        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x, y: Vec3::Z };
+        let high = wall.abs();
+        let groove = sweep_helix(&section, &rect(middle - width, middle + width, -high, high), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let grooved = boolean(&whole, &groove, BoolOp::Cut).unwrap().unwrap();
+        let before = measure(&grooved).unwrap().volume;
+        let taken = PI * width * width * lead * degrees / 720.0;
+        for past in [5e-6, 1e-5] {
+            let at = Plane { origin: Vec3::new(0.0, 0.0, lift + wall), x, y };
+            let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width + past), holes: Vec::new() };
+            let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+            let made = boolean(&grooved, &ramp, BoolOp::Cut).map(Option::unwrap);
+            let kept = made.and_then(|made| crate::validation::check_kept(&made).map(|()| made));
+            let made = match kept {
+                Ok(made) => made,
+                Err(e) => {
+                    assert!(degrees != 30.0 || past < 1e-5, "{degrees} degrees, {past} past: {e}");
+                    continue;
+                }
+            };
+            let got = before - measure(&made).unwrap().volume;
+            assert!(rel(got, taken) < 2e-3, "{degrees} degrees, {past} past: {got} taken, not {taken}");
+        }
+    }
+}
+
 /// PR #37975: a disc square to the axis, as wide as a groove screwed through a ring sector and
 /// ramped along the groove's roof or floor, touches the groove's corners. Half of what it sweeps
 /// in the sector is material: `pi r^2` times half its rise over the sector's angle. Built with
@@ -5967,6 +6023,14 @@ fn test_issue_19602_tilted_jamb_block_cylinder_cut() {
     assert!(r.is_ok(), "{r:?}");
     let solid = r.unwrap().expect("cut should produce a non-empty solid");
     assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+    // The volume the two share, integrated over 1500 x 1500 cells of (y, z), is 202.910; their
+    // intersection once came back as the whole cylinder, 508.938.
+    let taken = measure(&block).unwrap().volume - measure(&solid).unwrap().volume;
+    assert!(rel(taken, 202.910) < 1e-4, "{taken}");
+    if let Ok(common) = boolean(&block, &arch, BoolOp::Intersect) {
+        let common = common.map_or(0.0, |b| measure(&b).unwrap().volume);
+        assert!(rel(common, 202.910) < 1e-4, "{common}");
+    }
 }
 
 #[test]
@@ -7673,6 +7737,80 @@ fn a_torus_less_a_cylinder_in_its_tiny_hole_keeps_the_rest() {
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
 }
 
+/// Two crossing rings, the lowest circle of one 0.0001 or 0.0003 µm below the middle plane of the
+/// other. The trims of one face of the result start on its closed surface's start, and their
+/// control points reach a little below it. The record had that face's outline a whole turn on, off
+/// its surface, so their common volume measured 176 mm³ instead of 220, and the cut and union were
+/// off too, without a message. At a height `z` each ring is a flat ring between two circles, so
+/// their common volume is the integral of the common area of the two, four lenses of two circles.
+#[test]
+fn rings_crossing_a_hair_beside_a_middle_plane_keep_their_volume() {
+    let lens = |a: f64, b: f64, d: f64| -> f64 {
+        if d >= a + b {
+            return 0.0;
+        }
+        if d <= (a - b).abs() {
+            return PI * a.min(b) * a.min(b);
+        }
+        let segment = |r: f64, s: f64| {
+            let angle = ((d * d + r * r - s * s) / (2.0 * d * r)).clamp(-1.0, 1.0).det_acos();
+            let (sin, cos) = angle.det_sin_cos();
+            r * r * (angle - sin * cos)
+        };
+        segment(a, b) + segment(b, a)
+    };
+    // The rings' main and tube radii, the distance of their axes, and the height of the second.
+    let common = |(a, ra): (f64, f64), (b, rb): (f64, f64), d: f64, up: f64| -> f64 {
+        let (low, high) = ((-ra).max(up - rb), ra.min(up + rb));
+        let (middle, half) = (0.5 * (low + high), 0.5 * (high - low));
+        let steps = 4000;
+        let sum: f64 = (0..steps)
+            .map(|k| {
+                let (sin, cos) = (PI * (f64::from(k) + 0.5) / f64::from(steps)).det_sin_cos();
+                let z = middle - half * cos;
+                let u = (ra * ra - z * z).max(0.0).sqrt();
+                let v = (rb * rb - (z - up) * (z - up)).max(0.0).sqrt();
+                (lens(a + u, b + v, d) - lens(a - u, b + v, d) - lens(a + u, b - v, d) + lens(a - u, b - v, d)) * sin
+            })
+            .sum();
+        sum * PI / f64::from(steps) * half
+    };
+    let turned = |body: &Body, by: Vec3, angle: f64| transform(body, by, Vec3::ZERO, Vec3::new(0.6, 0.0, 0.8), angle).unwrap();
+    let mut wrong = Vec::new();
+    for (scale, below, by, angle) in [
+        (1.0, 1e-7, Vec3::ZERO, 0.0),
+        (1.0, 3e-7, Vec3::ZERO, 0.0),
+        (1.0, 1e-7, Vec3::ZERO, 0.7),
+        (1.0, 1e-7, Vec3::new(100_000.0, -200_000.0, 50_000.0), 0.0),
+        (0.01, 1e-7, Vec3::ZERO, 0.0),
+        (1000.0, 1e-7, Vec3::ZERO, 0.0),
+        // on the plane, and as far above it
+        (1.0, 0.0, Vec3::ZERO, 0.0),
+        (1.0, -1e-7, Vec3::ZERO, 0.0),
+    ] {
+        let (first, second) = ((9.0 * scale, 3.5 * scale), (15.0 * scale, 3.75 * scale));
+        let (d, up) = (18.0 * scale, (3.75 - below) * scale);
+        let a = turned(&torus(Vec3::ZERO, first.0, first.1).unwrap(), by, angle);
+        let b = turned(&torus(Vec3::new(d, 0.0, up), second.0, second.1).unwrap(), by, angle);
+        let whole = |(r, t): (f64, f64)| 2.0 * PI * PI * r * t * t;
+        let shared = common(first, second, d, up);
+        for (what, x, y, op, want) in [
+            ("intersect", &a, &b, BoolOp::Intersect, shared),
+            ("intersect, swapped", &b, &a, BoolOp::Intersect, shared),
+            ("cut", &a, &b, BoolOp::Cut, whole(first) - shared),
+            ("union", &a, &b, BoolOp::Union, whole(first) + whole(second) - shared),
+        ] {
+            let made = boolean(x, y, op).unwrap_or_else(|e| panic!("{what} x{scale} {below:e}: {e}")).unwrap();
+            assert!(made.validity().is_empty(), "{what} x{scale} {below:e}: {:?}", made.validity());
+            let volume = measure_mass(&made).unwrap().volume;
+            if (volume - want).abs() > 1e-6 * whole(first) {
+                wrong.push(format!("{what} x{scale} {below:e} at {by:?} turned {angle}: {volume}, not {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #35263: two equal parallel cylinders overlapping by 2e-5 must join and intersect cleanly
 /// across scales (r = 5, 50, 500, 5000), both at the origin and 100 km away, in either
 /// operand order.
@@ -7718,4 +7856,38 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
         }
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
+}
+
+/// #29806: two boxes whose edges cross just past the tolerance (1e-5) are joined, cut and
+/// intersected in every quarter turn of the scene, through the application's boolean; and so are
+/// two whose edges cross within 4e-5 of an end of one of them.
+#[test]
+fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
+    let (h, turned) = (0.5f64.sqrt(), |b: &Body, quarters: usize| {
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        (0..quarters).fold(b.clone(), |b, _| transform_matrix(&b, quarter).unwrap())
+    });
+    let (mid, a_ends, b_ends) = ([5.0, 10.0], [3.1470197683021396e-5, 10.0], [5.0, 2.279923057512323e-5]);
+    for (depth, [on_a, on_b]) in [(1.01e-5, mid), (1.2e-5, mid), (1.4e-5, mid), (1.306e-5, a_ends), (1.192e-5, b_ends)] {
+        let a = box_solid(Vec3::new(-on_a, -10.0, -10.0), Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        let b = box_solid(Vec3::new(0.0, 0.0, -on_b), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = -depth * h;
+        // turned 45 degrees about z, then about x: its edge runs along (0, -1, 1), `depth` inside a
+        let b = transform_matrix(&b, [[h, 0.5, 0.5, 0.0], [-h, 0.5, 0.5, 0.0], [0.0, -h, h, 0.0], [0.0, s, s, 1.0]]).unwrap();
+        let volumes = [100.0 * (5.0 + on_a), 100.0 * (10.0 + on_b)];
+        for quarters in 0..4 {
+            let (a, b) = (turned(&a, quarters), turned(&b, quarters));
+            for (op, whole) in [(BoolOp::Union, volumes[0] + volumes[1]), (BoolOp::Cut, volumes[0]), (BoolOp::Intersect, 0.0)] {
+                let row = format!("depth {depth:e}, ends {on_a:e} {on_b:e}, {quarters} quarter turns, {op:?}");
+                let made = boolean(&a, &b, op).map_err(|e| format!("{row}: {e}")).unwrap();
+                let v = made.map_or(0.0, |m| {
+                    // (the intersection is a real sliver, 2/3 of the depth cubed: at 1.01e-5 that is
+                    // 7e-16, which `validity` calls a volume of 0)
+                    assert!(op == BoolOp::Intersect || m.validity().is_empty(), "{row}: {:?}", m.validity());
+                    measure(&m).unwrap().volume
+                });
+                assert!((v - whole).abs() <= 1e-9 * 2000.0, "{row}: {v} for {whole}");
+            }
+        }
+    }
 }

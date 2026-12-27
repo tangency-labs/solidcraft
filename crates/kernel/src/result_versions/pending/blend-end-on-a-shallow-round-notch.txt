@@ -1,0 +1,1 @@
+blend: a round or chamfer ending on the round wall of a notch shallower than itself follows that wall below the notch's floor, where it ended in a flat across its edge or was refused (#36046)
