@@ -22316,9 +22316,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_view_picture_follows_the_theme() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
         h.app.cam = solidcraft_engine::view::home_camera(&h.app.session).unwrap();
@@ -22452,9 +22452,9 @@ mod tests {
             let img = crate::control::view_rgba(&h.app, 320, 240).unwrap();
             img.as_chunks::<4>().0.to_vec()
         }
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&h.app.session).unwrap();
@@ -27055,7 +27055,7 @@ mod tests {
                 if wireframe {
                     scene.meshes.clear();
                 }
-                assert!(crate::gpu::test_picture_renderer(), "SMOOTH_SCREENSHOTS needs a GPU");
+                let _renderer = crate::gpu::test_picture_renderer().expect("SMOOTH_SCREENSHOTS needs a GPU");
                 let png = solidcraft_engine::capture::png(&scene, &cam, 1200, 800).unwrap();
                 std::fs::write(std::path::Path::new(&directory).join(format!("smooth-walls-{name}.png")), png.bytes).unwrap();
             }
@@ -30141,9 +30141,9 @@ mod tests {
     #[test]
     fn the_view_picture_draws_in_the_colour_vision_mode() {
         use solidcraft_theme::ColorVision;
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let mut h = crate::scenario::Harness::new();
         h.app.ui.dark = false;
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -30209,9 +30209,9 @@ mod tests {
         assert_eq!(keys(&h.app), before);
         // `ui.render` shows the mode too: a fixed sketch line in Deutan's value (in the light
         // theme, where the red-green table changes it; the render follows the theme).
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         h.call("ui.prefs", json!({"theme": "light"}));
         h.frame();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();

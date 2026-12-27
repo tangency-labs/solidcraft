@@ -243,7 +243,7 @@ fn horizontal_vertical_takes_a_line_middle_without_shift() {
 fn horizontal_vertical_line_middle_review_images() {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/point-alignment-review");
     std::fs::create_dir_all(&dir).unwrap();
-    solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
+    let _renderer = solidcraft_engine::capture::TestRenderer::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
     }));
@@ -1014,7 +1014,7 @@ fn midpoint_selection_review_images() {
     };
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midpoint-selection-review");
     std::fs::create_dir_all(&dir).unwrap();
-    solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
+    let _renderer = solidcraft_engine::capture::TestRenderer::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })
     }));

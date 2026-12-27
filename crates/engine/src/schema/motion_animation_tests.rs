@@ -298,7 +298,7 @@ fn exported(s: &mut Session, p: Value) -> Value {
 /// that a contact set stops short. The design is not changed.
 #[test]
 fn an_animation_replies_with_its_schema() {
-    crate::capture::install_test_renderer();
+    let _renderer = crate::capture::install_test_renderer();
     let mut s = rail();
     s.param_check = ParamCheck::Warn;
     let dir = out_dir("replies");

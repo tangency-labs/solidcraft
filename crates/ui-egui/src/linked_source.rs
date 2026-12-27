@@ -2069,12 +2069,10 @@ mod tests {
         let shot = |app: &mut SolveApp, name: &str| {
             if let Some(folder) = solidcraft_engine::geom::env::var("SCENARIO_SHOTS") {
                 #[cfg(not(target_arch = "wasm32"))]
-                if solidcraft_engine::capture::installed().is_none() {
-                    solidcraft_engine::capture::install(Arc::new(|scene, cam, width, height| {
-                        let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, width, height)?;
-                        Ok(solidcraft_engine::capture::Picture { rgba, renderer })
-                    }));
-                }
+                let _renderer = solidcraft_engine::capture::TestRenderer::install(Arc::new(|scene, cam, width, height| {
+                    let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, width, height)?;
+                    Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+                }));
                 std::fs::create_dir_all(&folder).unwrap();
                 app.run("view.fit", json!({})).unwrap();
                 if let Some(animation) = app.cam_anim.take() {
