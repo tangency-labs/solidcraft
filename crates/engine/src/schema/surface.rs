@@ -530,7 +530,7 @@ pub struct FairParams {
 }
 
 /// Surface Extend's `edges`: 1 to 10 000 points, all with the handler's message. The handler
-/// skips an item that isn't a point; the contract refuses it.
+/// and the contract both refuse an item that isn't a point.
 fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {
     match Value::deserialize(d)? {
         Value::Array(points) if !points.is_empty() && points.len() <= MAX_PICKS && points.iter().all(|p| params::vec3(p).is_some()) => {
@@ -823,8 +823,8 @@ pub struct SurfaceTrimParams {
 const LOFT: &str = "surface.loft";
 
 /// What `surface_loft` says about one section before it looks a sketch up: its message, or `None`.
-/// The handler skips an edge point that isn't a point, and ignores a `body` that isn't text and a
-/// key a section doesn't take; the contract refuses those too.
+/// The handler ignores a `body` that isn't text and a key a section doesn't take; the contract
+/// refuses those too.
 fn loft_section_problem(section: &Value, index: usize) -> Option<String> {
     let body = section.get("body");
     let known: &[&str] = if body.is_some_and(Value::is_string) {
@@ -1127,6 +1127,10 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Default true: a construction curve is not part of a section. False lofts one, as surface
+    /// lofts saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     /// Ends above g0 through planar sketch sections leave towards the next section's centre,
     /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
     /// square to its section's plane, meeting the straight extrusion of the section with the
@@ -1137,9 +1141,10 @@ pub struct SurfaceLoftParams {
     /// through points sampled along each section, which rounds their corners, as surface lofts
     /// saved before #32055 build them. Default: false, the loft runs through the sections' own
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
-    /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
-    /// are always lofted exactly, whatever this says (the blend never built them), and so is a loft
-    /// with `connectors`.
+    /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
+    /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
+    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
+    /// points, open or closed, and may round its sections' corners.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
@@ -1529,7 +1534,7 @@ fn patch_crown_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// A patch's `edges`: points on a closed loop of a body's edges, at most 10 000, with the
-/// handler's message for too many. The handler skips an item that isn't a point and reads an
+/// handler's message for too many. The handler refuses an item that isn't a point and reads an
 /// `edges` that isn't a list as left out; the contract refuses both (`null` reads as left out,
 /// as the handler reads it).
 fn patch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {

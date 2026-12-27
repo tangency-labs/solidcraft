@@ -148,6 +148,110 @@ fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
     }
 }
 
+/// #30991: a translucent error fill lets its background through, so error text is measured over the
+/// dialog body in a cell and over the popup's `control_fill` in the larger editor. The built-in
+/// themes' error fills are opaque; an imported theme's need not be.
+///
+/// The fill is red at alpha 51 of 255, a fifth:
+/// - over the white dialog body (255, 0.8 * 255, 0.8 * 255) = (255, 204, 204), of luminance
+///   0.2126 + 0.7874 * 0.6038 = 0.6881;
+/// - over the black popup (0.2 * 255, 0, 0) = (51, 0, 0), of luminance 0.2126 * 0.0331 = 0.0070.
+///
+/// The error red (128, 0, 0), of luminance 0.2126 * 0.2159 = 0.0459, reads in the cell at
+/// 0.7381 / 0.0959 = 7.70:1 but in the popup only at 0.0959 / 0.0570 = 1.68:1. There it moves
+/// toward the white ink in steps of 1/64: step 26 is (180, 104, 104), of luminance 0.2060 and at
+/// 0.2560 / 0.0570 = 4.49:1; step 27 is (182, 108, 108), of luminance 0.2175 and at
+/// 0.2675 / 0.0570 = 4.69:1, the first to reach 4.5:1.
+#[test]
+fn cell_editor_error_text_reads_over_the_background_its_fill_is_painted_on() {
+    use egui::Color32;
+    let t = solidcraft_theme::Tokens {
+        form_ink: Color32::WHITE,
+        form_error: Color32::from_rgb(128, 0, 0),
+        form_error_fill: Color32::from_rgba_unmultiplied(255, 0, 0, 51),
+        dialog_body: Color32::WHITE,
+        control_fill: Color32::BLACK,
+        ..solidcraft_theme::Tokens::light()
+    };
+    let _tokens = solidcraft_theme::scoped_panel_tokens(t);
+    let ratio = |ink, ground| solidcraft_theme::contrast_ratio(ink, solidcraft_theme::composite(t.form_error_fill, ground));
+    assert!((ratio(t.form_error, t.control_fill) - 1.68).abs() < 0.01, "the red alone does not read in the popup");
+    for (wide, ground, ink, contrast) in [(false, t.dialog_body, t.form_error, 7.70), (true, t.control_fill, Color32::from_rgb(182, 108, 108), 4.69)]
+    {
+        let ctx = context();
+        let id = egui::Id::unique("error_ink");
+        let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut last = egui::FullOutput::default();
+        for _ in 0..4 {
+            last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                scope(ui, |ui| {
+                    ui.set_width(100.0);
+                    if wide {
+                        wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("", false));
+                    } else {
+                        cell_editor(ui, id, &mut value, "", true);
+                    }
+                });
+            });
+        }
+        let inks: Vec<_> =
+            text_shapes(&last).filter(|text| text.galley.job.text == value).map(|text| text.galley.job.sections[0].format.color).collect();
+        assert_eq!(inks, [ink], "wide {wide}");
+        assert!((ratio(ink, ground) - contrast).abs() < 0.01, "wide {wide}: {:.2}", ratio(ink, ground));
+    }
+}
+
+/// #30991: an error value in a table and the error note in the larger editor have no box of their
+/// own, so they are measured on the dialog body and on the popup's `control_fill`.
+///
+/// In Nord's colours the red (191, 97, 106), of luminance 0.2067, moves toward the ink
+/// (236, 239, 244) in steps of 1/64 until it reads at 4.5:1:
+/// - on the dialog body (46, 52, 64), of luminance 0.0341, the red is at 0.2567 / 0.0841 = 3.05:1;
+///   step 18 is (204, 137, 145), of luminance 0.3277 and at 0.3777 / 0.0841 = 4.49:1; step 19 is
+///   (204, 139, 147), of luminance 0.3341 and at 0.3841 / 0.0841 = 4.57:1;
+/// - on the popup (59, 66, 82), of luminance 0.0544, the red is at 0.2567 / 0.1044 = 2.46:1;
+///   step 28 is (211, 159, 166), of luminance 0.4140 and at 0.4640 / 0.1044 = 4.45:1; step 29 is
+///   (211, 161, 169), of luminance 0.4220 and at 0.4720 / 0.1044 = 4.52:1.
+#[test]
+fn error_values_and_the_larger_editors_error_note_read_without_a_box() {
+    use egui::Color32;
+    let t = solidcraft_theme::Tokens {
+        form_ink: Color32::from_rgb(236, 239, 244),
+        form_error: Color32::from_rgb(191, 97, 106),
+        dialog_body: Color32::from_rgb(46, 52, 64),
+        control_fill: Color32::from_rgb(59, 66, 82),
+        ..solidcraft_theme::Tokens::dark()
+    };
+    let _tokens = solidcraft_theme::scoped_panel_tokens(t);
+    let ctx = context();
+    let id = egui::Id::unique("error_note");
+    let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut last = egui::FullOutput::default();
+    for _ in 0..4 {
+        last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            scope(ui, |ui| {
+                ui.set_width(100.0);
+                wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true));
+                text(ui, "Error value", Text::Value("error_value", true));
+            });
+        });
+    }
+    for (shown, ground, ink, before, after) in [
+        ("Error value", t.dialog_body, Color32::from_rgb(204, 139, 147), 3.05, 4.57),
+        ("Error note", t.control_fill, Color32::from_rgb(211, 161, 169), 2.46, 4.52),
+    ] {
+        let inks: Vec<_> =
+            text_shapes(&last).filter(|text| text.galley.job.text == shown).map(|text| text.galley.job.sections[0].format.color).collect();
+        assert_eq!(inks, [ink], "{shown}");
+        for (ink, contrast) in [(t.form_error, before), (ink, after)] {
+            let ratio = solidcraft_theme::contrast_ratio(ink, ground);
+            assert!((ratio - contrast).abs() < 0.01, "{shown}: {ink:?} is {ratio:.2}");
+        }
+    }
+}
+
 #[test]
 fn combo_backing_zero_preserves_stock_shapes_and_semantics() {
     let fixture = |stock: bool| {

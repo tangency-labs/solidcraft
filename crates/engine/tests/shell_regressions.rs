@@ -169,11 +169,12 @@ fn a_shell_that_opens_no_face_seals_its_void() {
 
 /// #29727: a cone from R2 down to R1, 3 mm tall, with a variable round (0.14 to 0.28 mm) on its
 /// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
-/// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
-/// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
-/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm.
+/// (21.96 mm³) with no error, and was then refused. It builds: two shells, and a volume between
+/// the walls of the same cone with a constant round of 0.28 mm (4.98976 mm³) and of 0.14 mm
+/// (5.01042 mm³). Each is the rounded cone less its hollow, a cone 0.12 mm in from every face with
+/// a round 0.12 mm smaller, the corner a round cuts off turned about the axis at its centroid.
 #[test]
-fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
+fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_hollow() {
     let mut s = crate::session();
     run(&mut s, "solid.cone", json!({"radius": 2, "top_radius": 1, "height": 3, "base": [0, 0, 0], "body_name": "Part"}));
     run(
@@ -181,10 +182,14 @@ fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchang
         "solid.fillet",
         json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
     );
-    let solid = volume(&s);
-    let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
-    assert!(error.contains("cavity"), "{error}");
-    assert_eq!(volume(&s), solid, "the solid stays as it was");
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.12, "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let body = &s.model.state().bodies[0].body;
+    assert_eq!(body.shell_count(), 2, "an outer and an inner shell");
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let got = volume(&s);
+    assert!(4.98976 < got && got < 5.01042, "{got}");
 }
 
 /// #17158: a box with a round pocket cut into its top through two of its sides, and the two
@@ -880,6 +885,37 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert_eq!(opened.model.state().bodies.len(), 2, "outer wall and disconnected cavity skin");
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
+}
+
+/// #29672: a 1.2 mm wall inside a modelled M12x1.75 rod uses up its whole thread, so the
+/// cavity is the plain cylinder of the thread's root inset by the wall. The shell was refused
+/// ("its offset by 1.2 is not proved regular"), and before that ran for minutes.
+///
+/// The basic profile (ISO 68-1) is 5/8 of its triangle's height deep, so the root radius is
+/// `R = 6 - 5 sqrt(3) / 16 * 1.75` = 5.0528, and the ridge there is `3/4 * 1.75` = 1.3125 wide.
+/// Its 30 degree flanks each move `1.2 sec 30` = 1.3856 along the axis into it while the root
+/// sinks by 1.2 and uncovers `1.2 tan 30` = 0.6928 more a side: 1.3125 - 2 (1.3856 - 0.6928)
+/// is -0.07, so nothing of the ridge is left at the root's inset, and less further out.
+#[test]
+fn a_modelled_m12_rod_shell_keeps_a_sealed_cavity() {
+    let core = 6.0 - 5.0 * 3.0_f64.sqrt() / 16.0 * 1.75 - 1.2;
+    let cavity_area = std::f64::consts::PI * core * core;
+    // closed, the cavity ends 1.2 short of both caps; with the bottom open it runs out there
+    for (faces, height, shells) in [(json!([]), 14.0 - 2.4, 2), (json!([[0, 0, 0]]), 14.0 - 1.2, 1)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 14, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.thread", json!({"face": [0, -6, 7], "designation": "M12x1.75", "modeled": true}));
+        let solid = volume(&s);
+        run(&mut s, "solid.shell", json!({"faces": faces, "thickness": 1.2, "body": "Part"}));
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1);
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), shells, "open faces {faces}");
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let removed = solid - volume(&s);
+        let want = cavity_area * height;
+        assert!((removed - want).abs() < 1e-6 * solid, "open faces {faces}: removed {removed}, want {want}");
+    }
 }
 
 /// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with

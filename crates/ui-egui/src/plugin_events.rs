@@ -142,7 +142,7 @@ fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
     }
     if let Some(integration) = &app.panel_runtime {
         for panel in app.session.plugin_panels() {
-            if crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id)
+            if crate::plugin_workspaces::panel_access(app, &panel.plugin, &panel.panel.id) != crate::plugin_workspaces::PanelAccess::Hidden
                 && crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel)
                     .ok()
                     .is_some_and(|id| integration.runtime().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
