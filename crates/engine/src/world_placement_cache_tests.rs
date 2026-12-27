@@ -379,7 +379,9 @@ fn an_edited_drawing_keeps_the_placed_bodies_and_the_next_edit_in_place() {
     moved.transform[3][0] = 25.0;
     assert_eq!((doc_copies::take(), Arc::as_ptr(&session.doc)), (0, at), "the next edit of the design is made in place");
     let block = session.world_state().unwrap().bodies.iter().find(|b| b.source_name.as_deref() == Some("Block")).unwrap().clone();
-    assert!(block.mesh().bounds().min.dist(Vec3::new(25., 0., 0.)) < 1e-9, "{:?}", block.mesh().bounds());
+    let corner = block.mesh().bounds().min;
+    let off = [corner.x - 25.0, corner.y, corner.z];
+    assert!(off.iter().all(|d| d.abs() < 1e-9), "{corner:?}");
     assert_fresh_world(&session);
     assert_eq!(WORLDS_PLACED.take(), 1);
 }
