@@ -18,7 +18,7 @@ type Row = (Rule, fn(&FeatureKind) -> bool);
 const TABLE: &[Row] = &[(Rule::ExtendAlongLines, extends_sheets)];
 
 /// The features that extend a sheet, or may: whether one does is up to its own fields and the shape.
-fn extends_sheets(kind: &FeatureKind) -> bool {
+pub(crate) fn extends_sheets(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::SurfaceExtend { .. }

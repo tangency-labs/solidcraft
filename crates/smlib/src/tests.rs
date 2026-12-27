@@ -474,7 +474,7 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
-    let keep = Keeping { corners: &[p(0.0, 5.0, 5.0)], side_splits: true, geodesics_first: false };
+    let keep = Keeping { corners: &[p(0.0, 5.0, 5.0)], side_splits: true, geodesics_only: false };
     says("extend_sheet_keeping", sheet.extend_sheet_keeping(p(5.0, 5.0, 5.0), keep, 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     assert!(matches!(says("extend_pick", sheet.extend_pick(p(5.0, 0.0, 5.0), 0.1)), Some(Some(_))));
     says("side_is_uniform", sheet.side_is_uniform(p(5.0, 5.0, 5.0), 0.1, Continuation::Natural));

@@ -52,6 +52,12 @@ impl Rules {
     pub fn has(self, rule: Rule) -> bool {
         self.0 & rule.bit() != 0
     }
+
+    /// These and `rule`.
+    #[must_use]
+    pub fn with(self, rule: Rule) -> Rules {
+        Rules(self.0 | rule.bit())
+    }
 }
 
 impl FromIterator<Rule> for Rules {
@@ -109,6 +115,7 @@ mod tests {
             {
                 let _other = hold([Rule::ExtendAlongLines].into_iter().collect());
                 assert!(!has(Rule::FlatToolReach) && has(Rule::ExtendAlongLines));
+                assert_eq!(current().with(Rule::FlatToolReach), Rule::ALL.into_iter().collect());
             }
             assert!(has(Rule::FlatToolReach) && !has(Rule::ExtendAlongLines));
         }

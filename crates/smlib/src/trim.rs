@@ -55,8 +55,8 @@ pub struct Keeping<'a> {
     /// whose edge count or neighbour sewing relies on them.
     pub side_splits: bool,
     /// Whether a curved face's trim grows as releases to 0.75.0 grew it wherever they did, for a
-    /// design made with one ([`solidcore_ops::extend::Keeping::geodesics_first`]).
-    pub geodesics_first: bool,
+    /// design made with one ([`solidcore_ops::extend::Keeping::geodesics_only`]).
+    pub geodesics_only: bool,
 }
 
 impl Brep {
@@ -221,16 +221,16 @@ impl Brep {
     /// [`crate::Error::NotExact`]; a distance too far for a face's surface is
     /// [`crate::Error::ExtendTooFar`]; bad picks are [`crate::Error::NoMatch`] or
     /// [`crate::Error::Argument`].
-    /// With `geodesics_first` the faces grow as [`Keeping::geodesics_first`] says.
+    /// With `geodesics_only` the faces grow as [`Keeping::geodesics_only`] says.
     pub fn extend_distances_at_corners(
         &self,
         points: &[[f64; 3]],
         tolerance: f64,
         distance: f64,
         how: Continuation,
-        geodesics_first: bool,
+        geodesics_only: bool,
     ) -> Result<Vec<f64>> {
-        core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how, geodesics_first)
+        core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how, geodesics_only)
     }
 
     /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together

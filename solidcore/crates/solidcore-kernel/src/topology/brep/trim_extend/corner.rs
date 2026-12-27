@@ -29,14 +29,14 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use crate::error::{native_failure, Result, SolidError};
+use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::surface::extend::Continuity;
 use crate::topology::brep::side_extend::{faces_of, is_plane};
 use crate::topology::{Brep, EdgeId, FaceId};
 
-use super::curved::{extend_trim_keeping_on_surface, extend_trim_on_surface, Neighbours};
+use super::curved::{extend_trim_keeping_on_surface, Neighbours};
 use super::{extend_trim, is_straight, loops_of, through_distance, TrimExtension};
 
 const OP: &str = "topology::brep::trim_extend::corner::corner_distances";
@@ -46,9 +46,9 @@ const OP: &str = "topology::brep::trim_extend::corner::corner_distances";
 pub struct Growth {
     /// How a curved face's surface is continued.
     pub how: Continuity,
-    /// Whether a curved face's trim grows as releases to 0.75.0 grew it wherever they did
+    /// Whether a curved face's trim grows only as releases to 0.75.0 grew it
     /// ([`Neighbours::geodesics_only`]), for a design made with one.
-    pub geodesics_first: bool,
+    pub geodesics_only: bool,
 }
 
 impl From<Continuity> for Growth {
@@ -56,7 +56,7 @@ impl From<Continuity> for Growth {
     fn from(how: Continuity) -> Self {
         Self {
             how,
-            geodesics_first: false,
+            geodesics_only: false,
         }
     }
 }
@@ -114,7 +114,7 @@ struct Pick {
 /// `trimmed` says, for each pick, whether its face grows its trim within its surface (its edge
 /// not a whole side of the face's box, or the face not its surface's whole box, or holed): only
 /// corners with such a face are solved, the others left at `distance`. Each face is modelled as
-/// it grows alone ([`extend_trim`] on a plane, [`extend_trim_on_surface`] on a curved surface,
+/// it grows alone ([`extend_trim`] on a plane, [`super::curved::extend_trim_on_surface`] on a curved surface,
 /// continued as `how` says), at every distance: a side is told kept from lengthened within half
 /// the distance where that is under ten of the tolerance, so a short distance is solved as a long
 /// one is. Every pick is checked before anything is solved, flagged trimmed or not (its face's
@@ -136,7 +136,7 @@ struct Pick {
 ///   as faces;
 /// - `NotConverged`: the secant rule not meeting a corner within half the tolerance in
 ///   twenty-four steps;
-/// - those of the faces' grown trims ([`extend_trim`], [`extend_trim_on_surface`]).
+/// - those of the faces' grown trims ([`extend_trim`], [`super::curved::extend_trim_on_surface`]).
 pub fn corner_distances(
     k: &mut Kernel,
     b: &Brep,
@@ -389,7 +389,7 @@ fn corners_of(b: &Brep, picks: &[Option<Pick>], trimmed: &[bool]) -> Result<Vec<
 /// Face `f` of `b` with its edge `e` moved `d` outward across it, as it grows alone: a plane's
 /// trim grown in the plane ([`extend_trim`], the same for every continuation), a curved face's on
 /// its surface continued as `how` says ([`extend_trim_keeping_on_surface`]): with
-/// `geodesics_first` as releases to 0.75.0 grew it, wherever they did.
+/// `geodesics_only` only as releases to 0.75.0 grew it.
 fn grow(
     k: &mut Kernel,
     b: &Brep,
@@ -398,24 +398,17 @@ fn grow(
     d: f64,
     Growth {
         how,
-        geodesics_first,
+        geodesics_only,
     }: Growth,
 ) -> Result<TrimExtension> {
     if is_plane(b, f)? {
         return extend_trim(k, b, f, e, d);
     }
-    if geodesics_first {
-        // (one they refused is grown as any is now: a stop or a defect is passed on)
-        let beside = Neighbours {
-            geodesics_only: true,
-            ..Neighbours::default()
-        };
-        let made = extend_trim_keeping_on_surface(k, b, f, e, d, how, beside);
-        if let Some(made) = native_failure(made)? {
-            return Ok(made);
-        }
-    }
-    extend_trim_on_surface(k, b, f, e, d, how)
+    let beside = Neighbours {
+        geodesics_only,
+        ..Neighbours::default()
+    };
+    extend_trim_keeping_on_surface(k, b, f, e, d, how, beside)
 }
 
 /// How near a side's end must stay to the corner's vertex to be kept rather than lengthened,
@@ -551,6 +544,7 @@ fn reach(
 
 #[cfg(test)]
 mod tests {
+    use super::super::curved::extend_trim_on_surface;
     use super::*;
     use crate::curve::curve::Curve;
     use crate::geom::axis2_placement::Axis2Placement;

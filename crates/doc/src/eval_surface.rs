@@ -5,6 +5,7 @@
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
+use solidcraft_kernel::result_rules::{self, Rule};
 
 /// Qualify the portable result, which can differ from the native body checked
 /// before export. A bad edge lift must leave the source and timeline intact.
@@ -117,7 +118,26 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
+/// One surface feature. A feature that extends a sheet as releases to 0.75.0 did
+/// ([`Rule::ExtendAlongLines`]) is built all that way: where a step in it was refused, those went on
+/// with a shorter length or without that side, and what they built is kept only if it is refused again.
+/// One that is refused as a whole has no result to keep, so it is built once more as a new one is.
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    if result_rules::has(Rule::ExtendAlongLines) || !crate::saved_rules::extends_sheets(&f.kind) {
+        return eval_by_its_rules(doc, vals, f, st, warning);
+    }
+    let (before, said) = (st.clone(), warning.clone());
+    match eval_by_its_rules(doc, vals, f, st, warning) {
+        Err(e) if !stopped(&e) && !matches!(e, DocError::Kernel(kernel::KernelError::Internal(_))) => {}
+        done => return done,
+    }
+    (*st, *warning) = (before, said);
+    let _new = result_rules::hold(result_rules::current().with(Rule::ExtendAlongLines));
+    eval_by_its_rules(doc, vals, f, st, warning)
+}
+
+/// [`eval`] by the rules this thread builds by.
+fn eval_by_its_rules(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
