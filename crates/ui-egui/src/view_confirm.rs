@@ -80,6 +80,11 @@ pub(crate) fn done_rect(app: &SolveApp) -> Option<Rect> {
     app.viewport.done.filter(|_| leavable(app))
 }
 
+/// Whether `pos` is on Done.
+pub(crate) fn over_done(app: &SolveApp, pos: egui::Pos2) -> bool {
+    done_rect(app).is_some_and(|done| done.contains(pos))
+}
+
 /// A sketch tool runs, with no dialog or page over it that has its own way out.
 fn leavable(app: &SolveApp) -> bool {
     app.tool.is_some() && app.session.active_sketch.is_some() && app.dialog.is_none() && !app.home.open && !crate::render_workspace::active(app)

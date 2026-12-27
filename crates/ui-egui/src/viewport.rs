@@ -14213,7 +14213,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A tool's click that moved on the way (#2448). Let go close to the press, the hand drifted:
     // it clicks where the button went down, where it aimed (an existing point, a curve, an axis;
     // #35751). Let go further, it clicks where it is let go. Let go outside the view, it clicks
-    // nothing.
+    // nothing, and neither does one let go on the view's Done.
     if app.viewport.tool_click.is_some() && resp.drag_stopped() {
         let press = app.viewport.tool_click.take();
         if !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
@@ -14221,11 +14221,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_some()
         {
             let p = press.filter(|a| rect.contains(*a) && drifted(*a, release)).unwrap_or(release);
-            crate::tools::on_hover(app, &proj, p, mods.shift);
-            if crate::pencil::tap_ends_chain(app, &proj, release, p) {
-                crate::tools::finish(app);
-            } else {
-                crate::tools::on_click(app, &proj, p, mods.shift);
+            if !crate::view_confirm::over_done(app, p) {
+                crate::tools::on_hover(app, &proj, p, mods.shift);
+                if crate::pencil::tap_ends_chain(app, &proj, release, p) {
+                    crate::tools::finish(app);
+                } else {
+                    crate::tools::on_click(app, &proj, p, mods.shift);
+                }
             }
         }
     }
@@ -14293,13 +14295,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // arrives with the release (a quick flick) joins the path before it ends, however short its
     // last step; a move after the release in the same frame does not. A release outside the view
     // ends the path where it last was in the view; only a frame without a release event (the
-    // button went up unseen) takes the pointer's latest position.
+    // button went up unseen) takes the pointer's latest position. The view's Done counts as outside.
     if app.viewport.trim_drag {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+        let in_view = |app: &SolveApp, p: Pos2| rect.contains(p) && !crate::view_confirm::over_done(app, p);
+        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| in_view(app, *p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
             let at = match primary_released_at(ui) {
-                Some(p) => Some(p).filter(|p| rect.contains(*p)),
+                Some(p) => Some(p).filter(|p| in_view(app, *p)),
                 None => at,
             };
             if let Some(p) = at {

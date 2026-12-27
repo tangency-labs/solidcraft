@@ -598,7 +598,9 @@ mod view_done {
     /// One frame of `source` at `at`, with the pointer events the platform sends egui for it.
     fn contact(h: &mut Harness, source: Source, phase: Phase, at: Pos2) {
         let mut event = PointerEvent::new(source, 3, phase, at, 0.0);
-        event.buttons = u16::from(phase == Phase::Down);
+        // A move keeps the tip down when it is down, and hovers otherwise.
+        let held = phase == Phase::Move && h.app.pointers.contacts().iter().any(|c| c.source == source);
+        event.buttons = u16::from(phase == Phase::Down || held);
         event.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
         let mut events = vec![Event::PointerMoved(at)];
         if let Some(pressed) = event.button.map(|_| phase == Phase::Down) {
@@ -816,6 +818,38 @@ mod view_done {
             h.settle();
             assert_eq!(curves(&h), before, "{source:?}: the end on Done draws nothing");
             assert!(h.app.tool.is_some(), "and a stroke isn't a tap on it");
+        }
+    }
+
+    /// A drag that began on the drawing and ends on Done: a tool's next point isn't placed there,
+    /// and Trim leaves the line that runs under it.
+    #[test]
+    fn a_drag_let_go_on_it_places_no_point_and_trims_nothing() {
+        for source in [Source::Pen, Source::Touch] {
+            for tool in ["sketch.arc.three_point", "sketch.trim"] {
+                let mut h = sketching(tool);
+                h.app.preferences.touchscreen_navigation = false;
+                tap_sketch(&mut h, source, [-20.0, -10.0]);
+                let at = done().unwrap();
+                let (origin, right, up) = (on_sketch(&mut h, [0.0, 0.0]), on_sketch(&mut h, [10.0, 0.0]), on_sketch(&mut h, [0.0, 10.0]));
+                let x = f64::from((at.x - 5.0 - origin.x) / (right.x - origin.x)) * 10.0;
+                let y = |on: f32| f64::from((on - origin.y) / (up.y - origin.y)) * 10.0;
+                h.app.run("sketch.line", json!({"points": [[x, y(at.y - 60.0)], [x, y(at.y + 60.0)]], "infer": false})).unwrap();
+                h.settle();
+                let points = h.app.tool.as_ref().unwrap().pts.len();
+                contact(&mut h, source, Phase::Down, at - egui::vec2(160.0, 0.0));
+                contact(&mut h, source, Phase::Move, at - egui::vec2(100.0, 0.0));
+                assert_eq!(
+                    (h.app.viewport.trim_drag, h.app.viewport.tool_click.is_some()),
+                    (tool == "sketch.trim", tool != "sketch.trim"),
+                    "{source:?}"
+                );
+                contact(&mut h, source, Phase::Move, at);
+                contact(&mut h, source, Phase::Up, at);
+                h.settle();
+                assert_eq!(curves(&h), 1, "{source:?}, {tool}: the line under Done stays");
+                assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(points), "{source:?}, {tool}");
+            }
         }
     }
 

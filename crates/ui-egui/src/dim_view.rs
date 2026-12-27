@@ -1177,7 +1177,7 @@ pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
 /// Whether `pos` is on a control that answers for the open value itself: the orientation controls,
 /// or the view's Done, which accepts the value once the press is lifted.
 fn keeps_value_open(app: &SolveApp, pos: Pos2) -> bool {
-    over_orientation_control(pos) || crate::view_confirm::done_rect(app).is_some_and(|done| done.contains(pos))
+    over_orientation_control(pos) || crate::view_confirm::over_done(app, pos)
 }
 
 /// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
