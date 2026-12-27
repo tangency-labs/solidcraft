@@ -1,9 +1,8 @@
-//! Kept measurements in the Measure window (#39287): the Keep button on its results, and the list
-//! of what the design keeps, measured in the design as it is now.
+//! Kept measurements in Measure and the Browser. Both show the same records, selection and readings.
 //!
 //! The design saves what is measured, never the number, so the list measures again after every
 //! change: `measurement.list` on a copy of the session, beside the window's thread, and only while
-//! the list is open. Until its answer is in, a row says it is updating and never shows the number
+//! either list is open. Until its answer is in, a row says it is updating and never shows the number
 //! it had before. Every action is a `measurement.*` command, so undo takes it back like any other.
 
 use std::collections::{BTreeMap, HashMap};
@@ -45,8 +44,10 @@ impl Design {
 pub struct Kept {
     measured: Option<Measured>,
     job: Option<Job>,
-    /// The faces, edges and bodies of the measurement picked in the list, lit in the view.
-    lit: Vec<Sel>,
+    /// Either presentation requested the list in the last frame.
+    requested: bool,
+    /// The current row's resolved references, including every piece of a split face.
+    lit: Option<(ObjectId, Vec<Sel>)>,
     /// A test holds this to keep a measuring from ending.
     #[cfg(test)]
     held: Arc<std::sync::Mutex<()>>,
@@ -93,6 +94,12 @@ struct Chosen {
     /// The frame its buttons came up in: they stand under the list, which a short window ends with,
     /// so they are brought into view then, for each measurement chosen and each pick.
     shown: Option<u64>,
+}
+
+impl Chosen {
+    fn new(kept: &KeptMeasurement, picks: &[Sel]) -> Self {
+        Self { id: kept.id, name: kept.name.clone(), beside: picks.to_vec(), picking: false, shown: None }
+    }
 }
 
 /// The picks a result in the Measure window is of, for the Keep buttons of its values.
@@ -179,26 +186,79 @@ fn change(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, Str
         && *design == before
     {
         if let Some(id) = id_of(&reply) {
+            app.kept_measurements.lit = None;
             rows.insert(id, reply.clone());
         }
         *design = now;
     }
+    if let Some(deleted) = reply.get("deleted").and_then(ObjectId::from_json)
+        && app.tree.picked_measurement == Some((app.session.uid, deleted))
+    {
+        app.tree.picked_measurement = None;
+    }
     Ok(reply)
 }
 
-/// What the view lights in place of the window's picks: the faces, edges and bodies of the
-/// measurement picked in the list. `None`: none is picked.
+/// Keep the highlight out of the model selection, where Delete could act on the measured parts.
 pub(crate) fn lit(app: &SolveApp) -> Option<&[Sel]> {
-    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Measure { .. }))?;
-    d.kept_measurements.chosen.as_ref().filter(|chosen| !chosen.picking)?;
-    Some(&app.kept_measurements.lit)
+    let id = picked(app)?;
+    if let Some(d) = &app.dialog
+        && (!matches!(d.kind, Kind::Measure { .. }) || d.kept_measurements.chosen.as_ref().is_some_and(|c| c.picking))
+    {
+        return None;
+    }
+    let lit = app.kept_measurements.lit.as_ref().filter(|(on, _)| *on == id && current(app).is_some());
+    Some(lit.map_or(&[], |(_, items)| items.as_slice()))
 }
 
-/// Each frame: a measuring nobody waits for any more stops, as Measure was closed.
+fn update_light(app: &mut SolveApp) -> bool {
+    let selected = picked(app);
+    if app.kept_measurements.lit.as_ref().map(|(id, _)| *id) == selected {
+        return false;
+    }
+    let lit = selected.and_then(|id| {
+        let row = current(app)?.rows.as_ref().ok()?.get(&id)?;
+        let items = measured_items(row).iter().flat_map(|sel| crate::viewport::grouped_selection(&app.session, sel)).collect();
+        Some((id, items))
+    });
+    let changed = app.kept_measurements.lit != lit;
+    if changed {
+        app.kept_measurements.lit = lit;
+    }
+    changed
+}
+
+/// Closing one presentation must not cancel work the other still needs.
 pub(crate) fn tick(app: &mut SolveApp) {
-    if app.kept_measurements.job.is_some() && !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Measure { .. }) && !d.collapsed) {
+    if !std::mem::take(&mut app.kept_measurements.requested) {
         app.kept_measurements.job = None;
     }
+    if app.tree.picked_measurement.is_some() && picked(app).is_none() {
+        app.tree.picked_measurement = None;
+    }
+}
+
+fn current(app: &SolveApp) -> Option<&Measured> {
+    app.kept_measurements.measured.as_ref().filter(|m| app.deferred.is_none() && m.design == Design::shown(&app.session))
+}
+
+struct Readings<'a> {
+    known: Option<&'a HashMap<ObjectId, Value>>,
+    failed: Option<&'a String>,
+    unmeasured: Option<Value>,
+}
+
+impl Readings<'_> {
+    fn row(&self, id: ObjectId) -> Option<&Value> {
+        self.known.and_then(|rows| rows.get(&id)).or(self.unmeasured.as_ref())
+    }
+}
+
+fn readings(app: &SolveApp) -> Readings<'_> {
+    let measured = current(app);
+    let known = measured.and_then(|m| m.rows.as_ref().ok());
+    let failed = measured.and_then(|m| m.rows.as_ref().err());
+    Readings { known, failed, unmeasured: failed.map(|_| json!({"state": "unchecked"})) }
 }
 
 /// Take a measuring that is in, and measure the design as it is now unless that is done or
@@ -206,6 +266,10 @@ pub(crate) fn tick(app: &mut SolveApp) {
 fn measure(app: &mut SolveApp) -> bool {
     let now = Design::shown(&app.session);
     let kept = &mut app.kept_measurements;
+    // Both views in one frame see the same reply, even if it arrives between them.
+    if std::mem::replace(&mut kept.requested, true) && kept.job.is_some() {
+        return true;
+    }
     if let Some(job) = &kept.job {
         match job.reply.try_recv() {
             Err(TryRecvError::Empty) => {
@@ -222,6 +286,7 @@ fn measure(app: &mut SolveApp) -> bool {
                         Ok(reply) => reply.map(by_id),
                         Err(_) => Err(tr!("measure.kept_failed").to_owned()),
                     };
+                    kept.lit = None;
                     kept.measured = Some(Measured { design: now.clone(), rows });
                 }
             }
@@ -272,6 +337,7 @@ fn start(app: &mut SolveApp, design: Design) {
     if started {
         app.kept_measurements.job = Some(Job { design, progress, reply });
     } else {
+        app.kept_measurements.lit = None;
         app.kept_measurements.measured = Some(Measured { design, rows: Err(tr!("measure.kept_failed").to_owned()) });
     }
 }
@@ -345,24 +411,170 @@ fn wanted(value: &str) -> std::ops::RangeInclusive<usize> {
     }
 }
 
+/// A saved measurement is picked by id, never by its name, its position or its geometry.
+fn picked(app: &SolveApp) -> Option<ObjectId> {
+    let (session, id) = app.tree.picked_measurement?;
+    (session == app.session.uid && crate::browser::no_other_selection(app) && app.session.doc.measurements.iter().any(|m| m.id == id)).then_some(id)
+}
+
+fn select(app: &mut SolveApp, id: ObjectId) {
+    crate::browser::clear_for_row_pick(app);
+    app.tree.picked_measurement = Some((app.session.uid, id));
+}
+
+/// F2 and Delete apply to an independent Browser pick, never to a tool's inputs.
+pub(crate) fn editable(app: &SolveApp) -> Option<ObjectId> {
+    picked(app).filter(|_| app.dialog.is_none() && app.tool.is_none() && !crate::drawing_workspace::active(app))
+}
+
+pub(crate) fn delete_picked(app: &mut SolveApp) -> bool {
+    let Some(id) = editable(app) else { return false };
+    if let Err(e) = change(app, "measurement.delete", json!({"measurement":id})) {
+        app.set_localized_status(e, true);
+    }
+    true
+}
+
+/// Open the existing name and Pick again controls, including when Kept was folded.
+pub(crate) fn edit(app: &mut SolveApp, id: ObjectId) {
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, Kind::Measure { .. })) || !app.session.doc.measurements.iter().any(|m| m.id == id) {
+        return;
+    }
+    select(app, id);
+    if app.dialog.is_none() {
+        app.start("inspect.measure");
+    }
+    if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Measure { .. })) {
+        d.collapsed = false;
+        d.kept_measurements.chosen = None;
+    }
+}
+
+fn quantity(value: &str) -> &str {
+    match value {
+        "distance" => tr!("ui.distance"),
+        "center_distance" => tr!("measure.center_distance"),
+        "max_distance" => tr!("measure.farthest_distance"),
+        "diameter" => tr!("ui.diameter"),
+        "radius" => tr!("ui.radius"),
+        "angle" => tr!("ui.angle"),
+        "length" => tr!("ui.length"),
+        "area" => tr!("Area"),
+        "volume" => tr!("Volume"),
+        _ => value,
+    }
+}
+
+/// One folder for the design, including measurements of different placements of a part.
+/// Keep it folded until requested so opening a design alone never starts a measurement.
+pub(crate) fn browser_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    depth: usize,
+) -> Option<(egui::Pos2, crate::context_menu::Target)> {
+    use crate::browser::{Row, Spec, Status, class, is_open, node_row, toggle};
+    let doc = app.session.doc.clone();
+    if doc.measurements.is_empty() {
+        return None;
+    }
+    let key = "measurements";
+    let open = is_open(app, key, false);
+    let hit = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), handle: Some(key), icon: "folder", label: tr!("browser.measurements"), ..Default::default() },
+    );
+    if hit.fold || hit.clicked {
+        toggle(app, key, false);
+    }
+    if !is_open(app, key, false) {
+        return None;
+    }
+    if measure(app) {
+        rows.ui().ctx().request_repaint_after(std::time::Duration::from_millis(30));
+    }
+    let selected = picked(app);
+    let mut menu = None;
+    let mut click = None;
+    let readings = readings(app);
+    for kept in &doc.measurements {
+        let key = format!("measurement:{}", kept.id);
+        let row = readings.row(kept.id);
+        let value = row.map_or_else(|| tr!("measure.kept_updating").to_owned(), |row| value_text(app, row));
+        let why = row.and_then(|row| row["why"].as_str()).map(crate::i18n::tr_diagnostic).or_else(|| readings.failed.cloned());
+        let tip = why.map(|warning| crate::ui_kit::StatusTip { head: kept.name.clone(), warning: Some(warning), ..Default::default() });
+        let hit = node_row(
+            rows,
+            Spec { key: &key, item: true, class: class::MEASUREMENT, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                icon: "measure",
+                label: &kept.name,
+                name: true,
+                handle: Some(&key),
+                secondary: &value,
+                subtitle: quantity(&kept.value),
+                selected: selected == Some(kept.id),
+                status: tip.as_ref().map(|_| Status::Warning),
+                status_tip: tip.as_ref(),
+                tip: Some(tr!("cmd.measurement_edit")),
+                ..Default::default()
+            },
+        );
+        if hit.clicked {
+            click = Some((kept.id, hit.double, hit.keyed));
+        }
+        if let Some(pos) = hit.secondary {
+            menu = Some((pos, crate::context_menu::Target::Measurement { id: kept.id }));
+        }
+    }
+    if let Some((id, double, keyed)) = click
+        && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, Kind::Measure { .. }))
+    {
+        if double {
+            edit(app, id);
+        } else if selected == Some(id) && !keyed {
+            app.tree.picked_measurement = None;
+        } else {
+            select(app, id);
+        }
+        rows.ui().ctx().request_repaint();
+    }
+    if update_light(app) {
+        rows.ui().ctx().request_repaint();
+    }
+    menu
+}
+
 /// The design's kept measurements under the results: a click picks one and lights what it
 /// measures, and the one picked can be renamed and picked again.
 pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let count = app.session.doc.measurements.len();
     let mut draft = std::mem::take(&mut d.kept_measurements);
-    if !app.session.doc.measurements.iter().any(|m| draft.chosen.as_ref().is_some_and(|c| c.id == m.id)) {
-        draft.chosen = None;
-    }
     let picks: Vec<Sel> = d.inputs.first().map(|input| input.items.clone()).unwrap_or_default();
-    if draft.chosen.as_ref().is_some_and(|c| !c.picking && c.beside != picks) {
+    let selected = picked(app);
+    let reveal = selected != draft.chosen.as_ref().map(|c| c.id);
+    if reveal {
+        draft.chosen = app.session.doc.measurements.iter().find(|m| Some(m.id) == selected).map(|m| Chosen::new(m, &picks));
+        draft.error.clear();
+    } else if draft.chosen.as_ref().is_some_and(|c| !c.picking && c.beside != picks) {
         draft.chosen = None;
+        app.tree.picked_measurement = None;
     }
-    let open = count > 0 && host.expanded("measure_kept", &tr!("measure.kept_title", count = &count.to_string()), true);
+    let title = tr!("measure.kept_title", count = &count.to_string());
+    let open = if reveal && selected.is_some() {
+        host.show([Field::section("measure_kept", &title, true, Vec::new()).reveal(true)]);
+        true
+    } else {
+        count > 0 && host.expanded("measure_kept", &title, true)
+    };
     if open {
         list(app, d, host, &mut draft, &picks);
-    } else {
-        app.kept_measurements.job = None;
-        draft.chosen = None;
+    } else if draft.chosen.take().is_some() {
+        app.tree.picked_measurement = None;
+    }
+    if update_light(app) {
+        host.request_repaint();
     }
     if !draft.error.is_empty() {
         host.show([Field::content("measure_kept_error", Content::Error(&draft.error))]);
@@ -374,14 +586,10 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     if measure(app) {
         host.request_frame_after(std::time::Duration::from_millis(30));
     }
-    let now = Design::shown(&app.session);
-    let measured = app.kept_measurements.measured.as_ref().filter(|m| m.design == now);
-    let known = measured.and_then(|m| m.rows.as_ref().ok());
-    let failed = measured.and_then(|m| m.rows.as_ref().err()).cloned();
+    let readings = readings(app);
     let picked = draft.chosen.as_ref().map(|c| c.id);
     let design = app.session.doc.clone();
-    let unmeasured = failed.as_ref().map(|_| json!({"state": "unchecked"}));
-    let shown = |kept: &KeptMeasurement| known.and_then(|rows| rows.get(&kept.id)).or(unmeasured.as_ref());
+    let shown = |kept: &KeptMeasurement| readings.row(kept.id);
     let readouts = design.measurements.iter().map(|kept| readout(app, kept, shown(kept), picked == Some(kept.id))).collect();
     let chosen_row = design.measurements.iter().find(|kept| picked == Some(kept.id)).map(|kept| (kept, shown(kept).cloned()));
     let (mut clicked, mut hovered, mut acted) = (None, None, None);
@@ -397,22 +605,10 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
             acted: &mut acted,
         },
     )]);
-    if let Some(e) = &failed {
+    if let Some(e) = readings.failed {
         host.show([Field::content("measure_kept_failed", Content::Error(e))]);
     }
 
-    // The row just clicked counts already: the view is painted before the list in the next frame.
-    let next = match clicked.filter(|_| acted.is_none()).and_then(|i| design.measurements.get(i)) {
-        Some(kept) => Some(kept).filter(|kept| picked != Some(kept.id)),
-        None => chosen_row.as_ref().map(|(kept, _)| *kept),
-    };
-    let items = next.and_then(shown).map(measured_items).unwrap_or_default();
-    let lit: Vec<Sel> = items.iter().flat_map(|sel| crate::viewport::grouped_selection(&app.session, sel)).collect();
-    if app.kept_measurements.lit != lit {
-        app.kept_measurements.lit = lit;
-        // The view was painted before the list.
-        host.request_repaint();
-    }
     if let Some((kept, row)) = chosen_row {
         chosen_rows(app, d, host, draft, picks, kept, row.as_ref());
     }
@@ -426,7 +622,13 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     } else if let Some(kept) = clicked.and_then(|i| design.measurements.get(i)) {
         draft.error.clear();
         let again = picked == Some(kept.id);
-        draft.chosen = (!again).then(|| Chosen { id: kept.id, name: kept.name.clone(), beside: picks.to_vec(), picking: false, shown: None });
+        if again {
+            app.tree.picked_measurement = None;
+            draft.chosen = None;
+        } else {
+            select(app, kept.id);
+            draft.chosen = Some(Chosen::new(kept, picks));
+        }
         host.request_repaint();
     }
 }

@@ -1,0 +1,45 @@
+{
+  "en": {
+    "browser.measurements": "Measurements",
+    "measure.center_distance": "Center distance",
+    "measure.farthest_distance": "Farthest distance"
+  },
+  "ar": {
+    "browser.measurements": "القياسات",
+    "measure.center_distance": "المسافة بين المركزين",
+    "measure.farthest_distance": "أقصى مسافة"
+  },
+  "de": {
+    "browser.measurements": "Messungen",
+    "measure.center_distance": "Mittenabstand",
+    "measure.farthest_distance": "Größter Abstand"
+  },
+  "en-GB": {
+    "measure.center_distance": "Centre distance"
+  },
+  "he": {
+    "browser.measurements": "מדידות",
+    "measure.center_distance": "מרחק בין מרכזים",
+    "measure.farthest_distance": "מרחק מרבי"
+  },
+  "ja": {
+    "browser.measurements": "測定",
+    "measure.center_distance": "中心間距離",
+    "measure.farthest_distance": "最大距離"
+  },
+  "ko": {
+    "browser.measurements": "측정",
+    "measure.center_distance": "중심 간 거리",
+    "measure.farthest_distance": "최대 거리"
+  },
+  "vi": {
+    "browser.measurements": "Phép đo",
+    "measure.center_distance": "Khoảng cách giữa hai tâm",
+    "measure.farthest_distance": "Khoảng cách lớn nhất"
+  },
+  "zh": {
+    "browser.measurements": "测量",
+    "measure.center_distance": "中心距",
+    "measure.farthest_distance": "最大距离"
+  }
+}

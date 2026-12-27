@@ -10,6 +10,11 @@ use solidcraft_engine::doc::ids::ObjectId;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String], at: Pos2) -> bool {
     match item.id.as_str() {
+        "ui.editMeasurement" => {
+            if let Some(id) = p.get("measurement").and_then(ObjectId::from_json) {
+                crate::kept_measurements::edit(app, id);
+            }
+        }
         "component.update_links" => {
             if let Some(component) = id_of(p, "component") {
                 crate::network_prompt::update_links_for(app, Some(vec![component]));
