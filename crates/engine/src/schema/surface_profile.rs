@@ -55,9 +55,13 @@ pub struct SurfaceExtrudeParams {
     #[serde(default)]
     pub start_offset: Option<LengthExpr>,
     /// Draft angle of the walls, the profile being the section at the start (positive: outward,
-    /// so the far end is larger; negative: inward). Closed profiles and closed loops of curves
-    /// only; a profile's holes lean the other way, as on `solid.extrude`'s solid, whose side walls
-    /// these are. One side only, and not with `to` or `to_next`.
+    /// so the far end is larger; negative: inward). An open chain of curves has an outside as
+    /// Thin Extrude's walls do: positive leans it away from the side it bends toward, and a
+    /// straight one to the right of its first curve as drawn. It takes lines and arcs, an arc
+    /// running on tangent to its neighbours, and is refused where its walls would cross, or
+    /// meet another open chain's, before the far end. A profile's holes lean the other way, as on
+    /// `solid.extrude`'s solid, whose side walls a closed one's are. One side only, and not with
+    /// `to` or `to_next`.
     #[serde(default)]
     pub taper: Option<AngleExpr>,
     /// How the taper closes a sharp corner of the profile.
