@@ -19,6 +19,7 @@
 use cad_geom::det::DetMath;
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_feature_holes::ops::bore_copies::across;
 use solidcraft_feature_sheet_metal::Cut;
 use solidcraft_feature_sheet_metal::set_back_past_to_line;
 use solidcraft_feature_sheet_metal::{
@@ -884,6 +885,21 @@ impl SurfaceSheet {
     /// free along the line where its lap leaves its material (see
     /// [`SurfaceSheet::free_rip_stretches`]).
     pub fn free_edge_at(&self, p: Vec3) -> Result<Option<FreeEdge>> {
+        self.free_edge_near(p, None)
+    }
+
+    /// The free edge of the sheet that a copy of one of its edges lies along: the copy passes the
+    /// point `p` and runs the way `way` (its length), and the edge is on that line to within `tol`,
+    /// anywhere across the sheet's rim. Of several it is the one nearest `p`, which may lie past the
+    /// end of a shorter edge by as much as [`SurfaceSheet::free_edge_at`] allows a pick. `None`, and
+    /// refused, as there: a copied pick is exact, so an edge beside the line is another edge (#42005).
+    pub fn free_edge_along(&self, p: Vec3, way: Vec3, tol: f64) -> Result<Option<FreeEdge>> {
+        self.free_edge_near(p, Some((way, tol)))
+    }
+
+    /// [`SurfaceSheet::free_edge_at`], or with the way and the tolerance of a copied edge
+    /// [`SurfaceSheet::free_edge_along`].
+    fn free_edge_near(&self, p: Vec3, copied: Option<(Vec3, f64)>) -> Result<Option<FreeEdge>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
@@ -898,6 +914,16 @@ impl SurfaceSheet {
             }
             let at = Vec2::new(q.x, q.y);
             let off = (q.z.clamp(0.0, t) - q.z).abs();
+            // Whether the line from `a` to `b` is the copied edge's: both ends of that edge's run from
+            // the pick lie on it, and level with the sheet.
+            let on_line = |a: Vec2, b: Vec2| {
+                copied.is_none_or(|(way, tol)| {
+                    let Some(d) = cad_geom::affine::directed_unit((b - a).extend(0.0).into()) else { return false };
+                    let w = place.inverse().vector(way);
+                    let gap = |x: Vec2| across(a.extend(0.0).into(), d, x.extend(0.0).into());
+                    off <= tol && w.z.abs() <= tol && [at, at + Vec2::new(w.x, w.y)].into_iter().all(|x| gap(x) <= tol)
+                })
+            };
             // The straight edges of its outline, then the free stretches of its rips' edges (which
             // lie inside the outline, at the rips' laps).
             let mut edges: Vec<(Vec2, Vec2, bool)> = std::iter::once(&panel.region.outer)
@@ -910,6 +936,9 @@ impl SurfaceSheet {
                 .collect();
             edges.extend(self.free_rip_stretches(i, at, reach).into_iter().map(|(a, b)| (a, b, false)));
             for (a, b, own) in edges {
+                if !on_line(a, b) {
+                    continue;
+                }
                 let s = Seg2::Line { a, b };
                 let d = s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at);
                 let dist = (d * d + off * off).sqrt();

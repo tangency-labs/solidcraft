@@ -17899,6 +17899,205 @@ fn edge_flange_feature_copies_follow_an_edit_of_their_source() {
     assert!(rel(got, want) < 1e-9, "{got}, not {want}");
 }
 
+/// A 100 x 80 x 2 plate about x = 0 (R 2, K 0.4) with a wall up its long edges, `right` high at
+/// x = 50 and `left` high at x = -50.
+///
+/// Each wall is inside: it takes R + T = 4 off the plate, bends over a quarter ring of 3 pi mm2
+/// (pi/4 (4^2 - 2^2)), and stands 4 less than its height, all over 80. So two walls 20 high weigh
+/// 92 x 80 x 2 + 2 (3 pi x 80 + 16 x 80 x 2) = 19840 + 480 pi = 21347.964 mm3.
+fn plate_with_walls(right: f64, left: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 2, "k_factor": 0.4, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, 0], "p1": [50, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Plate"}));
+    for (x, height) in [(50, right), (-50, left)] {
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[x, 40, 2]], "height": height}));
+    }
+    s
+}
+
+const WALLED: f64 = 19840.0 + 480.0 * PI;
+
+/// The wall at x = 50 of [`plate_with_walls`], 20 high, made `h` higher from y = `y.0` to `y.1` by
+/// an extrude joined on its top in its own plane.
+fn tab_on_the_wall(s: &mut Session, h: f64, y: (f64, f64)) {
+    run(s, "sketch.create", json!({"plane": {"origin": [50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Tab_Sketch"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [y.0, 20], "p1": [y.1, 20.0 + h]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Tab_Sketch", "distance": 2, "direction": "negative", "operation": "join", "name": "Tab"}));
+}
+
+/// A flange 15 high on the top of the wall at x = 50, `z` up, picked at `y`.
+fn lip_on_the_wall(s: &mut Session, y: f64, z: f64) {
+    run(s, "sheet.flange", json!({"type": "edge", "edges": [[50, y, z]], "height": 15, "name": "Lip"}));
+}
+
+/// What a lip on an edge `w` long adds: it takes 4 off the panel under it, bends over a quarter ring
+/// of 3 pi mm2, and stands 11 out: (3 pi + (11 - 4) x 2) w.
+fn lip_adds(w: f64) -> f64 {
+    (3.0 * PI + 14.0) * w
+}
+
+fn volume_and_centre(s: &mut Session) -> (f64, [f64; 3]) {
+    let m = run(s, "inspect.measure", json!({}));
+    let c = &m["bodies"][0]["center_of_mass"];
+    (m["total"]["volume_mm3"].as_f64().unwrap(), [0, 1, 2].map(|i| c[i].as_f64().unwrap()))
+}
+
+/// A tab joined on a wall's top and the lip on it, copied onto the other wall by a mirror and by half
+/// a turn (#42005): the copied tab becomes part of that wall, and the copied lip goes on its top. The
+/// lip went on the whole wall's top instead, up to 4 mm (twice the thickness) below, and past that
+/// was refused.
+///
+/// The tab is 30 long, so the pair adds 30 x h x 2 and [`lip_adds`] of 30, 702.743. At h = 0.5 the lip
+/// takes 4 off a tab only 0.5 high, so its bend starts 3.5 down in the wall, with a relief 2 wide at
+/// each end that goes 1 further: 2 x (3.5 + 1) x 2 x 2 = 36 less. In the flat, from lip to lip, there
+/// are the plate's 92, and on each side two bends of pi/2 (2 + 0.4 x 2) = 1.4 pi, the wall's 16 with
+/// h - 4 more, and the lip's 11.
+#[test]
+fn a_copied_tab_carries_its_copied_flange() {
+    let mirror = |features: Value| ("solid.mirror", json!({"features": features, "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    let turn = json!({"features": ["Tab", "Lip"], "axis": {"origin": [0, 40, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "360 deg"});
+    for (h, relief) in [(0.5, 36.0), (4.0, 0.0), (8.0, 0.0)] {
+        // The copies are made in timeline order, whichever was picked first.
+        for (command, params) in [mirror(json!(["Tab", "Lip"])), mirror(json!(["Lip", "Tab"])), ("solid.pattern.circular", turn.clone())] {
+            let what = format!("{command} of {}, {h} high", params["features"]);
+            let mut s = plate_with_walls(20.0, 20.0);
+            tab_on_the_wall(&mut s, h, (10.0, 40.0));
+            lip_on_the_wall(&mut s, 25.0, 20.0 + h);
+            run(&mut s, command, params);
+            assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+            let (got, centre) = volume_and_centre(&mut s);
+            let want = WALLED + 2.0 * (60.0 * h + lip_adds(30.0) - relief);
+            assert!(rel(got, want) < 1e-9, "{what}: {got}, not {want}");
+            assert!(centre[0].abs() < 1e-6, "{what}: {centre:?}");
+            assert_eq!(s.model.state().bodies[0].body.open_edge_count().unwrap(), 0, "{what}");
+            let long = flat(&mut s)["flat_size_mm"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).fold(0.0, f64::max);
+            let want = 92.0 + 2.0 * (2.8 * PI + 12.0 + h + 11.0);
+            assert!((long - want).abs() < 1e-6, "{what}: {long} long in the flat, not {want}");
+        }
+    }
+}
+
+/// The tab copied alone is part of the other wall too, 30 x 4 x 2 = 240 mm3, with no warning that the
+/// flat pattern leaves it out.
+#[test]
+fn a_copied_tab_is_part_of_the_wall_it_lands_on() {
+    let mut s = plate_with_walls(20.0, 20.0);
+    tab_on_the_wall(&mut s, 4.0, (10.0, 40.0));
+    run(&mut s, "solid.mirror", json!({"features": ["Tab"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), WALLED + 480.0) < 1e-9, "{}", volume(&mut s));
+    flat(&mut s);
+}
+
+/// Two copies along one wall: tabs 20 long at y = 5 and y = 45, each with its lip on it, add
+/// 20 x 4 x 2 = 160 and [`lip_adds`] of 20 each. With the second copy left out there is one pair.
+#[test]
+fn a_patterned_tab_carries_its_flange_along_the_wall() {
+    for (skip, pairs) in [(json!([]), 2.0), (json!([2]), 1.0)] {
+        let mut s = plate_with_walls(20.0, 20.0);
+        tab_on_the_wall(&mut s, 4.0, (5.0, 25.0));
+        lip_on_the_wall(&mut s, 15.0, 24.0);
+        let params = json!({"features": ["Tab", "Lip"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40, "skip": skip});
+        run(&mut s, "solid.pattern.rectangular", params);
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let want = WALLED + pairs * (160.0 + lip_adds(20.0));
+        assert!(rel(volume(&mut s), want) < 1e-9, "{pairs}: {}, not {want}", volume(&mut s));
+        flat(&mut s);
+    }
+}
+
+/// The lip copied without its tab has no edge to land on, 4 mm above the other wall's top: refused,
+/// and the design stays as it was. So is a flange copied after a tab that the sheet can't hold: the
+/// other wall is only 15 high, so the copied tab stands clear of it, and building the sheet for the
+/// flange copied onto the wall's end would leave the tab out.
+#[test]
+fn a_flange_copied_without_its_tab_is_refused() {
+    let refused = |s: &mut Session, features: Value| {
+        let (before, count) = (volume(s), s.doc.features.len());
+        let mirror = json!({"features": features, "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}});
+        let why = s.execute("solid.mirror", &mirror).unwrap_err().to_string();
+        assert_eq!((volume(s), s.doc.features.len()), (before, count));
+        why
+    };
+    let mut s = plate_with_walls(20.0, 20.0);
+    tab_on_the_wall(&mut s, 4.0, (10.0, 40.0));
+    lip_on_the_wall(&mut s, 25.0, 24.0);
+    let why = refused(&mut s, json!(["Lip"]));
+    assert!(why.contains("must land on a free sheet edge"), "{why}");
+
+    let mut s = plate_with_walls(20.0, 15.0);
+    tab_on_the_wall(&mut s, 4.0, (10.0, 40.0));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 80, 12]], "height": 10, "name": "End"}));
+    let why = refused(&mut s, json!(["Tab", "End"]));
+    assert!(why.contains("the copy of End would build") && why.contains("can't hold"), "{why}");
+}
+
+/// A lip on the whole top of one wall is copied onto the whole top of the other: [`lip_adds`] of 80
+/// twice. With the other wall notched, 5 along and 10 down (100 mm3), at the end the lip was picked
+/// near, the copied pick is 2 mm past the end of that wall's top, which is still the edge on the
+/// copied edge's line: the copy goes on the 75 left of it, not on the notch's side, as near the pick.
+#[test]
+fn a_flange_is_copied_onto_the_opposite_wall_without_a_tab() {
+    for (notched, y) in [(false, 40.0), (true, 40.0), (true, 3.0)] {
+        let mut s = plate_with_walls(20.0, 20.0);
+        if notched {
+            run(&mut s, "solid.box", json!({"corner": [-51, -1, 10], "length": 4, "width": 6, "height": 11, "operation": "cut"}));
+        }
+        lip_on_the_wall(&mut s, y, 20.0);
+        run(&mut s, "solid.mirror", json!({"features": ["Lip"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let want = WALLED + if notched { lip_adds(80.0 + 75.0) - 100.0 } else { lip_adds(160.0) };
+        assert!(rel(volume(&mut s), want) < 1e-9, "picked at y = {y}: {}, not {want}", volume(&mut s));
+    }
+}
+
+/// Holes copied with a flange stay in the flat pattern, whichever of the two came first: a 6 mm hole
+/// takes pi x 9 x 2 mm3 on each side.
+#[test]
+fn holes_copied_with_a_flange_stay_in_the_flat() {
+    for hole_first in [false, true] {
+        let mut s = plate_with_walls(20.0, 20.0);
+        let bore = json!({"position": [30, 40, 2], "diameter": 6, "name": "Bore"});
+        if hole_first {
+            run(&mut s, "solid.hole", bore.clone());
+        }
+        lip_on_the_wall(&mut s, 40.0, 20.0);
+        if !hole_first {
+            run(&mut s, "solid.hole", bore);
+        }
+        run(&mut s, "solid.mirror", json!({"features": ["Lip", "Bore"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let want = WALLED + lip_adds(160.0) - 36.0 * PI;
+        assert!(rel(volume(&mut s), want) < 1e-9, "hole first {hole_first}: {}, not {want}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(2), "hole first {hole_first}");
+    }
+}
+
+/// SolidCraft 0.74.0 saved `sheet-mirrored-tab-flange-0.74.0.sc` with the lip's copy on the whole
+/// top of the left wall and no tab there (24164.690 mm3). Opened, it is shown as saved, the rebuild
+/// says it came out differently, and Undo shows both sides alike: 21347.964 + 2 (240 + 702.743).
+#[test]
+fn a_mirrored_tab_and_flange_saved_by_0_74_0_say_they_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mirrored-tab-flange.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-mirrored-tab-flange-0.74.0.sc")).unwrap();
+    let saved = 24_164.690_049_393_85;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut s) - saved).abs() < 0.01, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let (got, centre) = volume_and_centre(&mut s);
+    let want = WALLED + 2.0 * (240.0 + lip_adds(30.0));
+    assert!((got - want).abs() < 0.01 && centre[0].abs() < 1e-6, "rebuilt: {got}, not {want}, about {centre:?}");
+}
+
 /// tangency-labs/solidcore#3751: a 90 degree inside return on the top edge of an 80 mm outside
 /// upstand builds and unfolds when the base sheet's outline is skewed by 0.1 mm over 600 mm.
 #[test]

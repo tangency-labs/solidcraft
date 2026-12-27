@@ -2471,11 +2471,13 @@ pub(super) fn flange_source(doc: &Document, before: &ModelState, src: &Feature) 
 }
 
 /// Where a copy of an edge flange lands: the sheet's body, the component it is in, the motion of
-/// the source's edges onto it, and which of its edges run the other way than the source's copied.
+/// the source's edges onto it, a point on each of its edges, and which of them run the other way
+/// than the source's copied.
 struct FlangeLanding {
     body: String,
     component: u64,
     m: crate::Mat,
+    picks: Vec<Vec3>,
     turned: Vec<bool>,
 }
 
@@ -2529,22 +2531,28 @@ pub(super) fn replay_sheet_flange(
     else {
         return Ok(());
     };
-    // The sheet with a free edge at every copied pick, the source's own first; and whether each
-    // of those edges runs the other way than the copy of the source's does. An edge runs with the
-    // sheet's material on one side of it, so a copy onto the opposite edge of a panel, or a
-    // mirrored one, starts where the source ends.
+    // The sheet with a free edge along every copied edge, the source's own first; and whether each
+    // of those edges runs the other way than the copy of the source's does. The copied pick is a
+    // point of the copied edge, not a person's click beside one: an edge as near as a click may be
+    // is another edge (#42005). An edge runs with the sheet's material on one side of it, so a copy
+    // onto the opposite edge of a panel, or a mirrored one, starts where the source ends.
     let landing = |sheet: &crate::SurfaceSheet| -> Result<Option<FlangeLanding>> {
         let target = st.body(&sheet.body).map_or(own, |b| doc.model_body_component(b));
         let m = crate::mat_mul(&relative_transform(doc, own, target).unwrap_or(crate::IDENTITY), &moved);
+        // As near as two points of the body are one, for the body copied from and the one landed on.
+        let tol = [&source.body, &sheet.body].into_iter().filter_map(|name| st.body(name)).map(|b| b.body.tolerance()).sum::<f64>();
+        let mut picks = Vec::with_capacity(source.edges.len());
         let mut turned = Vec::with_capacity(source.edges.len());
         for edge in &source.edges {
             // A pick on a bend's line is refused there: no free edge either.
-            let pick = apply_point(&m, edge.pick);
-            let Ok(Some(free)) = sheet.free_edge_at(pick) else { return Ok(None) };
-            let (_, way) = sheet.free_edge_run(&free, pick)?;
-            turned.push(affine::distance_along([0.0; 3], crate::apply_vector(&m, edge.way).into(), way.into()) < 0.0);
+            let (pick, along) = (apply_point(&m, edge.pick), crate::apply_vector(&m, edge.way));
+            let Ok(Some(free)) = sheet.free_edge_along(pick, along, tol) else { return Ok(None) };
+            let (on, way) = sheet.free_edge_run(&free, pick)?;
+            // An edge that ends short of the copied pick is picked on itself.
+            picks.push(if on.dist(pick) <= tol { pick } else { on });
+            turned.push(affine::distance_along([0.0; 3], along.into(), way.into()) < 0.0);
         }
-        Ok(Some(FlangeLanding { body: sheet.body.clone(), component: target, m, turned }))
+        Ok(Some(FlangeLanding { body: sheet.body.clone(), component: target, m, picks, turned }))
     };
     let (first, others): (Vec<_>, Vec<_>) =
         st.surface_sheets.iter().filter(|s| body.as_ref().is_none_or(|name| name.0 == s.body)).partition(|s| s.body == source.body);
@@ -2555,7 +2563,7 @@ pub(super) fn replay_sheet_flange(
             break;
         }
     }
-    let Some(FlangeLanding { body: name, component: target, m, turned }) = landed else {
+    let Some(FlangeLanding { body: name, component: target, m, picks, turned }) = landed else {
         return Err(DocError::Invalid("the copied flange must land on a free sheet edge; change the mirror plane or pattern spacing".into()));
     };
     // How many bends each edge makes, for the corner choices: one, or one for each run of segments.
@@ -2575,8 +2583,8 @@ pub(super) fn replay_sheet_flange(
     };
     let copied_corners = copied_corners(st, src, source, corners, &bends_of, &turned, &m)?;
     corners.clear();
-    for ((edge, from), turned) in edges.iter_mut().zip(&source.edges).zip(&turned) {
-        edge.point.0 = apply_point(&m, from.pick);
+    for ((edge, pick), turned) in edges.iter_mut().zip(picks).zip(&turned) {
+        edge.point.0 = pick;
         if *turned {
             edge.segments.reverse();
             for segment in &mut edge.segments {
@@ -4508,117 +4516,172 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
     Ok(handled)
 }
 
+/// What an untapered extrude draws, to join a sheet made from surfaces: its sketch's plane, how far
+/// it reaches along that plane's normal, and the profiles it takes, those that touch as one.
+pub(super) struct SheetPrism {
+    plane: Plane,
+    interval: (f64, f64),
+    regions: Vec<Region2>,
+}
+
+impl SheetPrism {
+    /// The prism of extrude `f`, built as `constructor` says in the model `st`. `None` for a tapered
+    /// one, and for one not built on its sketch's plane.
+    pub(super) fn of(f: &Feature, st: &ModelState, constructor: Option<&ExtrudeConstructor>) -> Result<Option<SheetPrism>> {
+        let FeatureKind::Extrude { sketch, profiles, extent, .. } = &f.kind else { return Ok(None) };
+        if extent.taper.is_some() || extent.taper2.is_some() {
+            return Ok(None);
+        }
+        let (Some(c), Some(ss)) = (constructor, st.sketch(sketch.0)) else { return Ok(None) };
+        if c.plane != ss.plane {
+            return Ok(None);
+        }
+        let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+        Ok(Some(SheetPrism { plane: ss.plane, interval: c.interval, regions }))
+    }
+
+    /// The plane and the reach of the copy of the prism that the motion `m` makes: its regions stay
+    /// as they are in that plane. A mirror turns the plane's normal over against the prism, so the
+    /// reach along it changes sign. `None` for a motion that changes sizes.
+    fn copied(&self, m: &crate::Mat) -> Option<(Plane, (f64, f64))> {
+        if (crate::mat_volume_scale(m) - 1.0).abs() > 1e-9 {
+            return None;
+        }
+        let (a, b) = self.interval;
+        let interval = if crate::assembly::linear_determinant(m) < 0.0 { (-a, -b) } else { (a, b) };
+        Some((crate::map_plane(m, &self.plane)?, interval))
+    }
+
+    fn area(&self) -> f64 {
+        flat_area(&self.regions)
+    }
+}
+
+fn flat_area(regions: &[Region2]) -> f64 {
+    regions.iter().map(Region2::area).sum()
+}
+
+/// What a prism does to a sheet made from surfaces (see [`surface_sheet_join`]).
+enum PanelJoin {
+    /// It lies in the plane of none of its panels, or touches none it does.
+    Apart,
+    /// It can't become part of the panels it touches.
+    Refused,
+    /// The sheet with it in its panels' outlines, not built yet.
+    Into(Box<crate::SurfaceSheet>),
+}
+
+/// The sheet `sk` with the prism that `regions` in `plane` make over `interval` in the outlines of
+/// its flat panels: each region in the one panel it is one sheet thick in, touches, and joins, apart
+/// from every other piece in the flat.
+fn surface_sheet_join(sk: &crate::SurfaceSheet, plane: &Plane, interval: (f64, f64), regions: &[Region2]) -> Result<PanelJoin> {
+    let n = plane.normal();
+    let (lo, hi) = (interval.0.min(interval.1), interval.0.max(interval.1));
+    let Some((panels, _)) = sk.pieces_in_space() else { return Ok(PanelJoin::Apart) };
+    let Ok(dev) = sk.develop() else { return Ok(PanelJoin::Apart) };
+    let Ok(pieces) = crate::sheet_surface::pieces(&dev, &[], &[], &mut sheet::FlatWork::new()) else { return Ok(PanelJoin::Apart) };
+    let pieces = pieces.geometry;
+    let t = sk.thickness;
+    let tol = 1e-7;
+    let mut out = sk.clone();
+    let mut placed = 0usize;
+    for region in regions {
+        let mut found = None;
+        for (p, frame, own) in &panels {
+            if frame.z.cross(n).len() > 1e-9 {
+                continue;
+            }
+            let s0 = (frame.shift - plane.origin).dot(n);
+            let s1 = s0 + t * frame.z.dot(n);
+            if (lo - s0.min(s1)).abs() > tol || (hi - s0.max(s1)).abs() > tol {
+                continue;
+            }
+            let inv = frame.inverse();
+            let chart = |q: Vec2| {
+                let w = inv.point(plane.to_world(q));
+                Vec2::new(w.x, w.y)
+            };
+            let mapped = crate::sheet_surface_convert::rigid_region(region, chart);
+            let Ok(joined) = kernel::planar_regions_boolean(std::slice::from_ref(own), std::slice::from_ref(&mapped), kernel::BoolOp::Union, 1e-7)
+            else {
+                continue;
+            };
+            if joined.len() != 1 {
+                continue;
+            }
+            let Some(Some(at)) = dev.placements.get(*p) else { continue };
+            let flat = at.region(&mapped);
+            let others: Vec<Region2> =
+                pieces.iter().filter(|(k, _)| !matches!(k, crate::sheet_surface::Piece::Panel(q) if q == p)).map(|(_, r)| r.clone()).collect();
+            let overlap =
+                kernel::planar_regions_boolean(std::slice::from_ref(&flat), &others, kernel::BoolOp::Intersect, 1e-7).map(|r| flat_area(&r));
+            if !overlap.is_ok_and(|a| a <= 1e-9) {
+                return Ok(PanelJoin::Refused);
+            }
+            found = Some((*p, mapped));
+            break;
+        }
+        let Some((p, mapped)) = found else { break };
+        let origins = out.panel_origins(p);
+        let Some(panel) = out.sheet.panels.get(p) else { return Ok(PanelJoin::Refused) };
+        let grown = crate::sheet_surface::compose_regions(
+            kernel::planar_regions_boolean_with_history(
+                std::slice::from_ref(&panel.region),
+                std::slice::from_ref(&mapped),
+                kernel::BoolOp::Union,
+                1e-7,
+            )?,
+            &[origins],
+            &[],
+            &mut crate::sheet::FlatWork::new(),
+        );
+        let Ok([(one, origins)]) =
+            <[(Region2, crate::sheet_surface::RegionOrigins); 1]>::try_from(grown.geometry.into_iter().zip(grown.origins).collect::<Vec<_>>())
+        else {
+            return Ok(PanelJoin::Refused);
+        };
+        out.set_panel_region(p, one, origins)?;
+        placed += 1;
+    }
+    Ok(match placed {
+        0 => PanelJoin::Apart,
+        n if n < regions.len() => PanelJoin::Refused,
+        _ => PanelJoin::Into(Box::new(out)),
+    })
+}
+
+/// Whether the flat of `out`, once built, is `added` larger than `before` (mm²): the flat grows by
+/// what was joined, or the sheet can't hold it (a tab beside a bend that its zone's trim would take
+/// back).
+fn holds_joined(out: &crate::SurfaceSheet, before: f64, added: f64) -> Result<bool> {
+    let mut built = out.clone();
+    built.build()?;
+    Ok(((flat_area(&built.regions) - before) - added).abs() <= 1e-6 * added.max(1.0))
+}
+
 /// An untapered extrude join one sheet thick in the plane of a flat panel of a sheet made from
 /// surfaces (#6748), folded or flat, of the bodies the join takes part in (see [`takes_part`]),
 /// that touches that panel's material and no other piece of the sheet: its footprint becomes part
 /// of the panel's outline, so the flat, its DXF and a refold keep it, and it follows its sketch as
 /// a cut there does. The sheets' bodies it joined; none, and nothing changed, for any other join,
 /// which the generic path takes.
-pub(super) fn surface_sheet_join(
+pub(super) fn extrude_sheet_join(
     f: &Feature,
     st: &mut ModelState,
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
-    let FeatureKind::Extrude { sketch, profiles, extent, .. } = &f.kind else { return Ok(Vec::new()) };
-    if extent.taper.is_some() || extent.taper2.is_some() {
-        return Ok(Vec::new());
-    }
-    let Some(c) = constructor else { return Ok(Vec::new()) };
-    let Some(ss) = st.sketch(sketch.0) else { return Ok(Vec::new()) };
-    if c.plane != ss.plane {
-        return Ok(Vec::new());
-    }
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
-    let plane = ss.plane;
-    let n = plane.normal();
-    let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));
+    let Some(prism) = SheetPrism::of(f, st, constructor)? else { return Ok(Vec::new()) };
     for (i, sk) in st.surface_sheets.iter().enumerate() {
         if sk.kept_as_saved.is_some() || !st.body(&sk.body).is_some_and(|mb| takes_part(f, targets, mb)) {
             continue;
         }
-        let Some((panels, _)) = sk.pieces_in_space() else { continue };
-        let Ok(dev) = sk.develop() else { continue };
-        let Ok(pieces) = crate::sheet_surface::pieces(&dev, &[], &[], &mut sheet::FlatWork::new()) else { continue };
-        let pieces = pieces.geometry;
-        let t = sk.thickness;
-        let tol = 1e-7;
-        // Each region into the one panel it is one sheet thick in, touches and joins, apart from
-        // every other piece in the flat.
-        let mut out = sk.clone();
-        let mut placed = 0usize;
-        for region in &regions {
-            let mut found = None;
-            for (p, frame, own) in &panels {
-                if frame.z.cross(n).len() > 1e-9 {
-                    continue;
-                }
-                let s0 = (frame.shift - plane.origin).dot(n);
-                let s1 = s0 + t * frame.z.dot(n);
-                if (lo - s0.min(s1)).abs() > tol || (hi - s0.max(s1)).abs() > tol {
-                    continue;
-                }
-                let inv = frame.inverse();
-                let chart = |q: Vec2| {
-                    let w = inv.point(plane.to_world(q));
-                    Vec2::new(w.x, w.y)
-                };
-                let mapped = crate::sheet_surface_convert::rigid_region(region, chart);
-                let Ok(joined) =
-                    kernel::planar_regions_boolean(std::slice::from_ref(own), std::slice::from_ref(&mapped), kernel::BoolOp::Union, 1e-7)
-                else {
-                    continue;
-                };
-                if joined.len() != 1 {
-                    continue;
-                }
-                let Some(Some(at)) = dev.placements.get(*p) else { continue };
-                let flat = at.region(&mapped);
-                let others: Vec<Region2> =
-                    pieces.iter().filter(|(k, _)| !matches!(k, crate::sheet_surface::Piece::Panel(q) if q == p)).map(|(_, r)| r.clone()).collect();
-                let overlap = kernel::planar_regions_boolean(std::slice::from_ref(&flat), &others, kernel::BoolOp::Intersect, 1e-7)
-                    .map(|r| r.iter().map(Region2::area).sum::<f64>());
-                if !overlap.is_ok_and(|a| a <= 1e-9) {
-                    return Ok(Vec::new());
-                }
-                found = Some((*p, mapped));
-                break;
-            }
-            let Some((p, mapped)) = found else { break };
-            let origins = out.panel_origins(p);
-            let Some(panel) = out.sheet.panels.get(p) else { return Ok(Vec::new()) };
-            let grown = crate::sheet_surface::compose_regions(
-                kernel::planar_regions_boolean_with_history(
-                    std::slice::from_ref(&panel.region),
-                    std::slice::from_ref(&mapped),
-                    kernel::BoolOp::Union,
-                    1e-7,
-                )?,
-                &[origins],
-                &[],
-                &mut crate::sheet::FlatWork::new(),
-            );
-            let Ok([(one, origins)]) =
-                <[(Region2, crate::sheet_surface::RegionOrigins); 1]>::try_from(grown.geometry.into_iter().zip(grown.origins).collect::<Vec<_>>())
-            else {
-                return Ok(Vec::new());
-            };
-            out.set_panel_region(p, one, origins)?;
-            placed += 1;
-        }
-        if placed == 0 {
-            continue;
-        }
-        if placed < regions.len() {
-            return Ok(Vec::new());
-        }
-        // The flat grows by what was joined, or the sheet can't hold it (a tab beside a bend
-        // that its zone's trim would take back).
-        let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
-        let mut built = out.clone();
-        built.build()?;
-        let added = regions.iter().map(Region2::area).sum::<f64>();
-        if ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
+        let out = match surface_sheet_join(sk, &prism.plane, prism.interval, &prism.regions)? {
+            PanelJoin::Apart => continue,
+            PanelJoin::Refused => return Ok(Vec::new()),
+            PanelJoin::Into(out) => *out,
+        };
+        if !holds_joined(&out, flat_area(&sk.regions), prism.area())? {
             return Ok(Vec::new());
         }
         let body = out.body.clone();
@@ -4627,6 +4690,176 @@ pub(super) fn surface_sheet_join(
         return Ok(vec![body]);
     }
     Ok(Vec::new())
+}
+
+/// `made`, or `otherwise` where it failed: a copy the sheet can't be laid out with is the generic
+/// path's, as one it doesn't touch is. A rebuild that was stopped stays stopped.
+fn unless_stopped<T>(made: Result<T>, otherwise: T) -> Result<T> {
+    match made {
+        Err(e) if kernel::watch::cancelled() => Err(e),
+        made => Ok(made.unwrap_or(otherwise)),
+    }
+}
+
+/// The copies of a join that a Pattern or Mirror makes, each where one of `motions` puts `prism`
+/// (`None`: a copy not to put there), put into the sheets they join as [`extrude_sheet_join`] puts
+/// the join itself (#42005). `f` and `targets` say which bodies take part; a sheet whose body is
+/// among `apart` is left alone. Whether each copy became part of a sheet: the generic path takes the
+/// others.
+pub(super) fn extrude_sheet_join_copies(
+    f: &Feature,
+    st: &mut ModelState,
+    targets: &[String],
+    prism: &SheetPrism,
+    motions: &[Option<crate::Mat>],
+    apart: &[String],
+) -> Result<Vec<bool>> {
+    let mut taken = vec![false; motions.len()];
+    let area = prism.area();
+    for i in 0..st.surface_sheets.len() {
+        let Some(sk) = st.surface_sheets.get(i) else { continue };
+        if sk.kept_as_saved.is_some() || apart.contains(&sk.body) || !st.body(&sk.body).is_some_and(|mb| takes_part(f, targets, mb)) {
+            continue;
+        }
+        // The body's frame, where the join's tools are drawn in another.
+        let into = tool_frame(&sk.body);
+        let place = |out: &crate::SurfaceSheet, k: usize| -> Result<Option<crate::SurfaceSheet>> {
+            let Some(Some(m)) = motions.get(k) else { return Ok(None) };
+            let m = into.map_or(*m, |into| crate::mat_mul(&into, m));
+            let Some((plane, interval)) = prism.copied(&m) else { return Ok(None) };
+            Ok(match unless_stopped(surface_sheet_join(out, &plane, interval, &prism.regions), PanelJoin::Refused)? {
+                PanelJoin::Into(out) => Some(*out),
+                PanelJoin::Apart | PanelJoin::Refused => None,
+            })
+        };
+        let before = flat_area(&sk.regions);
+        let mut out = sk.clone();
+        let mut joined = Vec::new();
+        for k in (0..motions.len()).filter(|k| taken.get(*k) == Some(&false)) {
+            if let Some(next) = place(&out, k)? {
+                out = next;
+                joined.push(k);
+            }
+        }
+        // All of them laid out at once; where that can't hold them all, one after another, so that
+        // one copy the sheet can't hold keeps none of the others out.
+        if !joined.is_empty() && !unless_stopped(holds_joined(&out, before, area * joined.len() as f64), false)? {
+            let tried = std::mem::take(&mut joined);
+            out = sk.clone();
+            for k in tried {
+                if let Some(next) = place(&out, k)?
+                    && unless_stopped(holds_joined(&next, before, area * (joined.len() + 1) as f64), false)?
+                {
+                    out = next;
+                    joined.push(k);
+                }
+            }
+        }
+        if joined.is_empty() {
+            continue;
+        }
+        st.surface_sheets.set(i, out);
+        rebuild_surface_sheet(st, i)?;
+        for k in joined {
+            if let Some(taken) = taken.get_mut(k) {
+                *taken = true;
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// The sheets of a model while a Pattern or Mirror makes its copies one source after another. A
+/// copied flange, fold or join builds a body again from its sheet, so what the copies before it did
+/// to the body has to be in the sheet by then (#42005).
+pub(super) struct CopiedSheets {
+    /// The model when each sheet last was its body's: what changed since is not in the sheets.
+    settled: ModelState,
+    /// The bodies that hold copies their sheets can't.
+    pub(super) apart: Vec<String>,
+    /// Whether a copy changed a sheet itself, which leaves reading back what follows to
+    /// [`CopiedSheets::settle`].
+    changed: bool,
+}
+
+impl CopiedSheets {
+    /// The sheets of `st` before any copy of `plan` is made; `None` where none of its copies builds
+    /// a sheet's body again.
+    pub(super) fn before(st: &ModelState, plan: &[FeatureCopies<'_>]) -> Option<CopiedSheets> {
+        (!st.surface_sheets.is_empty() && plan.iter().any(|(src, _, _)| rebuilds_a_sheet(&src.kind))).then(|| CopiedSheets {
+            settled: st.clone(),
+            apart: Vec::new(),
+            changed: false,
+        })
+    }
+
+    /// Reads what `f`'s copies changed since the last time back onto the sheets, and notes the
+    /// bodies whose sheets can't hold it.
+    pub(super) fn settle(
+        &mut self,
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        st: &mut ModelState,
+        warning: &mut Option<String>,
+    ) -> Result<()> {
+        absorb_sheet_cuts(doc, vals, &self.settled, st, f, kernel::Validation::EachFeature, true, warning)?;
+        for sk in &st.surface_sheets {
+            let differs = self.settled.body(&sk.body).zip(st.body(&sk.body)).is_some_and(|(was, now)| !was.body.same_shape(&now.body));
+            if differs && sk.altered_by.is_some() && !self.apart.contains(&sk.body) {
+                self.apart.push(sk.body.clone());
+            }
+        }
+        self.keep(st);
+        Ok(())
+    }
+
+    /// Notes that the copies of `src` built sheets' bodies again from their sheets. Refused where
+    /// that lost what an earlier copy of `f` did to the body.
+    pub(super) fn rebuilt(&mut self, f: &Feature, src: &Feature, st: &ModelState) -> Result<()> {
+        if let Some(sk) = self.reshaped(st).find(|sk| self.apart.contains(&sk.body)) {
+            return Err(DocError::Invalid(format!(
+                "the copy of {} would build `{}` again without what {} added to it before, which the sheet can't hold: a copied join must be one sheet thick, in the plane of a flat panel it touches, and clear of the rest of the sheet",
+                src.name, sk.body, f.name
+            )));
+        }
+        self.keep(st);
+        Ok(())
+    }
+
+    /// Reads back what is left once every copy is made. Where no copy changed a sheet itself, that is
+    /// the feature's own to do.
+    pub(super) fn finish(
+        &mut self,
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        st: &mut ModelState,
+        warning: &mut Option<String>,
+    ) -> Result<()> {
+        if self.changed { self.settle(doc, vals, f, st, warning) } else { Ok(()) }
+    }
+
+    /// The sheets of `st` that are no longer as they were settled, by what `sheet_surface_cuts::absorb`
+    /// takes for a change of the sheet itself.
+    fn reshaped<'a>(&'a self, st: &'a ModelState) -> impl Iterator<Item = &'a crate::SurfaceSheet> {
+        let differs = |was: &crate::SurfaceSheet, sk: &crate::SurfaceSheet| {
+            was.sheet != sk.sheet || was.loose != sk.loose || was.bores != sk.bores || was.countersinks != sk.countersinks
+        };
+        st.surface_sheets.iter().filter(move |sk| self.settled.surface_sheets.iter().any(|was| was.body == sk.body && differs(was, sk)))
+    }
+
+    fn keep(&mut self, st: &ModelState) {
+        let reshaped = self.reshaped(st).next().is_some();
+        self.changed |= reshaped;
+        self.settled = st.clone();
+    }
+}
+
+/// Whether the copies of a feature of this kind build a sheet's body again from the sheet: a
+/// flange's and a fold's, and a join's that becomes part of a panel.
+pub(super) fn rebuilds_a_sheet(kind: &FeatureKind) -> bool {
+    matches!(kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetFold { .. } | FeatureKind::Extrude { operation: Operation::Join, .. })
 }
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane

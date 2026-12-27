@@ -7228,6 +7228,8 @@ fn chain_fingerprint(
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
     // the floor (#6307), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
+    // So does one that copies a flange, a fold or a join in a design with sheet metal (#42005).
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| copy_rebuilds_a_sheet(doc, f, st)) { fp ^ copy_sheet_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -7270,12 +7272,33 @@ fn copy_hole_salt() -> u64 {
 /// Whether `f` is a Pattern or Mirror of features, one of whose replayed sources (nested copies
 /// included) is a Hole.
 fn copy_replays_hole(doc: &Document, f: &Feature) -> bool {
+    copy_replays(doc, f, |kind| matches!(kind, FeatureKind::Hole { .. }))
+}
+
+/// Whether `f` is a Pattern or Mirror of features, one of whose replayed sources (nested copies
+/// included) is of a kind that `is`.
+fn copy_replays(doc: &Document, f: &Feature, is: impl Fn(&FeatureKind) -> bool) -> bool {
     let features = match &f.kind {
         FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => features,
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => features,
         _ => return false,
     };
-    replayed_sources(doc, features).iter().any(|g| matches!(g.kind, FeatureKind::Hole { .. }))
+    replayed_sources(doc, features).iter().any(|g| is(&g.kind))
+}
+
+/// The salt a Pattern or Mirror that copies a flange, a fold or a join adds to its fingerprint in a
+/// design with sheet metal (a saved model's old fingerprint is the new one XOR this): a copied join
+/// was lost from the sheet, and a copied flange could take an edge beside the copied one (#42005).
+fn copy_sheet_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "copy-sheet-join-and-flange-42005".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Pattern or Mirror whose copies may build a sheet of the model as it stands
+/// before it, `st`, again (see `more::CopiedSheets`). Over-salting costs one rebuild.
+fn copy_rebuilds_a_sheet(doc: &Document, f: &Feature, st: &ModelState) -> bool {
+    !st.surface_sheets.is_empty() && copy_replays(doc, f, more::rebuilds_a_sheet)
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
@@ -14344,7 +14367,7 @@ impl Model {
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
                     r = r.and_then(|()| {
-                        absorb_sheet_cuts(eval_doc, vals, &state, &mut next, f, validation, &mut warning)
+                        absorb_sheet_cuts(eval_doc, vals, &state, &mut next, f, validation, false, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
@@ -16461,7 +16484,10 @@ fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> St
 
 /// Reads what a feature cut from a sheet made from surfaces back onto its sheet, and puts the
 /// body built again from the sheet in place (#6748, see `sheet_surface_cuts`). Checking each
-/// step, the body built again is weighed against the body cut.
+/// step, the body built again is weighed against the body cut. `midway`, `before` is the model as
+/// some of the feature's own copies left it, not as the feature found it (see
+/// `more::CopiedSheets`): the faces of its bodies are named through what made them so far.
+#[allow(clippy::too_many_arguments)]
 fn absorb_sheet_cuts(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -16469,6 +16495,7 @@ fn absorb_sheet_cuts(
     after: &mut ModelState,
     f: &Feature,
     validation: kernel::Validation,
+    midway: bool,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
@@ -16529,6 +16556,9 @@ fn absorb_sheet_cuts(
         // Its faces named from what the sheet says each was made for, and what it said of the body
         // the feature found (see `lineage::sheet_lineage`).
         let lineage = match (before.body(&sk.body), before.surface_sheets.iter().find(|s| s.body == sk.body)) {
+            (Some(mb), Some(old)) if midway => {
+                crate::lineage::SheetBefore::of(mb, &old.parts).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &built))
+            }
             (Some(mb), Some(old)) => crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(mb, &old.parts)), &sk, &built),
             _ => None,
         };
@@ -16537,7 +16567,10 @@ fn absorb_sheet_cuts(
         }
         after.surface_sheets.set(i, sk);
     }
-    note_press_in_hardware(doc, before, after, f, warning);
+    // Read once for the whole feature.
+    if !midway {
+        note_press_in_hardware(doc, before, after, f, warning);
+    }
     Ok(())
 }
 
@@ -26107,7 +26140,7 @@ fn feature_tools_with_constructor(
                 }
             }
             // A join's profile grows into the material it joins; its sketch plane and depth as drawn
-            // still serve a join into sheet metal (`surface_sheet_join`), which takes the sketch's
+            // still serve a join into sheet metal (`extrude_sheet_join`), which takes the sketch's
             // regions.
             if (untrimmed || (*operation == Operation::Join && curved.is_none() && from_slope.is_none() && from_to.is_none())) && !is_symmetric_offset
             {
@@ -33516,10 +33549,19 @@ fn source_tools(
     sources: Option<&SourceStates>,
     separate: bool,
 ) -> Result<Vec<Traced>> {
-    one_body_tools(src, source_tools_apart(doc, vals, st, inputs, src, sources, separate)?)
+    one_body_tools(src, source_tools_apart(doc, vals, st, inputs, src, sources, separate, &mut SourceEnds::default())?)
 }
 
-/// [`source_tools`], one tool for each profile.
+/// How an extrude's tools were built, for a caller that reads more than the tools (see
+/// [`feature_tools_with_constructor`]).
+#[derive(Default)]
+struct SourceEnds {
+    constructor: Option<ExtrudeConstructor>,
+    to_body: Vec<String>,
+}
+
+/// [`source_tools`], one tool for each profile, and how they were built in `ends`.
+#[allow(clippy::too_many_arguments)]
 fn source_tools_apart(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -33528,6 +33570,7 @@ fn source_tools_apart(
     src: &Feature,
     sources: Option<&SourceStates>,
     separate: bool,
+    ends: &mut SourceEnds,
 ) -> Result<Vec<Traced>> {
     // A point alone does not define a curved end. Use the seed's input bodies before
     // the seed (or a later feature) cut, joined, or removed its reference face.
@@ -33556,16 +33599,26 @@ fn source_tools_apart(
     let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
     let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
     let tools = if historical.is_some() {
-        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate)?
+        feature_tools_with_constructor(
+            seed_doc,
+            vals,
+            source,
+            seed_state,
+            &mut ends.constructor,
+            trim_operand,
+            &mut ends.to_body,
+            &mut None,
+            !separate,
+        )?
     } else {
         match feature_tools_with_constructor(
             doc,
             vals,
             moved.as_ref().unwrap_or(src),
             st,
-            &mut None,
+            &mut ends.constructor,
             ModelBody::traced,
-            &mut Vec::new(),
+            &mut ends.to_body,
             &mut None,
             !separate,
         ) {
@@ -33583,14 +33636,15 @@ fn source_tools_apart(
                 // that model's frames: a target the source's own result consumed is measured
                 // where it is shown, and not in the frames of the model as it is now (#14305).
                 let _retry_frames = ToolFrames::install(doc, src, before);
+                *ends = SourceEnds::default();
                 feature_tools_with_constructor(
                     doc,
                     vals,
                     moved.as_ref().unwrap_or(src),
                     before,
-                    &mut None,
+                    &mut ends.constructor,
                     ModelBody::traced,
-                    &mut Vec::new(),
+                    &mut ends.to_body,
                     &mut None,
                     !separate,
                 )?
@@ -33868,6 +33922,30 @@ struct ReplayBuilt {
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
     /// Rays along a sketch normal used by [`sketch_hole_dir`]: must stay clear of pending cuts.
     probe_rays: Vec<(Vec3, Vec3)>,
+    /// What a copied join draws and the motion of each copy, aligned with `instances`, where it can
+    /// become part of a sheet's flat panel as the join itself did (#42005).
+    sheet_join: Option<(more::SheetPrism, Vec<Mat>)>,
+}
+
+impl ReplayBuilt {
+    /// Leaves out the copies of the placements whose `taken` is true. Only for a source that names
+    /// no output slot of its own (a join).
+    fn leave_out(&mut self, taken: &[bool]) {
+        let mut rest = std::mem::take(&mut self.copies).into_iter();
+        let mut at = 0;
+        for (k, range) in self.instances.iter_mut().enumerate() {
+            let made = rest.by_ref().take(range.end.saturating_sub(at));
+            at = range.end;
+            let start = self.copies.len();
+            if taken.get(k) == Some(&true) {
+                made.for_each(drop);
+            } else {
+                self.copies.extend(made);
+            }
+            *range = start..self.copies.len();
+        }
+        self.copies.extend(rest);
+    }
 }
 
 /// The fewest copies worth blending together: one is blended on its own first, to learn how many
@@ -34765,6 +34843,7 @@ fn replay_planned(
         let mut buried: Vec<(usize, usize)> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
+        let mut sheet_join = None;
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
@@ -35187,7 +35266,18 @@ fn replay_planned(
                 let seen = with_tool_lineage(doc, vals, src, before, inputs, sources);
                 feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
             } else {
-                source_tools(doc, vals, st, inputs, src, sources, separate)?
+                let mut ends = SourceEnds::default();
+                let tools = one_body_tools(src, source_tools_apart(doc, vals, st, inputs, src, sources, separate, &mut ends)?)?;
+                // As the join itself: not one to an object, which joins the object as well, and not
+                // a thin wall, which is not the profile it is drawn from.
+                if matches!(src.kind, FeatureKind::Extrude { operation: Operation::Join, thin: None, .. })
+                    && !st.surface_sheets.is_empty()
+                    && ends.to_body.is_empty()
+                    && let Some(prism) = more::SheetPrism::of(src, st, ends.constructor.as_ref())?
+                {
+                    sheet_join = Some((prism, placements.iter().map(transform).collect::<Result<Vec<_>>>()?));
+                }
+                tools
             };
             let keys = if separate { pattern_members::tool_keys(st, src, &tools) } else { Vec::new() };
             tools_per_placement = tools.len();
@@ -35229,6 +35319,7 @@ fn replay_planned(
             buried,
             probe_boxes,
             probe_rays,
+            sheet_join,
         })
     }
 
@@ -35544,6 +35635,8 @@ fn replay_planned(
         }
         names
     };
+    // The sheets that copied flanges, folds, and joins build bodies again from.
+    let mut sheets = more::CopiedSheets::before(st, &plan);
     // Copies of blends alone: no copy makes the edges they blend ([`CopiedEdges`]).
     let blends_only = plan.iter().all(|(src, _, _)| matches!(src.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }));
     for (index, (src, mats, placement_count)) in plan.iter().enumerate() {
@@ -36095,7 +36188,13 @@ fn replay_planned(
             }
             let transforms: Vec<Mat> =
                 mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).map(|p| p.transform).collect();
+            if let Some(sheets) = &mut sheets {
+                sheets.settle(doc, vals, f, st, warning)?;
+            }
             more::replay_sheet_fold(doc, vals, f, src, own, &transforms, st, sources)?;
+            if let Some(sheets) = &mut sheets {
+                sheets.rebuilt(f, src, st)?;
+            }
             continue;
         }
         // An Edge Flange is built again on the copy of its edges, with its own height, angle, bend
@@ -36104,9 +36203,15 @@ fn replay_planned(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
+            if let Some(sheets) = &mut sheets {
+                sheets.settle(doc, vals, f, st, warning)?;
+            }
             let source = more::flange_source(doc, inputs.before(sources, src)?, src)?;
             for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
                 more::replay_sheet_flange(doc, vals, f, src, &source, own, &placement.transform, st, warning)?;
+            }
+            if let Some(sheets) = &mut sheets {
+                sheets.rebuilt(f, src, st)?;
             }
             continue;
         }
@@ -36427,6 +36532,23 @@ fn replay_planned(
                 }
             }
         }
+        // A copied join one sheet thick in the plane of a flat panel becomes part of that panel, as
+        // the join itself did, so that a flange copied after it finds its edge (#42005). Not into a
+        // sheet whose body already holds copies it can't: building that again would lose them.
+        if op == Operation::Join
+            && retargeted.is_none()
+            && let Some((prism, motions)) = built.sheet_join.take()
+            && let Some(sheets) = &mut sheets
+        {
+            sheets.settle(doc, vals, f, st, warning)?;
+            let _frames = ToolFrames::install(doc, src, st);
+            // Only copies of the whole join: one with a profile left out is not what it drew.
+            let whole: Vec<bool> = built.instances.iter().map(|range| !range.is_empty() && range.len() == built.tools_per_placement).collect();
+            let motions: Vec<Option<Mat>> = motions.into_iter().zip(&whole).map(|(m, whole)| whole.then_some(m)).collect();
+            let taken = more::extrude_sheet_join_copies(&scoped, st, &targets, &prism, &motions, &sheets.apart)?;
+            sheets.rebuilt(f, src, st)?;
+            built.leave_out(&taken);
+        }
         if can_batch && !built.copies.is_empty() {
             let fits_pending = pending.as_ref().is_some_and(|batch| batch.copies.len() + built.copies.len() <= batch_limit);
             let mut new_boxes: Option<Vec<solidcraft_geom::Aabb3>> = if fits_pending || (pending.is_none() && built.copies.len() < batch_limit) {
@@ -36569,6 +36691,9 @@ fn replay_planned(
     }
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+    }
+    if let Some(sheets) = &mut sheets {
+        sheets.finish(doc, vals, f, st, warning)?;
     }
     if keeps_layout && (skips || any_buried) {
         st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots });
@@ -39482,7 +39607,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         }
         // The normal evaluator runs these checks outside its feature validation scope.
         let (passed, _) = kernel::validating(kernel::Validation::EachStep, || {
-            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, vals, st, &mut trial, f, validation, &mut None).is_ok()
+            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, vals, st, &mut trial, f, validation, false, &mut None).is_ok()
         });
         Ok(passed)
     });
@@ -40035,7 +40160,7 @@ fn eval_feature_kind(
                 && to_body.is_empty()
                 && matches!(f.kind, FeatureKind::Extrude { .. })
                 && !st.surface_sheets.is_empty()
-                && !more::surface_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
+                && !more::extrude_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
             {
                 return Ok(());
             }
