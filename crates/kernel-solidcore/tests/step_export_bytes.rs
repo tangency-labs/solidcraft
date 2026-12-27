@@ -194,6 +194,8 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+/// On this branch, `ring_arc_spline_10_digits.step` moves the same way with that change: 3
+/// `DIRECTION` lines, by at most 3.4e-16 a number.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -270,10 +272,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
+    ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
     ("tests/step-regressions/rod_doubled_edge.step", "f62a5527aa22d610"),
+    ("tests/step-regressions/rounded_cylinder_spline_8_digits.step", "d14adf8ecd40cb93"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
