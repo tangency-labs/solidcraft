@@ -133,9 +133,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("open")
         .noundo()
         .contract(&REVERT_SAVED_CONTRACT)
-        .output(output_schema_for::<OpenResult>)
+        .output(output_schema_for::<crate::schema::file::RevertedDesign>)
         .params(concat!(
-            "→ reads the active design again from the file it was opened or saved as, as File > Revert to Saved does, and answers as doc.open does. ",
+            "→ reads the active design again from the file it was opened or saved as, as File > Revert to Saved does, and answers as doc.open does, with document_id, the id the design has from now on. ",
             "It never asks: unsaved changes are lost, and the history with them. ",
             "A design with no file yet, and a file that is gone or unreadable, are refused and leave the design as it is",
         )),
@@ -260,7 +260,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RECOVER_CONTRACT)
         .output(output_schema_for::<RecoverResult>)
-        .params("id (from doc.recovery_list); dir?; discard?: bool (delete the entry once open); linked_bodies?: all|folder (a design saved without the bodies of its linked designs, whose copy lacks a link's bodies: which linked design files are read for them, as doc.open's `linked_bodies`; default all) — opens it with its file path, unsaved; → warnings name each link not read"),
+        .params("id (from doc.recovery_list); dir?; discard?: bool (delete the entry once open); linked_bodies?: all|folder (a design saved without the bodies of its linked designs, whose copy lacks a link's bodies: which linked design files are read for them, as doc.open's `linked_bodies`; default all) — opens it with its file path, unsaved; → document_id, the id the design has from now on; warnings name each link not read"),
     CommandSpec::new("doc.recovery_discard", "Discard Recovered Design", crate::checked!("doc.recovery_discard", recovery_discard))
         .any_part()
         .icon("delete")
@@ -561,7 +561,12 @@ const REVERT_SAVED_CONTRACT: TypedContract<crate::schema::file::RevertSavedParam
 /// `doc.open` answers, and the design stays as it was when the file cannot be read.
 fn revert_saved(s: &mut Session, _p: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| bad("file.revert_saved", "the design has no file to go back to yet; save it first"))?;
-    open(s, &json!({"path": path, "read_only": s.read_only}))
+    let mut reply = open(s, &json!({"path": path, "read_only": s.read_only}))?;
+    // `RevertedDesign`: the design read again has an id of its own, which the caller goes on with.
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("document_id".into(), json!(s.document_id));
+    }
+    Ok(reply)
 }
 
 const OPEN_CONTRACT: TypedContract<crate::schema::file::OpenParams> = TypedContract::new();
@@ -7757,6 +7762,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let reply = RecoverResult {
         id: id.to_string(),
+        document_id: s.document_id.clone(),
         path: entry.path,
         name: entry.name,
         features: s.doc.features.len(),
@@ -8028,8 +8034,11 @@ mod tests {
         let saved = s.doc.features.len();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         assert!(s.doc.features.len() > saved && s.is_dirty());
-        s.execute("file.revert_saved", &json!({})).unwrap();
+        let was = s.document_id.clone();
+        let reply = s.execute("file.revert_saved", &json!({})).unwrap();
         assert_eq!((s.doc.features.len(), s.is_dirty(), s.path.as_deref()), (saved, false, Some(path.as_str())), "the unsaved box is gone");
+        assert_eq!(reply["document_id"], json!(s.document_id), "the reply names the design as it is now: {reply}");
+        assert_ne!(s.document_id, was);
         // The file goes away: refused, and the design keeps what it has.
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         let before = s.doc.features.len();

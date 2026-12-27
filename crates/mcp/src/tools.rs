@@ -1349,7 +1349,48 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
+    /// The design each request names: the one the call named, or the id it got since.
     document: Value,
+    /// What the call named.
+    named: Value,
+}
+
+/// Whether command `id` reads a design from a file in the place of the one it runs on, in the same
+/// tab. The design then has another id, which the reply names (`document_id`).
+pub(crate) fn rereads_design(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "file.revert_saved" | "doc.recover"))
+}
+
+impl DocumentScopedBackend<'_> {
+    /// After command `id` was answered with `reply`: what follows names the design by the id it has
+    /// now. Going back to a checkpoint made before a revert gives the design its old id again.
+    fn follow(&mut self, id: &str, reply: &Value) {
+        if rereads_design(id) {
+            if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
+                self.document = json!(design);
+            }
+        } else if self.document != self.named
+            && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+            && self.inner.call("document.revision", json!({"document": self.document})).is_err()
+        {
+            self.document = self.named.clone();
+        }
+    }
+
+    /// Say in `result` which id the design has now, when the call left it with another one.
+    fn say_design(&self, result: &mut Value, opts: Options) {
+        if self.document == self.named {
+            return;
+        }
+        let Some(text) = result.pointer_mut("/content/0/text") else { return };
+        let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return };
+        if let Some(o) = reply.as_object_mut()
+            && !o.contains_key("document_id")
+        {
+            o.insert("document_id".into(), self.document.clone());
+            *text = json!(opts.json_text(&reply));
+        }
+    }
 }
 
 impl Backend for DocumentScopedBackend<'_> {
@@ -1372,14 +1413,33 @@ impl Backend for DocumentScopedBackend<'_> {
         {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        self.inner.call(method, params)
+        let command = params.get("command").and_then(Value::as_str).map(str::to_owned);
+        let reply = self.inner.call(method, params)?;
+        if let Some(id) = command {
+            self.follow(&id, &reply);
+        }
+        Ok(reply)
     }
 
     fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
         if let Some(o) = params.as_object_mut() {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        self.inner.call_batch(params)
+        let commands: Vec<Option<String>> = params["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let reply = self.inner.call_batch(params)?;
+        if reply["rolled_back"] != true {
+            for (id, result) in commands.iter().zip(reply["results"].as_array().into_iter().flatten()) {
+                if let Some(id) = id.as_deref().filter(|id| rereads_design(id)) {
+                    self.follow(id, result);
+                }
+            }
+        }
+        Ok(reply)
     }
 
     fn supports_plugin_tools(&mut self) -> bool {
@@ -1506,8 +1566,10 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
-        return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone() };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
     }
     with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
 }
