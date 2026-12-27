@@ -3,6 +3,7 @@
 use crate::ui_intent::{Act, Described, FrameReport, Intent, IntentOutcome, IntentSink, ModuleId, NodeId, Text};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 
@@ -40,7 +41,7 @@ impl AgentView {
                 let label = text.as_ref().map(crate::ui_kit::present::resolve).unwrap_or_else(|| solidcraft_ui_text::tr_by_id(&id).to_owned());
                 (id, label)
             })
-            .collect();
+            .collect_btree_map();
         Ok(json!({"frame": frame, "caps": super::desktop_caps(), "modules": descriptions, "strings": strings}))
     }
 

@@ -1,5 +1,6 @@
 //! A release preview of the actual fitted CAD body, separate from saved design state.
 use super::*;
+use solidcraft_engine::geom::CollectBTree as _;
 type WorkerOutcome = Result<Computed, String>;
 const MAX_SELECTION_ELEMENTS: usize = 262_144;
 const MAX_DISPLAY_TRIANGLES: usize = 2_000_000;
@@ -423,7 +424,7 @@ fn compute_with_body(definition: solidcraft_engine::doc::forms::Definition, tole
         for face in faces.iter_mut() {
             *face = *report.patch_roots.get(*face as usize).ok_or("the CAD preview lost a logical edge neighbour")? as u32;
         }
-        faces.sort_unstable();
+        faces.sort_erased();
         faces.dedup();
         if let Some(seam) = mesh.seams.get_mut(i) {
             *seam = interior && faces.len() == 1;
@@ -649,7 +650,7 @@ fn accept(app: &mut SolveApp, tolerance: f64, mut source: solidcraft_engine::doc
                 .map_err(|e| e.to_string())?
                 .iter()
                 .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]))
-                .collect();
+                .collect_btree_set();
             let mut vertices = form.surface.vertices.clone();
             for ((edge, _), curve) in form.surface.boundaries.iter().zip(&computed.mesh.edges) {
                 fixed_perimeter.push(perimeter.contains(edge).then(|| curve.clone()));

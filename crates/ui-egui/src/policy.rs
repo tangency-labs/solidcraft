@@ -17,6 +17,7 @@
 //! This is not the launcher of `update::managed_by`, which installs and updates a copy.
 
 use crate::SolveApp;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 /// The registry key of the mandatory values, under either hive.
@@ -667,7 +668,7 @@ impl Policy {
         // UsageStatistics allowed (1) leaves the choice to the person; only off locks it.
         let statistics = (self.mandatory.usage_statistics == Some(false)).then_some("usage_statistics");
         let mut locked: Vec<&'static str> = self.mandatory.settings.keys().copied().chain(statistics).collect();
-        locked.sort_unstable();
+        locked.sort_erased();
         locked
     }
 

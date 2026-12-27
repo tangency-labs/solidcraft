@@ -26,6 +26,7 @@
 
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::SliceSort as _;
 
 /// A point counts as lying on the plane when it is this close to it, as a fraction of how
 /// far the curve reaches from the plane's origin: a curve far from the origin is not judged
@@ -127,7 +128,7 @@ pub fn with_exact_crossings(plane: &Plane, curve: &[Vec3], hits: &[Vec2]) -> Vec
             placed.push((i, t, x));
         }
     }
-    placed.sort_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
+    placed.sort_by_erased(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
     let mut out = Vec::with_capacity(curve.len() + placed.len());
     let mut next = placed.iter().peekable();
     for (i, p) in curve.iter().enumerate() {

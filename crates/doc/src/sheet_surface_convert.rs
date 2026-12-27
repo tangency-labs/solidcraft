@@ -52,6 +52,8 @@
 //! sheet at a sharp edge but is not a plane (it is left out).
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -394,7 +396,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
         loops.push((Loop2 { segs }, uses));
     }
     let area = |l: &Loop2| l.signed_area().abs();
-    loops.sort_by(|x, y| area(&y.0).total_cmp(&area(&x.0)));
+    loops.sort_by_erased(|x, y| area(&y.0).total_cmp(&area(&x.0)));
     let mut it = loops.into_iter();
     let Some((outer, mut uses)) = it.next() else { return Err("a face of the body has no edges".into()) };
     let outer_reversed = !outer.is_ccw();
@@ -751,7 +753,7 @@ fn on_material(s: Vec2, e: Vec2, regions: &[Region2]) -> Vec<(Vec2, Vec2)> {
             cuts.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| c.1));
         }
     }
-    cuts.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut cuts);
     cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
     let Some(d) = (e - s).normalized() else { return Vec::new() };
     let hair = s.dist(e) * 1e-6;
@@ -812,7 +814,7 @@ pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
                         turn += PI;
                     }
                     stops.push(1.0);
-                    stops.sort_by(f64::total_cmp);
+                    solidcraft_geom::sort_f64(&mut stops);
                     let at = |t: f64| match t {
                         t if t <= 0.0 => s.start(),
                         t if t >= 1.0 => end,
@@ -845,7 +847,7 @@ pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
             }
         }
     }
-    out.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut out);
     out
 }
 
@@ -1670,13 +1672,13 @@ fn read_surfaces(
     let mut pair_counts = BTreeMap::new();
     for (x, y) in edge_pair.iter().flatten() {
         let mut pair = [*x, *y];
-        pair.sort();
+        pair.sort_erased();
         *pair_counts.entry(pair).or_insert(0usize) += 1;
     }
     let source_edge = |edge: usize| -> Option<ConvertedEdge> {
         let (x, y) = edge_pair.get(edge).copied().flatten()?;
         let mut faces = [x, y];
-        faces.sort();
+        faces.sort_erased();
         (x != y && pair_counts.get(&faces) == Some(&1)).then_some(ConvertedEdge { edge, faces })
     };
     let pair = |e: usize| edge_pair.get(e).copied().flatten();
@@ -1770,7 +1772,7 @@ fn read_surfaces(
                     (!same && depth > tol).then_some((depth, g))
                 })
                 .collect();
-            found.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            found.sort_by_erased(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             let Some(Some((chart, _))) = charts.get(f) else { return Ok(None) };
             let mut open = vec![chart.clone()];
             let mut open_area = area(&open);
@@ -1969,7 +1971,7 @@ fn read_surfaces(
     }
     let opening = |f: usize, edges: &[usize]| -> Opening {
         let Some(sf) = probe(f) else { return Opening::Open };
-        let mut seen = BTreeSet::from([f]);
+        let mut seen = solidcraft_geom::btree_set_from([f]);
         let mut queue: VecDeque<usize> = edges.iter().filter_map(|e| pair(*e)).flat_map(|(x, y)| [x, y]).filter(|g| *g != f).collect();
         let (mut walls, mut levels) = (BTreeSet::new(), Vec::new());
         while let Some(g) = queue.pop_front() {
@@ -2047,7 +2049,7 @@ fn read_surfaces(
     };
     // The side a walk from face `from` reaches, crossing onto none of the faces in `rims`.
     let reach = |from: usize, rims: &BTreeSet<usize>| -> BTreeSet<usize> {
-        let mut side = BTreeSet::from([from]);
+        let mut side = solidcraft_geom::btree_set_from([from]);
         let mut queue = VecDeque::from([from]);
         while let Some(f) = queue.pop_front() {
             for &(e, g) in edges_of(f) {
@@ -2116,7 +2118,7 @@ fn read_surfaces(
             side.iter().filter_map(|g| behind(*g)).filter(|(e, _, back)| *back && (e - d).abs() > tol * 10.0).map(|(e, ..)| e).collect();
         if !found.is_empty() {
             found.push(d);
-            found.sort_by(f64::total_cmp);
+            solidcraft_geom::sort_f64(&mut found);
             found.dedup_by(|x, y| (*x - *y).abs() <= tol * 10.0);
             let list: Vec<String> = found.iter().map(|e| format!("{e:.3}")).collect();
             return err(format!("walls {} mm thick: not one sheet; Convert takes its surfaces", list.join(" and ")));
@@ -2268,7 +2270,7 @@ fn read_surfaces(
     // The edges bent. A bend modelled with its radius may be picked on a tangent edge of its
     // roll: that is a pick of the roll.
     let mut bent: BTreeSet<usize> = BTreeSet::new();
-    let mut rolled: BTreeSet<usize> = rolled.iter().filter_map(|g| on_side(*g)).collect();
+    let mut rolled: BTreeSet<usize> = rolled.iter().filter_map(|g| on_side(*g)).collect_btree_set();
     for e in (0..edge_count).filter(|e| picked(bends, *e)) {
         let Some((x, y)) = pair(e) else { continue };
         match (shape(x), shape(y)) {
@@ -2325,7 +2327,7 @@ fn read_surfaces(
             let off = (o2 - o1) - a1 * (o2 - o1).dot(a1);
             a1.cross(a2).len() <= 1e-9 && off.len() <= tol * 10.0 && (r1 - r2).abs() > tol * 10.0
         };
-        let mut reached: BTreeSet<usize> = set.iter().filter_map(|g| on_side(*g)).collect();
+        let mut reached: BTreeSet<usize> = set.iter().filter_map(|g| on_side(*g)).collect_btree_set();
         loop {
             loop {
                 let before = reached.len();
@@ -2708,7 +2710,7 @@ fn read_surfaces(
     // all its panels, onto the plane of the part it steps from, less than ten tolerances.
     let mut step_shift: BTreeMap<usize, Vec3> = BTreeMap::new();
     if !stepped.is_empty() {
-        let mut part: BTreeMap<usize, usize> = order.iter().map(|f| (*f, *f)).collect();
+        let mut part: BTreeMap<usize, usize> = order.iter().map(|f| (*f, *f)).collect_btree_map();
         let mut joining = true;
         while joining {
             joining = false;
@@ -2727,7 +2729,7 @@ fn read_surfaces(
             *areas.entry(*k).or_default() += face_area(*f);
         }
         let root = areas.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map(|(k, _)| *k);
-        let mut moved: BTreeMap<usize, Vec3> = root.map(|k| (k, Vec3::ZERO)).into_iter().collect();
+        let mut moved: BTreeMap<usize, Vec3> = root.map(|k| (k, Vec3::ZERO)).into_iter().collect_btree_map();
         let mut moving = true;
         while moving {
             moving = false;
@@ -2751,7 +2753,7 @@ fn read_surfaces(
         }
         step_shift = part.iter().filter_map(|(f, k)| moved.get(k).filter(|m| m.len() > 0.0).map(|m| (*f, *m))).collect();
     }
-    let index: BTreeMap<usize, usize> = order.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+    let index: BTreeMap<usize, usize> = order.iter().enumerate().map(|(i, f)| (*f, i)).collect_btree_map();
     let mut panels = Vec::with_capacity(order.len());
     let mut panel_origins = Vec::with_capacity(order.len());
     let mut places = Vec::with_capacity(order.len());
@@ -3663,7 +3665,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
         crate::sheet_surface_features::to_corner(a, b, bend, to, length);
         crate::sheet_surface_features::to_corner(a, b, bend, from, 0.0);
     }
-    gone.sort_unstable();
+    gone.sort_erased();
     for &r in gone.iter().rev() {
         if r < model.joints.len() {
             model.joints.remove(r);
@@ -3947,7 +3949,7 @@ fn between_crossings(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     for l in regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
         at.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| c.1));
     }
-    at.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut at);
     at.dedup();
     let holds = crate::sheet_surface_cuts::holds;
     let inside = |p: Vec2| regions.iter().any(|r| holds(&r.outer, p) && !r.holes.iter().any(|h| holds(h, p)));
@@ -6356,7 +6358,7 @@ impl SurfaceSheet {
                     cuts.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| c.1));
                 }
             }
-            cuts.sort_by(f64::total_cmp);
+            solidcraft_geom::sort_f64(&mut cuts);
             cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
             for w in cuts.windows(2) {
                 let (u0, u1) = (w[0], w[1]);

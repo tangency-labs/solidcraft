@@ -812,7 +812,7 @@ impl Edge {
                 // bottom; each lies on one side of the centre, which says where it meets the ray.
                 let mut cuts: Vec<f64> =
                     [FRAC_PI_2, 3.0 * FRAC_PI_2].iter().map(|k| (k - from).rem_euclid(TAU)).filter(|t| *t > 0.0 && *t < sweep).collect();
-                cuts.sort_by(f64::total_cmp);
+                solidcraft_geom::sort_f64(&mut cuts);
                 let mut stops = vec![0.0];
                 stops.extend(cuts);
                 stops.push(sweep);

@@ -1,5 +1,6 @@
 //! Draw numbered copies and apply the viewport's selection to the pattern's skip list.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,9 +413,9 @@ fn apply_selection(cache: &Cache, dialog: &mut Dialog, numbers: impl Iterator<It
     if picked.is_empty() {
         return;
     }
-    let expanded: BTreeSet<_> = picked.iter().filter(|(_, skip)| !*skip).filter_map(|(marker, _)| skipped_slot(marker, slots)).collect();
-    let mut members: BTreeSet<_> = members.iter().cloned().collect();
-    let mut remaining: BTreeSet<_> = slots.iter().cloned().collect();
+    let expanded: BTreeSet<_> = picked.iter().filter(|(_, skip)| !*skip).filter_map(|(marker, _)| skipped_slot(marker, slots)).collect_btree_set();
+    let mut members: BTreeSet<_> = members.iter().cloned().collect_btree_set();
+    let mut remaining: BTreeSet<_> = slots.iter().cloned().collect_btree_set();
     // Only an explicit partial restore turns its group into individual exclusions.
     // Untouched groups keep covering members added to their sources later.
     if !expanded.is_empty() {

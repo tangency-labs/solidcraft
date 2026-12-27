@@ -2,6 +2,7 @@
 //! the parts of a polyline that keep a gap clear of a set of other polylines. Display maths on
 //! plain `[x, y]` points (screen points in the sketch view), no units.
 
+use solidcraft_math::SliceSort as _;
 /// A point `[x, y]`.
 type P = [f64; 2];
 
@@ -40,7 +41,7 @@ fn clear_spans(segs: &[(P, P)], a: P, b: P, gap: f64) -> Vec<(f64, f64)> {
     let (lo, hi) = (pt(a[0].min(b[0]) - gap, a[1].min(b[1]) - gap), pt(a[0].max(b[0]) + gap, a[1].max(b[1]) + gap));
     let near = |c: &P, d: &P| c[0].max(d[0]) >= lo[0] && c[0].min(d[0]) <= hi[0] && c[1].max(d[1]) >= lo[1] && c[1].min(d[1]) <= hi[1];
     let mut covered: Vec<(f64, f64)> = segs.iter().filter(|(c, d)| near(c, d)).filter_map(|(c, d)| near_span(a, b, *c, *d, gap)).collect();
-    covered.sort_by(|x, y| x.0.total_cmp(&y.0));
+    covered.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut spans = Vec::new();
     let mut from = 0.0f64;
     for (s, e) in covered {

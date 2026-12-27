@@ -159,7 +159,7 @@ pub fn drop_slot(x: f32, centre: f32, items: &[DropItem], from: &str) -> Option<
     }
     let zone = if x < centre { Zone::Start } else { Zone::End };
     let mut targets: Vec<_> = items.iter().take(256).filter(valid).filter(|p| !p.locked && p.zone == zone && p.id != from).collect();
-    targets.sort_by(|a, b| a.left.total_cmp(&b.left));
+    crate::sort::by(&mut targets, |a, b| a.left.total_cmp(&b.left));
     let before = targets.iter().find(|p| x < p.left + (p.right - p.left) / 2.0);
     Some(DropSlot { zone, before: before.map(|p| p.id.clone()), x: before.map_or_else(|| targets.last().map_or(x, |p| p.right), |p| p.left) })
 }

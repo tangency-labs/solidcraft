@@ -4,6 +4,7 @@
 //! frames_route::joint_plate_joint`, `joint_plate_layout`, its values
 //! `solidcraft_feature_frames::joint_plate_data`); this module finds each joint's members,
 //! measures their bodies and extrudes what it lays out.
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, btree_map};
 
 use crate::expr::{Kind, Value};
@@ -373,7 +374,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
 /// members are listed in. A joint plate has no two joints with the same members.
 pub fn member_set(joint: &Joint) -> Vec<(u64, String)> {
     let mut set: Vec<(u64, String)> = joint.members.iter().map(|m| (m.member.feature.0, m.member.line.clone())).collect();
-    set.sort();
+    set.sort_erased();
     set
 }
 

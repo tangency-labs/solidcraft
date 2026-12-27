@@ -4,6 +4,7 @@ use super::{Cage, Result, bad, key as edge_key};
 use cad_geom::symmetry::{CircularAxis, MirrorPlane, SymmetryMap};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -177,11 +178,11 @@ impl Symmetry {
     /// Complete a logical face selection under the recorded vertex correspondence.
     pub fn mirror_face_selection(&self, faces: &[Vec<usize>], selected: &[usize]) -> Result<Vec<usize>> {
         let lookup: BTreeMap<BTreeSet<usize>, usize> =
-            faces.iter().enumerate().filter(|(_, f)| !f.is_empty()).map(|(id, f)| (f.iter().copied().collect(), id)).collect();
-        let mut out: BTreeSet<_> = selected.iter().copied().collect();
+            faces.iter().enumerate().filter(|(_, f)| !f.is_empty()).map(|(id, f)| (f.iter().copied().collect(), id)).collect_btree_map();
+        let mut out: BTreeSet<_> = selected.iter().copied().collect_btree_set();
         for &id in selected {
             let face = faces.get(id).filter(|f| !f.is_empty()).ok_or_else(|| bad("select an existing logical face"))?;
-            let mut reflected: BTreeSet<_> = face.iter().copied().collect();
+            let mut reflected: BTreeSet<_> = face.iter().copied().collect_btree_set();
             for _ in 1..self.order() {
                 reflected = reflected.into_iter().map(|v| self.image(v)).collect::<Result<_>>()?;
                 out.insert(*lookup.get(&reflected).ok_or_else(|| bad("logical face has no matching mirrored region"))?);
@@ -232,8 +233,8 @@ impl Symmetry {
                 return Err(differ("cage topology"));
             }
         }
-        let vertices: BTreeMap<_, _> = cage.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        let edges: BTreeMap<_, _> = cage.edge_creases.iter().map(|c| (edge_key(c.edge[0], c.edge[1]), c.sharpness)).collect();
+        let vertices: BTreeMap<_, _> = cage.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect_btree_map();
+        let edges: BTreeMap<_, _> = cage.edge_creases.iter().map(|c| (edge_key(c.edge[0], c.edge[1]), c.sharpness)).collect_btree_map();
         for (&i, &sharpness) in &vertices {
             if vertices.get(&self.image(i)?).copied().unwrap_or(0.0) != sharpness {
                 return Err(differ("vertex creases"));

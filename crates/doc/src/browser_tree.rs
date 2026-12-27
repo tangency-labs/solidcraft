@@ -2,6 +2,8 @@
 //! saved design says about the browser down to what still exists.
 use crate::document::{BROWSER_FOLDERS, BrowserEntry, BrowserGroup, Document, MAX_GROUP_NESTING};
 use crate::ids::ObjectId;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Document {
@@ -145,12 +147,12 @@ impl Document {
         if self.browser_groups.is_empty() && self.browser_order.is_empty() {
             return None;
         }
-        let components: BTreeSet<u64> = self.components.iter().map(|c| c.id).collect();
-        let features: BTreeSet<u64> = self.features.iter().map(|f| f.id).collect();
-        let placed_in: BTreeMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+        let components: BTreeSet<u64> = self.components.iter().map(|c| c.id).collect_btree_set();
+        let features: BTreeSet<u64> = self.features.iter().map(|f| f.id).collect_btree_set();
+        let placed_in: BTreeMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.parent)).collect_btree_map();
         let component_exists = |c: u64| c == 0 || components.contains(&c);
         let placed = |component: u64, key: &str| key.parse::<u64>().ok().and_then(|o| placed_in.get(&o)) == Some(&component);
-        let welds: BTreeSet<u64> = self.welds.iter().map(|w| w.id).collect();
+        let welds: BTreeSet<u64> = self.welds.iter().map(|w| w.id).collect_btree_set();
         // Body names cannot be checked here; the other folders hold feature ids.
         let item_exists = |folder: &str, component: u64, key: &str| match folder {
             "bodies" => true,
@@ -161,14 +163,15 @@ impl Document {
         let mut groups = self.browser_groups.clone();
         let mut order = self.browser_order.clone();
         groups.retain(|g| component_exists(g.component) && BROWSER_FOLDERS.contains(&g.folder.as_str()));
-        let known: BTreeMap<ObjectId, (u64, String)> = groups.iter().map(|g| (g.id, (g.component, g.folder.clone()))).collect();
+        let known: BTreeMap<ObjectId, (u64, String)> = groups.iter().map(|g| (g.id, (g.component, g.folder.clone()))).collect_btree_map();
         let parents: BTreeMap<ObjectId, Option<ObjectId>> = groups
             .iter()
             .map(|g| (g.id, g.parent.filter(|p| *p != g.id && known.get(p).is_some_and(|(c, f)| *c == g.component && *f == g.folder))))
-            .collect();
+            .collect_btree_map();
         // A loop, or a chain too deep, is cut at the group that makes it.
         let too_deep = |id: ObjectId| std::iter::successors(Some(id), |g| parents.get(g).copied().flatten()).nth(MAX_GROUP_NESTING).is_some();
-        let kept: BTreeMap<ObjectId, Option<ObjectId>> = parents.iter().map(|(id, p)| (*id, if too_deep(*id) { None } else { *p })).collect();
+        let kept: BTreeMap<ObjectId, Option<ObjectId>> =
+            parents.iter().map(|(id, p)| (*id, if too_deep(*id) { None } else { *p })).collect_btree_map();
         for g in &mut groups {
             g.parent = kept[&g.id];
         }
@@ -203,7 +206,7 @@ impl Document {
     /// `components` order, then the rest as they were.
     pub fn sort_placements(&self, parent: u64, ids: &mut [u64]) {
         let Some(order) = self.browser_order.get(&format!("{parent}/components")) else { return };
-        let rank: BTreeMap<&str, usize> = order.iter().enumerate().filter_map(|(i, e)| Some((e.as_item()?, i))).collect();
-        ids.sort_by_cached_key(|id| rank.get(id.to_string().as_str()).copied().unwrap_or(usize::MAX));
+        let rank: BTreeMap<&str, usize> = order.iter().enumerate().filter_map(|(i, e)| Some((e.as_item()?, i))).collect_btree_map();
+        ids.sort_by_cached_key_erased(|id| rank.get(id.to_string().as_str()).copied().unwrap_or(usize::MAX));
     }
 }

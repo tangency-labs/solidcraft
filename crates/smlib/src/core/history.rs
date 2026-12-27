@@ -12,6 +12,7 @@
 //! capi's; ops stores it, and gives the body's topology, its edges' samples and the closest
 //! points the reading compares.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::Order;
@@ -199,11 +200,11 @@ fn tagged(r: Body, operand: usize, inputs: super::dump::Inputs<'_>) -> Result<Bo
     let samples = ops_on(CALL, inputs, || r.edge_samples(&order, &SAMPLES))?;
     let mut data = Vec::with_capacity(order.faces.len() + order.edges.len());
     for (i, edges) in adjacency.face_edges.iter().enumerate() {
-        let own: BTreeSet<i64> = edges.iter().filter_map(|j| i64::try_from(*j).ok()).collect();
-        data.push((Carrier::Face(i), Tag { origins: BTreeSet::from([(operand, i)]), edges: own, at: Vec::new() }));
+        let own: BTreeSet<i64> = edges.iter().filter_map(|j| i64::try_from(*j).ok()).collect_btree_set();
+        data.push((Carrier::Face(i), Tag { origins: solidcraft_geom::btree_set_from([(operand, i)]), edges: own, at: Vec::new() }));
     }
     for (i, at) in samples.into_iter().enumerate() {
-        data.push((Carrier::Edge(i), Tag { origins: BTreeSet::from([(operand, i)]), edges: BTreeSet::new(), at }));
+        data.push((Carrier::Edge(i), Tag { origins: solidcraft_geom::btree_set_from([(operand, i)]), edges: BTreeSet::new(), at }));
     }
     ops_on(CALL, inputs, || r.attach(&order, data))?;
     Ok(r)
@@ -304,7 +305,7 @@ pub(crate) fn read(result: &Body) -> Result<Raw> {
 
     let mut out_edges = Vec::with_capacity(eo.len());
     for (i, faces) in adjacency.edge_faces.iter().enumerate() {
-        let bounds: BTreeSet<usize> = faces.iter().copied().collect();
+        let bounds: BTreeSet<usize> = faces.iter().copied().collect_btree_set();
         let origins = eo.get(i).map(|o| o.iter().copied().collect()).unwrap_or_default();
         out_edges.push(RawEdge { faces: bounds.into_iter().collect(), origins });
     }

@@ -8,6 +8,7 @@
 //! still uses (another line ending there, a dimension) stays, held on the merged line.
 //! Frame Members built on the sketch name the merged line in place of the ones that went.
 
+use solidcraft_geom::SliceSort as _;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec2;
@@ -134,7 +135,7 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
         }
         pieces.push(if ta <= tb { Piece { lo: ta, hi: tb, p_lo: a, p_hi: b } } else { Piece { lo: tb, hi: ta, p_lo: b, p_hi: a } });
     }
-    pieces.sort_by(|x, y| x.lo.total_cmp(&y.lo));
+    pieces.sort_by_erased(|x, y| x.lo.total_cmp(&y.lo));
     // Each piece must start where the one before it ends: at one point, or points held together.
     let groups = coincident_points(sk);
     let root = |p: usize| groups.get(p).copied().unwrap_or(p);

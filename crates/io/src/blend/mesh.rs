@@ -410,7 +410,7 @@ pub(super) fn read(f: &File<'_>) -> Result<Import> {
         }
         let name = object.nested("id")?.string("name")?.strip_prefix("OB").unwrap_or("Form").to_owned();
         let result: Result<Object> = (|| {
-            let m = world(f, object, &mut BTreeSet::from([block.address]), 0)?;
+            let m = world(f, object, &mut solidcraft_geom::btree_set_from([block.address]), 0)?;
             let source_cage = cage(object, f.view(f.block(object.ptr("data")?)?, "Mesh")?, &mut shape_budget)?;
             let (mut cage, levels) = modifiers(object, source_cage)?;
             let matrix = to_affine(m);

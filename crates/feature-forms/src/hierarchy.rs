@@ -3,6 +3,8 @@
 use super::{Cage, EdgeCrease, Result, SurfacePreview, VertexCrease, bad, key};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -221,7 +223,7 @@ impl Hierarchy {
     }
     fn apply_sharpness(sharpness: Option<&LevelSharpness>, cage: &mut Cage) -> Result<()> {
         let Some(sharpness) = sharpness else { return Ok(()) };
-        let edge_keys = cage.edges()?.into_iter().map(|e| key(e[0], e[1])).collect::<BTreeSet<_>>();
+        let edge_keys = cage.edges()?.into_iter().map(|e| key(e[0], e[1])).collect_btree_set();
         let valid = |s: f64| s.is_finite() && (0.0..=10.0).contains(&s);
         let mut edges = BTreeMap::new();
         let mut vertices = BTreeMap::new();
@@ -261,7 +263,7 @@ impl Hierarchy {
         } else {
             out.details.last_mut().ok_or_else(|| bad("missing terminal detail level"))?
         };
-        let mut deltas: BTreeMap<_, _> = details.iter().map(|d| (d.vertex, d.delta)).collect();
+        let mut deltas: BTreeMap<_, _> = details.iter().map(|d| (d.vertex, d.delta)).collect_btree_map();
         for (vertex, (&after, &old)) in cage.points.iter().zip(&before.points).enumerate() {
             if after != old {
                 *deltas.entry(vertex).or_insert(Vec3::ZERO) += after - old;
@@ -274,8 +276,8 @@ impl Hierarchy {
             out.sharpness.retain(|s| s.level != self.depth);
         }
         let inherited = out.evaluate()?;
-        let mut edges: BTreeMap<_, _> = inherited.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), (c.sharpness, 0.0))).collect();
-        let mut vertices: BTreeMap<_, _> = inherited.vertex_creases.iter().map(|c| (c.vertex, (c.sharpness, 0.0))).collect();
+        let mut edges: BTreeMap<_, _> = inherited.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), (c.sharpness, 0.0))).collect_btree_map();
+        let mut vertices: BTreeMap<_, _> = inherited.vertex_creases.iter().map(|c| (c.vertex, (c.sharpness, 0.0))).collect_btree_map();
         for c in &cage.edge_creases {
             edges.entry(key(c.edge[0], c.edge[1])).or_default().1 = c.sharpness;
         }
@@ -308,7 +310,7 @@ impl Hierarchy {
         level.sharpness.retain(|s| s.level <= previous.level);
         level.extrusions.retain(|operation| operation.level <= previous.level);
         let mut cage = level.evaluate()?;
-        let edges = cage.edges()?.into_iter().map(|e| key(e[0], e[1])).collect::<BTreeSet<_>>();
+        let edges = cage.edges()?.into_iter().map(|e| key(e[0], e[1])).collect_btree_set();
         let valid = |s: f64| s.is_finite() && (0.0..=10.0).contains(&s);
         let mut seen = BTreeSet::new();
         for old in &previous.edges {
@@ -337,7 +339,7 @@ impl Hierarchy {
         } else {
             self.sharpness.retain(|s| s.level != previous.level);
             self.sharpness.extend(edited.sharpness.into_iter().filter(|s| s.level == previous.level));
-            self.sharpness.sort_by_key(|s| s.level);
+            self.sharpness.sort_by_key_erased(|s| s.level);
         }
         Ok(())
     }
@@ -505,7 +507,7 @@ impl Hierarchy {
         if counts.iter().any(|&n| n == 0 || n > GRID || !n.is_power_of_two()) || counts == [1, 1] {
             return Err(bad("local subdivision counts must be powers of two in 1..16"));
         }
-        let unique: BTreeSet<_> = selected.iter().copied().collect();
+        let unique: BTreeSet<_> = selected.iter().copied().collect_btree_set();
         if unique.is_empty()
             || unique.len() != selected.len()
             || selected.len().saturating_mul(counts[0] * counts[1]) + self.leaves.len() > MAX_LEAVES
@@ -571,7 +573,7 @@ impl Hierarchy {
         let mut found = Vec::new();
         for (id, face) in layout.faces.iter().enumerate().filter(|(_, f)| !f.is_empty()) {
             let edges: BTreeSet<_> =
-                face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(face.len()).map(|(a, b)| key(a, b)).collect();
+                face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(face.len()).map(|(a, b)| key(a, b)).collect_btree_set();
             if !edges.contains(&first) || !edges.contains(&second) {
                 continue;
             }
@@ -679,7 +681,7 @@ impl Hierarchy {
                 exposed[leaf.root].insert((u, v, vertex));
             }
         }
-        let all_ids: BTreeSet<_> = exposed.iter().flatten().map(|&(_, _, v)| v).collect();
+        let all_ids: BTreeSet<_> = exposed.iter().flatten().map(|&(_, _, v)| v).collect_btree_set();
         for (&(root, u, v), &vertex) in &locations {
             if all_ids.contains(&vertex) {
                 exposed[root].insert((u, v, vertex));
@@ -706,7 +708,7 @@ impl Hierarchy {
                         uv[fixed] == a[fixed] && uv[axis] >= a[axis].min(b[axis]) && uv[axis] <= a[axis].max(b[axis])
                     })
                     .collect();
-                nodes.sort_by_key(|&(s, t, _)| [s, t][axis]);
+                nodes.sort_by_key_erased(|&(s, t, _)| [s, t][axis]);
                 if a[axis] > b[axis] {
                     nodes.reverse();
                 }
@@ -769,7 +771,7 @@ impl Hierarchy {
             // The fitted trim renders a collapsed leaf.
             Ok(owner.filter(|&face| layout.collapse.is_none_or(|site| site.face != face)).map(|face| face as u32))
         })?;
-        let curves: BTreeMap<_, _> = surface.boundaries.into_iter().map(|(edge, path)| (key(edge[0], edge[1]), (edge, path))).collect();
+        let curves: BTreeMap<_, _> = surface.boundaries.into_iter().map(|(edge, path)| (key(edge[0], edge[1]), (edge, path))).collect_btree_map();
         surface.boundaries = layout
             .paths
             .into_iter()

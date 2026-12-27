@@ -9,6 +9,7 @@
 //! bodies the feature built itself (whose faces are named by their role: the sketch curve they
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -803,7 +804,7 @@ impl SectionRoles<'_> {
                     let Some(role) = role else { return Vec::new() };
                     roles.push((k != lead, k, role));
                 }
-                roles.sort();
+                roles.sort_erased();
                 let mut out: Vec<String> = Vec::new();
                 for (.., role) in roles {
                     if !out.contains(&role) {
@@ -1737,7 +1738,7 @@ pub(crate) fn legacy_picks_digest(bodies: &[crate::ModelBody], before: &crate::M
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for members in families {
         let mut names: Vec<String> = members.iter().filter_map(|i| bodies.get(*i).map(|b| b.name.clone())).collect();
-        names.sort();
+        names.sort_erased();
         for (name, points) in names.iter().zip(later_picks(doc, f, &names)) {
             name.hash(&mut h);
             for p in points {
@@ -1917,7 +1918,7 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref());
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
-        keys.sort();
+        keys.sort_erased();
         let was = source_body(bodies, &members, &origin.before);
         let source = was.map(|b| b.feature);
         let joined =

@@ -3,6 +3,7 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
+use solidcraft_engine::geom::SliceSort as _;
 
 use crate::history_rows::{HistoryFeature, HistoryRows};
 use crate::timeline::{TimelineKind, delete_features, selected_feature_ids};
@@ -256,7 +257,7 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
             .collect();
         if modifiers.command || modifiers.ctrl {
             group_ids.extend(app.tree.picked_timeline_groups.iter().copied());
-            group_ids.sort_unstable();
+            group_ids.sort_erased();
             group_ids.dedup();
         }
         app.tree.picked_timeline_groups = group_ids;

@@ -58,6 +58,7 @@
 
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
+use solidcraft_math::CollectBTree as _;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -482,7 +483,7 @@ impl Scene {
         if self.clips.is_empty() {
             return Ok(Prepared { scene: Cow::Borrowed(self), clips: BTreeMap::new() });
         }
-        let clips: BTreeMap<u64, Clip> = self.clips.iter().copied().collect();
+        let clips: BTreeMap<u64, Clip> = self.clips.iter().copied().collect_btree_map();
         let mut budget = Budget(0);
         for font in &self.fonts {
             budget.add(font.records())?;

@@ -1,5 +1,7 @@
 //! Bounded Catmull-Clark mesh previews for the local Forms experiment.
 //! The control cage stays authoritative; subdivision creates a new quad mesh.
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
@@ -107,8 +109,8 @@ impl Cage {
             return Err(bad("select crease elements and sharpness 0..10"));
         }
         let mut out = self.clone();
-        let keys: BTreeSet<_> = edges.iter().map(|e| key(e[0], e[1])).collect();
-        let vertices: BTreeSet<_> = vertices.iter().copied().collect();
+        let keys: BTreeSet<_> = edges.iter().map(|e| key(e[0], e[1])).collect_btree_set();
+        let vertices: BTreeSet<_> = vertices.iter().copied().collect_btree_set();
         out.edge_creases.retain(|c| !keys.contains(&key(c.edge[0], c.edge[1])));
         out.vertex_creases.retain(|c| !vertices.contains(&c.vertex));
         if sharpness > 0.0 {
@@ -150,7 +152,7 @@ impl Net<'_> {
                 return Err(bad("faces require 3..32 distinct vertices"));
             }
             let mut sorted = face.clone();
-            sorted.sort_unstable();
+            sorted.sort_erased();
             if sorted.windows(2).any(|w| w[0] == w[1]) || !unique.insert(sorted) {
                 return Err(bad("repeated vertex or duplicate face"));
             }
@@ -225,8 +227,8 @@ impl Net<'_> {
 
     /// The net's edges and its vertices' sharpness, as the kernel's stencils take them.
     fn step_edges(&self, t: &Topology) -> (Vec<solidcraft_kernel::form_services::form_subdivision::StepEdge>, Vec<f64>) {
-        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
-        let vertex_sharp: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect_btree_map();
+        let vertex_sharp: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect_btree_map();
         let edges = t
             .edges
             .iter()

@@ -658,7 +658,7 @@ fn wire_trim_cuts(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame) ->
             raw.push(f);
         }
     })?;
-    raw.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut raw);
     let mut cuts: Vec<f64> = Vec::with_capacity(raw.len());
     for f in raw {
         if cuts.last().is_none_or(|&prev| shape.point(prev).dist(shape.point(f)) >= BREAK_GAP) {

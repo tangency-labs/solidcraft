@@ -1,7 +1,7 @@
 //! A dimension's lines stop short of the open sketch's curves (#25124): where an extension line,
 //! dimension line or leader crosses or runs along a curve it leaves a gap a few points wide, so the
 //! curve is never drawn over (nor cut by the dimension's rim) and an edge never looks broken. The
-//! maths is `solidcraft_geom::dimension_gap`; this converts to and from screen points.
+//! maths is `solidcraft_engine::geom::dimension_gap`; this converts to and from screen points.
 
 use egui::Pos2;
 

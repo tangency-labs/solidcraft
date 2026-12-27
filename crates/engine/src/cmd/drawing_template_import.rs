@@ -9,6 +9,7 @@
 //! A drawing has no text properties of other names, so any other field stays as the text it shows,
 //! and the reply lists it. The template is an ordinary one: drawing.create and drawing.template.apply take the file it writes.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -137,7 +138,7 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
     };
     // A template's ids are its own: every drawing made from it gets new ones.
     let mut id_source = solidcraft_doc::ids::IdSource::seeded(TEMPLATE_SEED);
-    let mut taken: BTreeSet<u64> = made.object_ids().collect();
+    let mut taken: BTreeSet<u64> = made.object_ids().collect_btree_set();
     let mut fresh = || -> Result<u64> {
         let id = id_source.next(&taken).map_err(fail)?;
         taken.insert(id);
@@ -252,7 +253,7 @@ struct Imported {
 /// `geometry` (millimetres, y up) moved onto the sheet: the page's lower-left corner, `low` in the
 /// geometry's coordinates, to the origin. `fields` names the texts marked as fields by their place in it.
 fn convert(geometry: &[Geom2], fields: &[(usize, String)], low: Vec2) -> Result<Imported> {
-    let names: BTreeMap<usize, &String> = fields.iter().map(|(at, name)| (*at, name)).collect();
+    let names: BTreeMap<usize, &String> = fields.iter().map(|(at, name)| (*at, name)).collect_btree_map();
     let (mut lines, mut notes, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (i, g) in geometry.iter().enumerate() {
         match g {

@@ -90,6 +90,7 @@
 use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -1711,7 +1712,7 @@ impl Document {
         let Some(state) = picker.state.bodies.get(body) else { return Vec::new() };
         let edges = solidcraft_kernel::face_edge_indices(&state.body, face);
         let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
-        round.sort_unstable();
+        round.sort_erased();
         round.dedup();
         round
     }
@@ -3906,7 +3907,7 @@ impl<'a> Lookup<'a> {
         let not_straight = || Status::Unmeasurable(format!("edge `{}` isn't straight", edge.name));
         if let Some((_, along)) = found.pieces.first().and_then(|(_, line)| as_line(line)) {
             let mut points: Vec<Vec3> = found.pieces.iter().flat_map(|(_, line)| line.iter().copied()).collect();
-            points.sort_by(|p, q| p.dot(along).total_cmp(&q.dot(along)));
+            points.sort_by_erased(|p, q| p.dot(along).total_cmp(&q.dot(along)));
             if let Some(ends) = straight(&points) {
                 return Ok((ends, found.exact));
             }
@@ -4767,7 +4768,7 @@ fn rim(b: &ModelBody, faces: &[usize]) -> Vec<usize> {
     let edges = faces.iter().filter_map(|f| topology.face_edge_loops(*f)).flatten().flatten();
     let bounds = |e: &usize| topology.edge_uses(*e).is_some_and(|mut uses| uses.len() < 2 || uses.any(|u| !faces.contains(&(u.face as usize))));
     let mut rim: Vec<usize> = edges.map(|(edge, _)| edge as usize).filter(bounds).collect();
-    rim.sort_unstable();
+    rim.sort_erased();
     rim.dedup();
     rim
 }

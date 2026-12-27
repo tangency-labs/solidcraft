@@ -7,6 +7,7 @@
 //! builds, explicit picks can scan the mesh. Hover and origin feedback defer the scan for very
 //! large meshes.
 
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -175,7 +176,7 @@ pub(crate) fn segments_near(index: Option<&MeshIndex>, mesh: &Mesh, o: Vec3, d: 
         return v;
     };
     index.segments_near(o, d, a, b, |e, s| v.push((e, s)));
-    v.sort_unstable();
+    v.sort_erased();
     v
 }
 

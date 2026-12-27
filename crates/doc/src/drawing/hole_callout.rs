@@ -71,6 +71,8 @@
 //! not supported yet: a hole whose body is copied reads as failed, not supported yet.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
@@ -1595,7 +1597,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             let surface = solidcraft_kernel::face_surface(&b.body, i).ok_or("a face of a bore lies on no plane, cylinder or cone")?;
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
-        let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
+        let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect_btree_set();
         let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
@@ -1605,7 +1607,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                     _ => None,
                 })
                 .collect();
-            cylinders.sort_by(|p, q| p.3.total_cmp(&q.3));
+            cylinders.sort_by_erased(|p, q| p.3.total_cmp(&q.3));
             // The bore is the smallest cylinder; the others on its axis are recesses (a counterbore).
             let Some(&(_, on, dir, radius)) = cylinders.first() else {
                 return Err("a bore has no wall of its own: a copy joined it to another bore".into());
@@ -1648,7 +1650,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                     _ => None,
                 })
                 .collect();
-            floors.sort_by(|p, q| p.0.total_cmp(&q.0));
+            floors.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
             let group: Vec<usize> = faces.iter().map(|(i, _, _)| *i).collect();
             let reach = if floors.is_empty() {
                 Reach::Through
@@ -1984,7 +1986,7 @@ fn sweep_projected_2d(
         }
     }
 
-    buf.sort_unstable_by(|a, b| a.x_min.total_cmp(&b.x_min));
+    buf.sort_by_erased(|a, b| a.x_min.total_cmp(&b.x_min));
     let cross_only = members_b.is_some();
     for (i, &a) in buf.iter().enumerate() {
         for &b in buf.iter().skip(i + 1) {
@@ -2119,7 +2121,7 @@ fn count_copies_in_seen(seen: &[Seen], at: Vec3, dir: Vec3, r: f64) -> std::resu
             0usize
         };
 
-        regular.sort_unstable_by(|a, b| a.abs_axis[primary].total_cmp(&b.abs_axis[primary]));
+        regular.sort_by_erased(|a, b| a.abs_axis[primary].total_cmp(&b.abs_axis[primary]));
 
         let mut clusters: Vec<AxisCluster> = Vec::new();
         let mut active_start = 0usize;

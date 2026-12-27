@@ -17,6 +17,7 @@
 //! ([`solidcraft_viewport_egui::TileCallback`]).
 
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_theme::Tokens;
 use solidcraft_views::{Axis, Edge, Placement, Rect as TileRect, Tiles, ViewKind, ViewSet};
 
@@ -208,7 +209,7 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut places: Vec<(u64, Rect)> = tiles.rects(to_tile(free), GUTTER).into_iter().map(|(id, r)| (id, from_tile(r))).collect();
     // The focused view is drawn last: what it leaves in the app (the viewport's rectangle, its
     // projection for the panels) is what the rest of the frame reads.
-    places.sort_by_key(|(id, _)| *id == focus);
+    places.sort_by_key_erased(|(id, _)| *id == focus);
     // The cells with no view in them ask what to show instead of drawing one.
     let empties: Vec<Rect> = places.iter().filter(|(id, _)| *id == solidcraft_views::EMPTY).map(|(_, cell)| *cell).collect();
     places.retain(|(id, _)| *id != solidcraft_views::EMPTY);

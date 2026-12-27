@@ -108,7 +108,7 @@ pub fn action_spots_trailing(buttons: &[(f32, Action)], row_width: f32, gap: f32
         Action::Primary => 2,
     };
     let mut order: Vec<usize> = (0..buttons.len()).collect();
-    order.sort_by_key(|&i| rank(buttons[i].1));
+    crate::sort::by_key(&mut order, |&i| rank(buttons[i].1));
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut used = 0.0_f32;
     for &i in order.iter().rev() {

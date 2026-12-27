@@ -8,6 +8,7 @@
 //! the body, not made once a ray or a call; the structure is made again only after a ray's solve
 //! changed what it reads), and different bodies on different threads.
 
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeMap;
 
 use solidcore_record::Vec3;
@@ -45,7 +46,7 @@ pub fn fire_rays_at(bodies: &[&Body], rays: &[(Vec3, Vec3)], nearest: bool) -> V
         .map(|&(origin, dir)| {
             let mut queue: Vec<(f64, usize)> =
                 bodies.iter().enumerate().filter_map(|(i, b)| b.ray_bounds_entry(origin, dir).map(|entry| (entry, i))).collect();
-            queue.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            queue.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             queue
         })
         .collect();
@@ -96,7 +97,7 @@ pub fn fire_rays_at(bodies: &[&Body], rays: &[(Vec3, Vec3)], nearest: bool) -> V
         }
     }
     for list in &mut out {
-        list.sort_by_key(|h| h.body);
+        list.sort_by_key_erased(|h| h.body);
     }
     out
 }

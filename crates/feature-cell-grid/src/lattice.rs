@@ -14,6 +14,7 @@
 //! The dot lattices (circles and regular polygons on a hexagonal or square grid of centres)
 //! don't tile, have no lattice lines and never snap.
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI, SQRT_2};
 
 use cad_values::Vec2;
@@ -474,7 +475,7 @@ fn candidates_of(outline: &[Vec2], chords: &[(Vec2, f64)]) -> Vec<(PieceKind, Ve
         }
     }
     // Largest first; the sort is stable, so equal pieces keep their chord order.
-    pieces.sort_by(|a, b| poly_area(b).total_cmp(&poly_area(a)));
+    pieces.sort_by_erased(|a, b| poly_area(b).total_cmp(&poly_area(a)));
     let mut out = vec![(PieceKind::Whole, outline.to_vec())];
     for q in pieces {
         let frac = poly_area(&q) / area;

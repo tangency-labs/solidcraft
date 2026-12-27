@@ -22,6 +22,7 @@ use super::mesh::Mesh;
 use super::paint::Group;
 use super::par::par_map;
 use cad_geom::det::DetMath;
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::HashMap;
 
 /// A facet belongs to an extrusion along d only when its normal is this square to d (|n . d|, about 1 degree).
@@ -567,7 +568,7 @@ fn along_main(points: &[[f64; 2]]) -> Vec<usize> {
     let angle = 0.5 * (2.0 * xy).det_atan2(xx - yy);
     let axis = [angle.det_cos(), angle.det_sin()];
     let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_by_erased(|&a, &b| {
         let pa = (points[a][0] - c[0]) * axis[0] + (points[a][1] - c[1]) * axis[1];
         let pb = (points[b][0] - c[0]) * axis[0] + (points[b][1] - c[1]) * axis[1];
         pa.total_cmp(&pb)
@@ -918,7 +919,7 @@ fn ruled_rows(tris: &[usize], mesh: &Mesh, trimmed: bool) -> Option<(FreeformSur
         let c: Vec<usize> = (0..3).map(|k| vid(mesh.corner(t, k))).collect();
         let len = |k: usize| norm(sub(mesh.corner(t, k), mesh.corner(t, (k + 1) % 3)));
         let mut by: Vec<usize> = (0..3).collect();
-        by.sort_by(|&a, &b| len(a).total_cmp(&len(b)));
+        by.sort_by_erased(|&a, &b| len(a).total_cmp(&len(b)));
         let k = by[0];
         // a facet with no clearly short edge (a trimmed corner's) gives no row edge
         if trimmed && len(k) > STRIP_EDGE * len(by[1]) {
@@ -986,7 +987,7 @@ fn ruled_rows(tris: &[usize], mesh: &Mesh, trimmed: bool) -> Option<(FreeformSur
     let most = p0.len().min(p1.len()).min(MAIN_ORDER_CONTROL);
     // the knots from both rows' parameters together
     let mut both: Vec<f64> = t0.iter().chain(&t1).copied().collect();
-    both.sort_by(|a, b| a.total_cmp(b));
+    both.sort_by_erased(|a, b| a.total_cmp(b));
     for n in 2..=most {
         let knots = averaged_knots(&both, n, DEGREE.min(n - 1));
         let Some((c0, w0)) = fit_curve3(&p0, &t0, n, &knots) else {

@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use solidcraft_doc::occurrence_mirror::{self, OccurrenceMirror};
 use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
@@ -119,7 +120,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
             let axis = solidcraft_doc::apply_vector(&placed, [Vec3::X, Vec3::Y, Vec3::Z].get(k).copied().unwrap_or(Vec3::Z));
             solidcraft_kernel::affine::distance_along([0.0; 3], normal.into(), axis.into()).abs()
         };
-        order.sort_by(|a, b| along(*b).total_cmp(&along(*a)));
+        order.sort_by_erased(|a, b| along(*b).total_cmp(&along(*a)));
         let axis = match (symmetry, kind) {
             (Some(axis), _) => axis,
             (None, MirrorAs::OppositeHand) => order.first().copied().unwrap_or(0),

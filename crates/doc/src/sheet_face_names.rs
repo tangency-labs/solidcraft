@@ -4,6 +4,7 @@
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
 use cad_values::{Loop2, Seg2, Vec2};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 use cad_values::Region2;
@@ -79,7 +80,7 @@ impl<'a> FaceNamer<'a> {
             .filter(|c| matches!(c.relief, CornerRelief::Round | CornerRelief::Square))
             .filter_map(|c| {
                 let mut bends = [(key(c.joints[0])?, c.joints[0]), (key(c.joints[1])?, c.joints[1])];
-                bends.sort();
+                bends.sort_erased();
                 let [(ka, ja), (kb, jb)] = bends;
                 Some((corner_center(dev, c.joints)?, [ka, kb], [ja, jb]))
             })
@@ -293,7 +294,7 @@ pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<
         }
     }
     for v in starts.values_mut() {
-        v.sort_by(f64::total_cmp);
+        solidcraft_geom::sort_f64(&mut *v);
         v.dedup();
     }
     made.into_iter()
@@ -492,7 +493,7 @@ pub(crate) fn fold_cap_roles(sheet: &crate::SurfaceSheet) -> Vec<Option<Vec<Stri
         let Some(r) = panels.iter().position(|p| p.name == root_key) else { return Vec::new() };
         let mut keys: Vec<&str> =
             panels.iter().enumerate().filter(|(k, _)| root(&sheet.sheet, recipes, *k) == r).map(|(_, p)| p.name.as_str()).collect();
-        keys.sort_unstable();
+        keys.sort_erased();
         keys
     };
     // The places each cap has, which must be one per piece.

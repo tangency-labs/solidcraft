@@ -18,6 +18,7 @@
 //! The browser build keeps neither: it has no shared folders, and no clock in `std`.
 
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::SliceSort as _;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
@@ -510,7 +511,7 @@ pub fn lock_files_in(folder: &Path) -> std::io::Result<(Vec<FoundLock>, bool)> {
         found.push((design, file));
     }
     // The first ones by name, whatever order the folder lists them in; only those are read.
-    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.sort_by_erased(|a, b| a.1.cmp(&b.1));
     if found.len() > MAX_LISTED_LOCKS {
         found.truncate(MAX_LISTED_LOCKS);
         truncated = true;

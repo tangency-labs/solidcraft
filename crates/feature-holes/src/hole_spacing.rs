@@ -13,6 +13,7 @@
 //! ([`solidcraft_kernel::affine::zone_tolerance_for_size`]).
 
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;
@@ -205,7 +206,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     let mut centre = None;
     if off_line.1.abs() <= tol {
         pattern = Pattern::Line;
-        order.sort_by(|p, q| {
+        order.sort_by_erased(|p, q| {
             let along = |k: &usize| planar.get(*k).map_or(0.0, |(x, _)| *x);
             along(p).total_cmp(&along(q))
         });
@@ -222,7 +223,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
             let angle = |k: &usize| planar.get(*k).map_or(0.0, |(x, y)| (y - y0).det_atan2(x - x0));
             let start = angle(&0);
             let turn = |k: &usize| (angle(k) - start).rem_euclid(TAU);
-            order.sort_by(|p, q| turn(p).total_cmp(&turn(q)));
+            order.sort_by_erased(|p, q| turn(p).total_cmp(&turn(q)));
             let angles: Vec<f64> = order.iter().map(turn).collect();
             let mut angles_deg: Vec<f64> = angles
                 .windows(2)

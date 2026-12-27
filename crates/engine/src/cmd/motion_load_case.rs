@@ -18,6 +18,7 @@
 //! efforts, springs and loads on that side. What the far side puts on the part is its negative.
 //! `docs/motion-load-case.md` has the equations, the export format and the assumptions.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -227,7 +228,7 @@ struct Edge {
 /// joints, and a nested occurrence no joint places with the occurrence it sits in.
 fn tie_graph(doc: &Document, all: &[joints::Joint]) -> Vec<Edge> {
     let live = || all.iter().filter(|j| !j.suppressed);
-    let jointed: BTreeSet<u64> = live().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
+    let jointed: BTreeSet<u64> = live().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect_btree_set();
     let mut edges: Vec<Edge> = live()
         .filter(|j| j.kind == JointKind::Rigid && j.a.occurrence != j.b.occurrence)
         .map(|j| Edge { joint: Some(j.id), a: j.a.occurrence, b: j.b.occurrence })
@@ -246,7 +247,7 @@ fn tie_graph(doc: &Document, all: &[joints::Joint]) -> Vec<Edge> {
 
 /// The occurrences reached from `start` without crossing edge `skip`.
 fn reach(edges: &[Edge], start: u64, skip: usize) -> BTreeSet<u64> {
-    let mut seen = BTreeSet::from([start]);
+    let mut seen = solidcraft_geom::btree_set_from([start]);
     let mut todo = vec![start];
     while let Some(at) = todo.pop() {
         for (i, e) in edges.iter().enumerate() {
@@ -632,7 +633,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 
     let part_world = joints::occurrence_world(&doc, target);
     let part = PartFrame::new(&part_world)?;
-    let part_body0 = body_of(&mass, &BTreeSet::from([target]))?;
+    let part_body0 = body_of(&mass, &solidcraft_geom::btree_set_from([target]))?;
 
     // The joints of the solve, by place.
     let infos: Vec<JointInfo> = map
@@ -721,7 +722,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             complete = false;
             continue;
         }
-        let far: BTreeSet<u64> = reach(&edges, far_end, cut).into_iter().filter(|o| members.contains(o)).collect();
+        let far: BTreeSet<u64> = reach(&edges, far_end, cut).into_iter().filter(|o| members.contains(o)).collect_btree_set();
         if far.contains(&target) {
             warnings.push(format!("rigid joint `{}`: the part is on both of its sides, so it is left out", joint.name));
             complete = false;

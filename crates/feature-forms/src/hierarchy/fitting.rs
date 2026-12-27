@@ -108,7 +108,7 @@ impl Hierarchy {
         if layout.collapse.is_some() && !original_roots {
             return Err(bad("a retained Collapse requires its original fitted charts"));
         }
-        let available: BTreeMap<_, _> = layout.paths.iter().map(|([a, b], path)| (key(*a, *b), path)).collect();
+        let available: BTreeMap<_, _> = layout.paths.iter().map(|([a, b], path)| (key(*a, *b), path)).collect_btree_map();
         let mut paths = Vec::new();
         let mut derived = Vec::with_capacity(edges.len());
         for &edge in edges {
@@ -233,7 +233,7 @@ impl Hierarchy {
         }
         let (locations, _, _) = self.locations()?;
         let uv: BTreeMap<_, _> =
-            locations.into_iter().map(|((root, u, v), id)| ((root, id), [u as f64 / GRID as f64, v as f64 / GRID as f64])).collect();
+            locations.into_iter().map(|((root, u, v), id)| ((root, id), [u as f64 / GRID as f64, v as f64 / GRID as f64])).collect_btree_map();
         let mut groups: BTreeMap<(usize, usize), BTreeSet<(usize, usize)>> = BTreeMap::new();
         for (id, leaf) in self.leaves.iter().enumerate().filter(|(_, l)| l.active) {
             let owner = *owners.get(&id).ok_or_else(|| bad("missing CAD region owner"))?;

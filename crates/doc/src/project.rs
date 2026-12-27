@@ -12,6 +12,8 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::split_curve::{self, ArcPiece, JoinedArcs};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -2931,7 +2933,7 @@ fn vertex_end_pairs(vertices: &[Vec2], candidates: &[(usize, usize, Vec2, f64)])
             }
         }
     }
-    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    pairs.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut out: Vec<(usize, usize, usize)> = Vec::new();
     for (_, vi, k, end) in pairs {
         if !out.iter().any(|&(v, pk, pe)| v == vi || (pk, pe) == (k, end)) {
@@ -3498,7 +3500,7 @@ pub fn resolve_face_indices(
     if work > 10_000_000 {
         return Err(DocError::Invalid("anchored projection aggregate work limit exceeded".into()));
     }
-    let selected: std::collections::BTreeSet<_> = indices.iter().copied().collect();
+    let selected: std::collections::BTreeSet<_> = indices.iter().copied().collect_btree_set();
     let mut section_mesh_faces = 0;
     let mut geometry = Vec::new();
     let mut edge_names = Vec::new();
@@ -4658,7 +4660,7 @@ fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names:
 fn features_named_in(doc: &Document, name: &str) -> Vec<String> {
     use crate::persistent_name::EdgeName;
     let Ok(read) = EdgeName::parse(name) else { return Vec::new() };
-    let ids: std::collections::BTreeSet<u64> = read.faces.iter().flat_map(|f| f.features()).map(|f| f.0).collect();
+    let ids: std::collections::BTreeSet<u64> = read.faces.iter().flat_map(|f| f.features()).map(|f| f.0).collect_btree_set();
     doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect()
 }
 
@@ -4951,7 +4953,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     // The innermost containing negative loop is the hole, and its immediately larger
     // containing loop must be a positive material boundary. This also allows nested holes
     // and islands without relying on producer loop ordering.
-    loops.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
+    loops.sort_by_erased(|a, b| a.0.abs().total_cmp(&b.0.abs()));
     let containing: Vec<(f64, &[solidcraft_kernel::api::body_values::UsePcurve])> =
         loops.iter().filter(|(_, edges)| loop_contains(edges, u, v)).map(|(area, edges)| (*area, edges.as_slice())).collect();
     let (&(area, edges), enclosing) = containing.split_first()?;
@@ -5130,7 +5132,7 @@ fn loop_contains(edges: &[solidcraft_kernel::api::body_values::UsePcurve], u: f6
         }
     }
     let mut inside = false;
-    cuts.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut cuts);
     let mut previous = None;
     for cut in cuts {
         if previous.is_none_or(|last| cut > last) && cut > u {
@@ -5151,7 +5153,7 @@ fn pcurve_levels(curve: &solidcraft_kernel::api::record::brep::Curve2, lo: f64, 
     };
     let mut out: Vec<_> = (0..=LEVELS).map(|i| lo + (hi - lo) * i as f64 / LEVELS as f64).collect();
     out.extend(knots.iter().copied().filter(|t| *t > lo && *t < hi));
-    out.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut out);
     out.dedup_by(|a, b| (*a - *b).abs() <= (lo.abs() + hi.abs() + 1.0) * f64::EPSILON * 8.0);
     out
 }
@@ -7079,7 +7081,7 @@ fn snap_tangent_arcs(out: &mut [LinkGeom], tol: f64) {
             }
         }
         for h in &mut hits {
-            h.sort_by(|x, y| x.0.total_cmp(&y.0));
+            h.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         }
         // Each end takes the line ending nearest it. Both ends on one line would pull the arc down
         // to a point: the end nearer that line's end keeps it, the other takes its next line.
@@ -7520,7 +7522,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let m = q.len();
             let shift = |i: usize| (i + n - 1 - c0) % (n - 1);
             let mut cs: Vec<usize> = corners.iter().map(|c| shift(*c)).filter(|c| *c > 0 && *c < m - 1).collect();
-            cs.sort_unstable();
+            cs.sort_erased();
             let mut start = 0;
             for c in cs.into_iter().chain([m - 1]) {
                 if let Some(s) = q.get(start..=c) {

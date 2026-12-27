@@ -9,6 +9,7 @@
 //!
 //! The distance stays a distance: the face is not stored with the extrude (To Object does that).
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
@@ -233,7 +234,7 @@ pub(crate) fn stops(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Stop
                 }
             }
         }
-        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        out.sort_by_erased(|a, b| a.distance.total_cmp(&b.distance));
         out
     })
 }

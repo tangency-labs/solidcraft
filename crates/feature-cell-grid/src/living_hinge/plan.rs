@@ -312,7 +312,7 @@ fn critical_vs(a: &[Vec<NearEdge>], b: &[Vec<NearEdge>]) -> Vec<f64> {
         }
     }
     vs.retain(|v| v.is_finite());
-    vs.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut vs);
     vs.dedup();
     vs
 }

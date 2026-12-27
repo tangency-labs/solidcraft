@@ -18,6 +18,8 @@ use super::surface::{Kind, Surface};
 use super::watch::Watch;
 use cad_geom::bands::{self, RunKind, chord, half_step, half_turn, rise, turn_rising_alike, two_circles};
 use cad_geom::det::DetMath;
+use solidcraft_math::sort::CollectBTree as _;
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// How many facets deep a group gives back from its boundary.
@@ -1503,7 +1505,7 @@ fn around_axis(mesh: &Mesh, piece: &[usize], s: &Surface) -> Option<usize> {
             dot(d, v).det_atan2(dot(d, u))
         })
         .collect();
-    ang.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut ang);
     let step = ANGLE_STEP.to_radians();
     let mut n = 0;
     let mut last = f64::NEG_INFINITY;
@@ -1584,7 +1586,7 @@ fn split_exact(
         free[t] = true;
     }
     let mut order = region.to_vec();
-    order.sort_by(|&a, &b| mesh.areas[b].total_cmp(&mesh.areas[a]).then(a.cmp(&b)));
+    order.sort_by_erased(|&a, &b| mesh.areas[b].total_cmp(&mesh.areas[a]).then(a.cmp(&b)));
     let mut pieces: Vec<(Vec<usize>, Surface)> = Vec::new();
     let mut covered = 0.0;
     let mut misses = 0;
@@ -1990,7 +1992,7 @@ pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch
                 }
             }
         }
-        pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        pairs.sort_by_erased(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
         let mut fillet: Option<Surface> = None;
         for (angle, a, b) in pairs {
             let ((_, oa, na), (_, ob, nb)) = (walls[a], walls[b]);
@@ -2015,7 +2017,7 @@ pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch
         // the ends' facets on it facing as the strip does, reached from the strip through each other
         let mut taken: Vec<usize> = Vec::new();
         let mut stack = groups[si].tris.clone();
-        let mut seen: BTreeMap<usize, ()> = stack.iter().map(|&t| (t, ())).collect();
+        let mut seen: BTreeMap<usize, ()> = stack.iter().map(|&t| (t, ())).collect_btree_map();
         while let Some(t) = stack.pop() {
             for e in &mesh.adjacency[t] {
                 let u = e.neighbor;
@@ -2272,7 +2274,7 @@ fn continued_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: 
     let u = perp(t);
     let w = cross(t, u);
     let mut verts: Vec<V3> = facets.iter().flat_map(|&f| (0..3).map(move |k| mesh.corner(f, k))).collect();
-    verts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+    verts.sort_by_erased(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
     verts.dedup();
     let torus = |phi: f64, ln_r: f64| {
         let n = add(scale(u, phi.det_cos()), scale(w, phi.det_sin()));
@@ -2352,7 +2354,7 @@ fn kinked_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: f64
         return None;
     }
     let mut verts: Vec<V3> = facets.iter().flat_map(|&f| (0..3).map(move |k| mesh.corner(f, k))).collect();
-    verts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+    verts.sort_by_erased(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
     verts.dedup();
     // the axis tilted by (p, q) off a0, the centre at angle r round it from c0's direction, the radius e^l, the
     // crossing o x the tube's radius along the piece's spine from j
@@ -2461,7 +2463,7 @@ fn continue_from(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], ki: us
         .chain(joined.iter())
         .flat_map(|&t| mesh.adjacency[t].iter().map(|e| e.neighbor))
         .filter(|&u| !in_piece(u) && owner[u] >= 0 && loose(groups, owner[u] as usize))
-        .collect::<std::collections::BTreeSet<usize>>()
+        .collect_btree_set()
         .into_iter()
         .collect();
     let mut seen: BTreeMap<usize, ()> = BTreeMap::new();
@@ -2870,7 +2872,7 @@ fn fillet_pieces(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, tol: f
             }
         }
     }
-    pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    pairs.sort_by_erased(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
     let mut taken = vec![false; strips.len()];
     let mut fillets: Vec<(Vec<usize>, Surface)> = Vec::new();
     for (angle, a, b) in pairs {
@@ -2968,7 +2970,7 @@ fn tangent_cylinder(mesh: &Mesh, facets: &[usize], a: (V3, V3), b: (V3, V3), axi
             })
         })
         .collect();
-    verts.sort_by(|x, y| x[0].total_cmp(&y[0]).then(x[1].total_cmp(&y[1])).then(x[2].total_cmp(&y[2])));
+    verts.sort_by_erased(|x, y| x[0].total_cmp(&y[0]).then(x[1].total_cmp(&y[1])).then(x[2].total_cmp(&y[2])));
     verts.dedup();
     let across = |v: V3| {
         let d = sub(v, p0);
@@ -3152,7 +3154,7 @@ pub fn split_patches(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], wa
             hg.freeform = Some(f);
         }
         // the group keeps its largest part (or, with none, its largest piece)
-        own.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        own.sort_by_key_erased(|p| std::cmp::Reverse(p.0.len()));
         let mut kept = false;
         for (tris, f, worst) in own {
             let typed_by = super::freeform::typed_by(f.kind);
@@ -3183,7 +3185,7 @@ pub fn split_patches(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], wa
             let near = exact_near(mesh, groups, owner, &tris, gi);
             let on = near.iter().find(|&&h| groups[h].fit.is_some_and(|f| holds(&tris, mesh, &f.surface, tol)));
             if let Some(&h) = on {
-                let give: BTreeMap<usize, usize> = tris.iter().map(|&t| (t, h)).collect();
+                let give: BTreeMap<usize, usize> = tris.iter().map(|&t| (t, h)).collect_btree_map();
                 hand_over(mesh, groups, owner, &give);
                 continue;
             }

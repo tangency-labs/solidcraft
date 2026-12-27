@@ -3,6 +3,7 @@
 //! or a session: each agent found is asked for `--version` (with a time limit), and whether it
 //! looks logged in comes only from whether its own credentials file exists.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -250,7 +251,7 @@ fn search_dirs_in(var: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> Vec<
             let mut v: Vec<(Option<(u64, u64, u64)>, PathBuf)> =
                 rd.flatten().map(|e| (e.file_name().to_str().and_then(node_version), e.path().join("bin"))).collect();
             // Newest version first by number (v22 before v8); a folder that isn't a version goes last.
-            v.sort_by(|a, b| b.cmp(a));
+            v.sort_by_erased(|a, b| b.cmp(a));
             dirs.extend(v.into_iter().take(64).map(|(_, p)| p));
         }
     }

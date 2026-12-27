@@ -52,6 +52,7 @@
 //! notice. Past the standard's own limit for a proud end the notice names it (Q135).
 
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use solidcraft_kernel::bead::End;
@@ -1024,7 +1025,7 @@ fn edge_weld_laid(
         low = low.min(l);
         thinnest = spans.iter().fold(thinnest, |m, s| m.min(s.1 - s.0));
         let mut sorted = spans.clone();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        sorted.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         for pair in sorted.windows(2) {
             gap = gap.max(pair[1].0 - pair[0].1);
             overlap = overlap.max(pair[0].1 - pair[1].0);
@@ -1314,7 +1315,7 @@ fn stack_at(plates: &[EdgePlate], at: [f64; 3], s: [f64; 3], n: [f64; 3], far: f
         let mut missing = None;
         for (i, p) in plates.iter().enumerate() {
             let mut hits: Vec<f64> = p.body.face_hits_by_ray(from, s)?.iter().map(|h| h.distance - far).collect();
-            hits.sort_by(f64::total_cmp);
+            solidcraft_math::sort_f64(&mut hits);
             // (a ray along the seam of two faces, where a bend meets its leg or at a hem's fold,
             // hits the sheet's face twice at one place: one crossing, the ray inside on one side of
             // it only. A ray grazing an edge, in and out at one place, keeps both hits: dropping one

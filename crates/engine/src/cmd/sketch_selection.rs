@@ -6,6 +6,7 @@
 //! ([`kinds_fit`]: two lines for Parallel, a circle or arc for Concentric…), so a menu offers only
 //! constraints that apply. The commands still validate the geometry.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
@@ -170,7 +171,7 @@ fn params_with_axes(
                 }
             })
             .collect::<Option<_>>()?;
-        let unique: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        let unique: std::collections::BTreeSet<_> = ids.iter().copied().collect_btree_set();
         (unique.len() == ids.len()).then_some(ids)
     };
     let selected_curve_operands = |minimum: usize| -> Option<Vec<Value>> {

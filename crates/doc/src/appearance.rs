@@ -3,6 +3,8 @@
 //! a component's over the physical material's look; a body with none of these keeps the colour
 //! it was imported with.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -372,7 +374,7 @@ impl Document {
                 }
                 // Legacy ownership can refer to a feature. Index it once, rather
                 // than scanning the timeline for each body of a large component.
-                let features: BTreeMap<_, _> = self.features.iter().rev().map(|f| (f.id, f.component)).collect();
+                let features: BTreeMap<_, _> = self.features.iter().rev().map(|f| (f.id, f.component)).collect_btree_map();
                 let owner = |b: &&crate::ModelBody| {
                     if b.transferred || b.source_name.is_some() {
                         b.component
@@ -824,7 +826,7 @@ fn seam_adjacency(b: &crate::ModelBody) -> HashMap<usize, Vec<usize>> {
 /// seams (`seam_adj`).
 fn seam_joined(seam_adj: &HashMap<usize, Vec<usize>>, candidates: &[usize], mut group: Vec<usize>) -> Vec<usize> {
     if group.is_empty() || seam_adj.is_empty() {
-        group.sort_unstable();
+        group.sort_erased();
         return group;
     }
     let wanted: std::collections::HashSet<usize> = candidates.iter().copied().collect();
@@ -839,7 +841,7 @@ fn seam_joined(seam_adj: &HashMap<usize, Vec<usize>>, candidates: &[usize], mut 
             }
         }
     }
-    group.sort_unstable();
+    group.sort_erased();
     group
 }
 
@@ -852,7 +854,7 @@ fn near_seam_pieces(b: &crate::ModelBody, seam_adj: &HashMap<usize, Vec<usize>>,
     }
     let face_count = b.body.face_count();
     let mut candidates: Vec<usize> = hits.iter().copied().filter(|&face| face < face_count).collect();
-    candidates.sort_unstable();
+    candidates.sort_erased();
     candidates.dedup();
     let hit_within = |tolerance: f64| candidates.iter().copied().find(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some());
     let size = b.body.size();
@@ -879,7 +881,7 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     }
     let face_count = b.body.face_count();
     let mut candidates: Vec<usize> = hits.iter().copied().filter(|&face| face < face_count).collect();
-    candidates.sort_unstable();
+    candidates.sort_erased();
     candidates.dedup();
     let hit_within = |tolerance: f64| candidates.iter().copied().find(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some());
     // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
@@ -892,7 +894,7 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
 /// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
 fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
     if group.is_empty() || hits.iter().all(|h| group.contains(h)) {
-        group.sort_unstable();
+        group.sort_erased();
         return group;
     }
     let relevant: std::collections::HashSet<usize> = hits.iter().chain(&group).copied().collect();
@@ -921,7 +923,7 @@ fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<us
             }
         }
     }
-    group.sort_unstable();
+    group.sort_erased();
     group
 }
 
@@ -952,13 +954,13 @@ pub fn one_face_at(b: &crate::ModelBody, p: Vec3) -> Result<usize, Vec<usize>> {
         .filter_map(|face| b.body.closest_to_point(&[face], &[], at).ok().flatten().map(|c| (c.distance, face)))
         .filter(|&(d, _)| d <= reach)
         .collect();
-    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    near.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let Some(&(nearest, face)) = near.first() else { return Err(Vec::new()) };
     let mut tied: Vec<usize> = near.iter().take_while(|(d, _)| *d - nearest <= tolerance).map(|&(_, f)| f).collect();
     if tied.len() == 1 {
         return Ok(face);
     }
-    tied.sort_unstable();
+    tied.sort_erased();
     Err(tied)
 }
 

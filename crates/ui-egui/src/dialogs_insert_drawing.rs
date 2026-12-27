@@ -574,7 +574,7 @@ fn params(p: &Place) -> Result<serde_json::Map<String, Value>, String> {
     if !p.angle.is_finite() {
         return Err("the angle must be a number".into());
     }
-    let mut params = serde_json::Map::from_iter([
+    let mut params = solidcraft_engine::geom::json_map_from([
         ("at".into(), json!([p.x, p.y])),
         ("scale".into(), json!(p.scale)),
         ("angle".into(), json!(p.angle)),

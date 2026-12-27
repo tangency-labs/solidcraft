@@ -7,6 +7,7 @@
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
 use cad_geom::sketch::{outline_bends, outline_turns, turns_in_within};
+use solidcraft_math::SliceSort as _;
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -839,7 +840,7 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
         if rips.is_empty() {
             continue;
         }
-        rips.sort_by(|x, y| x.0.total_cmp(&y.0));
+        rips.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         let mut stretches: Vec<Stretch> = Vec::new();
         for (i, (_, e, joint, cut)) in rips.iter().enumerate() {
             stretches.push(cut.iter().map(|c| (*c, EdgeFrom::Rip(*joint))).collect());
@@ -1253,7 +1254,7 @@ fn roots(b: &[f64], size: f64) -> Vec<f64> {
         todo.push((right, mid, hi, depth + 1));
         todo.push((left, lo, mid, depth + 1));
     }
-    out.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut out);
     out.dedup();
     out
 }

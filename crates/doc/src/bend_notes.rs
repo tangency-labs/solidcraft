@@ -9,6 +9,7 @@
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_sheet_metal::flat::{round_axis, same_axis};
+use solidcraft_geom::SliceSort as _;
 
 use crate::Document;
 use crate::eval::{Model, ModelState};
@@ -98,7 +99,7 @@ impl Document {
             .filter_map(|note| self.noted_bend(model, note, &bends).ok())
             .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info, scale, digits, words)))
             .collect();
-        texts.sort_by_key(|(index, _)| *index);
+        texts.sort_by_key_erased(|(index, _)| *index);
         texts.dedup_by_key(|(index, _)| *index);
         texts
     }

@@ -12,6 +12,7 @@
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::SliceSort as _;
 
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 use crate::union_find::{find, union};
@@ -266,7 +267,7 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
                 }
             }
         }
-        place_ends.sort_unstable();
+        place_ends.sort_erased();
         for (p, target) in past {
             let g = find(&mut group, p);
             let at_place = &place_ends[place_ends.partition_point(|e| e.0 < g)..place_ends.partition_point(|e| e.0 <= g)];
@@ -291,7 +292,7 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
     if free.is_empty() {
         return EndReport::default();
     }
-    free.sort_by(|a, b| a.2.x.total_cmp(&b.2.x));
+    free.sort_by_erased(|a, b| a.2.x.total_cmp(&b.2.x));
     // What each free end touches: another curve's end first, else another curve's span.
     let mut touch: Vec<Option<EndTouch>> = vec![None; free.len()];
     for (ci, c) in sk.curves.iter().enumerate() {
@@ -357,9 +358,9 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
         };
         report.untied.push(UntiedEnd { point: p, curve, touches });
     }
-    report.open.sort_unstable();
+    report.open.sort_erased();
     report.open.dedup();
-    report.untied.sort_by_key(|u| u.point);
+    report.untied.sort_by_key_erased(|u| u.point);
     report.untied.dedup_by_key(|u| u.point);
     report
 }

@@ -13,6 +13,7 @@
 //! by the engine: by the view, or before a command that moves or solves parts where no view
 //! draws them).
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +31,7 @@ impl Document {
         if record.suppressed {
             return BTreeSet::new();
         }
-        let mut parts: BTreeSet<String> = record.settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
+        let mut parts: BTreeSet<String> = record.settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect_btree_set();
         if let Ok(touched) = self.weld_touches.lock()
             && let Some(more) = touched.get(&record.id)
         {
@@ -51,7 +52,7 @@ impl Document {
     /// them, each with the id of the weld that ties it in. Empty when none of them is welded.
     pub fn welded_to(&self, bodies: &[String]) -> Vec<(String, u64)> {
         let ties: Vec<(BTreeSet<String>, u64)> = self.welds.iter().map(|w| (self.weld_parts(w), w.id)).filter(|(p, _)| p.len() > 1).collect();
-        let mut reached: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+        let mut reached: BTreeSet<&str> = bodies.iter().map(String::as_str).collect_btree_set();
         let mut out = Vec::new();
         loop {
             let mut grew = false;
@@ -81,8 +82,9 @@ impl Document {
         if self.welds.is_empty() || self.occurrences.is_empty() {
             return Vec::new();
         }
-        let placed: BTreeMap<String, Vec<u64>> = self.body_frames_with_source(st).into_iter().map(|(world, _, _, path, _)| (world, path)).collect();
-        let worlds: BTreeMap<Vec<u64>, crate::Mat> = self.placements().into_iter().map(|(_, path, m)| (path, m)).collect();
+        let placed: BTreeMap<String, Vec<u64>> =
+            self.body_frames_with_source(st).into_iter().map(|(world, _, _, path, _)| (world, path)).collect_btree_map();
+        let worlds: BTreeMap<Vec<u64>, crate::Mat> = self.placements().into_iter().map(|(_, path, m)| (path, m)).collect_btree_map();
         // a side's anchor, what it is inside, and the world of the part it holds: the copy's own
         // placement where it is inside another copy than the first
         let side = |path: &Vec<u64>| {
@@ -93,11 +95,11 @@ impl Document {
             };
             (anchor, inside, world)
         };
-        let taken: BTreeSet<u64> = self.assembly.joints.iter().chain(held).map(|j| j.id).collect();
+        let taken: BTreeSet<u64> = self.assembly.joints.iter().chain(held).map(|j| j.id).collect_btree_set();
         let mut next = u64::MAX;
         let mut out = Vec::new();
         for weld in &self.welds {
-            let paths: BTreeSet<&Vec<u64>> = self.weld_parts(weld).iter().filter_map(|b| placed.get(b)).collect();
+            let paths: BTreeSet<&Vec<u64>> = self.weld_parts(weld).iter().filter_map(|b| placed.get(b)).collect_btree_set();
             let mut each = paths.into_iter().map(&side);
             let Some((a, a_inside, a_world)) = each.next() else { continue };
             let Some(from_a) = mat_inverse(&a_world) else { continue };

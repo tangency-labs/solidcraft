@@ -201,7 +201,7 @@ pub fn section_hatch(view_proj: &crate::Mat4, n: Vec3, index: usize, w: f64, h: 
 /// RGBA pixels (`w × h`) to PNG bytes.
 pub fn png(w: usize, h: usize, rgba: Vec<u8>) -> Option<Vec<u8>> {
     let img = image::RgbaImage::from_raw(u32::try_from(w).ok()?, u32::try_from(h).ok()?, rgba)?;
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
-    Some(buf.into_inner())
+    let mut buf = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut buf)).ok()?;
+    Some(buf)
 }

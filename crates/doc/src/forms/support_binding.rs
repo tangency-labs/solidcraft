@@ -3,8 +3,10 @@ use super::{BoundarySupport, invalid};
 use crate::forms::association::{NamedEdge, SupportRef};
 use crate::{ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_kernel::api::Vec3;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,7 +146,7 @@ impl BoundaryBinding {
         if name_bytes.is_none_or(|bytes| bytes > 1_048_576) {
             return Err(invalid("support identity text budget exceeded"));
         }
-        if self.curves.iter().map(|c| &c.edge.name).collect::<BTreeSet<_>>().len() != self.curves.len()
+        if self.curves.iter().map(|c| &c.edge.name).collect_btree_set().len() != self.curves.len()
             || self.curves.iter().any(|c| {
                 !names_valid(&c.start)
                     || !names_valid(&c.end)
@@ -187,8 +189,8 @@ impl BoundaryBinding {
             for name in curve.start.iter_mut().chain(&mut curve.end) {
                 *name = crate::remap_topology(name, features, bodies);
             }
-            curve.start.sort();
-            curve.end.sort();
+            curve.start.sort_erased();
+            curve.end.sort_erased();
             if let Some(vertices) = &mut curve.endpoint_vertices {
                 for name in vertices {
                     *name = crate::remap_topology(name, features, bodies);
@@ -258,7 +260,7 @@ impl BoundaryBinding {
                 }
                 key.push(name.clone());
             }
-            key.sort();
+            key.sort_erased();
             Ok(key)
         };
         let curves = support

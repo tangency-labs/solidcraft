@@ -1,5 +1,6 @@
 //! Typed remapping of assembly relationships for an independent component-tree copy.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::Document;
@@ -171,7 +172,7 @@ fn unique_ids(ids: impl Iterator<Item = u64>) -> Result<u64> {
 }
 
 fn validate_map<K: Ord, V: Ord>(map: &BTreeMap<K, V>) -> Result<()> {
-    if map.len() > MAX_RECORDS || map.values().collect::<BTreeSet<_>>().len() != map.len() {
+    if map.len() > MAX_RECORDS || map.values().collect_btree_set().len() != map.len() {
         return Err(invalid("copy maps exceed their budget or contain duplicate destinations"));
     }
     Ok(())
@@ -332,7 +333,7 @@ pub(super) fn clone_assembly_with_joint_ids(
             return Err(invalid("invalid or excessive body identity map"));
         }
     }
-    let available: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.id).chain(std::iter::once(0)).collect();
+    let available: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.id).chain(std::iter::once(0)).collect_btree_set();
     if occurrences.values().any(|id| !available.contains(id)) {
         return Err(invalid("copy occurrence map points to a missing occurrence"));
     }
@@ -373,7 +374,7 @@ pub(super) fn clone_assembly_with_joint_ids(
         .filter_map(|link| link.tree.as_ref())
         .flat_map(|tree| tree.flexible.values())
         .flat_map(|joints| joints.values().copied())
-        .collect();
+        .collect_btree_set();
     for old in source.assembly.joints.iter().filter(|old| !linked.contains(&old.id)) {
         if !occurrences.contains_key(&old.a.occurrence) && !occurrences.contains_key(&old.b.occurrence) {
             continue;

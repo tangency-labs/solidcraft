@@ -39,6 +39,7 @@ cadir = ["solidcraft-engine/cadir", "solidcraft-ui-egui/cadir"]
 [dependencies]
 solidcraft-engine = { workspace = true }
 solidcraft-engine-app = { workspace = true }
+solidcraft-math = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
 # The window device's request (`window_device_request`).

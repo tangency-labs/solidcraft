@@ -9,6 +9,7 @@ use solidcraft_feature_forms::{
     pipe_network::{BuiltPipe, PathEdge, PipeSettings},
     profile_extrusion::ExtrudeSettings,
 };
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -176,7 +177,7 @@ impl PipeSource {
                 if sketch.0 == 0
                     || curves.is_empty()
                     || curves.iter().any(|id| id.is_empty() || id.len() > 1024 || id.contains('\0'))
-                    || curves.iter().collect::<BTreeSet<_>>().len() != curves.len()
+                    || curves.iter().collect_btree_set().len() != curves.len()
                 {
                     return Err(invalid("a Form's sketch source needs 1..128 distinct bounded curve identities"));
                 }

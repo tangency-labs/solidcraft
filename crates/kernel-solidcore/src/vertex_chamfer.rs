@@ -13,6 +13,7 @@ use crate::{KernelError, Result};
 use solidcore_ops::vertex_chamfer::{Corner, CornerEdge, plan};
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
+use solidcraft_math::SliceSort as _;
 
 /// How far from its vertex a pick may lie, as a share of the body's size.
 const REACH: f64 = 1e-3;
@@ -137,7 +138,7 @@ fn cut_corner(body: &Body, cut: &solidcore_ops::vertex_chamfer::Cut, edges: Opti
         .map(|f| {
             let made = f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 1, .. }));
             let mut origins: Vec<FaceOrigin> = f.origins.into_iter().flat_map(map).collect();
-            origins.sort_unstable();
+            origins.sort_erased();
             origins.dedup();
             let change = if made && origins.iter().all(|o| matches!(o, FaceOrigin::Edge { .. })) { Change::Generated } else { f.change };
             FaceProv { origins, change }

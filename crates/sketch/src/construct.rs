@@ -40,6 +40,7 @@
 //! group's axis as a pair of points at its length. A circle's radius set by its dimensions, or
 //! by the group it belongs to, is seeded too.
 
+use solidcraft_geom::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::Vec2;
@@ -258,10 +259,10 @@ impl Propagation<'_> {
     /// placed, nor is any candidate related to it (the decomposition may have built it on the
     /// miss).
     fn consistent(&self, candidates: &[(usize, Vec2)]) -> Vec<(usize, Vec2)> {
-        let by_point: BTreeMap<usize, Vec2> = candidates.iter().copied().filter(|(i, at)| self.is_free(*i) && in_range(*at)).collect();
+        let by_point: BTreeMap<usize, Vec2> = candidates.iter().copied().filter(|(i, at)| self.is_free(*i) && in_range(*at)).collect_btree_map();
         let at = |i: usize| self.anchors.get(i).copied().flatten().or(by_point.get(&i).copied());
         let view = View { at: &at, oriented: true };
-        let mut dropped: BTreeSet<usize> = by_point.iter().filter(|(i, x)| !self.reading.holds(**i, **x, &view)).map(|(i, _)| *i).collect();
+        let mut dropped: BTreeSet<usize> = by_point.iter().filter(|(i, x)| !self.reading.holds(**i, **x, &view)).map(|(i, _)| *i).collect_btree_set();
         let mut cascade: Vec<usize> = dropped.iter().copied().collect();
         while let Some(i) = cascade.pop() {
             for o in self.reading.neighbours(i) {

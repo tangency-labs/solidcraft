@@ -16,6 +16,7 @@
 //! when several edges bound the same faces, the one between its ends' vertices. Anything those do
 //! not decide is left out and listed, never guessed.
 
+use solidcraft_math::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
@@ -168,7 +169,8 @@ impl<'a> Found<'a> {
     /// vertex or several are there.
     fn vertex(&self, point: u64) -> Option<(usize, u32)> {
         let at = self.vertex_points.get(&point)?;
-        let file_faces: BTreeSet<u64> = self.vertex_edges.get(&point)?.iter().filter_map(|c| self.edge_faces.get(c)).flatten().copied().collect();
+        let file_faces: BTreeSet<u64> =
+            self.vertex_edges.get(&point)?.iter().filter_map(|c| self.edge_faces.get(c)).flatten().copied().collect_btree_set();
         let mut found = None;
         for (b, body) in self.bodies.iter().enumerate() {
             if !body.face_origin.iter().any(|f| file_faces.contains(f)) {
@@ -197,7 +199,7 @@ impl<'a> Found<'a> {
         let mut candidates = Vec::new();
         for (b, body) in self.bodies.iter().enumerate() {
             for (e, edge) in body.body.record().edges.iter().enumerate() {
-                let origins: BTreeSet<u64> = edge.uses.iter().filter_map(|u| body.face_origin.get(u.face as usize).copied()).collect();
+                let origins: BTreeSet<u64> = edge.uses.iter().filter_map(|u| body.face_origin.get(u.face as usize).copied()).collect_btree_set();
                 if !edge.uses.is_empty() && origins == *file_faces {
                     if body_at.is_some_and(|at| at != b) {
                         return None;
@@ -218,7 +220,8 @@ impl<'a> Found<'a> {
         }
         let record = self.bodies.get(b)?.body.record();
         let ends: BTreeSet<u32> = [start, end].into();
-        let mut matching = candidates.into_iter().filter(|e| record.edges.get(*e).is_some_and(|edge| BTreeSet::from(edge.vertices) == ends));
+        let mut matching =
+            candidates.into_iter().filter(|e| record.edges.get(*e).is_some_and(|edge| solidcraft_math::btree_set_from(edge.vertices) == ends));
         match (matching.next(), matching.next()) {
             (Some(e), None) => Some((b, e)),
             _ => None,
@@ -268,7 +271,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
         }
     }
     let derived_from: BTreeMap<u64, u64> =
-        named("SHAPE_ASPECT_DERIVING_RELATIONSHIP").filter_map(|(_, r)| Some((ref_at(r, 2)?, ref_at(r, 3)?))).collect();
+        named("SHAPE_ASPECT_DERIVING_RELATIONSHIP").filter_map(|(_, r)| Some((ref_at(r, 2)?, ref_at(r, 3)?))).collect_btree_map();
     // The groups with members, found once: many tolerances can share one feature. A group can name
     // faces of its own beside its members': never only a part of it.
     let is_member = |id: &u64| ex.get(*id).is_some_and(|m| !m.has("DATUM"));

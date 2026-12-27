@@ -9,6 +9,7 @@
 use super::lattice::Lattice;
 use super::near::outside;
 use super::{GRAZE, HingeClip, HingeSlot, LivingHingePlan, LivingHingeSpec, SlotKind};
+use solidcraft_math::SliceSort as _;
 
 /// One stretch of material along a row, in `u`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,7 +93,7 @@ pub fn plan_rows_zoned(
                 }
             }
         }
-        pieces.sort_by(|a, b| a.a0.total_cmp(&b.a0));
+        pieces.sort_by_erased(|a, b| a.a0.total_cmp(&b.a0));
         pull_apart(spec, &mut pieces);
         for piece in pieces {
             if keeps(spec, &piece) {
@@ -202,7 +203,7 @@ fn one_claim_per_slot<'a>(spec: &LivingHingeSpec, lattice: &Lattice, k: i64, row
             }
         }
     }
-    all.sort_by_key(|claim| claim.0);
+    all.sort_by_key_erased(|claim| claim.0);
     let mut out = Vec::new();
     for group in all.chunk_by(|a, b| a.0 == b.0) {
         // A hole: the upper end of span i and the lower end of span i + 1, nearest the centre first.

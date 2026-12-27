@@ -1,6 +1,7 @@
 //! Sheet metal reads a modelled thread through a plate as a plain hole at the thread's crest
 //! (#24786): the sheet has no thread, so the part converts and its flat shows the hole.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -235,7 +236,7 @@ fn hole_of(b: &Body, kinds: &[Option<FaceSurface>], mut faces: Vec<usize>, rims:
     if !(hi - lo > tol) {
         return None;
     }
-    faces.sort_unstable();
+    faces.sort_erased();
     let past = ((hi - lo) * 1e-3).max(10.0 * tol);
     let hole = ThreadedHole { faces, origin, axis, crest, root, span: (lo, hi), past };
     let open = [lo - hole.margin(), 0.5 * (lo + hi), hi + hole.margin()]

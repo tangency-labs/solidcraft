@@ -12,6 +12,7 @@ use super::mesh::Mesh;
 use super::paint::Group;
 use super::surface::Surface;
 use cad_geom::det::DetMath;
+use solidcraft_math::sort::SliceSort as _;
 
 /// One run of rounds. `raw` is each round's own spine as fitted, in order along the run; `points` is the run
 /// aligned (align): one radius, and its rounds' ends met at the midpoints of the gaps between them, so one line.
@@ -157,7 +158,7 @@ fn spine_of(mesh: &Mesh, tris: &[usize], s: &Surface) -> Option<(Vec<V3>, bool, 
                     (norm(r) > 0.0).then(|| dot(r, w).det_atan2(dot(r, u)))
                 })
                 .collect();
-            angles.sort_by(|a, b| a.total_cmp(b));
+            angles.sort_by_erased(|a, b| a.total_cmp(b));
             angles.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
             let (&first, &last) = (angles.first()?, angles.last()?);
             // the widest gap between the angles round the circle: the arc is the rest

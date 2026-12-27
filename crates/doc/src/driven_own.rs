@@ -6,6 +6,7 @@
 //! input of the sketch (a point placed by expressions, a pattern, a text, an equation curve, a
 //! 3D dimension) that uses one of its own driven dimensions.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_sketch::{Analysis, Hold, Sketch, SolveReport};
@@ -31,12 +32,12 @@ fn measured(sk: &Sketch) -> BTreeMap<String, Value> {
             let v = v.filter(|v| v.is_finite())?;
             Some((name.to_string(), if is_angle { Value::angle(v) } else { Value::length(v) }))
         })
-        .collect()
+        .collect_btree_map()
 }
 
 /// Every parameter's name and the names its expression refers to.
 pub(crate) fn reference_map(doc: &Document) -> BTreeMap<String, Vec<String>> {
-    doc.all_param_exprs().into_iter().map(|(name, e, _)| (name, expr::references(&e))).collect()
+    doc.all_param_exprs().into_iter().map(|(name, e, _)| (name, expr::references(&e))).collect_btree_map()
 }
 
 /// The names `start` reaches through parameter expressions, `start` included.
@@ -58,7 +59,7 @@ pub(crate) fn reached<'a>(refs: &BTreeMap<String, Vec<String>>, start: impl Into
 /// (constraint index, the dimension's parameter, the driven dimension's name). Its other inputs
 /// may not use one: the refusal is the error.
 pub(crate) fn own_users(sk: &Sketch, refs: &BTreeMap<String, Vec<String>>) -> std::result::Result<Vec<(usize, String, String)>, String> {
-    let own: BTreeSet<&str> = sk.driven_dimensions().into_iter().map(|(_, name, _, _)| name).collect();
+    let own: BTreeSet<&str> = sk.driven_dimensions().into_iter().map(|(_, name, _, _)| name).collect_btree_set();
     if own.is_empty() {
         return Ok(Vec::new());
     }
@@ -147,7 +148,7 @@ fn find_loop<'a>(edges: &BTreeMap<&'a str, Vec<(&'a str, &'a str)>>) -> Option<V
         // the way.
         let mut frames: Vec<(&str, usize)> = vec![(start, 0)];
         let mut taken: Vec<(&str, &str, &str)> = Vec::new();
-        let mut on_way: BTreeSet<&str> = BTreeSet::from([start]);
+        let mut on_way: BTreeSet<&str> = solidcraft_geom::btree_set_from([start]);
         while let Some(&(node, i)) = frames.last() {
             let out = edges.get(node).map_or(&[][..], Vec::as_slice);
             match out.get(i) {
@@ -261,13 +262,13 @@ impl Document {
         if let Some((_, why)) = self_dependence(sk, &users) {
             return Err(DocError::Expr(why));
         }
-        let used: BTreeSet<&str> = users.iter().map(|(_, _, d)| d.as_str()).collect();
+        let used: BTreeSet<&str> = users.iter().map(|(_, _, d)| d.as_str()).collect_btree_set();
         let mut vals = vals.clone();
         // An expression that failed with what the driven dimensions measured on the last pass: it
         // may only be waiting for another one to settle, so it is the error only once they have.
         let mut failed: Option<String> = None;
         for pass in 1..=MAX_PASSES {
-            let now: BTreeMap<String, Value> = measured(sk).into_iter().filter(|(n, _)| used.contains(n.as_str())).collect();
+            let now: BTreeMap<String, Value> = measured(sk).into_iter().filter(|(n, _)| used.contains(n.as_str())).collect_btree_map();
             let stale = now.iter().any(|(n, v)| vals.get(n).is_none_or(|w| !close(w.v, v.v)));
             if !stale || !report.ok() || !report.keeps_orientation() {
                 return match failed {

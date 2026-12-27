@@ -11,6 +11,7 @@
 //! sections with the same faces under their legs make a segment; [`fit`] turns each of a
 //! segment's curves into one edge; [`shell`] lays the faces out for the kernel's sewing.
 
+use solidcraft_geom::SliceSort as _;
 mod fit;
 mod section;
 mod shell;
@@ -1379,7 +1380,7 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
         if near.is_empty() {
             continue;
         }
-        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        near.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
         let near: Vec<Vec3> = near.into_iter().map(|(_, p)| p).collect();
         // The part with its hollow closed; where that cannot be made, the part as it is (its
         // wall still cuts the bead, what lies in its hollow stays, and the notice says so; the

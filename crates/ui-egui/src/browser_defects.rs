@@ -1,7 +1,8 @@
 //! A body or component whose geometry came in from an import with flaws: the warning mark at
 //! the end of its Browser row and what its tooltip says (`solidcraft_doc::import_defects`). A body
 //! whose flaws leave nothing to do has the tooltip alone.
-use std::collections::{BTreeMap, BTreeSet};
+use solidcraft_engine::geom::CollectBTree as _;
+use std::collections::BTreeMap;
 
 use solidcraft_engine::doc::import_defects;
 use solidcraft_engine::doc::kernel::ImportIssue;
@@ -31,12 +32,12 @@ pub(crate) fn component_tips(doc: &Document, model: &Model) -> BTreeMap<u64, Sta
         .into_iter()
         .filter_map(|(id, issues)| {
             let name = &doc.components.iter().find(|c| c.id == id)?.name;
-            let parts = issues.iter().map(|i| i.item).collect::<BTreeSet<_>>().len();
+            let parts = issues.iter().map(|i| i.item).collect_btree_set().len();
             let key = if parts == 1 { "browser.defect_lost_one" } else { "browser.defect_lost_other" };
             let warning = solidcraft_ui_text::format(key, &[("count", &parts.to_string())]);
             Some((id, tip(name, warning, &issues)))
         })
-        .collect()
+        .collect_btree_map()
 }
 
 /// The row's name, the sentence, then each note as the import words it.

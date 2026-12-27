@@ -8,7 +8,10 @@
 //! or note points at a face it made, by the saved names ([`Timeline::covers`]), and whether a view
 //! draws one. Nothing is changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use cad_values::Vec2;
@@ -78,7 +81,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // In sheet order, then by the record each names: ids decode, as every finding's came from one.
     let at = |id: &str| ids::decode(id).and_then(|id| d.sheets.iter().position(|sheet| sheet.id == id));
     let key = |f: &Finding| (at(&f.sheet), ids::decode(&f.object.id), f.kind, f.cell.clone(), f.field.clone(), f.item.clone());
-    findings.sort_by_cached_key(key);
+    findings.sort_by_cached_key_erased(key);
     let counts = FindingKind::ALL
         .iter()
         .copied()
@@ -118,7 +121,7 @@ fn object(kind: CheckedKind, id: u64) -> CheckedObject {
 /// with the model, what it shows as it last was, and what lies outside it or overlaps another view.
 fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> {
     let outside = outside_sheet(d, sheet, &shown, CHECK)?;
-    let own: BTreeMap<u64, u64> = shown.dimensions.iter().map(|state| (state.dimension, state.view)).collect();
+    let own: BTreeMap<u64, u64> = shown.dimensions.iter().map(|state| (state.dimension, state.view)).collect_btree_map();
     let mut out: Vec<Finding> = shown.views.iter().filter_map(|view| view_finding(sheet, view)).collect();
     let dimensions =
         shown.dimensions.into_iter().filter_map(|state| status_finding(sheet, object(CheckedKind::Dimension, state.dimension), state.status));
@@ -171,7 +174,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         .filter(|placed| placed.kind == ObjectKind::View)
         .filter_map(|placed| placed.boundary_mm.map(|boundary| (placed.object, boundary)))
         .collect();
-    views.sort_unstable_by_key(|(view, _)| *view);
+    views.sort_by_key_erased(|(view, _)| *view);
     for (view, boundary) in &views {
         let peers: Vec<_> = views
             .iter()
@@ -339,7 +342,7 @@ pub(super) fn outside_sheet(d: &Drawing, sheet: u64, shown: &SheetScene, cmd: &s
         }
     }
     // By the record each names, as the check lists them; a view's two findings keep their order.
-    out.sort_by_cached_key(|f| ids::decode(&f.object.id));
+    out.sort_by_cached_key_erased(|f| ids::decode(&f.object.id));
     Ok(out)
 }
 
@@ -471,7 +474,11 @@ fn overfull(d: &Drawing, sheet: &Sheet, cells: &[CellText]) -> BTreeSet<String> 
     // A block with no layout is a drawing's own error, which `Drawing::validate` names.
     let Some((block, placed)) = sheet.title_block.as_ref().zip(d.sheet_title_block_layout(sheet).ok().flatten()) else { return BTreeSet::new() };
     let laid = title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), cells, &d.language, d.dates, d.prints_as_saved);
-    laid.notes.into_iter().filter(|(_, note)| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))).map(|(cell, _)| cell).collect()
+    laid.notes
+        .into_iter()
+        .filter(|(_, note)| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong)))
+        .map(|(cell, _)| cell)
+        .collect_btree_set()
 }
 
 /// Why a mass is empty, by the bodies that have no material to weigh them by: nothing when each has one.
@@ -584,7 +591,7 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
         let Some(symbol) = d.symbols.by_id(placed.symbol) else { continue };
         let empty = title_block_text::with_values(s, &mut tree, d, at, symbol.texts(), |values| {
             let values = Values { answers: Some(&placed.answers), ..*values };
-            symbol.texts().flat_map(|content| values.empty_fields(content)).collect::<BTreeSet<_>>()
+            symbol.texts().flat_map(|content| values.empty_fields(content)).collect_btree_set()
         });
         for field in empty {
             let why = format!("{field} has no value");

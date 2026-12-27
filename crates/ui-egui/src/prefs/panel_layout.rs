@@ -1,6 +1,7 @@
 //! Registered panel arrangements, edited live under the Preferences snapshot.
 use egui::{Align2, FontId, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use serde_json::json;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::panels::{Layout, SectionLocation, Zone, commands};
 
 use crate::SolveApp;
@@ -121,7 +122,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut Ui) {
 fn workspace_selector(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView) {
     let t = Tokens::get();
     let mut workspaces: Vec<_> = view.workspaces.iter().collect();
-    workspaces.sort_by_key(|workspace| {
+    workspaces.sort_by_key_erased(|workspace| {
         ["modelling", "sketch", "render", "review", "classic"].iter().position(|suffix| workspace.title_key.ends_with(*suffix)).unwrap_or(5)
     });
     let labels: Vec<_> = workspaces.iter().map(|workspace| app.tr_by_id(&workspace.title_key).to_owned()).collect();

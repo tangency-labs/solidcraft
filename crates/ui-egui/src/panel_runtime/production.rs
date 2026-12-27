@@ -1,4 +1,6 @@
 //! Bind the shared host to existing application content, without owning that content.
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -1152,7 +1154,7 @@ pub(crate) fn sync_production_visibility(app: &mut crate::SolveApp) -> PanelResu
     }
     if !mutations.is_empty() {
         // Closes first: History and the 2D Timeline swap places in the one bottom row.
-        mutations.sort_by_key(|mutation| !matches!(mutation, Mutation::Close { .. }));
+        mutations.sort_by_key_erased(|mutation| !matches!(mutation, Mutation::Close { .. }));
         refresh_production(app)?;
         app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations })?;
     }
@@ -1506,7 +1508,7 @@ fn registry() -> PanelResult<PanelRegistry> {
         let sketch = product == Product::SketchOptions;
         let bom = product == Product::Bom;
         let library = product == Product::PartsLibrary;
-        let mut allowed_zones = [Zone::Left, Zone::Right, Zone::Floating].into_iter().collect::<std::collections::BTreeSet<_>>();
+        let mut allowed_zones = [Zone::Left, Zone::Right, Zone::Floating].into_iter().collect_btree_set();
         let shots = product == Product::RenderShots;
         let two_d = product == Product::Timeline2d;
         if history || shots || two_d {
@@ -1704,10 +1706,10 @@ fn default_layout(
     }
     // A pinned Assistant precedes ordinary columns on its chosen logical side; the parts library
     // comes next, at the window's edge outside the Browser.
-    layout
-        .columns
-        .sort_by_key(|column| (column.zone != Zone::Left, column.id.0 != "panel-column-assistant", column.id.0 != "panel-column-parts-library"));
-    layout.sections.sort_by_key(|section| {
+    layout.columns.sort_by_key_erased(|column| {
+        (column.zone != Zone::Left, column.id.0 != "panel-column-assistant", column.id.0 != "panel-column-parts-library")
+    });
+    layout.sections.sort_by_key_erased(|section| {
         section.column.as_ref().and_then(|id| layout.columns.iter().position(|column| column.id == *id)).unwrap_or(MAX_SECTIONS)
     });
     for (section_index, section) in layout.sections.iter().enumerate() {

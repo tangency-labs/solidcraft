@@ -2,6 +2,7 @@
 //! meets the design's shown bodies, decided on their exact faces, edges and vertices
 //! (`Body::fire_ray`), never on a display mesh. The running app answers `view.pick` itself
 //! (its pixels need its camera and pick index) and never reaches this command.
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::Vec3;
@@ -86,7 +87,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let occ = occurrence_map(s);
     let comps = component_names(s);
-    let names: BTreeMap<u64, &str> = s.doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+    let names: BTreeMap<u64, &str> = s.doc.components.iter().map(|c| (c.id, c.name.as_str())).collect_btree_map();
     let shown: Vec<_> = st
         .bodies
         .iter()
@@ -377,8 +378,8 @@ fn occurrence_map(s: &Session) -> BTreeMap<String, (Vec<u64>, String, u64)> {
 
 /// Body name → the name of the component that owns it (the root component names nothing).
 fn component_names(s: &Session) -> BTreeMap<String, String> {
-    let names: BTreeMap<u64, &str> = s.doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
-    s.doc.body_components.iter().filter_map(|(body, id)| names.get(id).map(|n| (body.clone(), (*n).to_string()))).collect()
+    let names: BTreeMap<u64, &str> = s.doc.components.iter().map(|c| (c.id, c.name.as_str())).collect_btree_map();
+    s.doc.body_components.iter().filter_map(|(body, id)| names.get(id).map(|n| (body.clone(), (*n).to_string()))).collect_btree_map()
 }
 
 #[cfg(test)]

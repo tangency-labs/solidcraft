@@ -220,7 +220,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
                 Some((c, half, i))
             })
             .collect();
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        spans.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         let mut run: Vec<usize> = Vec::new();
         let mut lo = f64::NEG_INFINITY;
         let mut hi = f64::INFINITY;
@@ -252,7 +252,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
                 pieces.push((t0, t1, m));
             }
         }
-        pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        pieces.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let mut runs: Vec<Vec<(f64, f64, usize)>> = Vec::new();
         let mut reach = f64::NEG_INFINITY;
         for piece in pieces {
@@ -287,7 +287,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
                     _ => layers.push((layer, vec![*m])),
                 }
             }
-            let distinct: std::collections::BTreeSet<usize> = layers.iter().map(|(l, _)| l.body).collect();
+            let distinct: std::collections::BTreeSet<usize> = layers.iter().map(|(l, _)| l.body).collect_btree_set();
             if distinct.len() < 2 {
                 continue;
             }
@@ -317,7 +317,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             });
         }
     }
-    out.sort_by(|a, b| a.start.x.total_cmp(&b.start.x).then(a.start.y.total_cmp(&b.start.y)).then(a.start.z.total_cmp(&b.start.z)));
+    out.sort_by_erased(|a, b| a.start.x.total_cmp(&b.start.x).then(a.start.y.total_cmp(&b.start.y)).then(a.start.z.total_cmp(&b.start.z)));
     let lone = (0..refs.len())
         .filter(|i| !in_stack.get(*i).copied().unwrap_or(true))
         .filter_map(|i| {

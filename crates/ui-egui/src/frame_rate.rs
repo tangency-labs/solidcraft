@@ -3,6 +3,7 @@
 //! frame times, and what the GPU drew. Click the readout to show or hide the details.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::VecDeque;
 
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
@@ -96,7 +97,7 @@ impl FrameRate {
     /// slowest frame; `None` without a history.
     pub fn slowest(&self) -> Option<(f32, f32)> {
         let mut ms: Vec<f32> = self.samples.iter().map(|s| s.ms).collect();
-        ms.sort_by(|a, b| b.total_cmp(a));
+        ms.sort_by_erased(|a, b| b.total_cmp(a));
         let worst = *ms.first()?;
         let n = (ms.len() / 100).max(1);
         Some((ms.iter().take(n).sum::<f32>() / n as f32, worst))

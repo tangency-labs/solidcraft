@@ -9,6 +9,7 @@
 use serde_json::{Map, Value, json};
 use solidcraft_doc::Metadata;
 use solidcraft_doc::metadata::{self, MAX_KEYS, Owner, PART_ONLY};
+use solidcraft_geom::CollectJsonMap as _;
 
 use super::CommandSpec;
 use crate::params::{bad, str_};
@@ -61,7 +62,7 @@ fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
 
 /// SolidCraft's properties in `m`, each its text or null.
 fn properties(m: &Metadata) -> Map<String, Value> {
-    metadata::keys(Owner::Design).map(|k| (k.name.to_string(), json!(m.text(k.name)))).collect()
+    metadata::keys(Owner::Design).map(|k| (k.name.to_string(), json!(m.text(k.name)))).collect_json_map()
 }
 
 /// What reading `m` answers: the object as saved, and SolidCraft's properties, each its text or

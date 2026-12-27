@@ -11,6 +11,7 @@
 //! limits become end-stops of the solver, and end-of-stroke dampers can be added at them
 //! (`motion_limits.rs`). The run starts where the assembly is, at rest; the design does not move.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
@@ -150,7 +151,7 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
     }
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
-    let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
+    let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect_btree_map();
     let mut model = Model { gravity, ..Model::default() };
     let mut map = Mapping {
         bodies: BTreeMap::new(),

@@ -152,7 +152,7 @@ pub fn fate(entry: &Entry, live: &[String], saved_at: Option<f64>) -> Fate {
 
 /// Copies to offer first: the most recently changed, at most [`MAX_OFFERED`].
 pub fn order_offered(entries: &mut Vec<Entry>) {
-    entries.sort_by(|a, b| b.changed_at.total_cmp(&a.changed_at).then_with(|| a.id.cmp(&b.id)));
+    solidcraft_math::sort::by(entries, |a, b| b.changed_at.total_cmp(&a.changed_at).then_with(|| a.id.cmp(&b.id)));
     entries.truncate(MAX_OFFERED);
 }
 

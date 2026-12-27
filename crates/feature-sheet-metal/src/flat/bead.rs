@@ -494,7 +494,7 @@ fn skin_faces(g: &BeadGeom, skin: usize, left: bool) -> Result<Vec<LocalFace>, B
     let outward = if skin == 0 { 1.0 } else { -1.0 };
     // The heights where either profile changes piece, from the base to the top.
     let mut hs: Vec<f64> = p.breaks().iter().chain(q.breaks().iter()).copied().collect();
-    hs.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut hs);
     hs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let (Some(&lowest), Some(&highest)) = (hs.first(), hs.last()) else {
         return Err(BeadRefusal::NotPositive);

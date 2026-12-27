@@ -87,7 +87,7 @@ pub(super) fn display_mesh(
             .enumerate()
             .filter(|(_, face)| face.iter().zip(face.iter().cycle().skip(1)).take(face.len()).any(|(&i, &j)| [i.min(j), i.max(j)] == [a, b]))
             .map(|(id, _)| id)
-            .collect();
+            .collect_btree_set();
         let &(start, start_roundoff) = endpoints.get(a).ok_or_else(|| invalid("Surface display lost a guide endpoint"))?;
         let &(end, end_roundoff) = endpoints.get(b).ok_or_else(|| invalid("Surface display lost a guide endpoint"))?;
         let roundoff = start_roundoff.max(end_roundoff);

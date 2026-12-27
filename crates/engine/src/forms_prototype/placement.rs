@@ -104,8 +104,8 @@ impl Form {
         if indices.is_empty() || indices.len() != positions.len() {
             return Ok(false);
         }
-        let ids: BTreeSet<_> = indices.iter().copied().collect();
-        let all: BTreeSet<_> = self.logical.faces.iter().flatten().copied().collect();
+        let ids: BTreeSet<_> = indices.iter().copied().collect_btree_set();
+        let all: BTreeSet<_> = self.logical.faces.iter().flatten().copied().collect_btree_set();
         if ids.len() != indices.len() || ids != all {
             return Ok(false);
         }

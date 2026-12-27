@@ -10,6 +10,7 @@
 //! Only the desktop app installs it ([`install`]); tests, the CLI and the web build never do,
 //! and [`tail`] then has nothing to read.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -112,7 +113,7 @@ fn numbered(dir: &Path, prefix: &str) -> Vec<(usize, PathBuf)> {
             e.path().is_file().then(|| (n, e.path()))
         })
         .collect();
-    found.sort_unstable();
+    found.sort_erased();
     found
 }
 

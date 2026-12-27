@@ -10,6 +10,7 @@
 //! using exact trigonometric convexity of width functions and Higham rounding bounds (`gamma`).
 
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::FRAC_PI_2;
 
 use crate::route::region_extent_along;
@@ -199,7 +200,7 @@ fn push_unique_dir(dirs: &mut Vec<Vec2>, d: Vec2) {
 
 /// Iterative Andrew's monotone-chain 2D convex hull (counter-clockwise, no duplicate endpoints).
 fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
-    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    pts.sort_by_erased(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
     pts.dedup_by(|a, b| a.x == b.x && a.y == b.y);
     if pts.len() <= 2 {
         return pts;

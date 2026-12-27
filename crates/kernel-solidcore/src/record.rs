@@ -5,6 +5,7 @@
 //! records' canonical ones, the result's and each operand's. Nothing is sampled: the building
 //! code says what it built from what. Profile segments are numbered by [`crate::numbered`].
 
+use solidcraft_math::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use solidcore_record::brep::Brep;
@@ -73,7 +74,7 @@ pub(crate) fn body_from_ops_edit(
 /// The origins of a result edge that is (a piece of, or the moved) edges `edges` of operand
 /// `operand`.
 pub(crate) fn pieces_of(operand: usize, edges: impl IntoIterator<Item = usize>) -> Vec<EdgeOrigin> {
-    let edges: BTreeSet<usize> = edges.into_iter().collect();
+    let edges: BTreeSet<usize> = edges.into_iter().collect_btree_set();
     edges.into_iter().map(|edge| EdgeOrigin::Edge { operand, edge }).collect()
 }
 

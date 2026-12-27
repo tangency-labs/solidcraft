@@ -13,6 +13,7 @@
 //! fixed go to `joint_drag`. Both drags grab the part [`grabbed_face`] finds: a selected part
 //! under the pointer comes first, even behind another part (#15648).
 
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
@@ -157,7 +158,7 @@ pub(crate) fn moving_bodies(app: &SolveApp, path: &[u64], group: &[Vec<u64>]) ->
         .filter(|(_, _, at, _)| at.starts_with(path) || group.iter().any(|g| at.starts_with(g)))
         .map(|(name, ..)| name)
         .collect();
-    bodies.sort();
+    bodies.sort_erased();
     bodies
 }
 

@@ -1,6 +1,7 @@
 //! Stable face projection order: outer boundary first, then holes by geometry.
 //! B-rep edge indices depend on face enumeration and must not choose sketch curve IDs.
 
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -84,7 +85,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
     // A round that dies away at a corner leaves an edge from a point to itself: it bounds nothing,
     // and left in, it reads as a branch where the real edges meet.
     edges.retain(|e| mesh.edges.get(*e).is_some_and(|p| p.len() > 2 || p.first().zip(p.last()).is_some_and(|(a, b)| a.dist(*b) > join)));
-    edges.sort_by_key(|e| geometry_key(*e));
+    edges.sort_by_key_erased(|e| geometry_key(*e));
     let mut at: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
     for e in &edges {
         if let Some(pts) = mesh.edges.get(*e) {
@@ -141,7 +142,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
                     }
                 }
             }
-            incident.sort_by_key(|e| geometry_key(*e));
+            incident.sort_by_key_erased(|e| geometry_key(*e));
             incident.dedup();
             let mut candidates: Vec<usize> = incident.iter().copied().filter(|e| !used.get(*e).copied().unwrap_or(true)).collect();
             if candidates.len() > 1 {
@@ -170,7 +171,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
             let Some(next) = candidates.first() else { break };
             edge = *next;
         }
-        boundary.sort_by_key(|e| geometry_key(*e));
+        boundary.sort_by_key_erased(|e| geometry_key(*e));
         let closed = current.dist(start) <= join;
         if !closed || !twice_area.is_finite() {
             return Err(DocError::Invalid("face projection has an open or invalid boundary".into()));
@@ -181,7 +182,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
         let first = boundary.first().copied().map(geometry_key);
         boundaries.push((area, first, boundary));
     }
-    boundaries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    boundaries.sort_by_erased(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     Ok(boundaries.into_iter().flat_map(|(_, _, edges)| edges).collect())
 }
 

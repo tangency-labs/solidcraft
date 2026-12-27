@@ -49,7 +49,10 @@ impl Rows {
             _ => None,
         });
         if let Some(value) = value {
-            let args = BTreeMap::from([("name".into(), Arg::Text(app.tr_by_id(name).into())), ("value".into(), Arg::Text(value.into()))]);
+            let args = solidcraft_engine::geom::btree_map_from([
+                ("name".into(), Arg::Text(app.tr_by_id(name).into())),
+                ("value".into(), Arg::Text(value.into())),
+            ]);
             self.push("tooltip", NodeKind::Text { role: TextRole::Hint, text: Text::Msg { id: MessageId("navbar.value_tip".into()), args } })?;
         }
         Ok(())

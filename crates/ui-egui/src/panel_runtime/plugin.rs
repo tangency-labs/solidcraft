@@ -1,4 +1,5 @@
 //! Declarative plugin content. The shared host owns placement, chrome and widgets.
+use solidcraft_engine::geom::CollectBTree as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -142,7 +143,7 @@ pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelR
             model::DockZone::Bottom => Zone::Bottom,
         })
         .chain([Zone::Floating])
-        .collect();
+        .collect_btree_set();
     let default_zone = panel
         .zones
         .first()

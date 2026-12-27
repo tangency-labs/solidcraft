@@ -1,5 +1,6 @@
 //! Small 3-vector and dense linear algebra helpers (js/meshCore.js, js/gaussMap.js).
 
+use solidcraft_math::sort::SliceSort as _;
 pub type V3 = [f64; 3];
 
 #[inline]
@@ -103,7 +104,7 @@ pub fn eigen3(m: [f64; 6]) -> ([f64; 3], [V3; 3]) {
         }
     }
     let mut order = [0usize, 1, 2];
-    order.sort_by(|&i, &j| a[i][i].partial_cmp(&a[j][j]).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by_erased(|&i, &j| a[i][i].partial_cmp(&a[j][j]).unwrap_or(std::cmp::Ordering::Equal));
     let values = [a[order[0]][order[0]], a[order[1]][order[1]], a[order[2]][order[2]]];
     let vectors = [
         [v[0][order[0]], v[1][order[0]], v[2][order[0]]],

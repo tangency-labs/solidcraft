@@ -12,6 +12,7 @@
 //! of mass in the view with the principal axes standing out of it.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectJsonMap as _;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
@@ -87,7 +88,7 @@ impl DesignProperties {
             .zip(self.opened.iter().zip(&self.fields))
             .filter(|(_, (was, now))| was != now)
             .map(|(k, (_, now))| (k.name.to_string(), Value::String(now.clone())))
-            .collect();
+            .collect_json_map();
         if self.level != self.opened_level {
             values.insert(CACHE_LEVEL.to_string(), self.level.map_or(Value::Null, Value::from));
         }

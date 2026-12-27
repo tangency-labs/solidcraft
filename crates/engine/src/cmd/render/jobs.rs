@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::render_resources::{CpuHdrEnvironment, GpuHdrEnvironment};
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_render::{
     RenderOperation, RenderRequest,
     job::{ErrorCode, ImageRequest, Integrator, JobError, JobId, Phase, RaytraceOptions},
@@ -266,7 +267,7 @@ fn external_texture_paths(raytrace: Option<&Value>) -> Vec<String> {
             }
         }
     }
-    paths.sort();
+    paths.sort_erased();
     paths.dedup();
     paths
 }

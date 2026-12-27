@@ -1,4 +1,5 @@
 //! Planning and frame/scope adaptation for external features touching a copied component.
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -409,7 +410,7 @@ fn try_bring_external_feature(
 }
 
 fn feature_read_bodies(f: &Feature) -> BTreeSet<String> {
-    let mut bodies: BTreeSet<String> = f.kind.input_bodies().into_iter().collect();
+    let mut bodies: BTreeSet<String> = f.kind.input_bodies().into_iter().collect_btree_set();
     bodies.extend(solidcraft_doc::feature_face_anchor_bodies(f));
     bodies.extend(f.participants.iter().cloned());
     if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -679,7 +680,7 @@ pub(super) fn plan_external_features(
             let Some(g) = candidate_feats.iter().find(|f| f.id == g_id) else { continue };
             let g_idx = src_idx_of.get(&g_id).copied().unwrap_or(0);
             let direct_ids = collect_direct_dep_ids(g);
-            let direct_names: BTreeSet<String> = g.kind.referenced_feature_names().into_iter().collect();
+            let direct_names: BTreeSet<String> = g.kind.referenced_feature_names().into_iter().collect_btree_set();
             let carry_leave: BTreeSet<u64> = match &g.kind {
                 FeatureKind::Move { carry, leave, .. } => carry.iter().chain(leave).map(|id| id.0).collect(),
                 _ => BTreeSet::new(),
@@ -733,7 +734,7 @@ pub(super) fn plan_external_features(
         }
     }
 
-    let dropped_ids: BTreeSet<u64> = candidate_feats.iter().filter(|f| !needed.contains(&f.id)).map(|f| f.id).collect();
+    let dropped_ids: BTreeSet<u64> = candidate_feats.iter().filter(|f| !needed.contains(&f.id)).map(|f| f.id).collect_btree_set();
     let plan_feats: Vec<Feature> = candidate_feats.into_iter().filter(|f| needed.contains(&f.id)).collect();
     brought.retain(|id, _| needed.contains(id));
 
@@ -840,7 +841,7 @@ pub(super) fn prepare_brought_feature(
     features: &BTreeMap<u64, u64>,
     brought: &BTreeMap<u64, BroughtExternal>,
 ) -> crate::Result<()> {
-    let cloned_ids: BTreeSet<u64> = features.keys().copied().collect();
+    let cloned_ids: BTreeSet<u64> = features.keys().copied().collect_btree_set();
     prepare_brought_kind(&mut f.kind, info, Some(&cloned_ids));
     if matches!(
         &f.kind,
@@ -914,7 +915,7 @@ pub(super) fn prepare_brought_feature(
         f.profile_frame = if new_o == info.target_comp && solidcraft_doc::is_identity(&updated) { None } else { Some(updated) };
     }
     if let FeatureKind::Move { carry, leave, .. } = &mut f.kind {
-        let kept_ids: BTreeSet<FeatureId> = features.keys().copied().map(FeatureId).collect();
+        let kept_ids: BTreeSet<FeatureId> = features.keys().copied().map(FeatureId).collect_btree_set();
         carry.retain(|id| kept_ids.contains(id));
         leave.retain(|id| kept_ids.contains(id));
     }

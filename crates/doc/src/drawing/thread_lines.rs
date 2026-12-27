@@ -19,6 +19,7 @@
 //! [`ViewFrame::seg_to_paper`](solidcraft_geom::drawing_view::ViewFrame::seg_to_paper). A view's
 //! paper map turns nothing, so an angle in the plane is the same angle on paper.
 
+use solidcraft_geom::SliceSort as _;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -295,7 +296,7 @@ fn runs(lo: f64, hi: f64, spans: &[Span], join: f64) -> Vec<(f64, f64, Visibilit
     let mut merged: Vec<Span> = Vec::new();
     for visibility in [Visibility::Visible, Visibility::Uncertain, Visibility::Hidden] {
         let mut own: Vec<Span> = spans.iter().filter(|s| s.visibility == visibility && s.hi > lo && s.lo < hi).copied().collect();
-        own.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        own.sort_by_erased(|a, b| a.lo.total_cmp(&b.lo));
         let first = merged.len();
         for span in own {
             let joins = merged.len() > first && merged.last().is_some_and(|last| span.lo <= last.hi + join);
@@ -306,7 +307,7 @@ fn runs(lo: f64, hi: f64, spans: &[Span], join: f64) -> Vec<(f64, f64, Visibilit
         }
     }
     let mut cuts: Vec<f64> = merged.iter().flat_map(|s| [s.lo, s.hi]).filter(|t| *t > lo && *t < hi).chain([lo, hi]).collect();
-    cuts.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut cuts);
     cuts.dedup();
     let mut out: Vec<(f64, f64, Visibility)> = Vec::new();
     for (&a, &b) in cuts.iter().zip(cuts.iter().skip(1)) {

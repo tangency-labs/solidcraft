@@ -13,7 +13,7 @@
 
 use std::io::Cursor;
 
-use image::{ImageDecoder, ImageReader};
+use image::{ImageDecoder, ImageFormat};
 use solidcraft_color::srgb::{decode8, encode8};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::MAX_IMAGE_PIXELS;
@@ -49,18 +49,24 @@ impl SheetImage {
             return Err("not a whole PNG or JPEG file".into());
         };
         let decoded = std::panic::catch_unwind(|| {
-            let decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder().map_err(|e| e.to_string())?;
-            let (width, height) = decoder.dimensions();
-            if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-                return Err(format!("an image of {width} × {height} pixels: at most {} megapixels", MAX_IMAGE_PIXELS / 1_000_000));
+            fn finish(decoder: impl ImageDecoder) -> Result<SheetImage, String> {
+                let (width, height) = decoder.dimensions();
+                if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+                    return Err(format!("an image of {width} × {height} pixels: at most {} megapixels", MAX_IMAGE_PIXELS / 1_000_000));
+                }
+                // A 16-bit file takes twice what its pixels do here.
+                if decoder.total_bytes() > MAX_IMAGE_PIXELS * 4 {
+                    return Err(format!("an image of {width} × {height} pixels takes over {} MB to decode", MAX_IMAGE_PIXELS * 4 / 1_000_000));
+                }
+                let (image, _) = image_orientation::upright(decoder).map_err(|e| e.to_string())?;
+                let rgba = image.into_rgba8();
+                Ok(SheetImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
             }
-            // A 16-bit file takes twice what its pixels do here.
-            if decoder.total_bytes() > MAX_IMAGE_PIXELS * 4 {
-                return Err(format!("an image of {width} × {height} pixels takes over {} MB to decode", MAX_IMAGE_PIXELS * 4 / 1_000_000));
+            match format {
+                ImageFormat::Png => finish(image::codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?),
+                ImageFormat::Jpeg => finish(image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?),
+                _ => Err("not a whole PNG or JPEG file".into()),
             }
-            let (image, _) = image_orientation::upright(decoder).map_err(|e| e.to_string())?;
-            let rgba = image.into_rgba8();
-            Ok(SheetImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
         });
         decoded.unwrap_or_else(|_| Err("the image decoder failed".into()))
     }

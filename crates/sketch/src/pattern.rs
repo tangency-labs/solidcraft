@@ -4,6 +4,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::CollectBTree as _;
 
 use crate::{ConstraintKind, Curve, CurveKind, Sketch, SketchError};
 
@@ -408,13 +409,13 @@ impl Sketch {
                     .filter_map(|index| self.curves.get(*index))
                     .filter(|curve| matches!(curve.kind, CurveKind::Spline { .. }))
                     .map(|curve| curve.id.clone())
-                    .collect();
+                    .collect_btree_set();
                 let helpers = self
                     .curves
                     .iter()
                     .enumerate()
                     .filter_map(|(index, curve)| curve.spline_guide_owner().is_some_and(|parent| spline_ids.contains(parent)).then_some(index));
-                let mut seen: std::collections::BTreeSet<usize> = cs.iter().copied().collect();
+                let mut seen: std::collections::BTreeSet<usize> = cs.iter().copied().collect_btree_set();
                 cs.extend(helpers.filter(|index| seen.insert(*index)));
                 let ps: Vec<_> = entity_ids.iter().filter(|id| self.curve_index(id).is_none()).filter_map(|id| self.resolve_point(id)).collect();
                 let (made, map) = copy_through(self, &cs, &ps, &transform)?;
@@ -448,7 +449,8 @@ impl Sketch {
     /// Interactive drags instead leave the ordinary relations to the held-point solver,
     /// which also supports dragging an instance back through its seed.
     pub fn follow_pattern_seeds(&mut self) {
-        let constraint_indices: std::collections::BTreeMap<_, _> = self.constraints.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let constraint_indices: std::collections::BTreeMap<_, _> =
+            self.constraints.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect_btree_map();
         for pattern in &self.patterns {
             for instance in &pattern.instances {
                 for cid in &instance.constraints {
@@ -579,8 +581,13 @@ impl Sketch {
             })
             .map(|pattern| pattern.id.clone())
             .collect();
-        let constraints: std::collections::BTreeSet<_> =
-            self.patterns.iter().filter(|p| retired.contains(&p.id)).flat_map(|p| &p.instances).flat_map(|i| i.constraints.iter().cloned()).collect();
+        let constraints: std::collections::BTreeSet<_> = self
+            .patterns
+            .iter()
+            .filter(|p| retired.contains(&p.id))
+            .flat_map(|p| &p.instances)
+            .flat_map(|i| i.constraints.iter().cloned())
+            .collect_btree_set();
         self.patterns.retain(|p| !retired.contains(&p.id));
         self.constraints.retain(|c| {
             !constraints.contains(&c.id) && !matches!(&c.kind, ConstraintKind::PatternSpacing { pattern, .. } if retired.contains(pattern))

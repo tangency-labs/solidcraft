@@ -29,6 +29,7 @@
 //! about unsaved designs, so the Update window names the windows and asks the user to close them,
 //! and the update waits for that ([`ASKS_WINDOWS`]). If one stays open, the update says so.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -316,7 +317,7 @@ pub fn describe(others: &[Other]) -> String {
             continue;
         }
         let mut clients: Vec<&str> = group.iter().filter_map(|o| o.started_by.as_deref()).collect();
-        clients.sort_unstable();
+        clients.sort_erased();
         clients.dedup();
         let text = match (busy, n) {
             (false, 1) => tr!("update.running_servers_one").to_string(),

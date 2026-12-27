@@ -2,6 +2,7 @@
 //! didn't change, and by id, whatever order they came in. It holds what every such list does, so a
 //! kind's own file holds only its own rules.
 
+use solidcraft_geom::SliceSort as _;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -64,7 +65,7 @@ impl<T: Record> ById<T> {
 
     /// Puts what a file listed in another order where each id puts it.
     pub(super) fn put_in_order(&mut self) {
-        self.0.sort_by_key(|record| record.id());
+        self.0.sort_by_key_erased(|record| record.id());
     }
 
     /// Where record `id` is in the list, found by halves.

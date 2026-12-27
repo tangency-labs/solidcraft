@@ -2,6 +2,7 @@
 //! takes, read from a fillet's picks as the edges of one part lying on another, and the open weld
 //! editor's hold on the work behind its preview.
 
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -206,7 +207,7 @@ fn contact_candidate<'a>(parts: &'a [(&str, &Body)]) -> impl Fn(usize, usize, Op
                 for &(_, i, _) in &candidates {
                     coverage[i] = probes.iter().flatten().filter(|&&q| touches[i].near(q, TOUCH).is_some()).count();
                 }
-                candidates.sort_by(|x, y| coverage[y.1].cmp(&coverage[x.1]).then_with(|| x.0.total_cmp(&y.0)).then_with(|| x.1.cmp(&y.1)));
+                candidates.sort_by_erased(|x, y| coverage[y.1].cmp(&coverage[x.1]).then_with(|| x.0.total_cmp(&y.0)).then_with(|| x.1.cmp(&y.1)));
                 return candidates.first().copied();
             }
             candidates.into_iter().min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
@@ -287,7 +288,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
     if !paired {
         return None;
     }
-    seeds.sort_by_key(|(e, _)| (e.part, e.edge));
+    seeds.sort_by_key_erased(|(e, _)| (e.part, e.edge));
     seeds.dedup_by_key(|(e, _)| (e.part, e.edge));
     if all_around {
         let touches: Vec<_> = parts.iter().map(|(_, body)| crate::weld_touch::Touch::new(body)).collect();
@@ -300,7 +301,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
             let top = body.topology();
             let points: Vec<_> = (0..top.vertex_count()).map(|v| body.vertex_point(v)).collect();
             let mut ordered: Vec<_> = points.iter().enumerate().filter_map(|(v, &p)| p.map(|point| (point, v))).collect();
-            ordered.sort_by(|(a, _), (b, _)| a.x.total_cmp(&b.x));
+            ordered.sort_by_erased(|(a, _), (b, _)| a.x.total_cmp(&b.x));
             // Some bounded faces keep separate vertex records at the same seam endpoint.
             // Match the root builder's positional tolerance as well as topological identity.
             let connected_vertices = |vertex: usize| {
@@ -349,7 +350,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
             }
         }
     }
-    seeds.sort_by_key(|(e, _)| (e.part, e.edge));
+    seeds.sort_by_key_erased(|(e, _)| (e.part, e.edge));
     // A flat seed can be part of a curved run. Classify the whole connected selection so an
     // All around pick takes the same path wherever it starts. A junction with multiple
     // owners needs joint trimming even when all of its roots are straight.

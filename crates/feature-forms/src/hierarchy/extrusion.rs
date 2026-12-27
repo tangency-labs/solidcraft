@@ -169,7 +169,7 @@ impl Hierarchy {
         if self.extrusions.len() >= MAX_EXTRUSIONS || !self.dissolved_edges.is_empty() {
             return Err(bad("hierarchical extrusion requires undissolved faces within the operation budget"));
         }
-        if selected.is_empty() || selected.len() > self.leaves.len() || selected.iter().copied().collect::<BTreeSet<_>>().len() != selected.len() {
+        if selected.is_empty() || selected.len() > self.leaves.len() || selected.iter().copied().collect_btree_set().len() != selected.len() {
             return Err(bad("select distinct active logical faces to extrude"));
         }
         let layout = self.raw_layout()?;
@@ -229,7 +229,7 @@ impl Hierarchy {
             return Err(bad("select free logical edges within the extrusion operation budget"));
         }
         let layout = self.layout()?;
-        let paths: BTreeMap<_, _> = layout.paths.into_iter().map(|([a, b], path)| (key(a, b), path)).collect();
+        let paths: BTreeMap<_, _> = layout.paths.into_iter().map(|([a, b], path)| (key(a, b), path)).collect_btree_map();
         let mut requested = Vec::new();
         let mut unique = BTreeSet::new();
         let mut mirrored = BTreeSet::new();

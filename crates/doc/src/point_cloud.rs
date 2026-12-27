@@ -369,7 +369,7 @@ impl PointCloud {
         }
         let step = n.div_ceil(HEIGHT_SAMPLES).max(1);
         let mut z: Vec<f64> = (0..n).step_by(step).filter_map(|i| self.points.get(i)).map(|p| self.world_z(p)).collect();
-        z.sort_by(f64::total_cmp);
+        solidcraft_geom::sort_f64(&mut z);
         let last = z.len().checked_sub(1)?;
         let at = |q: f64| z.get((last as f64 * q).round() as usize).copied();
         let (lo, hi) = (at(HEIGHT_TAIL)?, at(1.0 - HEIGHT_TAIL)?);

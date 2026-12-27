@@ -348,7 +348,12 @@ impl ViewSet {
             return false;
         }
         let all = std::iter::once(&*self).chain(self.windows.iter().map(|window| &window.views));
-        let mut unassigned: std::collections::BTreeMap<_, _> = all.flat_map(|strip| strip.views.iter().map(|view| (view.id, view.clone()))).collect();
+        let mut unassigned = std::collections::BTreeMap::new();
+        for strip in all {
+            for view in &strip.views {
+                unassigned.insert(view.id, view.clone());
+            }
+        }
         let mut assigned = Vec::new();
         for group in groups {
             if group.views.is_empty() || group.placement.as_ref().is_some_and(|placement| !placement.is_valid()) {

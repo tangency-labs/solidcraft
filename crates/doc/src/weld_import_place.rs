@@ -12,6 +12,7 @@
 //! below, nearest first. Every sheet below is written out, named by the file or found, so the
 //! builder builds that whole stack or refuses: it never falls back to the nearest two sheets.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -281,7 +282,7 @@ fn sheets_below(row: &PointRow, top: usize, face: usize, parts: &[&ModelBody]) -
         };
         met.push((distance, part, (face, at)));
     }
-    met.sort_by(|a, b| a.0.total_cmp(&b.0));
+    met.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     Ok(met.into_iter().map(|(_, part, hit)| (part, hit)).collect())
 }
 
@@ -330,7 +331,7 @@ fn found_below(top: usize, at: [f64; 3], parts: &[&ModelBody]) -> Option<Vec<usi
             met.push((distance, i));
         }
     }
-    met.sort_by(|a, b| a.0.total_cmp(&b.0));
+    met.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     Some(met.into_iter().map(|(_, part)| part).collect())
 }
 

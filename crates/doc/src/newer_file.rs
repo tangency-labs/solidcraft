@@ -22,6 +22,7 @@
 //! upgrade its own data as if it were old. What can't be put back because the design changed around
 //! it ([`not_kept`]) is said in the reply to the save.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -102,7 +103,8 @@ pub(crate) fn read(
             let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
             let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
             if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {
-                let mut original: BTreeMap<String, Value> = curves.drain(..).filter_map(|c| Some((c.get("id")?.as_str()?.to_owned(), c))).collect();
+                let mut original: BTreeMap<String, Value> =
+                    curves.drain(..).filter_map(|c| Some((c.get("id")?.as_str()?.to_owned(), c))).collect_btree_map();
                 for curve in repaired {
                     let mut value = curve.get("id").and_then(Value::as_str).and_then(|id| original.remove(id)).unwrap_or_else(|| curve.clone());
                     if let Some(object) = value.as_object_mut() {
@@ -122,7 +124,7 @@ pub(crate) fn read(
                 (raw.get_mut("constraints").and_then(Value::as_array_mut), known.get("constraints").and_then(Value::as_array))
             {
                 let mut by_id: BTreeMap<String, Value> =
-                    original.drain(..).filter_map(|value| Some((value.get("id")?.as_str()?.to_owned(), value))).collect();
+                    original.drain(..).filter_map(|value| Some((value.get("id")?.as_str()?.to_owned(), value))).collect_btree_map();
                 for constraint in repaired {
                     let mut value =
                         constraint.get("id").and_then(Value::as_str).and_then(|id| by_id.remove(id)).unwrap_or_else(|| constraint.clone());

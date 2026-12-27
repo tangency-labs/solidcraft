@@ -6,6 +6,7 @@
 
 use solidcraft_engine::doc::construct::{AxisDef, GeoRef, PointDef};
 use solidcraft_engine::doc::{Document, Feature, FeatureKind, Operation, PlaneRef, feature_operation};
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Valid topological insertion bounds for moving a feature or selection set.
@@ -564,7 +565,7 @@ impl DependencyGraph {
 
                 // Sort candidate dependents by timeline step order to evaluate DAG in topological order
                 let mut sorted_candidates: Vec<u64> = candidate_deps.into_iter().collect();
-                sorted_candidates.sort_by_key(|&fid| self.id_to_index.get(&fid).copied().unwrap_or(usize::MAX));
+                sorted_candidates.sort_by_key_erased(|&fid| self.id_to_index.get(&fid).copied().unwrap_or(usize::MAX));
 
                 for dep in sorted_candidates {
                     // If separately suppressed, user intended for it to stay suppressed

@@ -85,7 +85,7 @@ pub struct Run {
 /// job is outside `jobs`, or that have no area on screen, are dropped.
 pub fn plan(jobs: &[Option<PxRect>], markers: &[Marker], pad: u32, screen: [u32; 2]) -> Vec<Run> {
     let mut ordered: Vec<Marker> = markers.iter().copied().filter(|m| m.job < jobs.len()).collect();
-    ordered.sort_by_key(|m| m.job);
+    crate::sort::by_key(&mut ordered, |m| m.job);
     let mut runs: Vec<Run> = Vec::new();
     for marker in ordered {
         let Some(region) = marker.rect.padded(pad, screen) else { continue };

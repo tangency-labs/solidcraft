@@ -41,6 +41,8 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::{self, BeadFace, BeadStop, Between, JointRead, Meet, Placed, Run, Size, StopCause};
 pub use solidcraft_kernel::bead::{CornerRead, End, OutsideCorner, OutsideCorners};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
 
@@ -706,7 +708,7 @@ fn row_over(
         }
     }
     let mut firsts: Vec<usize> = path.clone();
-    firsts.sort_unstable();
+    firsts.sort_erased();
     firsts.dedup();
     let mut out: (Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>) =
         (Vec::new(), None, [Vec3::ZERO; 2], Vec::new());
@@ -796,7 +798,7 @@ fn row_one(
                 (a, b) => out.push([a, b]),
             }
         }
-        out.sort_by(|x, y| x[0].total_cmp(&y[0]));
+        out.sort_by_erased(|x, y| x[0].total_cmp(&y[0]));
         out
     };
     let shapes = if turned { [weld.ends[1], weld.ends[0]] } else { weld.ends };
@@ -1002,7 +1004,7 @@ pub(crate) fn row_spans(row: &Row, length: f64, joint: usize, notices: &mut Vec<
             (from, from + own.length.unwrap_or(row.length), own)
         })
         .collect();
-    lengths.sort_by(|x, y| x.0.total_cmp(&y.0));
+    lengths.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     // a length ending within a hair of the joint's end ends there (the panel writes lengths to a
     // millionth of a millimetre)
     let slack = (length * 1e-9).max(1e-5_f64.min(length * 1e-3));
@@ -1126,7 +1128,7 @@ fn hole_notices(parts: &[&Body], placed: &[Placed], joints: &[usize], face: Bead
 /// `spans` in order along the joint, as [`bead::holes_under`] takes them: a row's lengths come
 /// grouped by their end shapes ([`by_shapes`]).
 fn hole_spans(mut spans: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    spans.sort_by_erased(|a, b| a[0].total_cmp(&b[0]));
     spans
 }
 
@@ -1163,7 +1165,7 @@ fn picked_joint(weld: &FilletWeld, part: &Body, f: usize, g: usize) -> Result<Ve
 /// of it out, in any order.
 fn covers_whole(spans: &[[f64; 2]]) -> bool {
     let mut sorted = spans.to_vec();
-    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    sorted.sort_by_erased(|a, b| a[0].total_cmp(&b[0]));
     let mut reach = 0.0_f64;
     for [from, to] in sorted {
         if from > reach {
@@ -1188,7 +1190,7 @@ fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2]
             .filter(|(faces, _)| faces.contains(&(a as u32)))
             .flat_map(|(faces, _)| faces.iter().map(|&h| h as usize))
             .filter(|&h| h != f && h != g)
-            .collect::<std::collections::BTreeSet<usize>>()
+            .collect_btree_set::<usize>()
             .into_iter()
             .collect()
     };

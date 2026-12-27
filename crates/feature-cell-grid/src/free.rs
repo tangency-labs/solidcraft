@@ -9,6 +9,7 @@
 
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 
 use super::region::ring_next;
@@ -173,7 +174,7 @@ fn split(p: &Prim, mut cuts: Vec<(f64, Vec2)>) -> Vec<Prim> {
     let len = p.length();
     let tol = 1e-7;
     cuts.retain(|&(f, _)| f * len > tol && (1.0 - f) * len > tol);
-    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     cuts.dedup_by(|b, a| (b.0 - a.0) * len <= tol);
     let mut fs = vec![0.0];
     let mut pts = vec![p.start()];

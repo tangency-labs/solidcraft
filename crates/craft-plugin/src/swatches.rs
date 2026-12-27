@@ -126,14 +126,27 @@ fn decode_limited(path: &str, bytes: &[u8], limits: &Limits) -> Result<Swatch, S
     if image::guess_format(bytes).map_err(|e| e.to_string())? != format {
         return Err("contents do not match the PNG or JPEG file type".into());
     }
+    use image::ImageDecoder as _;
     let side = limits.side;
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut config = image::Limits::default();
     config.max_image_width = Some(side);
     config.max_image_height = Some(side);
     config.max_alloc = Some(limits.alloc);
-    reader.limits(config);
-    let mut pixels = reader.decode().map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?.into_rgba8();
+    let decoded = match format {
+        image::ImageFormat::Png => {
+            let decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), config)
+                .map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?;
+            image::DynamicImage::from_decoder(decoder).map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?
+        }
+        image::ImageFormat::Jpeg => {
+            let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?;
+            decoder.set_limits(config).map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?;
+            image::DynamicImage::from_decoder(decoder).map_err(|e| format!("invalid image (maximum {side} × {side}): {e}"))?
+        }
+        _ => return Err("contents do not match the PNG or JPEG file type".into()),
+    };
+    let mut pixels = decoded.into_rgba8();
     let (width, height) = (pixels.width(), pixels.height());
     if width == 0 || height == 0 || width > side || height > side {
         return Err(format!("dimensions must be 1 to {side} pixels on each side"));

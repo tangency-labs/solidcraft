@@ -11,6 +11,8 @@
 
 use cad_values::Vec2;
 use serde_json::{Value, json};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Link, LinkGeom, LinkKind, LinkSource, Sketch};
 
@@ -299,7 +301,7 @@ fn covers_turn(spans: &[(f64, f64)], slack: f64) -> bool {
             on_turn.push((start, end));
         }
     }
-    on_turn.sort_by(|x, y| x.0.total_cmp(&y.0));
+    on_turn.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut reach = 0.0_f64;
     for (start, end) in on_turn {
         if start > reach + slack {
@@ -340,7 +342,7 @@ pub(super) fn omit_removed(
         .enumerate()
         .filter(|(i, c)| curves.contains(i) || c.kind.point_ids().iter().any(|q| points.contains(q)))
         .map(|(i, _)| i)
-        .collect();
+        .collect_btree_set();
     let scale = sk.points.iter().fold(1.0_f64, |m, p| m.max(p.pos.x.abs()).max(p.pos.y.abs()));
     let tol = scale * 1e-7;
     let mut add: Vec<(String, Vec<String>)> = Vec::new();
@@ -348,7 +350,7 @@ pub(super) fn omit_removed(
     for l in sk.links.iter().filter(|l| l.kind != LinkKind::Text) {
         let link_curves = sk.link_curves(&l.id);
         let on_curves: std::collections::BTreeSet<usize> =
-            link_curves.iter().filter_map(|c| sk.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect();
+            link_curves.iter().filter_map(|c| sk.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect_btree_set();
         let lone: Vec<usize> = sk.link_points(&l.id).into_iter().filter(|q| !on_curves.contains(q)).collect();
         let deleted: Vec<usize> = link_curves.iter().copied().filter(|c| going.contains(c)).collect();
         let lone_gone = lone.iter().any(|q| points.contains(q));
@@ -747,7 +749,7 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
             .filter_map(|id| sketch_store::read(&s.doc, *id).ok())
             .flat_map(|sk| sk.links.iter().filter_map(|l| l.placement.clone()))
             .flat_map(|p| p.source.into_iter().chain(p.author))
-            .collect();
+            .collect_btree_set();
         // The exploded view is shown, never captured (as component.capture_position does).
         let moves: Vec<(u64, solidcraft_doc::Mat)> = s.uncaptured_moves().iter().filter(|(o, _)| read.contains(o)).map(|(o, m)| (*o, *m)).collect();
         for (o, _) in &moves {
@@ -882,7 +884,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let fresh = super::sketch_project::add_link(s, &doc, id, &mut scratch, old.kind, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
     let new = scratch.link(&fresh).cloned().ok_or_else(|| bad(cmd, "the new source gave nothing"))?;
     let curves = scratch.link_curves(&fresh);
-    let used: std::collections::BTreeSet<usize> = curves.iter().filter_map(|c| scratch.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect();
+    let used: std::collections::BTreeSet<usize> =
+        curves.iter().filter_map(|c| scratch.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect_btree_set();
     let mut geom: Vec<LinkGeom> = curves.iter().filter_map(|c| scratch.curve_link_geom(*c)).collect();
     geom.extend(scratch.link_points(&fresh).into_iter().filter(|q| !used.contains(q)).filter_map(|q| scratch.point(q)).map(LinkGeom::Point));
     let wires: Vec<Vec<cad_values::Vec3>> = scratch.link_wires(&fresh).iter().filter_map(|w| scratch.wires.get(*w).map(|w| w.pts.clone())).collect();

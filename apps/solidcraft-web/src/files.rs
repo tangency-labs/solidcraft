@@ -442,7 +442,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                     }
                     vfs::insert(&format!("{OPFS}{name}"), bytes);
                 }
-                entries.sort_by_key(|a| a.name.to_lowercase());
+                solidcraft_math::sort::by_key(&mut entries, |a| a.name.to_lowercase());
                 *files.entries.borrow_mut() = entries;
                 // An autosave without its design file is nothing to recover.
                 if !vfs::exists(&format!("{OPFS}{RECOVERY}")) {
@@ -648,7 +648,7 @@ async fn store_opfs(files: &Files, name: &str, bytes: &[u8]) -> SaveOutcome {
         let mut entries = files.entries.borrow_mut();
         entries.retain(|entry| entry.name != name);
         entries.push(Entry { name: name.to_string(), size: bytes.len() as u64, modified: js_sys::Date::now() });
-        entries.sort_by_key(|entry| entry.name.to_lowercase());
+        solidcraft_math::sort::by_key(&mut entries, |entry| entry.name.to_lowercase());
     }
     Ok(())
 }

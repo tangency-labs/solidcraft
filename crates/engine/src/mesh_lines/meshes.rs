@@ -1,6 +1,8 @@
 //! Export-only mesh instances. Keep one geometry buffer per unambiguous definition, while
 //! retaining the current placed body's edge choices (tangent classification can vary after
 //! placement). Never modify the document, fuse parts, or share across separate exports.
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -46,7 +48,7 @@ pub(crate) fn every_core() -> usize {
 pub(crate) fn heaviest_first(weights: impl Iterator<Item = usize>) -> Vec<usize> {
     let weights: Vec<usize> = weights.collect();
     let mut order: Vec<usize> = (0..weights.len()).collect();
-    order.sort_by_key(|&k| std::cmp::Reverse(weights.get(k).copied().unwrap_or(0)));
+    order.sort_by_key_erased(|&k| std::cmp::Reverse(weights.get(k).copied().unwrap_or(0)));
     order
 }
 const MESH_MIB: usize = 512;
@@ -234,7 +236,7 @@ impl KeptMeshes {
 
     /// Lets go of the meshes of bodies `state` no longer holds as they were.
     pub(crate) fn only_of(&mut self, state: &ModelState) {
-        let cells: std::collections::BTreeSet<usize> = state.bodies.iter().map(cell_of).collect();
+        let cells: std::collections::BTreeSet<usize> = state.bodies.iter().map(cell_of).collect_btree_set();
         self.kept.retain(|k| cells.contains(&k.cell));
         self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
     }
@@ -488,7 +490,7 @@ fn prepare_limited(
     };
     let mut results: Vec<_> = mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, every_core(), job)).collect();
     // Read in the bodies' order, so a failure is named as it was whichever body started first.
-    results.sort_by_key(|(index, _)| *index);
+    results.sort_by_key_erased(|(index, _)| *index);
     for (index, result) in results {
         let (edges, geometry) = result?.map_err(|e| bad(cmd, says(e)))?;
         if let Some(mesh) = geometry

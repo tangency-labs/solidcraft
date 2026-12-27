@@ -8,6 +8,7 @@
 //! Coincident and Fix take 3D refs (`<curve>.start`, `.end`, `.through`, `.<n>`, or a 3D point's
 //! id), and Along Axis holds a 3D line parallel to an axis.
 
+use solidcraft_geom::SliceSort as _;
 pub(super) mod ink;
 
 use cad_values::{Vec2, Vec3};
@@ -1681,7 +1682,7 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
         for c in curves {
             which.push(sk.curve_index(c).ok_or_else(|| bad(cmd, format!("no curve `{c}`")))?);
         }
-        which.sort_unstable();
+        which.sort_erased();
         which.dedup();
         // Points moved on their own: lone ones, and ones on curves that stay where they are
         // (those curves are lifted in place, then just the point moves).
@@ -1705,7 +1706,7 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
                 in_place.extend(through.into_iter().filter(|c| !which.contains(c)));
             }
         }
-        in_place.sort_unstable();
+        in_place.sort_erased();
         in_place.dedup();
         let moved = which.len();
         let mut all = which.clone();

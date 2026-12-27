@@ -11,6 +11,7 @@ use crate::expr::{Kind, Value};
 use crate::lineage::{Traced, numbered_tool};
 use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, frame};
 use cad_geom::plate_samples::{PlateHole, plate_samples};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3, WallQuery, WallRun, WallScan, WallVerdict};
 use solidcraft_kernel::{self as kernel, BoolOp};
@@ -196,7 +197,7 @@ pub fn mating_face(
     }
     // Behind, the nearest face that lies inside no other body behind (the end of a member inside
     // the web it runs into loses to the web); the nearest when each lies inside another.
-    backs.sort_by(|a, b| b.gap.total_cmp(&a.gap));
+    backs.sort_by_erased(|a, b| b.gap.total_cmp(&a.gap));
     let free = backs.iter().enumerate().position(|(i, a)| !backs.iter().enumerate().any(|(j, b)| j != i && inside(a, b, &outer, n)));
     let first = free.unwrap_or(0);
     let back = (first < backs.len()).then(|| backs.swap_remove(first));
@@ -298,7 +299,7 @@ pub fn beside(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer
     }
     // Nearest first, each only where no nearer face hides it: a far flange's inside behind the
     // flange the plate sits on is not an edge on it.
-    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    faces.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let (mut out, mut covered): (Vec<Vec<[f64; 2]>>, Vec<Region2>) = (Vec::new(), Vec::new());
     for (_, regions) in faces {
         let shown = if covered.is_empty() { Ok(regions.clone()) } else { kernel::planar_regions_boolean(&regions, &covered, BoolOp::Cut, tol) };
@@ -639,7 +640,7 @@ fn report(
             None => groups.push((i, vec![r.number])),
         }
     }
-    groups.sort_by_key(|(_, ends)| std::cmp::Reverse(ends.len()));
+    groups.sort_by_key_erased(|(_, ends)| std::cmp::Reverse(ends.len()));
     let names = |ends: &[u32]| ends.iter().map(|n| format!("{mark}.{n}")).collect::<Vec<_>>().join(", ");
     let (mut lines, mut info) = (Vec::new(), Vec::new());
     let (mut kinds, mut sources) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()));

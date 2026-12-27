@@ -3,6 +3,8 @@
 //! Activating a row sets those values in the design atomically, which then rebuilds as usual.
 
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::ObjectId;
@@ -293,7 +295,7 @@ impl Document {
         if ids.is_empty() {
             return;
         }
-        let gone: BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let gone: BTreeSet<ObjectId> = ids.iter().copied().collect_btree_set();
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressFolder(id) if gone.contains(id))).collect();
         if keep.contains(&false) {
             let mut k = keep.iter();
@@ -356,9 +358,9 @@ impl Document {
                     .filter(|(_, (_, _, kind))| *kind == crate::expr::Kind::Length)
                     .map(|(name, _)| name.clone())
             })
-            .collect();
-        let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
-        let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
+            .collect_btree_set();
+        let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect_btree_set();
+        let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect_btree_set();
         let mut sums: Vec<(usize, usize)> = Vec::new();
         for (r, row) in self.configs.rows.iter_mut().enumerate() {
             let row = std::sync::Arc::make_mut(row);
@@ -494,7 +496,7 @@ impl Document {
         if self.configs.rows.len() >= MAX_ROWS {
             return Err(DocError::Invalid("too many rows".into()));
         }
-        let in_use: BTreeSet<_> = self.configs.row_identities.values().copied().collect();
+        let in_use: BTreeSet<_> = self.configs.row_identities.values().copied().collect_btree_set();
         let id = self.allocate_id()?;
         let identity = crate::ids::IdSource::seeded(row_identity_seed(id, &name)).next(&in_use)?;
         self.configs.rows.push(std::sync::Arc::new(ConfigRow { id, name, cells }));
@@ -624,7 +626,7 @@ impl Document {
                         }
                     }
                     if !joints.is_empty() {
-                        let joint_set: BTreeSet<u64> = joints.into_iter().collect();
+                        let joint_set: BTreeSet<u64> = joints.into_iter().collect_btree_set();
                         for joint in &mut next.assembly.joints {
                             if joint_set.contains(&joint.id) {
                                 joint.suppressed = on;
@@ -801,7 +803,7 @@ impl Document {
         }
         let present = |id: &u64| self.feature(*id).is_some();
         let parameters: BTreeSet<String> =
-            self.all_param_exprs().into_iter().map(|(name, _, _)| name).chain(self.text_params.iter().map(|p| p.name.clone())).collect();
+            self.all_param_exprs().into_iter().map(|(name, _, _)| name).chain(self.text_params.iter().map(|p| p.name.clone())).collect_btree_set();
         let columns: Vec<_> = columns
             .into_iter()
             .filter_map(|(index, old, cells)| map.get(&old).copied().filter(|id| present(id)).map(|id| (index, id, cells)))
@@ -839,7 +841,7 @@ impl Document {
                     .unwrap_or(usize::MAX)
             };
             let mut order: Vec<usize> = (0..table.columns.len()).collect();
-            order.sort_by_key(|&i| table.columns.get(i).map_or(usize::MAX, rank));
+            order.sort_by_key_erased(|&i| table.columns.get(i).map_or(usize::MAX, rank));
             table.columns = order.iter().filter_map(|&i| table.columns.get(i).cloned()).collect();
             for row in &mut table.rows {
                 let row = std::sync::Arc::make_mut(row);
@@ -853,7 +855,7 @@ impl Document {
             }
         }
         if restored {
-            table.rules.sort_by_key(|rule| rule_order.iter().position(|id| *id == rule.id).unwrap_or(usize::MAX));
+            table.rules.sort_by_key_erased(|rule| rule_order.iter().position(|id| *id == rule.id).unwrap_or(usize::MAX));
         }
     }
 

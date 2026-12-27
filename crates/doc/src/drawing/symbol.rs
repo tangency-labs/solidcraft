@@ -25,6 +25,7 @@
 //! definition's prompts and is one line of text ([`check_label`]); at most [`MAX_PLACEMENTS`],
 //! listed by id.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
@@ -142,7 +143,7 @@ impl Symbol {
                 _ => None,
             }
         }
-        self.texts().flat_map(|content| content.0.iter().filter_map(prompt)).collect()
+        self.texts().flat_map(|content| content.0.iter().filter_map(prompt)).collect_btree_set()
     }
 }
 

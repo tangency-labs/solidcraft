@@ -12,6 +12,8 @@
 //! `component.update_links` there as the user would, saves it, and drops it, so the design open
 //! in the caller's session is neither replaced nor changed.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -280,7 +282,7 @@ fn analyse(designs: &[Design], target: &Path, max_depth: u32) -> Analysis {
         }
     }
     let item = |i: usize| (Reverse(depth_of[&i]), show(&designs[i].file), i);
-    let mut ready: BTreeSet<(Reverse<u32>, String, usize)> = depth_of.keys().filter(|i| waiting[*i] == 0).map(|&i| item(i)).collect();
+    let mut ready: BTreeSet<(Reverse<u32>, String, usize)> = depth_of.keys().filter(|i| waiting[*i] == 0).map(|&i| item(i)).collect_btree_set();
     let mut order: Vec<usize> = Vec::with_capacity(depth_of.len());
     while let Some((_, _, i)) = ready.pop_first() {
         order.push(i);
@@ -296,11 +298,11 @@ fn analyse(designs: &[Design], target: &Path, max_depth: u32) -> Analysis {
     let done: HashSet<usize> = order.iter().copied().collect();
     let mut stuck: Vec<(u32, String, usize)> =
         depth_of.iter().filter(|(i, _)| !done.contains(*i)).map(|(&i, &d)| (d, show(&designs[i].file), i)).collect();
-    stuck.sort();
+    stuck.sort_erased();
     let in_cycle = stuck.len();
     order.extend(stuck.into_iter().map(|(_, _, i)| i));
     let mut parents: Vec<(u32, String, usize)> = depth_of.iter().map(|(&i, &d)| (d, show(&designs[i].file), i)).collect();
-    parents.sort();
+    parents.sort_erased();
     Analysis { parents: parents.into_iter().map(|(d, _, i)| (i, d)).collect(), order, in_cycle, cut }
 }
 
@@ -350,7 +352,7 @@ fn find(s: &Session, path: &str, root: &str, max_depth: u32, cmd: &str) -> Resul
         .iter()
         .map(|&(i, depth)| {
             let mut uses: Vec<String> = scan.designs[i].links.iter().filter_map(|link| name(link.as_path())).collect();
-            uses.sort();
+            uses.sort_erased();
             uses.dedup();
             WhereUsedParent { path: show(&scan.designs[i].file), depth, uses, cycle: in_cycle.contains(&i) }
         })
@@ -417,7 +419,7 @@ fn refusal(session: &Session, file: &str) -> Option<&'static str> {
 
 /// The ids of the features that fail in `s`.
 fn failing(s: &Session) -> BTreeSet<u64> {
-    s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect()
+    s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect_btree_set()
 }
 
 /// The features that fail `after` and did not fail `before`: one that recovers does not make up

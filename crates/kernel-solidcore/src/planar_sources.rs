@@ -5,6 +5,7 @@ use crate::{KernelError, Result, guard};
 use solidcore_record::brep::{self, Surface};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -123,7 +124,7 @@ impl PlaneIndex {
             }
         }
         for cell in index.cells.values_mut() {
-            cell.sort_by(|a, b| a.0.total_cmp(&b.0));
+            cell.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         }
         index
     }
@@ -273,7 +274,7 @@ impl<'a> SupportDecisions<'a> {
         self.looked += near.len();
         // Groups are numbered in the candidates' order, so the first matching group's first
         // candidate is the first candidate on the plane.
-        near.sort_unstable();
+        near.sort_erased();
         let mut chosen: Option<Candidate<'a>> = None;
         for (plane, decision) in near.into_iter().filter_map(|g| self.groups.get(g)) {
             if !same_support(plane, actual, at) {
@@ -493,7 +494,7 @@ impl Body {
             }
             // The candidates are taken in the order of their normal's x: where several match one
             // face, the first decides which the rest are compared with.
-            candidates.sort_by(|a, b| a.plane.normal().x.total_cmp(&b.plane.normal().x));
+            candidates.sort_by_erased(|a, b| a.plane.normal().x.total_cmp(&b.plane.normal().x));
             let mut decide = SupportDecisions::new(&candidates, &unknown_supports, &competing, at);
             let mut result = Vec::new();
             for (index, actual) in actual_planes(&self)?.into_iter().enumerate() {
@@ -649,7 +650,7 @@ mod tests {
         let mut matches = 0;
         for query in &planes {
             let mut near = index.near(query);
-            near.sort_unstable();
+            near.sort_erased();
             let found: Vec<usize> = near.into_iter().filter(|&i| same_support(&planes[i], query, at)).collect();
             let scan: Vec<usize> = (0..planes.len()).filter(|&i| same_support(&planes[i], query, at)).collect();
             assert_eq!(found, scan);

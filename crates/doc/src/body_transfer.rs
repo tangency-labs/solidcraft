@@ -1,6 +1,6 @@
 //! Recorded ownership changes are evaluated at their timeline position.
 use crate::{DocError, Document, Mat, ModelBody, ModelState, Result};
-use std::collections::BTreeSet;
+use solidcraft_geom::CollectBTree as _;
 
 /// A profile and references from its component are read through the recorded transfer frame
 /// when that component receives the profile's body. Reading live placements would move the
@@ -22,7 +22,7 @@ pub(crate) fn profile_frame(doc: &Document, feature: &crate::Feature, sketch: u6
         return None;
     }
     let mut frames: std::collections::BTreeMap<&str, (u64, Mat)> =
-        feature.body_names.iter().map(|name| (name.as_str(), (feature.component, crate::IDENTITY))).collect();
+        feature.body_names.iter().map(|name| (name.as_str(), (feature.component, crate::IDENTITY))).collect_btree_map();
     let start = doc.feature_index(feature.id)?.saturating_add(1);
     for step in doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).skip(start).filter(|step| !step.suppressed) {
         let crate::FeatureKind::BodyTransfer { bodies, from, to, transform } = &step.kind else { continue };
@@ -71,7 +71,7 @@ pub fn validate_body_transfer(doc: &Document, bodies: &[String], from: u64, to: 
     if bodies.is_empty()
         || bodies.len() > 1000
         || bodies.iter().any(|name| name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control))
-        || bodies.iter().collect::<BTreeSet<_>>().len() != bodies.len()
+        || bodies.iter().collect_btree_set().len() != bodies.len()
         || !valid_transfer_matrix(transform)
         || [from, to].iter().any(|id| *id != 0 && !doc.components.iter().any(|c| c.id == *id))
     {

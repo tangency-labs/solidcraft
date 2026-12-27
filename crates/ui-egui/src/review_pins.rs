@@ -22,6 +22,7 @@
 //! sends the body and the point under the pointer, never a mesh triangle's face.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -417,7 +418,7 @@ fn list(app: &mut SolveApp) {
     match app.session.execute("markup.list", &json!({})) {
         Ok(v) => match serde_json::from_value::<Listing>(v) {
             Ok(mut l) => {
-                l.markups.sort_by_key(|m| std::cmp::Reverse(m.id));
+                l.markups.sort_by_key_erased(|m| std::cmp::Reverse(m.id));
                 if app.review.chosen.is_some_and(|id| !l.markups.iter().any(|m| m.id == id)) {
                     app.review.chosen = None;
                 }
@@ -760,7 +761,7 @@ fn pins(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, rec
         let chosen = app.review.chosen;
         let mut rows: Vec<&Row> = app.review.rows().iter().filter(|m| filter.keeps(m) || Some(m.id) == chosen).collect();
         // Oldest first, the chosen last: newer pins and the chosen one stand in front.
-        rows.sort_by_key(|m| (Some(m.id) == chosen, m.id));
+        rows.sort_by_key_erased(|m| (Some(m.id) == chosen, m.id));
         for m in rows {
             let Some(tip) = m.place().and_then(|p| proj.to_screen(p)).filter(|p| rect.contains(*p)) else { continue };
             let on = Some(m.id) == chosen;

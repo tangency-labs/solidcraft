@@ -3,6 +3,7 @@
 //! overlapping skin faces, then sew the remaining exact boundaries. Avoid a 3D
 //! intersection between surfaces that coincide over whole regions. All history
 //! is composed back to `[base, skin]`, including the 2D Boolean's edge tags.
+use solidcraft_math::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::pcurve::{EdgeUse, exact_pcurves};
@@ -19,7 +20,7 @@ fn invalid(message: impl Into<String>) -> KernelError {
 pub(super) fn cut(base: &Body, opening: usize, skin: &Body, contacts: &BTreeMap<usize, Vec<usize>>, tolerance: f64) -> Result<Option<Body>> {
     crate::guard("trim coincident Form walls", || {
         let counts = record::counts(&[base, skin]);
-        let removed: BTreeSet<usize> = contacts.values().flatten().copied().collect();
+        let removed: BTreeSet<usize> = contacts.values().flatten().copied().collect_btree_set();
         if removed.is_empty() || removed.len() == skin.face_count() {
             return Ok(None);
         }

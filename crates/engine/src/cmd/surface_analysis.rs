@@ -6,6 +6,8 @@
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_feature_fabrication::overhang::{Settings, report_body};
+use solidcraft_geom::CollectJsonMap as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
@@ -634,7 +636,7 @@ impl ThicknessBudget {
     pub(crate) fn shares(needs: &[usize]) -> Vec<ThicknessBudget> {
         let even = ThicknessBudget::share(needs.len());
         let mut order: Vec<usize> = (0..needs.len()).collect();
-        order.sort_by_key(|&k| needs.get(k).copied().unwrap_or(0));
+        order.sort_by_key_erased(|&k| needs.get(k).copied().unwrap_or(0));
         let mut face_tests = vec![0; needs.len()];
         let mut left = THICKNESS_FACE_TESTS;
         for (taken, &k) in order.iter().enumerate() {
@@ -1129,7 +1131,7 @@ fn measuring_order_interior_first(face: &[u32], orig_n: usize) -> Vec<usize> {
         let merged = spread_order(added).into_iter().chain(spread_order(orig));
         ranked.extend(merged.enumerate().map(|(round, i)| (round, k, i)));
     }
-    ranked.sort_unstable();
+    ranked.sort_erased();
     ranked.into_iter().map(|(_, _, i)| i).collect()
 }
 
@@ -1878,7 +1880,7 @@ impl Summary {
 
     /// How many seams meet each order at best, by its word (`g0` … `g4`).
     fn orders(&self) -> serde_json::Map<String, Value> {
-        kernel::Continuity::ALL.into_iter().zip(self.by_order).map(|(g, n)| (g.as_str().to_string(), json!(n))).collect()
+        kernel::Continuity::ALL.into_iter().zip(self.by_order).map(|(g, n)| (g.as_str().to_string(), json!(n))).collect_json_map()
     }
 
     /// The worst verdict over the edges measured (`None` when there was nothing to measure).

@@ -1,6 +1,7 @@
 //! Native qualification for a non-destructive split of refined Form material.
 use super::{Definition, FittedSource, StarFit, convert_once, convert_source, weld_native};
 use crate::{DocError, FeatureId, Result, kernel};
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Split one complete seam into two qualified open native skins. The saved
@@ -17,7 +18,7 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
     }
     let fitted_at = report.tolerance_mm;
     let old_sheets = sheets(&fitted)?;
-    if report.patch_roots.iter().copied().collect::<BTreeSet<_>>().len() != original.face_count() || old_sheets.len() != original.face_count() {
+    if report.patch_roots.iter().copied().collect_btree_set().len() != original.face_count() || old_sheets.len() != original.face_count() {
         return Err(invalid("refined Unweld requires one original native face per logical owner"));
     }
     let halves = split.halves.map(|hierarchy| {
@@ -33,7 +34,7 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
         }
         let available = sheets(&source)?;
         if available.len() != body.face_count()
-            || report.patch_roots.iter().copied().collect::<BTreeSet<_>>().len() != body.face_count()
+            || report.patch_roots.iter().copied().collect_btree_set().len() != body.face_count()
             || available.iter().any(|(owner, sheet)| old_sheets.get(owner).is_none_or(|old| !old.same_content(sheet)))
         {
             return Err(invalid("refined Unweld changed a retained fitted face"));
@@ -46,8 +47,8 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
     // feature or name is authored during native validation.
     let checked = weld_native::qualify([FeatureId(1), FeatureId(2)], &split.rim, operands)
         .map_err(|error| invalid(format!("refined Unweld could not qualify its complete cut rim: {error}")))?;
-    let recovered: BTreeSet<_> = checked.face_owners.iter().map(|owner| owner.face).collect();
-    let expected: BTreeSet<_> = report.patch_roots.into_iter().collect();
+    let recovered: BTreeSet<_> = checked.face_owners.iter().map(|owner| owner.face).collect_btree_set();
+    let expected: BTreeSet<_> = report.patch_roots.into_iter().collect_btree_set();
     if recovered != expected || checked.body.face_count() != original.face_count() || checked.body.edge_count() != original.edge_count() {
         return Err(invalid("refined Unweld changed native face or seam coverage"));
     }
@@ -56,7 +57,7 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
 
 fn sheets(source: &FittedSource) -> Result<BTreeMap<usize, &kernel::Body>> {
     let owners = &source.fit.patch_roots;
-    let by_owner: BTreeMap<_, _> = owners.iter().copied().zip(&source.sheets).collect();
+    let by_owner: BTreeMap<_, _> = owners.iter().copied().zip(&source.sheets).collect_btree_map();
     if by_owner.len() != source.sheets.len() || owners.len() != source.sheets.len() {
         return Err(invalid("refined Unweld requires exact native sheet ownership"));
     }

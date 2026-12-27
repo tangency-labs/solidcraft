@@ -3,6 +3,7 @@
 //! curves, text outlines and drawn 3D-sketch curves. Construction geometry, centerlines,
 //! projected references, points, dimensions and constraints are viewport overlays and are left
 //! out. The active sketch is drawn on top, as the viewport draws it.
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -63,7 +64,7 @@ pub(super) fn parts(s: &Session, tolerance: f64) -> Result<Vec<Part>, Refused> {
                 .filter(|wire| wire.arc.is_none() && wire.fit.first().zip(wire.fit.last()).is_some_and(|(a, b)| a == b))
                 .map(move |wire| (sketch.feature, wire.id.as_str()))
         })
-        .collect();
+        .collect_btree_set();
     let mut result = Vec::new();
     let mut total = 0usize;
     let mut add = |points: Vec<Vec3>, closed: bool, on_top: bool, result: &mut Vec<Part>| -> Result<(), Refused> {

@@ -1,6 +1,7 @@
 //! Copying offsets with their curves (#31484). An offset is more than its dimension: the sketch
 //! keeps a record of the curves it follows and the curves it made, by id. A copy of those curves
 //! needs a record of its own, over the copies' ids, before a dimension can drive it.
+use solidcraft_geom::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::freeform_offset::{FreeformChainOffset, FreeformOffset};
@@ -82,7 +83,7 @@ impl Sketch {
         if placed.is_empty() && splines.is_empty() {
             return Ok(());
         }
-        let nodes: BTreeSet<usize> = self.curves.iter().filter(|c| splines.contains(&c.id)).flat_map(|c| c.kind.point_ids()).collect();
+        let nodes: BTreeSet<usize> = self.curves.iter().filter(|c| splines.contains(&c.id)).flat_map(|c| c.kind.point_ids()).collect_btree_set();
         for (i, point) in self.points.iter_mut().enumerate() {
             if nodes.contains(&i) || placed.contains(&point.id) {
                 point.fixed = true;

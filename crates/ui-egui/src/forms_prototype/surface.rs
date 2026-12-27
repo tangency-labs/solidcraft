@@ -1,5 +1,6 @@
 //! Picking and feedback use evaluated logical elements, never tessellation triangle IDs.
 use super::*;
+use solidcraft_engine::geom::CollectBTree as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Element {
@@ -69,7 +70,7 @@ pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -
                 (distance < 100.0 && visible(app, proj, p)).then(|| (distance, solidcraft_kernel::form_maths::distance2(p, proj.cam.eye()), i))
             })
             .collect();
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        candidates.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         if let Some(&(_, _, v)) = candidates.first() {
             return Some(Element::Vertex(v));
         }
@@ -142,7 +143,7 @@ pub(super) fn selected_faces(app: &SolveApp) -> BTreeSet<usize> {
             Element::Surface => Some(u32::MAX as usize),
             _ => None,
         })
-        .collect();
+        .collect_btree_set();
     if app.forms_prototype.elements.contains(&Element::Surface)
         && let Some(form) = &app.session.forms_prototype
     {

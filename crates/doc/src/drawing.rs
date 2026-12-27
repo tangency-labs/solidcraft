@@ -54,6 +54,7 @@
 //! dimensions, balloons, images and notes by id, then [`Drawing::validate`] and each image's file
 //! ([`Drawing::read_image_files`]); [`Drawing::from_value`] the same from the format check on.
 
+use solidcraft_geom::SliceSort as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -656,7 +657,7 @@ impl Drawing {
         id_source: &mut IdSource,
     ) -> Result<Drawing> {
         let id = id_source.next(taken)?;
-        let sheet_id = id_source.next(&BTreeSet::from([id]))?;
+        let sheet_id = id_source.next(&solidcraft_geom::btree_set_from([id]))?;
         let first = Sheet {
             id: sheet_id,
             name: sheet.into(),
@@ -920,7 +921,7 @@ impl Drawing {
     }
 
     fn finish_decode(mut d: Drawing) -> Result<Drawing> {
-        d.sources.sort_by_key(|s| s.id);
+        d.sources.sort_by_key_erased(|s| s.id);
         let (views, dimensions) = (std::mem::take(&mut d.views), std::mem::take(&mut d.dimensions));
         d.add_views(views);
         d.add_dimensions(dimensions);
@@ -932,9 +933,9 @@ impl Drawing {
         d.centre_marks.put_in_order();
         d.centre_lines.put_in_order();
         d.centre_circles.put_in_order();
-        d.sketches.sort_by_key(|record| record.id);
-        d.fills.sort_by_key(|record| record.id);
-        d.patterns.sort_by_key(|record| record.id);
+        d.sketches.sort_by_key_erased(|record| record.id);
+        d.fills.sort_by_key_erased(|record| record.id);
+        d.patterns.sort_by_key_erased(|record| record.id);
         d.symbols.put_in_order();
         d.placed_symbols.put_in_order();
         d.feature_frames.put_in_order();
@@ -1082,9 +1083,9 @@ impl Drawing {
         on.notes = self.notes.iter().filter(|n| n.anchor.within(Some(id), &on.views)).map(|n| n.id).collect();
         on.placed_symbols = self.placed_symbols.iter().filter(|p| p.anchor.within(Some(id), &on.views)).map(|p| p.id).collect();
         on.sketches = self.sketches.iter().filter(|record| self.sketch_sheet(record) == Some(id)).map(|record| record.id).collect();
-        on.sketches.sort_unstable();
+        on.sketches.sort_erased();
         on.fills = self.fills.iter().filter(|fill| on.sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
-        on.fills.sort_unstable();
+        on.fills.sort_erased();
         on
     }
 
@@ -1101,9 +1102,9 @@ impl Drawing {
         let centre_circles = self.centre_circles.iter().filter(|circle| views.binary_search(&circle.view).is_ok()).map(|circle| circle.id).collect();
         let in_views = |record: &&Arc<SheetSketch>| record.owner.view().is_some_and(|view| views.binary_search(&view).is_ok());
         let mut sketches: Vec<u64> = self.sketches.iter().filter(in_views).map(|record| record.id).collect();
-        sketches.sort_unstable();
+        sketches.sort_erased();
         let mut fills: Vec<u64> = self.fills.iter().filter(|fill| sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
-        fills.sort_unstable();
+        fills.sort_erased();
         let feature_frames = self.feature_frames.iter().filter(|f| views.binary_search(&f.view).is_ok()).map(|f| f.id).collect();
         let datum_features = self.datum_features.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
         let weld_annotations = self.weld_annotations.iter().filter(|w| views.binary_search(&w.view).is_ok()).map(|w| w.id).collect();
@@ -1491,7 +1492,7 @@ impl Serialize for InlineDocument<'_> {
 /// Put a design's drawings in their order: by name, then id. Nothing stores the order, so two
 /// people adding drawings have nothing to merge.
 pub fn sort(drawings: &mut [Arc<Drawing>]) {
-    drawings.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
+    drawings.sort_by_erased(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
 }
 
 /// The rules for a design's drawings: at most [`MAX_DRAWINGS`], and no two with one id.
@@ -1525,7 +1526,7 @@ fn follows_at_once(updates: &Updates) -> bool {
 /// sheets keeps (the module's rule), whatever order they come in.
 fn add_by_id<T>(records: &mut Vec<Arc<T>>, more: impl IntoIterator<Item = Arc<T>>, id: impl Fn(&T) -> u64) {
     records.extend(more);
-    records.sort_by_key(|r| id(r));
+    records.sort_by_key_erased(|r| id(r));
 }
 
 /// Whether `records` are in the order [`add_by_id`] keeps.
@@ -1594,7 +1595,7 @@ pub fn kept_by_number<T: Clone>(
         return Err(ByNumber::Twice);
     }
     let mut gone = remove.to_vec();
-    gone.sort_unstable();
+    gone.sort_erased();
     if gone.windows(2).any(|pair| pair.first() == pair.get(1)) {
         return Err(ByNumber::Twice);
     }

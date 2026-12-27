@@ -31,6 +31,7 @@ mod environment;
 pub mod pbr;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod select;
+pub(crate) mod sort;
 #[cfg(test)]
 mod test_env;
 pub mod view;

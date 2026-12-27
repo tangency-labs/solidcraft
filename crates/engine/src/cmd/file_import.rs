@@ -7,6 +7,9 @@
 //! together by one rigid group (`RigidGroup`), so the import moves as one; `component.unlock`
 //! releases them.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::CollectJsonMap as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
@@ -200,7 +203,7 @@ impl Plan {
         for n in nodes {
             plan.walk(imp, n, None, &IDENTITY, &mut seen, 0);
         }
-        plan.skip.sort_unstable();
+        plan.skip.sort_erased();
         plan.skip.dedup();
         plan
     }
@@ -756,7 +759,7 @@ pub(crate) fn add_into_component(
         // Bodies the reader already leaves out (a FreeCAD body's hidden intermediate shapes),
         // and later instances of a part placed more than once.
         skip.extend_from_slice(&plan.skip);
-        skip.sort_unstable();
+        skip.sort_erased();
         skip.dedup();
     }
     avoid_stale_body_names(s, &kind, imp, &[], &Default::default(), &mut body_names);
@@ -936,7 +939,7 @@ fn seed_component_metadata(doc: &mut Document, component: u64, meta: &StepMetada
     let mut metadata = solidcraft_doc::Metadata(map);
     if !meta.properties.is_empty() {
         let props: serde_json::Map<String, serde_json::Value> =
-            meta.properties.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+            meta.properties.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect_json_map();
         // The mirror is a namespaced object, so it is limited to 64 KiB; a larger one is left out
         // and the free properties stay on the component.
         let _ = metadata.set(solidcraft_doc::metadata::Owner::Component, "step.properties", serde_json::Value::Object(props));
@@ -1081,7 +1084,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
         .map(|b| b.name.clone())
         .chain(s.doc.body_components.keys().cloned())
         .chain(s.doc.body_offsets.keys().cloned())
-        .collect();
+        .collect_btree_set();
     let mut made = Vec::new();
     for f in &source.features {
         let mut kind = f.kind.clone();
@@ -1313,7 +1316,7 @@ impl Session {
             .filter_map(|link| link.tree.as_ref())
             .flat_map(|tree| tree.flexible.values())
             .flat_map(|joints| joints.values().copied())
-            .collect();
+            .collect_btree_set();
         self.doc
             .assembly
             .joints

@@ -1,5 +1,6 @@
 //! Layout and draw model snapshot labels after the viewport has drawn the picture.
 
+use solidcraft_geom::SliceSort as _;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
@@ -184,7 +185,7 @@ pub(super) fn overlay(rgba: &mut [u8], width: u32, height: u32, bodies: Vec<Body
     }
     // Draw larger visible regions first. Equal regions stay in design order.
     let mut order: Vec<usize> = (0..bodies.len()).filter(|&i| visibility[i].pixels >= MIN_PIXELS).collect();
-    order.sort_by_key(|&i| Reverse(visibility[i].pixels));
+    order.sort_by_key_erased(|&i| Reverse(visibility[i].pixels));
     let mut names = HashMap::new();
     for &i in &order {
         *names.entry(bodies[i].name()).or_insert(0usize) += 1;

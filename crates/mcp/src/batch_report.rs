@@ -52,6 +52,7 @@
 //! `component.properties`); `report` costs two of those, unless `document.inspect`'s `revision` is
 //! the same after the batch, when the second pass is skipped and the first one reused.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
@@ -381,7 +382,7 @@ fn turned_or_mirrored(a: &Body, b: &Body, scale: f64) -> bool {
         (Some(u), Some(v), Some(boxa), Some(boxb)) => {
             let sorted = |v: [f64; 3]| {
                 let mut v = v;
-                v.sort_by(f64::total_cmp);
+                solidcraft_engine::geom::sort_f64(&mut v);
                 v
             };
             let (sa, sb) = (sorted([0, 1, 2].map(|i| boxa.1[i] - boxa.0[i])), sorted([0, 1, 2].map(|i| boxb.1[i] - boxb.0[i])));
@@ -471,19 +472,19 @@ fn match_renames<'a>(removed: &[&'a Body], added: &[&'a Body]) -> Vec<Rename<'a>
 
 /// The `bodies` section, and whether anything changed in it.
 fn bodies_section(old: &[Body], new: &[Body]) -> (Value, bool) {
-    let old_by: BTreeSet<&str> = old.iter().map(|b| b.name.as_str()).collect();
-    let new_by: BTreeMap<&str, &Body> = new.iter().map(|b| (b.name.as_str(), b)).collect();
+    let old_by: BTreeSet<&str> = old.iter().map(|b| b.name.as_str()).collect_btree_set();
+    let new_by: BTreeMap<&str, &Body> = new.iter().map(|b| (b.name.as_str(), b)).collect_btree_map();
     // A name that another feature makes now is another body: one removed, one added.
     let replaced: BTreeSet<&str> = old
         .iter()
         .filter(|a| new_by.get(a.name.as_str()).is_some_and(|b| a.feature.is_some() && b.feature.is_some() && a.feature != b.feature))
         .map(|a| a.name.as_str())
-        .collect();
+        .collect_btree_set();
     let removed: Vec<&Body> = old.iter().filter(|b| replaced.contains(b.name.as_str()) || !new_by.contains_key(b.name.as_str())).collect();
     let added: Vec<&Body> = new.iter().filter(|b| replaced.contains(b.name.as_str()) || !old_by.contains(b.name.as_str())).collect();
     let renames = match_renames(&removed, &added);
-    let renamed_from: BTreeSet<&str> = renames.iter().map(|r| r.from.name.as_str()).collect();
-    let renamed_to: BTreeSet<&str> = renames.iter().map(|r| r.to.name.as_str()).collect();
+    let renamed_from: BTreeSet<&str> = renames.iter().map(|r| r.from.name.as_str()).collect_btree_set();
+    let renamed_to: BTreeSet<&str> = renames.iter().map(|r| r.to.name.as_str()).collect_btree_set();
     let mut changed: Vec<Value> = Vec::new();
     for a in old.iter().filter(|a| !replaced.contains(a.name.as_str())) {
         if let Some(b) = new_by.get(a.name.as_str()) {
@@ -580,7 +581,7 @@ fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) 
 /// The `joints` section: the joints that conflict or fail now and did not before, and those that
 /// still do for another reason.
 fn joints_section(old: &[JointProblem], new: &[JointProblem]) -> (Value, bool) {
-    let was: BTreeMap<(&str, u64), &str> = old.iter().map(|p| ((p.kind, p.joint), p.why.as_str())).collect();
+    let was: BTreeMap<(&str, u64), &str> = old.iter().map(|p| ((p.kind, p.joint), p.why.as_str())).collect_btree_map();
     let newly: Vec<Value> = new
         .iter()
         .filter(|p| !was.contains_key(&(p.kind, p.joint)))
@@ -593,7 +594,7 @@ fn joints_section(old: &[JointProblem], new: &[JointProblem]) -> (Value, bool) {
             (before != p.why).then(|| json!({"kind": p.kind, "joint": p.joint, "name": p.name, "before": before, "after": p.why}))
         })
         .collect();
-    let now: BTreeSet<(&str, u64)> = new.iter().map(|p| (p.kind, p.joint)).collect();
+    let now: BTreeSet<(&str, u64)> = new.iter().map(|p| (p.kind, p.joint)).collect_btree_set();
     let resolved: Vec<Value> =
         old.iter().filter(|p| !now.contains(&(p.kind, p.joint))).map(|p| json!({"kind": p.kind, "joint": p.joint, "name": p.name})).collect();
     let any = !(newly.is_empty() && reason_changed.is_empty() && resolved.is_empty());

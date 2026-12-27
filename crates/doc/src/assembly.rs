@@ -11,6 +11,8 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 use crate::expr::without_formula_marker;
@@ -1222,7 +1224,7 @@ impl Document {
             })
             .flatten()
             .copied()
-            .collect();
+            .collect_btree_set();
         if self.configs.suppressed_occurrences.is_empty() {
             return inactive;
         }
@@ -1909,7 +1911,7 @@ impl Document {
         }
         let mut held: Vec<u64> =
             self.features.iter().map(|f| f.component).chain(self.occurrences.iter().map(|o| o.parent)).filter(|id| virtuals.contains(id)).collect();
-        held.sort_unstable();
+        held.sort_erased();
         held.dedup();
         held
     }
@@ -2710,7 +2712,7 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
     }
     let names: Vec<&str> = path.iter().filter_map(|id| l.occurrence(*id)).map(|o| o.name.as_str()).collect();
     let candidate = labelled_name(source, &names);
-    let mut counts = std::collections::BTreeMap::from([(0, 1usize)]);
+    let mut counts = solidcraft_geom::btree_map_from([(0, 1usize)]);
     for name in &names {
         let mut next = std::collections::BTreeMap::<u64, usize>::new();
         l.each_named(name, &mut |o| {

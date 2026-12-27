@@ -73,6 +73,7 @@ use solidcraft_kernel::{
     Body, BoolOp, ChannelFill, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean, extrude_planar_regions,
     fill_channel, fill_margin, loft_regions, profiles, straight_direction,
 };
+use solidcraft_math::SliceSort as _;
 
 /// Which of the two parts of a joint something is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -293,7 +294,7 @@ pub fn chain(pick: &GroovePick<'_>, part: JointPart) -> Result<Chain> {
 /// [`GrooveRefusal::TJoint`] when the outer face is among the groove faces.
 fn picked(pick: &GroovePick<'_>, part: JointPart) -> Result<Vec<usize>> {
     let mut faces = pick.faces.to_vec();
-    faces.sort_unstable();
+    faces.sort_erased();
     faces.dedup();
     if faces.is_empty() {
         return Err(GrooveRefusal::Invalid("no groove face picked"));
@@ -931,7 +932,7 @@ fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: 
 
     // the cuts: every span's ends, those within the zone tolerance of each other as one
     let mut cuts: Vec<f64> = reads.iter().flatten().flat_map(|r| r.span).collect();
-    cuts.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut cuts);
     cuts.dedup_by(|later, earlier| *later - *earlier <= zone);
     let (Some(&start), Some(&end)) = (cuts.first(), cuts.last()) else {
         return Err(GrooveRefusal::Invalid("no groove face picked"));
@@ -2004,7 +2005,7 @@ fn face_read(pick: &GroovePick<'_>, part: JointPart, face: usize, frame: &Plane,
     // face's edge
     let mut whole: Vec<[End; 2]> = Vec::new();
     for mut run in runs {
-        run.sort_by(|a, b| a[0].0.total_cmp(&b[0].0));
+        run.sort_by_erased(|a, b| a[0].0.total_cmp(&b[0].0));
         let Some((&first, rest)) = run.split_first() else { continue };
         let mut joined = first;
         for r in rest {

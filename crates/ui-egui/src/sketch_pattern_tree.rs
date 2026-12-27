@@ -1,6 +1,7 @@
 //! Sketch patterns are children of their sketch, rather than separate timeline features.
 
 use serde_json::json;
+use solidcraft_engine::geom::CollectBTree as _;
 use solidcraft_engine::{Sel, sketch::SketchPatternKind};
 
 use crate::{
@@ -39,7 +40,7 @@ fn patterns(app: &SolveApp, sketch: u64) -> Vec<Pattern> {
             let label = format!("{} {suffix}", solidcraft_ui_text::tr_label(name));
             // The sources are inputs to the pattern: selecting its row must only delete copies.
             // Select point copies when the point itself is a source; curve endpoints go with curves.
-            let sources: std::collections::BTreeSet<_> = pattern.entities.iter().collect();
+            let sources: std::collections::BTreeSet<_> = pattern.entities.iter().collect_btree_set();
             let copies: Vec<_> = pattern
                 .instances
                 .iter()

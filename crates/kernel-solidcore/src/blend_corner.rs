@@ -13,6 +13,8 @@
 //! round's. The mitre's seam is no edge to round on its own: picked (a tangent chain reaches it
 //! from the new edge), it only says the corner is blended again.
 
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
@@ -473,7 +475,7 @@ fn later_over(
     let ends = |e: usize| topology.edge_vertices(e).unwrap_or([u32::MAX; 2]);
     let (seam_picks, new): (Vec<(usize, f64)>, Vec<(usize, f64)>) =
         picked.iter().copied().zip(sizes.iter().copied()).partition(|(e, _)| between_rounds(deepest, &rounds, *e));
-    let corners: BTreeSet<u32> = new.iter().flat_map(|(e, _)| ends(*e)).collect();
+    let corners: BTreeSet<u32> = new.iter().flat_map(|(e, _)| ends(*e)).collect_btree_set();
     let seams: Vec<usize> =
         (0..topology.edge_count()).filter(|e| between_rounds(deepest, &rounds, *e) && ends(*e).iter().any(|v| corners.contains(v))).collect();
     for (seam, size) in &seam_picks {
@@ -535,7 +537,7 @@ pub(crate) fn face_adjacency(edges: &[EdgeProv], n: usize) -> Vec<Vec<usize>> {
         }
     }
     for list in &mut adj {
-        list.sort_unstable();
+        list.sort_erased();
         list.dedup();
     }
     adj
@@ -551,7 +553,7 @@ pub(crate) fn face_adjacency(edges: &[EdgeProv], n: usize) -> Vec<Vec<usize>> {
 /// meet. `None` where a face has no counterpart.
 pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History> {
     let chain = &later.chain;
-    let set = |p: &FaceProv| p.origins.iter().copied().collect::<BTreeSet<FaceOrigin>>();
+    let set = |p: &FaceProv| p.origins.iter().copied().collect_btree_set::<FaceOrigin>();
     enum Slot {
         Generated(FaceProv),
         Match(Vec<usize>),
@@ -602,7 +604,14 @@ pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History>
         let h_adj = face_adjacency(&h.edges, h.faces.len());
         let c_adj = face_adjacency(&chain.edges, chain.faces.len());
         let ext_sig = |faces: &[FaceProv], adj: &[Vec<usize>], i: usize, own: &BTreeSet<FaceOrigin>| -> BTreeSet<Vec<FaceOrigin>> {
-            adj.get(i).into_iter().flatten().filter_map(|&nb| faces.get(nb)).map(set).filter(|s| s != own).map(|s| s.into_iter().collect()).collect()
+            adj.get(i)
+                .into_iter()
+                .flatten()
+                .filter_map(|&nb| faces.get(nb))
+                .map(set)
+                .filter(|s| s != own)
+                .map(|s| s.into_iter().collect())
+                .collect_btree_set()
         };
         for (i, slot) in slots.iter_mut().enumerate() {
             let Slot::Match(cands) = slot else { continue };

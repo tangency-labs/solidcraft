@@ -10,6 +10,7 @@ use super::geom::{V3, cmp_f64};
 use super::mesh::{Mesh, exact_key};
 use super::paint::Painted;
 use cad_geom::det::DetMath;
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::HashSet;
 
 /// Up to this (x the diagonal) a group is on its surface (the export's preflight bar).
@@ -130,7 +131,7 @@ pub fn measure(mesh: &Mesh, painted: &Painted) -> Deviation {
             sq_area += mesh.areas[t];
             triangle[t] = tw;
         }
-        d.sort_by(|a, b| cmp_f64(*a, *b));
+        d.sort_by_erased(|a, b| cmp_f64(*a, *b));
         let n = d.len().max(1) as f64;
         let max = d.last().copied().unwrap_or(0.0);
         let gd = GroupDeviation {

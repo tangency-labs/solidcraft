@@ -3,6 +3,8 @@ use super::{Definition, FittedSource, Placement, convert_source, edge_curve};
 use crate::kernel::history::{EdgeOrigin, FaceOrigin};
 use crate::{DocError, Result, kernel};
 use solidcraft_feature_forms::hierarchy::QuadCapRim;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::bspline::{HPoint, SplineError, SplineResult};
 use solidcraft_geom::fill_iso::QuadCapPiece;
@@ -74,7 +76,7 @@ impl FittedQuadCap {
             .zip(&edges)
             .map(|(curve, &[a, b])| -> Result<Vec<QuadCapPiece>> {
                 let mut pieces = curve.with_placement(&Placement::default())?.rational_pieces_bounded(&mut remaining)?;
-                pieces.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
+                pieces.sort_by_erased(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
                 if a > b {
                     pieces.reverse();
                     for (range, curve) in &mut pieces {
@@ -127,7 +129,7 @@ impl FittedQuadCap {
 }
 
 pub(super) fn qualify(caps: &[FittedQuadCap], body: &kernel::Body, face_owners: &[usize], source_owners: &[usize], closed: bool) -> Result<()> {
-    if face_owners.iter().copied().collect::<BTreeSet<_>>() != source_owners.iter().copied().collect() {
+    if face_owners.iter().copied().collect_btree_set() != source_owners.iter().copied().collect() {
         return Err(invalid("quad cap sewing lost a logical face owner"));
     }
     if body.is_surface() == closed {
@@ -187,7 +189,7 @@ fn cap_edge_sides(sheet: &kernel::Body, surface: &NurbsSurface) -> Result<[usize
         }
     }
     let [Some(a), Some(b), Some(c), Some(d)] = sides else { return Err(invalid("quad cap is missing a source chart side")) };
-    if BTreeSet::from([a, b, c, d]).len() != 4 {
+    if solidcraft_geom::btree_set_from([a, b, c, d]).len() != 4 {
         return Err(invalid("quad cap lost distinct source chart sides"));
     }
     Ok([a, b, c, d])

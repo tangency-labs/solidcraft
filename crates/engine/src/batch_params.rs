@@ -12,6 +12,7 @@
 //! can go through together with the run's later edits.
 
 use serde_json::{Map, Value, json};
+use solidcraft_geom::CollectJsonMap as _;
 
 /// How a batch's steps run.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,7 +46,7 @@ fn plain_edit(step: &Value) -> Option<Map<String, Value>> {
     let name = p.get("name")?.as_str()?.trim();
     let e = p.get("expression").or_else(|| p.get("value")).filter(|e| expression(e))?;
     let plain = p.keys().all(|k| matches!(k.as_str(), "name" | "expression" | "value")) && !name.is_empty();
-    plain.then(|| Map::from_iter([(name.to_string(), e.clone())]))
+    plain.then(|| solidcraft_geom::json_map_from([(name.to_string(), e.clone())]))
 }
 
 /// How `steps` run: each on its own, or with `coalesce` each run of two or more consecutive
@@ -97,7 +98,7 @@ pub fn step_results(steps: &[Value], indices: &[usize], result: &Value) -> Vec<V
         .map(|i| {
             let set = steps.get(*i).and_then(plain_edit).unwrap_or_default();
             let values: Map<String, Value> =
-                set.keys().map(|n| (n.clone(), changed.and_then(|c| c.get(n)).cloned().unwrap_or(Value::Null))).collect();
+                set.keys().map(|n| (n.clone(), changed.and_then(|c| c.get(n)).cloned().unwrap_or(Value::Null))).collect_json_map();
             let mut r = json!({
                 "changed": values,
                 "coalesced": indices.len(),

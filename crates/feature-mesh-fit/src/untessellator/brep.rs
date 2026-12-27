@@ -13,6 +13,7 @@ use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
 use cad_geom::det::DetMath;
 use cad_geom::facet_side::{facet_gap_on, rim_axis};
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its
@@ -247,7 +248,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
                     if out.iter().any(|&c| !keep[c]) {
                         continue;
                     }
-                    out.sort_by_key(|&c| (!cands[c].doubtful, cands[c].tris.len()));
+                    out.sort_by_key_erased(|&c| (!cands[c].doubtful, cands[c].tris.len()));
                     if let Some(&c) = out.first() {
                         keep[c] = false;
                         gone += 1;

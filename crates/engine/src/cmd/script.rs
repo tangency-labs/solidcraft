@@ -4,6 +4,9 @@
 //! exactly: same ids, names, parameter names and stored edge and face names. Trimming the
 //! script after a step gives the design as it was at that step.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::CollectJsonMap as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
@@ -834,7 +837,7 @@ fn timeline_steps(
     // break the interleaving and are refused explicitly; joint ids travel
     // last and are referenced by name, so their position is free.
     // Each sketch brings the model parameters of its dimensions.
-    let models: BTreeMap<&str, &Param> = doc.params.iter().filter(|p| p.model).map(|p| (p.name.as_str(), p)).collect();
+    let models: BTreeMap<&str, &Param> = doc.params.iter().filter(|p| p.model).map(|p| (p.name.as_str(), p)).collect_btree_map();
     let mut owned: BTreeSet<&str> = BTreeSet::new();
     let mut brings: BTreeMap<u64, Vec<&Param>> = BTreeMap::new();
     for f in &doc.features {
@@ -912,14 +915,14 @@ fn timeline_steps(
         }
     }
     if interleaved {
-        events.sort_by_key(|(id, _)| *id);
+        events.sort_by_key_erased(|(id, _)| *id);
     }
     let mut sim_occ: Vec<(u64, String)> = Vec::new();
 
     let req_tree: Vec<&solidcraft_doc::UserParameterGroup> =
         doc.user_parameter_groups.tree()?.into_iter().filter(|(g, ..)| g.namespace && required_ns.contains(&g.id)).map(|(g, ..)| g).collect();
     let reserved_ids: BTreeSet<u64> =
-        doc.features.iter().map(|f| f.id).chain(doc.components.iter().map(|c| c.id)).chain(doc.occurrences.iter().map(|o| o.id)).collect();
+        doc.features.iter().map(|f| f.id).chain(doc.components.iter().map(|c| c.id)).chain(doc.occurrences.iter().map(|o| o.id)).collect_btree_set();
     let max_reserved = reserved_ids.iter().copied().max().unwrap_or(0);
     // Find the earliest event index whose feature (directly or through dependent user parameters)
     // requires each namespace, so every namespace and its parameters exist before any feature that
@@ -1211,7 +1214,7 @@ fn timeline_steps(
                     }
                     // One command sets at most 64 parameters; merged edits can leave a link more.
                     let values: Vec<(&String, &String)> = link.parameters.iter().collect();
-                    let mut chunks = values.chunks(64).map(|chunk| chunk.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
+                    let mut chunks = values.chunks(64).map(|chunk| chunk.iter().copied().collect_btree_map());
                     if let Some(first) = chunks.next() {
                         o.insert("parameters".into(), json!(first));
                     }
@@ -1576,7 +1579,7 @@ fn config_steps(
         if name.is_empty() || name.trim() != name || name.len() > 128 || !names.insert(name) || row.cells.len() != table.columns.len() {
             return Err(format!("row `{name}` that config.row can't add by name"));
         }
-        let values: Map<String, Value> = table.columns.iter().zip(&row.cells).map(|(c, v)| (doc.config_key(c), json!(v))).collect();
+        let values: Map<String, Value> = table.columns.iter().zip(&row.cells).map(|(c, v)| (doc.config_key(c), json!(v))).collect_json_map();
         out.push(step("config.row", json!({"name": name, "values": values})));
     }
     if !table.rules.is_empty() {
@@ -1837,7 +1840,7 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
             d.features.push(Feature { suppressed: true, ..f.clone() });
         }
         // The parameters in use below the part: its own come with its builder.
-        let earlier: BTreeSet<&str> = brings.range(..comp).flat_map(|(_, ps)| ps.iter().map(|p| p.name.as_str())).collect();
+        let earlier: BTreeSet<&str> = brings.range(..comp).flat_map(|(_, ps)| ps.iter().map(|p| p.name.as_str())).collect_btree_set();
         d.params = doc.params.iter().filter(|p| !p.model || earlier.contains(p.name.as_str())).cloned().collect();
     }
     let mut o = Map::new();

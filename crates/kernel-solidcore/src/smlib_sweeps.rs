@@ -19,6 +19,8 @@
 
 use solidcore_record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 
 use crate::body::Body;
 use crate::numbered::{NumberedLoop, NumberedRegion};
@@ -755,7 +757,7 @@ mod imp {
             matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tie).map(|(i, ..)| (*i, s.piece)));
         }
         let faces_on = |e: usize| r.edges.get(e).into_iter().flat_map(|e| e.uses.iter().map(|u| u.face as usize));
-        let touched: BTreeSet<usize> = matched.iter().flat_map(|(e, _)| faces_on(*e)).collect();
+        let touched: BTreeSet<usize> = matched.iter().flat_map(|(e, _)| faces_on(*e)).collect_btree_set();
         let n = r.faces.len();
         // How far a point may lie off a face SMLib made to its own tolerance.
         let reach = r.edges.iter().map(|e| e.tolerance).fold(tol, f64::max);
@@ -840,7 +842,7 @@ mod imp {
                 Some(run) if x.joins_previous => {
                     run.insert(i);
                 }
-                _ => out.push(BTreeSet::from([i])),
+                _ => out.push(solidcraft_math::btree_set_from([i])),
             }
         }
         out
@@ -1028,7 +1030,7 @@ mod imp {
                 [FaceOrigin::Cap { end: true }] => Role::End,
                 ref origins => {
                     let segments: BTreeSet<usize> =
-                        origins.iter().map_while(|o| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None }).collect();
+                        origins.iter().map_while(|o| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None }).collect_btree_set();
                     if segments.is_empty() || segments.len() != origins.len() {
                         return Role::Unknown;
                     }
@@ -1038,7 +1040,7 @@ mod imp {
                         .enumerate()
                         .filter(|(_, x)| !x.numbers.is_empty() && x.numbers.iter().all(|n| segments.contains(n)))
                         .map(|(i, _)| i)
-                        .collect();
+                        .collect_btree_set();
                     if set.is_empty() { Role::Unknown } else { Role::Wall(set) }
                 }
             })
@@ -1984,7 +1986,7 @@ mod imp {
         // part joins what it meets face to face (the sides of one bend meet only along its axis).
         let mut joined = Vec::with_capacity(groups.len());
         for mut group in groups {
-            group.sort_by_key(|(rank, _)| *rank);
+            group.sort_by_key_erased(|(rank, _)| *rank);
             let mut it = group.into_iter().map(|(_, b)| b);
             let Some(mut acc) = it.next() else { continue };
             for b in it {
@@ -3202,7 +3204,7 @@ mod imp {
                             .iter()
                             .filter_map(|i| ps.get(*i))
                             .flat_map(|x| x.numbers.iter().copied())
-                            .collect::<BTreeSet<usize>>()
+                            .collect_btree_set::<usize>()
                             .into_iter()
                             .collect()
                     })

@@ -1,6 +1,8 @@
 //! Certificates are producer identities, never a nearest-surface selection.
 use crate::{DocError, Document, FeatureKind, ModelBody, Result, SolvedSketch};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Seg2, Vec2, Vec3};
 
@@ -14,7 +16,7 @@ fn valid_signature(outer: &[String], holes: &[Vec<String>]) -> bool {
         && outer.len() + holes.iter().map(Vec::len).sum::<usize>() <= 2000
         && holes.windows(2).all(|pair| pair[0] < pair[1])
         && holes.iter().flatten().all(|id| outer.binary_search(id).is_err())
-        && holes.iter().flatten().collect::<std::collections::BTreeSet<_>>().len() == holes.iter().map(Vec::len).sum::<usize>()
+        && holes.iter().flatten().collect_btree_set().len() == holes.iter().map(Vec::len).sum::<usize>()
 }
 fn valid_signature_json(outer: Option<&serde_json::Value>, holes: Option<&serde_json::Value>) -> bool {
     let valid = |value: &serde_json::Value| {
@@ -37,13 +39,7 @@ fn valid_signature_json(outer: Option<&serde_json::Value>, holes: Option<&serde_
     let total = outer.len() + holes.iter().filter_map(serde_json::Value::as_array).map(Vec::len).sum::<usize>();
     let ids: Vec<_> = outer.iter().filter_map(serde_json::Value::as_str).collect();
     total <= 2000
-        && holes
-            .iter()
-            .filter_map(serde_json::Value::as_array)
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
+        && holes.iter().filter_map(serde_json::Value::as_array).flatten().filter_map(serde_json::Value::as_str).collect_btree_set().len()
             == total - outer.len()
         && holes
             .iter()
@@ -75,13 +71,13 @@ fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Regio
     }
     let signature = |outline: &cad_values::Loop2| {
         let mut ids = outline.segs.iter().map(|segment| curves.find(segment)).collect::<Option<Vec<_>>>()?;
-        ids.sort();
+        ids.sort_erased();
         ids.dedup();
         Some(ids)
     };
     let outer = signature(&region.outer)?;
     let mut holes = region.holes.iter().map(signature).collect::<Option<Vec<_>>>()?;
-    holes.sort();
+    holes.sort_erased();
     valid_signature(&outer, &holes).then_some((outer, holes))
 }
 
@@ -159,7 +155,7 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
 pub(crate) fn thin_extrude_cap_bindings(curves: &[String], regions: usize, bodies: &[solidcraft_kernel::Body]) -> CapBindings {
     use solidcraft_kernel::FaceSource;
     let mut outer = curves.to_vec();
-    outer.sort();
+    outer.sort_erased();
     outer.dedup();
     let signed = regions == 1 && bodies.len() == 1 && valid_signature(&outer, &[]);
     bodies

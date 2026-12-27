@@ -17,6 +17,8 @@
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
@@ -371,7 +373,7 @@ fn outline_corners(outline: &Loop2) -> Vec<Vec2> {
 fn hull_corners(pts: &[Vec2]) -> Vec<usize> {
     let at = |i: usize| pts.get(i).copied().unwrap_or_default();
     let mut order: Vec<usize> = (0..pts.len()).collect();
-    order.sort_by(|&i, &j| at(i).x.total_cmp(&at(j).x).then(at(i).y.total_cmp(&at(j).y)));
+    order.sort_by_erased(|&i, &j| at(i).x.total_cmp(&at(j).x).then(at(i).y.total_cmp(&at(j).y)));
     let mut hull: Vec<usize> = Vec::with_capacity(order.len() + 1);
     let turns_left = |hull: &[usize], i: usize| match hull {
         [.., o, a] => (at(*a) - at(*o)).cross(at(i) - at(*o)) > 0.0,
@@ -392,7 +394,7 @@ fn hull_corners(pts: &[Vec2]) -> Vec<usize> {
         hull.push(i);
     }
     hull.pop();
-    hull.sort_unstable();
+    hull.sort_erased();
     hull.dedup();
     hull
 }
@@ -2691,7 +2693,7 @@ impl SurfaceSheet {
         } else {
             let mut rest: Vec<usize> = (0..chords.len()).filter(|c| is_chord(*c) && !picked.get(*c).copied().unwrap_or(true)).collect();
             let near_first = |x: &usize, y: &usize| gap(*x).total_cmp(&gap(*y)).then(along_way(*x).total_cmp(&along_way(*y)));
-            rest.sort_by(near_first);
+            rest.sort_by_erased(near_first);
             // The sets of more chords to try, fewest first, then nearest, then first along the
             // line; past a few chords, the nearest one, two, ... of them.
             let with = |set: &[usize]| {
@@ -2721,7 +2723,7 @@ impl SurfaceSheet {
                             *slot = start + (k - i);
                         }
                     }
-                    sets.sort_by(|a, b| reach(a).total_cmp(&reach(b)).then(first_along(a).total_cmp(&first_along(b))));
+                    sets.sort_by_erased(|a, b| reach(a).total_cmp(&reach(b)).then(first_along(a).total_cmp(&first_along(b))));
                     if let Some(set) = sets.iter().find(|set| parts(&with(set))) {
                         found = Some(with(set));
                         break;
@@ -2922,7 +2924,7 @@ impl SurfaceSheet {
             })
         };
         let mut order: Vec<usize> = (0..pieces.len()).filter(|k| hangs.get(*k).is_some_and(|h| !h.is_empty())).collect();
-        order.sort_by(|&x, &y| {
+        order.sort_by_erased(|&x, &y| {
             let at = |k: usize| {
                 let s = reach_of(hangs.get(k).map_or(&[][..], Vec::as_slice));
                 if way.dot(u) >= 0.0 { s.0 } else { -s.1 }
@@ -2940,7 +2942,7 @@ impl SurfaceSheet {
             // zone and two would close a ring of bends: refused. A gap that holds only a cut-out
             // is cut from the zone below.
             let mut along = cs.clone();
-            along.sort_by(|x, y| spans.get(*x).map_or(0.0, |s| s.0).total_cmp(&spans.get(*y).map_or(0.0, |s| s.0)));
+            along.sort_by_erased(|x, y| spans.get(*x).map_or(0.0, |s| s.0).total_cmp(&spans.get(*y).map_or(0.0, |s| s.0)));
             let intervening = along.windows(2).find_map(|pair| {
                 let &[before, after] = pair else { return None };
                 let &(_, left) = spans.get(before)?;
@@ -3339,7 +3341,7 @@ impl SurfaceSheet {
         self.sheet.joints.extend(rips.into_iter().map(|(_, _, moved)| moved));
         // Every panel joined beyond the moving side follows the fold: by bends and seams, as a rip
         // holds nothing (the panel beyond a mitre stays where its own bend holds it).
-        let mut reached: std::collections::BTreeSet<usize> = moved_all.iter().copied().collect();
+        let mut reached: std::collections::BTreeSet<usize> = moved_all.iter().copied().collect_btree_set();
         let mut queue = moved_all.clone();
         while let Some(p) = queue.pop() {
             for (k, joint) in self.sheet.joints.iter().enumerate() {
@@ -4152,7 +4154,7 @@ impl SurfaceSheet {
             }
         }
         breaks.retain(|s| (0.0..=len).contains(s));
-        breaks.sort_by(f64::total_cmp);
+        solidcraft_geom::sort_f64(&mut breaks);
         let mut left: Vec<(f64, f64)> = Vec::new();
         for w in breaks.windows(2) {
             let (lo, hi) = (w[0], w[1]);
@@ -5576,7 +5578,7 @@ pub(crate) fn reaches(region: &Region2, band: &LapBand) -> Vec<(f64, f64)> {
         }
     }
     breaks.retain(|s| (0.0..=band.length).contains(s));
-    breaks.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut breaks);
     let mut out: Vec<(f64, f64)> = Vec::new();
     for w in breaks.windows(2) {
         let (lo, hi) = (w[0], w[1]);

@@ -139,7 +139,7 @@ impl Form {
             }
             let mut halves = crate::doc::forms::prepare_refined_unweld(&definition, edges, tolerance)?;
             // The halves keep the source's numbers, each with the controls it still shows.
-            let same: BTreeMap<_, _> = (0..self.cage.points.len()).map(|id| (id, id)).collect();
+            let same: BTreeMap<_, _> = (0..self.cage.points.len()).map(|id| (id, id)).collect_btree_map();
             let [Some(a), Some(b)] = halves.each_ref().map(|half| half.hierarchy.as_ref()) else {
                 return Err(error("refined Unweld lost a hierarchy"));
             };

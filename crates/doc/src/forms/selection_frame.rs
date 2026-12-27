@@ -156,7 +156,7 @@ impl SelectionFrames {
         let mut remaining = WORK;
         // One persistent order for the outgoing reference at each point.
         let mut ordered: Vec<_> = curves.iter().collect();
-        ordered.sort_by_key(|curve| curve.edge);
+        ordered.sort_by_key_erased(|curve| curve.edge);
         for curve in ordered {
             if attachment != Some(curve.edge)
                 && let Ok(samples) = curve.frame_samples(0.5, &mut remaining)

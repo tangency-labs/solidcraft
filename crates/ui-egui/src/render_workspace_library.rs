@@ -1,6 +1,7 @@
 //! Existing Render-panel library browser. Engine commands own catalog resolution,
 //! assignments and saved resources; this view owns only search and request drafts.
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::SliceSort as _;
 
 #[path = "render_workspace_library_review.rs"]
 pub(super) mod review;
@@ -1228,7 +1229,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
     entries.retain(|(_, _, entry)| {
         matches_entry(entry, query, "", &view.availability) && (view.category.is_empty() || category(entry) == view.category)
     });
-    entries.sort_by_key(|(_, _, entry)| !applicable(entry, selected, &used));
+    entries.sort_by_key_erased(|(_, _, entry)| !applicable(entry, selected, &used));
     let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, selected, &used)).count();
     let tips: Vec<_> = entries.iter().map(|(_, id, entry)| library_tip(app, id, entry, &used)).collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
@@ -1503,13 +1504,12 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
             if bytes.len() > 2 * 1024 * 1024 {
                 return Err(tr!("render.error_source_preview").into());
             }
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
             let mut limits = image::Limits::default();
             limits.max_image_width = Some(1024);
             limits.max_image_height = Some(1024);
             limits.max_alloc = Some(16 * 1024 * 1024);
-            reader.limits(limits);
-            let pixels = reader.decode().map_err(|e| e.to_string())?.to_rgba8();
+            let decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes.as_slice()), limits).map_err(|e| e.to_string())?;
+            let pixels = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?.to_rgba8();
             let size = [pixels.width() as usize, pixels.height() as usize];
             let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_raw());
             Ok(SourcePreview {

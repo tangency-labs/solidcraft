@@ -10,6 +10,7 @@ use super::par::par_map;
 use super::supergroup::{SuperGroup, adopt_shared, find_supergroups, join_neighbours, vertex_distances, worst_distance};
 use super::surface::Kind;
 use super::watch::{Error, Stage, Watch};
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::HashMap;
 
 /// Coherence ring: facets round a seed, within this crease.
@@ -246,7 +247,7 @@ pub fn seed_order(mesh: &Mesh, watch: &Watch) -> Vec<usize> {
         if mesh.degenerate[t] || (t % super::smooth::WATCH_EVERY == 0 && watch.cancelled()) { f64::INFINITY } else { coherence_of(t, mesh) }
     });
     let mut ids: Vec<usize> = (0..mesh.count).filter(|&t| !mesh.degenerate[t]).collect();
-    ids.sort_by(|&a, &b| {
+    ids.sort_by_erased(|&a, &b| {
         let (sa, sb) = (scores[a], scores[b]);
         let by_score = if sa == sb { std::cmp::Ordering::Equal } else { sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal) };
         by_score.then(cmp_f64(mesh.areas[b], mesh.areas[a])).then(a.cmp(&b))
@@ -280,7 +281,7 @@ fn holds_click(seed: usize, region: &Region, kind: Kind, mesh: &Mesh, flat: &Reg
         return false;
     };
     let mut rest = vertex_distances(&fit_on, mesh, &fit.surface);
-    rest.sort_by(|a, b| cmp_f64(*a, *b));
+    rest.sort_by_erased(|a, b| cmp_f64(*a, *b));
     let p90 = rest.get(((0.9 * (rest.len().max(1) - 1) as f64).floor()) as usize).copied().unwrap_or(0.0);
     let mut mine: Vec<usize> = flat.iter().copied().filter(|t| region.contains(t)).collect();
     mine.push(seed);
@@ -394,7 +395,7 @@ fn trim_to_surface(seed: usize, mut region: Region, kind: Kind, mesh: &Mesh) -> 
         if all.is_empty() {
             break;
         }
-        all.sort_by(|a, b| cmp_f64(*a, *b));
+        all.sort_by_erased(|a, b| cmp_f64(*a, *b));
         let median = all[all.len() / 2];
         if median > EXACT_REGION * mesh.diagonal {
             break;

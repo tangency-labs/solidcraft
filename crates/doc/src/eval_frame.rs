@@ -3,6 +3,8 @@
 //! from one end to the other.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -253,7 +255,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         Some(plan) => plan.ranks.iter().map(|r| r.member).collect(),
         None => {
             let mut order: Vec<usize> = (0..segments.len()).collect();
-            order.sort_by_key(|&m| (drawn.get(m).copied().unwrap_or(m), m));
+            order.sort_by_key_erased(|&m| (drawn.get(m).copied().unwrap_or(m), m));
             order
         }
     };
@@ -603,7 +605,7 @@ fn resolve_overlaps(
     let own =
         |m: usize| segments.get(m).map_or((Vec3::ZERO, Vec3::ZERO, f64::INFINITY), |s| (s.1, s.2, reach.get(m).copied().unwrap_or(f64::INFINITY)));
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&m| (place.get(m).copied().unwrap_or(usize::MAX), m));
+    order.sort_by_key_erased(|&m| (place.get(m).copied().unwrap_or(usize::MAX), m));
     let line = |m: usize| lines.get(m).map_or("", String::as_str);
     let names = |o: &Override, i: usize, j: usize| match o.members.as_slice() {
         [a, b] => (a == line(i) && b == line(j)) || (a == line(j) && b == line(i)),
@@ -737,7 +739,7 @@ fn ordered(cut: &Traced, a: Vec3, d: Vec3) -> Option<Vec<Traced>> {
         let at = body.exact_bounds().ok()?.center();
         along.push(((at - a).dot(d), Traced { body, lineage, recipe: None }));
     }
-    along.sort_by(|p, q| p.0.total_cmp(&q.0));
+    along.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
     Some(along.into_iter().map(|p| p.1).collect())
 }
 
@@ -873,16 +875,16 @@ fn crowded(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[u
     let place = |m: usize| (laid.get(m).copied().unwrap_or(usize::MAX), m);
     let (mut corners, mut fits) = (Vec::new(), Vec::new());
     for (point, mut ends) in points {
-        ends.sort_by_key(|e| place(e.0));
+        ends.sort_by_key_erased(|e| place(e.0));
         let [a, b, rest @ ..] = ends.as_slice() else { continue };
         let mut pair = [*a, *b];
-        pair.sort_unstable();
+        pair.sort_erased();
         corners.push(Corner { point, ends: pair });
         for (j, e) in rest.iter().enumerate() {
             fits.push(Fit { member: e.0, at_start: e.1, against: ends.iter().take(j + 2).map(|e| e.0).collect(), gap: None, coped: None });
         }
     }
-    fits.sort_by_key(|f| place(f.member));
+    fits.sort_by_key_erased(|f| place(f.member));
     (corners, fits)
 }
 
@@ -947,7 +949,7 @@ pub(crate) fn tees(
                 e.0 != m && e.2.dist(p) <= tol && place(e.0) < place(m)
             });
             against.extend(near.map(|e| e.0));
-            against.sort_by_key(|&k| place(k));
+            against.sort_by_key_erased(|&k| place(k));
             against.dedup();
             Fit { member: m, at_start, against, gap: None, coped: None }
         })
@@ -1218,7 +1220,7 @@ fn orders(corner: CornerType, (segments, planes, drawn, sketch_x): Lines, record
         frame_layout::ranks(segments, planes, drawn).iter().enumerate().filter_map(|(i, r)| Some((segments.get(r.member)?.0.as_str(), i))).collect();
     let laid = |lines: &[String]| {
         let mut lines = lines.to_vec();
-        lines.sort_by_key(|l| place.get(l.as_str()).copied().unwrap_or(usize::MAX));
+        lines.sort_by_key_erased(|l| place.get(l.as_str()).copied().unwrap_or(usize::MAX));
         lines
     };
     let unflipped: Vec<Override> = records
@@ -1799,7 +1801,7 @@ fn auto_ends(
             *p = i;
         }
     }
-    fits.sort_by_key(|f| place.get(f.member).copied().unwrap_or(usize::MAX));
+    fits.sort_by_key_erased(|f| place.get(f.member).copied().unwrap_or(usize::MAX));
     for f in &fits {
         if let Some(e) = out.0.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start)))
             && e.is_none()
@@ -2160,7 +2162,7 @@ fn fit_to_earlier(
     };
     let live = |m: usize| made.get(m).is_some_and(Option::is_some);
     // Each of those tools built once, all of them at once.
-    let wanted: BTreeSet<usize> = ends.iter().filter(|e| live(e.0)).flat_map(|&(m, at_start, free)| own_for(m, at_start, free)).collect();
+    let wanted: BTreeSet<usize> = ends.iter().filter(|e| live(e.0)).flat_map(|&(m, at_start, free)| own_for(m, at_start, free)).collect_btree_set();
     let missing: Vec<usize> = wanted.into_iter().filter(|&k| own.tools.get(k).is_some_and(Option::is_none)).collect();
     let tool = own.tool;
     let built = kernel::map_on_threads(&missing, FIT_THREADS, |&k| tool(k).map(|t| t.body));

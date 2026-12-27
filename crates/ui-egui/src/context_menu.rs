@@ -19,6 +19,8 @@ use egui::{Pos2, Rect};
 use egui::{Vec2, pos2, vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
@@ -752,7 +754,7 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
     };
     let Ok(world) = app.session.world_state() else { return false };
     let shown: std::collections::BTreeSet<&str> =
-        world.bodies.iter().map(|body| body.name.as_str()).filter(|name| app.session.body_visible(name)).collect();
+        world.bodies.iter().map(|body| body.name.as_str()).filter(|name| app.session.body_visible(name)).collect_btree_set();
     !bodies.is_empty() && shown == bodies.iter().map(String::as_str).collect()
 }
 
@@ -2581,7 +2583,7 @@ fn bodies_hidden(app: &SolveApp) -> bool {
 fn sketches_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
-    let held: std::collections::BTreeSet<u64> = s.model.state().sketches.iter().map(|x| x.feature).collect();
+    let held: std::collections::BTreeSet<u64> = s.model.state().sketches.iter().map(|x| x.feature).collect_btree_set();
     s.visibility.hidden_sketch_copies.iter().any(|(id, paths)| held.contains(id) && !paths.is_empty())
         || s.doc
             .features
@@ -3364,7 +3366,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // toolbar order.
     let before = legacy_constraint_order(l, rounds.len(), p, curves.len(), n);
     let rank = |item: &Item| before.iter().position(|id| *id == item.id.as_str()).unwrap_or(before.len());
-    c.sort_by_key(rank);
+    c.sort_by_key_erased(rank);
     if !c.is_empty() {
         v.push(Item::heading("Constraints"));
         v.extend(c);
@@ -3758,7 +3760,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         })
         .filter(|id| app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })))
         .collect();
-    sketches.sort_unstable();
+    sketches.sort_erased();
     sketches.dedup();
     let origin = selected_origin_names(app);
     let canvases = app.tree.picked_canvases.clone();

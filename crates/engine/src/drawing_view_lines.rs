@@ -6,6 +6,8 @@
 //! drawn as its exact arc ([`exact_arcs`]), cut where the mesh says its visibility changes.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -226,7 +228,7 @@ fn lines_with(
             format!("at {scale} a chord_mm of {chord_mm} asks the mesh for chords finer than {MIN_MODEL_CHORD_MM} mm: give chord_mm {least} or more"),
         ));
     }
-    let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
+    let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect_btree_set();
     let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
     if placed.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -237,7 +239,7 @@ fn lines_with(
         exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask), prepared)
             .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
     let mut made = Made { uncertain: drawn.uncertain, split_edges: drawn.split.len(), ..Made::default() };
-    let split: BTreeSet<(usize, usize)> = drawn.split.into_iter().collect();
+    let split: BTreeSet<(usize, usize)> = drawn.split.into_iter().collect_btree_set();
     let mut stats = Stats {
         bodies: placed.len(),
         prepared: drawn.prepared,
@@ -287,7 +289,7 @@ fn lines_with(
         };
     }
     // Each body's lines together, in the shown set's order.
-    out.sort_by_key(|line| line.shown);
+    out.sort_by_key_erased(|line| line.shown);
     let threads = threads(shown, frame, &out, model_chord_mm);
     let pieces = out.iter().map(|line| line.pieces.len()).chain(threads.iter().map(|thread| thread.pieces.len()));
     if pieces.fold(0usize, usize::saturating_add) > MAX_RECORDS {
@@ -356,7 +358,7 @@ fn meshed(
                 // Treat the suppressed joins as accounted for so the mesh cannot draw them again
                 // as silhouettes where a face of the cut is seen edge-on.
                 placement.joins.extend(&omit.faces);
-                placement.joins.sort_unstable();
+                placement.joins.sort_erased();
                 placement.joins.dedup();
             }
         }

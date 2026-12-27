@@ -2,6 +2,7 @@
 use super::{Definition, FittedSource, convert_source, sew, stitched_roots};
 use crate::{DocError, Result, kernel};
 use solidcraft_feature_forms::hierarchy::BoundaryCollapse;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::api::{Vec3, record::brep::Surface};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +53,7 @@ pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse, refused:
         return Err(invalid("refined Collapse requires fitted original leaf charts"));
     }
     let owners = &source.fit.patch_roots;
-    if source.sheets.len() != owners.len() || owners.iter().copied().collect::<BTreeSet<_>>().len() != owners.len() {
+    if source.sheets.len() != owners.len() || owners.iter().copied().collect_btree_set().len() != owners.len() {
         return Err(invalid("refined Collapse requires one fitted sheet per logical face"));
     }
     let operand = owners.iter().position(|&face| face == site.face).ok_or_else(|| invalid("missing exact Collapse sheet owner"))?;
@@ -82,8 +83,8 @@ pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse, refused:
     if !body.is_surface() || body.shell_count() != 1 || !kernel::validity(&body).ok() || face_owners.len() != original_owners.len() {
         return Err(invalid("refined Collapse did not retain one valid open native skin"));
     }
-    let expected: BTreeSet<_> = original_owners.iter().copied().collect();
-    let actual: BTreeSet<_> = face_owners.iter().copied().collect();
+    let expected: BTreeSet<_> = original_owners.iter().copied().collect_btree_set();
+    let actual: BTreeSet<_> = face_owners.iter().copied().collect_btree_set();
     if actual != expected || actual.len() != face_owners.len() {
         return Err(invalid("refined Collapse changed native face ownership"));
     }

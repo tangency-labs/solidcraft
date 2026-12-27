@@ -5,6 +5,7 @@
 
 use cad_values::Vec3;
 use solidcraft_doc::{Document, ModelBody};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::FaceSurface;
 use solidcraft_kernel::api::record::brep::{Brep, Curve as RecordCurve, Surface as RecordSurface};
@@ -189,7 +190,7 @@ fn is_closed(triangles: &[[u32; 3]]) -> bool {
         return false;
     }
     let mut sides: Vec<(u32, u32)> = triangles.iter().flat_map(|[a, b, c]| [(*a, *b), (*b, *c), (*c, *a)]).collect();
-    sides.sort_unstable();
+    sides.sort_erased();
     if sides.windows(2).any(|w| w[0] == w[1]) {
         return false;
     }

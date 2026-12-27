@@ -3,6 +3,7 @@
 
 use solidcraft_engine::CommandSpec;
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_theme::{AccentRamp, TabAccent, TabStyle, TabTable, Tokens};
 
 #[cfg(test)]
@@ -890,7 +891,7 @@ fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
     let rank = |tab: &str| order.iter().position(|t| t == tab).unwrap_or(order.len());
     let mut tabs: Vec<&'static str> = choosable_tabs().filter(|tab| tab_turned_on(app, tab)).collect();
     // A stable sort: tabs the order leaves out keep their usual order after the listed ones.
-    tabs.sort_by_key(|tab| rank(tab));
+    tabs.sort_by_key_erased(|tab| rank(tab));
     crate::environment::push_tabs(app, &mut tabs);
     tabs
 }

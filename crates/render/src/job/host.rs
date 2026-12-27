@@ -11,6 +11,7 @@ use std::sync::{
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use solidcraft_geom::SliceSort as _;
 
 use super::{
     Admission, AlphaConvention, CancelToken, ColourEncoding, ErrorCode, FrameInfo, ImageExecutor, ImageRequest, ImageTask, ImageWork, Integrator,
@@ -25,6 +26,15 @@ use super::admit;
 
 const MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 const QUEUE_LIMIT: usize = 2;
+
+#[inline(never)]
+fn canonicalize_descriptor(descriptor: &mut ExecutorDescriptor) {
+    for profile in &mut descriptor.profiles {
+        profile.formats.sort_erased();
+        profile.features.sort_erased();
+    }
+    descriptor.profiles.sort_by_key_erased(|profile| (profile.mode, profile.operation));
+}
 
 fn validate_image_profiles(descriptor: &ExecutorDescriptor) -> Result<()> {
     if descriptor.profiles.is_empty()
@@ -953,11 +963,7 @@ impl PreparedSubmission {
             return Err(JobError::new(ErrorCode::InvalidRequest, "image mode must be Preview or Final"));
         }
         let mut descriptor = self.host.descriptor_for_request(self.request())?;
-        for profile in &mut descriptor.profiles {
-            profile.formats.sort_unstable();
-            profile.features.sort_unstable();
-        }
-        descriptor.profiles.sort_unstable_by_key(|profile| (profile.mode, profile.operation));
+        canonicalize_descriptor(&mut descriptor);
         if capture_fingerprint(&descriptor)? != self.execution_descriptor {
             return Err(JobError::new(ErrorCode::HostUnavailable, "prepared image executor descriptor changed"));
         }
@@ -2182,11 +2188,7 @@ impl ImageHost {
         let descriptor_hash = capture_fingerprint(&descriptor)?;
         // Resolution canonicalizes these enum lists. Pin its same value order
         // without cloning/allocating another profile or altering the raw hash.
-        for profile in &mut descriptor.profiles {
-            profile.formats.sort_unstable();
-            profile.features.sort_unstable();
-        }
-        descriptor.profiles.sort_unstable_by_key(|profile| (profile.mode, profile.operation));
+        canonicalize_descriptor(&mut descriptor);
         let execution = capture_fingerprint(&(&descriptor.id, &descriptor.profiles))?;
         let reservation = self.0.shared.budget.reserve(bytes)?;
         Ok(CaptureLease {
@@ -2592,11 +2594,7 @@ impl ImageHost {
         {
             return Err(JobError::new(ErrorCode::HostUnavailable, "resolved capture executor metadata changed"));
         }
-        for profile in &mut descriptor.profiles {
-            profile.formats.sort_unstable();
-            profile.features.sort_unstable();
-        }
-        descriptor.profiles.sort_unstable_by_key(|profile| (profile.mode, profile.operation));
+        canonicalize_descriptor(&mut descriptor);
         let execution = capture_fingerprint(&(&descriptor.id, &descriptor.profiles))?;
         let execution_descriptor = capture_fingerprint(&descriptor)?;
         let initial_mode =

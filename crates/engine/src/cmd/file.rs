@@ -1,5 +1,7 @@
 //! Documents and files: new, open designs, CAD files and drawings, insert STEP, save, export.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 #[path = "file_easyprint.rs"]
 mod easyprint;
 
@@ -2424,7 +2426,7 @@ fn kicad_configured_variables() -> Vec<(String, String)> {
                 (version.0 != u32::MAX && entry.path().is_dir()).then(|| (version.0, version.1, entry.path()))
             })
             .collect();
-        versions.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        versions.sort_by_key_erased(|a| std::cmp::Reverse((a.0, a.1)));
         versions.push((0, 0, root));
         let mut variables: Vec<(String, String)> = Vec::new();
         for (_, _, dir) in versions {
@@ -2552,7 +2554,7 @@ fn installed_kicad_3dmodel_dir() -> Option<std::path::PathBuf> {
         ((0, 0), std::path::PathBuf::from("/usr/share/kicad/3dmodels")),
         ((0, 0), std::path::PathBuf::from("/usr/local/share/kicad/3dmodels")),
     ]);
-    candidates.sort_by_key(|(version, _)| *version);
+    candidates.sort_by_key_erased(|(version, _)| *version);
     candidates.into_iter().rev().map(|(_, path)| path).find(|path| path.is_dir())
 }
 
@@ -5229,7 +5231,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let format = str_(p, "format").unwrap_or(default_design_format(&path));
     let compression = str_(p, "compression").unwrap_or("compact");
     let keep_history = bool_(p, "keep_history").unwrap_or(true);
-    let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
+    let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect_btree_set();
     if keep_history && !as_mesh.is_empty() {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
     }
@@ -5251,7 +5253,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         (unlinked.session, Vec::new(), Vec::new(), Vec::new())
     } else {
         use super::package_flatten::{BodyKind, FlattenOptions, flattened};
-        let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
+        let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect_btree_map();
         let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality: quality.quality, joints: None })?;
         (flat.session, flat.breps, flat.meshes, flat.left_out)
     };
@@ -6698,9 +6700,9 @@ fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>
         return bytes.to_vec();
     }
     let turned = super::canvas_sketch::shown_picture(bytes, c.orientation, image::Limits::default()).and_then(|shown| {
-        let mut png = std::io::Cursor::new(Vec::new());
-        shown.write_to(&mut png, image::ImageFormat::Png)?;
-        Ok(png.into_inner())
+        let mut png = Vec::new();
+        shown.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))?;
+        Ok(png)
     });
     turned.unwrap_or_else(|e| {
         warnings.push(format!("decal `{}`: its picture can't be turned upright ({e}): written as stored, on its side", c.name));

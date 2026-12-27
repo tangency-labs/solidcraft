@@ -1,6 +1,8 @@
 //! Copies of features (timeline Copy / Paste): references to sketches and features inside the
 //! copied set are moved to the copies.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds, Suffix};
@@ -25,7 +27,7 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
         && edge.to_string() == name
     {
         let mut faces: Vec<String> = edge.faces.iter().map(|face| remap_topology(&face.to_string(), ids, bodies)).collect();
-        faces.sort();
+        faces.sort_erased();
         let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
         return format!("{}{tie}", faces.join("|"));
     }
@@ -194,7 +196,7 @@ fn remap_frozen_faces(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
                             *item = face(item.clone(), ids, bodies, faces, &mut edge_changed)?;
                         }
                         if edge.faces.len() > 1 {
-                            edge.faces.sort_by_cached_key(ToString::to_string);
+                            edge.faces.sort_by_cached_key_erased(ToString::to_string);
                         }
                         check_edge_tie(edge, edge_changed)?;
                         *changed |= edge_changed;
@@ -218,7 +220,7 @@ fn remap_frozen_faces(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
                 Suffix::Piece(q) => {
                     let mut around = q.around().iter().cloned().map(|n| face(n, ids, bodies, faces, changed)).collect::<crate::Result<Vec<_>>>()?;
                     if around.len() > 1 {
-                        around.sort_by_cached_key(ToString::to_string);
+                        around.sort_by_cached_key_erased(ToString::to_string);
                     }
                     Suffix::Piece(crate::persistent_name::Qualifier::new(around, q.tie).unwrap_or(q))
                 }
@@ -254,7 +256,7 @@ fn remap_frozen_faces(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
         *item = face(item.clone(), ids, bodies, faces, &mut changed)?;
     }
     if edge.faces.len() > 1 {
-        edge.faces.sort_by_cached_key(ToString::to_string);
+        edge.faces.sort_by_cached_key_erased(ToString::to_string);
     }
     check_edge_tie(&edge, changed)?;
     Ok(edge.to_string())
@@ -542,8 +544,8 @@ fn check_name_copied(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<Str
 pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
     let anchor = crate::face_anchor::plane_face_anchor(plane).filter(|anchor| anchor.target.body == old)?;
     // An attachment is remapped with its producer, which a rename keeps.
-    let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
-    let bodies = BTreeMap::from([(old.to_string(), new.to_string())]);
+    let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+    let bodies = solidcraft_geom::btree_map_from([(old.to_string(), new.to_string())]);
     let mut plane = plane.clone();
     remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace, &BTreeMap::new(), FrozenFaces::none()).ok()?;
     Some(plane)
@@ -1090,7 +1092,7 @@ impl crate::FeatureKind {
             // An equation curve's variable is its own: a parameter of that name is not renamed in it.
             for (variable, e) in sketch.equation_exprs_mut() {
                 let others: BTreeMap<String, String> =
-                    parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
+                    parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect_btree_map();
                 *e = clone_expression(e, &others);
             }
         }

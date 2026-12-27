@@ -35,6 +35,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 
 use crate::body::{Body, surface_kind};
 use crate::{Continuity, KernelError, Result};
@@ -764,7 +765,7 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
             let (Some((lo, hi)), Some(face)) = (*bbox, face) else { continue };
             entries.push(SweepEntry::new(axis, orig_idx, edge, face, lo, hi));
         }
-        entries.sort_unstable_by(|a, b| a.s_lo.total_cmp(&b.s_lo).then_with(|| a.orig_idx.cmp(&b.orig_idx)));
+        entries.sort_by_erased(|a, b| a.s_lo.total_cmp(&b.s_lo).then_with(|| a.orig_idx.cmp(&b.orig_idx)));
 
         let mut candidates = Vec::new();
         for (p, &ep) in entries.iter().enumerate() {
@@ -803,7 +804,7 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
 
     // Sort by `(d, lo_idx, hi_idx)` so equal-distance ties match stable `sort_by(d)` on the
     // original lexicographic `(i, j)` iteration order.
-    candidates.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then_with(|| (x.1, x.2).cmp(&(y.1, y.2))));
+    candidates.sort_by_erased(|x, y| x.0.total_cmp(&y.0).then_with(|| (x.1, x.2).cmp(&(y.1, y.2))));
 
     let mut taken = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -870,7 +871,7 @@ fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
 /// to them.
 fn hole(r: &Brep, edges: &[u32]) -> Hole {
     let mut faces: Vec<usize> = edges.iter().filter_map(|&e| r.edges.get(e as usize)?.uses.first().map(|u| u.face as usize)).collect();
-    faces.sort_unstable();
+    faces.sort_erased();
     faces.dedup();
     let at: Vec<Vec3> = edges.iter().filter_map(|&e| points(r, e, 2).get(1).copied()).collect();
     let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
@@ -997,7 +998,7 @@ fn refuse_doubled_sheet(body: &Body, along: &[Vec<usize>], source: &[Option<usiz
         solidcore_ops::record_check::sheet_doubled_by(body.record(), along, min, max).map_err(|e| crate::body::ops_failure("patch holes", e))?;
     let Some(doubled) = doubled else { return Ok(()) };
     let mut faces: Vec<usize> = doubled.iter().filter_map(|&f| source.get(f).copied().flatten()).collect();
-    faces.sort_unstable();
+    faces.sort_erased();
     faces.dedup();
     Err(RepairRefusal::LooseFaces { faces }.into())
 }

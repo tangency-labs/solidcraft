@@ -21,6 +21,7 @@
 //!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectBTree as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -181,7 +182,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             // The tie is found from the parts its picks name, so a change to any other leaves it;
             // where they name fewer than two, from every part: a groove picked on one plate finds
             // the plate beside it among them (its broken arrow line).
-            let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
+            let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect_btree_set();
             let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
             // a floating weld (T79) is drawn on its sketch path
             let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
@@ -203,7 +204,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         })
         .collect();
     // Only the welds still there with a symbol keep their tie.
-    let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
+    let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect_btree_set();
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));

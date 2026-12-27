@@ -4,6 +4,7 @@
 //! a midpoint or a curve adds the matching constraint; lining up adds none. The suppress-snap
 //! chord is configurable (default Ctrl/Cmd or Alt/Option; see `prefs::suppress_sketch_snap`).
 
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
@@ -503,7 +504,7 @@ pub fn moving_points<'a>(sk: &Sketch, entities: impl IntoIterator<Item = &'a str
             own.push(p);
         }
     }
-    own.sort_unstable();
+    own.sort_erased();
     own.dedup();
     let mut moved = own.clone();
     moved.extend(middles.iter().filter(|(p, ..)| own.contains(p)).flat_map(|&(_, a, b)| [a, b]));
@@ -513,7 +514,7 @@ pub fn moving_points<'a>(sk: &Sketch, entities: impl IntoIterator<Item = &'a str
             ex.extend(c.kind.point_ids());
         }
     }
-    ex.sort_unstable();
+    ex.sort_erased();
     ex.dedup();
     (own, ex)
 }

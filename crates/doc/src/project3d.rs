@@ -3,6 +3,7 @@
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkSource, WireCurve};
 
@@ -95,7 +96,7 @@ fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
     let between: Vec<(usize, [usize; 2])> = (0..topology.edge_count())
         .filter_map(|ei| {
             let mut fs: Vec<usize> = topology.edge_uses(ei).into_iter().flatten().map(|u| u.face as usize).collect();
-            fs.sort_unstable();
+            fs.sort_erased();
             fs.dedup();
             match fs[..] {
                 [x, y] if freeform(x) && freeform(y) => Some((ei, [x, y])),
@@ -117,7 +118,7 @@ fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
             })
             .unwrap_or_default()
     };
-    let mut patch = std::collections::BTreeSet::from([face]);
+    let mut patch = solidcraft_geom::btree_set_from([face]);
     let mut todo = vec![face];
     while let Some(f) = todo.pop() {
         for (_, pair) in between.iter().filter(|(ei, pair)| tangent.contains(ei) && pair.contains(&f)) {
@@ -453,7 +454,7 @@ pub(crate) fn flat_outline(m: &Mesh, at: Vec3) -> Vec<Vec<Vec3>> {
     }
     let mut loops = Vec::new();
     let mut starts: Vec<usize> = next.keys().copied().collect();
-    starts.sort_unstable();
+    starts.sort_erased();
     for start in starts {
         while let Some(mut v) = next.get_mut(&start).and_then(Vec::pop) {
             let mut pts: Vec<Vec3> = [start, v].iter().filter_map(|i| corners.get(*i).copied()).collect();

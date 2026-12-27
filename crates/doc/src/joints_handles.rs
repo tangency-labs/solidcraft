@@ -1,6 +1,7 @@
 //! The instantaneous motion a joint value gives a selected occurrence. Probe the same
 //! placement graph and loop solver as a drive, including reversed joints and motion links.
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -69,8 +70,8 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
     }
     let Some(base) = tree.world(occurrence, &values) else { return Vec::new() };
     let Some(inverse) = mat_inverse(&base) else { return Vec::new() };
-    let path: BTreeSet<u64> = tree.path(occurrence).1.iter().map(|(id, _)| *id).collect();
-    let linked: BTreeSet<_> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
+    let path: BTreeSet<u64> = tree.path(occurrence).1.iter().map(|(id, _)| *id).collect_btree_set();
+    let linked: BTreeSet<_> = asm.links.iter().map(|l| (l.b, l.ib)).collect_btree_set();
     let mut variables: Vec<_> = tree
         .path(occurrence)
         .1

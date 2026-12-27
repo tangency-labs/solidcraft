@@ -3,6 +3,8 @@ use crate::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
 use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
 /// The largest id a weld record keeps: the document's feature id limit (`solidcraft_doc::MAX_FEATURE_ID`,
@@ -1343,7 +1345,7 @@ impl WeldRecord {
 /// The weld among `welds` that already has a point with one of `settings`' source ids, and that
 /// id: a source id names one spot in the design, so a weld that repeats one is refused.
 pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<(&'a WeldRecord, &'a PickSource)> {
-    let wanted: BTreeSet<&PickSource> = settings.sources().collect();
+    let wanted: BTreeSet<&PickSource> = settings.sources().collect_btree_set();
     if wanted.is_empty() {
         return None;
     }
@@ -1412,7 +1414,7 @@ pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {
 /// W1..Wn in creation order (ids grow with creation); labels stay.
 pub fn renumber(welds: &mut [WeldRecord]) {
     let mut order: Vec<usize> = (0..welds.len()).collect();
-    order.sort_by_key(|&i| welds[i].id);
+    order.sort_by_key_erased(|&i| welds[i].id);
     for (n, i) in (1..).zip(order) {
         welds[i].number = n;
     }

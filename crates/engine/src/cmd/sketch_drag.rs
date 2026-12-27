@@ -12,6 +12,7 @@
 //! geometry cannot reach stop short at the edge of that stretch and go on past it. It steps only
 //! when the move is long next to the dragged geometry, so a normal mouse frame is a single solve.
 
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
@@ -966,7 +967,7 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                         ids.extend(minor.into_iter().flat_map(|(_, n1, n2)| [n1, n2]));
                         hold.radii.push(e);
                     }
-                    ids.sort_unstable();
+                    ids.sort_erased();
                     ids.dedup();
                     let pts = ids.iter().filter(|q| free(q)).filter_map(|&q| Some((q, sk.point(q)?))).collect();
                     hold.points.extend(ids);
@@ -1006,9 +1007,9 @@ fn plan_group(sk: &Sketch, e: Ent, with: &[Ent], d: Vec2) -> Option<(Path, Hold)
             }
         }
     }
-    hold.points.sort_unstable();
+    hold.points.sort_erased();
     hold.points.dedup();
-    hold.radii.sort_unstable();
+    hold.radii.sort_erased();
     hold.radii.dedup();
     let locked = sk.locked_points();
     let pts: Vec<(usize, Vec2)> =

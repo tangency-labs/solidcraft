@@ -1,5 +1,7 @@
 //! Inspection: measure bodies, describe the document, sketches and model topology.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -1425,7 +1427,7 @@ fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
     // Timeline order is the feature's place in the design, not its id (a reordered feature keeps
     // its id): a feature's own rows keep their order.
     let order: std::collections::HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-    threads.sort_by_key(|t| order.get(&t.feature).copied().unwrap_or(usize::MAX));
+    threads.sort_by_key_erased(|t| order.get(&t.feature).copied().unwrap_or(usize::MAX));
     reply("model.threads", ModelThreads { threads, param_warnings: Vec::new() })
 }
 
@@ -1943,8 +1945,8 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active_only = bool_(p, "active_only").unwrap_or(false);
     let st = s.model.state();
-    let live_bodies: std::collections::BTreeSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    let live_components: std::collections::BTreeSet<u64> = s.doc.components.iter().map(|c| c.id).collect();
+    let live_bodies: std::collections::BTreeSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect_btree_set();
+    let live_components: std::collections::BTreeSet<u64> = s.doc.components.iter().map(|c| c.id).collect_btree_set();
     let a = &s.doc.appearances;
     let inactive_bodies: Vec<String> = a
         .bodies
@@ -1952,7 +1954,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(a.faces.iter().map(|f| &f.body))
         .filter(|name| !live_bodies.contains(name.as_str()))
         .cloned()
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect_btree_set()
         .into_iter()
         .collect();
     let include_body = |name: &str| !active_only || live_bodies.contains(name);
@@ -1990,7 +1992,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
             let entry = self.entries.get_mut(i)?;
             if !entry.sources.contains(&source) {
                 entry.sources.push(source);
-                entry.sources.sort_by_key(|s| *s as u8);
+                entry.sources.sort_by_key_erased(|s| *s as u8);
             }
             Some(entry)
         }
@@ -2027,7 +2029,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
     let in_design = used.entries;
     let mut out = AppearanceListResult {
         in_design,
-        bodies: a.bodies.iter().filter(|&(b, _)| include_body(b)).map(|(b, l)| (b.clone(), LookReply::from(l))).collect(),
+        bodies: a.bodies.iter().filter(|&(b, _)| include_body(b)).map(|(b, l)| (b.clone(), LookReply::from(l))).collect_btree_map(),
         faces: a
             .faces
             .iter()

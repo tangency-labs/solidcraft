@@ -30,6 +30,8 @@
 //! stand in a pose of their own. A rigid occurrence anywhere on the way shows what is below it
 //! as its linked design was saved.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -125,7 +127,7 @@ impl Assembly {
     /// Put the poses in order, by occurrence, then inner occurrence, then what the copy is
     /// under, one for each copy: lookups search them in that order.
     pub fn order_poses(&mut self) {
-        self.poses.sort_by(|a, b| copy_of(a).cmp(&copy_of(b)));
+        self.poses.sort_by_erased(|a, b| copy_of(a).cmp(&copy_of(b)));
         self.poses.dedup_by(|a, b| copy_of(a) == copy_of(b));
     }
 
@@ -512,7 +514,7 @@ impl Document {
                 })
                 .collect()
         };
-        entries.sort_by_key(|entry| entry.above.len());
+        entries.sort_by_key_erased(|entry| entry.above.len());
         let find = |poses: &[PlacedPose], occurrence: u64, inner: u64, through: &[u64]| {
             poses.binary_search_by(|p| (p.occurrence, p.inner, p.through.as_slice()).cmp(&(occurrence, inner, through)))
         };
@@ -614,7 +616,7 @@ impl Document {
     /// design that links this one records as [`LinkTree::nested`].
     pub fn flexible_at_any_depth(&self) -> BTreeSet<u64> {
         let trees = self.links.values().filter_map(|link| link.tree.as_ref());
-        trees.flat_map(|tree| tree.flexible.keys().chain(tree.nested.iter()).copied()).collect()
+        trees.flat_map(|tree| tree.flexible.keys().chain(tree.nested.iter()).copied()).collect_btree_set()
     }
 }
 
@@ -850,7 +852,7 @@ impl Expanded {
             .iter()
             .filter(|body| sol.world.contains_key(&body.id) && !sol.ungrounded.contains(&body.id))
             .map(|body| body.occurrence)
-            .collect();
+            .collect_btree_set();
         for body in &self.bodies {
             if let Some(world) = sol.world.remove(&body.id) {
                 sol.placed.push(PlacedCopy { occurrence: body.occurrence, through: body.through.clone(), inner: body.inner, world });
@@ -1015,7 +1017,7 @@ fn moving<K: Ord + Clone>(sides: &[[Option<K>; 2]]) -> BTreeSet<K> {
             todo.extend(next.get(inner).into_iter().flatten().copied());
         }
     }
-    reached.into_iter().cloned().collect()
+    reached.into_iter().cloned().collect_btree_set()
 }
 
 /// The design as the solver takes it: every copy of an inner occurrence that a flexible

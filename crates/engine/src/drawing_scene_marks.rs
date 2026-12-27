@@ -1,6 +1,7 @@
 //! Manual centre marks, lines and pitch circles on a sheet. References are resolved from the current
 //! model; a lost reference has no strokes and remains inspectable through its command.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -115,7 +116,7 @@ pub(super) fn centre_groups(
     frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
     shown: Option<&std::result::Result<ShownSet, Unmeasured>>,
 ) -> Vec<Mark> {
-    let view_ids: BTreeSet<_> = frames.keys().copied().collect();
+    let view_ids: BTreeSet<_> = frames.keys().copied().collect_btree_set();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
     let circles: Vec<_> = drawing.centre_circles.iter().filter(|circle| view_ids.contains(&circle.view)).collect();

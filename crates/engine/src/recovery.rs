@@ -7,6 +7,7 @@
 //! entry whose lock nobody holds belongs to an app that crashed (or closed with unsaved changes):
 //! the next launch offers to recover it.
 
+use solidcraft_geom::SliceSort as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -261,7 +262,7 @@ pub fn orphans(dir: &Path) -> Vec<Entry> {
         })
         .take(1000)
         .collect();
-    out.sort_by_key(|e| std::cmp::Reverse(e.saved_at));
+    out.sort_by_key_erased(|e| std::cmp::Reverse(e.saved_at));
     out
 }
 

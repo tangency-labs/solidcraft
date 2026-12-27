@@ -8,6 +8,7 @@ use egui::{FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, Feature, FeatureKind, Model, ModelBody, ModelState};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_theme::Tokens;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -114,7 +115,7 @@ impl ComponentTracks {
         // An old design can reference an undeclared row. Keep first-use order even when a
         // later column was visited first. A feature's affected IDs are in ascending order.
         let mut extra: Vec<_> = self.first_use.iter().filter(|(id, _)| !names.contains_key(id)).map(|(&id, &i)| (i, id)).collect();
-        extra.sort_unstable();
+        extra.sort_erased();
         for (_, id) in extra {
             ids.push(id);
             names.insert(id, format!("Component {id}"));
@@ -555,7 +556,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             let default_track = component_ids.iter().position(|&cid| cid == f.component).unwrap_or(0);
                             tracks.push(default_track);
                         }
-                        tracks.sort_unstable();
+                        tracks.sort_erased();
                         tracks.dedup();
 
                         if state.is_selected(fid) {
@@ -569,7 +570,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                     }
                 }
 
-                all_track_indices.sort_unstable();
+                all_track_indices.sort_erased();
                 all_track_indices.dedup();
 
                 // If multi-component (or multiple actions across tracks), draw dead-centered vertical dotted connector

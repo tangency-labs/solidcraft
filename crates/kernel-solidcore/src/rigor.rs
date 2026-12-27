@@ -25,6 +25,7 @@ pub use solidcraft_kernel_api::rigor::{
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
+use solidcraft_math::SliceSort as _;
 
 /// Runs `f` with this thread's kernel work at `rigor`, restoring the thread's own afterwards, also
 /// when `f` panics; solidcore is told each ([`Runtime::set_thread_rigor`]).
@@ -138,7 +139,7 @@ impl crate::Body {
     /// made the body: what a saved model gives back with the body's record.
     #[must_use]
     pub fn with_unchecked_faces(self, mut faces: Vec<usize>) -> crate::Body {
-        faces.sort_unstable();
+        faces.sort_erased();
         faces.dedup();
         if faces == self.placing.fast {
             return self;

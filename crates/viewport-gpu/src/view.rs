@@ -3548,7 +3548,7 @@ impl Batches {
                     let clip: [f32; 4] = std::array::from_fn(|k| vp[0][k] * w[0] + vp[1][k] * w[1] + vp[2][k] * w[2] + vp[3][k]);
                     if clip[3].abs() > 1e-12 { clip[2] / clip[3] } else { f32::INFINITY }
                 };
-                shown.sort_by(|a, b| depth(b.0).total_cmp(&depth(a.0)).then(a.0.cmp(&b.0)));
+                crate::sort::by(&mut shown, |a, b| depth(b.0).total_cmp(&depth(a.0)).then(a.0.cmp(&b.0)));
             }
             if d.shown.as_ref() == Some(&shown) {
                 continue;

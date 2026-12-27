@@ -147,7 +147,7 @@ pub(super) fn dissolved_layout(mut layout: Layout, edges: &[[usize; 2]]) -> Resu
     for id in layout.owners.iter_mut().flatten() {
         *id = representatives.get(id).copied().unwrap_or(*id);
     }
-    let visible: BTreeSet<_> = edge_uses(&layout.faces).into_keys().collect();
+    let visible: BTreeSet<_> = edge_uses(&layout.faces).into_keys().collect_btree_set();
     layout.paths.retain(|(edge, _)| visible.contains(&key(edge[0], edge[1])));
     Ok(layout)
 }
@@ -226,7 +226,7 @@ impl Hierarchy {
     }
 
     pub fn reserve_boundary_collapse(&mut self, mut endpoints: [usize; 2]) -> Result<()> {
-        endpoints.sort_unstable();
+        endpoints.sort_erased();
         let site = self.boundary_collapse(endpoints)?;
         let (_, _, levels) = self.tags()?;
         let level = levels.iter().position(|&count| site.point < count).ok_or_else(|| bad("missing collapsed control level"))?;
@@ -414,13 +414,13 @@ impl Hierarchy {
         self.check_trim_wall_topology()?;
         let layout = self.layout()?;
         let count = selected.len();
-        let selected: BTreeSet<_> = selected.iter().copied().collect();
+        let selected: BTreeSet<_> = selected.iter().copied().collect_btree_set();
         if selected.is_empty() || selected.len() != count || selected.iter().any(|&id| layout.faces.get(id).is_none_or(Vec::is_empty)) {
             return Err(bad("select existing logical faces to delete"));
         }
         let raw = self.raw_layout()?;
         let removed: BTreeSet<_> =
-            raw.owners.iter().zip(&layout.owners).filter_map(|(raw, owner)| owner.filter(|id| selected.contains(id)).and(*raw)).collect();
+            raw.owners.iter().zip(&layout.owners).filter_map(|(raw, owner)| owner.filter(|id| selected.contains(id)).and(*raw)).collect_btree_set();
         let mut out = self.clone();
         for id in removed {
             out.leaves.get_mut(id).ok_or_else(|| bad("missing deleted leaf"))?.active = false;
@@ -444,14 +444,14 @@ impl Hierarchy {
         }
         let mut out = self.clone();
         out.dissolved_edges.extend(edges.iter().map(|e| [e[0].min(e[1]), e[0].max(e[1])]));
-        out.dissolved_edges.sort_unstable();
+        out.dissolved_edges.sort_erased();
         out.dissolved_edges.dedup();
         out.retain_visible_controls()?;
         Ok(out)
     }
 
     fn retain_visible_controls(&mut self) -> Result<()> {
-        let used: BTreeSet<_> = self.layout()?.faces.into_iter().flatten().collect();
+        let used: BTreeSet<_> = self.layout()?.faces.into_iter().flatten().collect_btree_set();
         self.controls.retain(|id, _| used.contains(id));
         Ok(())
     }
@@ -487,7 +487,7 @@ fn split_logical_rim(layout: &Layout, edges: &[[usize; 2]]) -> Result<RimPartiti
     if !(3..=256).contains(&edges.len()) || layout.owners.is_empty() || layout.owners.iter().any(Option::is_none) {
         return Err(bad("refined Unweld needs one bounded separating seam on a closed skin"));
     }
-    let selected: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+    let selected: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect_btree_set();
     if selected.len() != edges.len() || selected.iter().any(|(a, b)| a == b) {
         return Err(bad("select distinct logical seam edges"));
     }
@@ -531,7 +531,7 @@ fn split_logical_rim(layout: &Layout, edges: &[[usize; 2]]) -> Result<RimPartiti
                 }
             }
         }
-        group.sort_unstable();
+        group.sort_erased();
         count += 1;
     }
     if count != 2 {
@@ -753,7 +753,7 @@ impl Hierarchy {
         if retired.is_empty() {
             return if self == before { Ok(Vec::new()) } else { Err(bad("Insert Loop changed source without adding a seam")) };
         }
-        let sides: BTreeMap<_, _> = self.parameter_sides()?.into_iter().map(|leaf| (leaf.id, leaf)).collect();
+        let sides: BTreeMap<_, _> = self.parameter_sides()?.into_iter().map(|leaf| (leaf.id, leaf)).collect_btree_map();
         let mut seams = BTreeSet::new();
         for (index, (parent, [low, high])) in retired.into_iter().zip(appended.as_chunks::<2>().0).enumerate() {
             if !low.active || !high.active || low.root != parent.root || high.root != parent.root {
@@ -774,8 +774,8 @@ impl Hierarchy {
             let first = before.leaves.len() + 2 * index;
             let a = sides.get(&first).ok_or_else(|| bad("missing lower inserted loop side"))?;
             let b = sides.get(&(first + 1)).ok_or_else(|| bad("missing upper inserted loop side"))?;
-            let a = a.sides[axis + 1].iter().map(|segment| segment.edge).collect::<BTreeSet<_>>();
-            let b = b.sides[if axis == 0 { 3 } else { 0 }].iter().map(|segment| segment.edge).collect::<BTreeSet<_>>();
+            let a = a.sides[axis + 1].iter().map(|segment| segment.edge).collect_btree_set();
+            let b = b.sides[if axis == 0 { 3 } else { 0 }].iter().map(|segment| segment.edge).collect_btree_set();
             if a.is_empty() || a != b {
                 return Err(bad("Insert Loop children disagree on their common seam"));
             }
@@ -847,7 +847,7 @@ impl Hierarchy {
             bounds: BTreeMap::new(),
             points: BTreeMap::new(),
             edges: BTreeMap::new(),
-            pending: BTreeSet::from([(root, axis, coordinate, entry)]),
+            pending: solidcraft_geom::btree_set_from([(root, axis, coordinate, entry)]),
             visited: BTreeSet::new(),
             remaining: 4_000_000,
         };
@@ -878,7 +878,7 @@ impl Hierarchy {
             adjacency.entry(b.clone()).or_default().insert(a.clone());
         }
         let mut component = BTreeSet::new();
-        let mut pending = BTreeSet::from([seed]);
+        let mut pending = solidcraft_geom::btree_set_from([seed]);
         while let Some(point) = pending.pop_first() {
             if !component.insert(point.clone()) {
                 continue;
@@ -1013,7 +1013,7 @@ impl LoopGraph {
             .collect();
         let sort_work = intervals.len().saturating_mul((usize::BITS - intervals.len().max(1).leading_zeros()) as usize);
         self.spend(sort_work)?;
-        intervals.sort_unstable();
+        intervals.sort_erased();
         let mut merged: Vec<[usize; 2]> = Vec::new();
         for interval in intervals {
             if let Some(last) = merged.last_mut().filter(|last| last[1] >= interval[0]) {

@@ -12,6 +12,7 @@
 //! the base features' faces, unless they hold a mesh body. Everything left out is named in the
 //! reply, never dropped silently. The design passed in is not changed.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
@@ -98,7 +99,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
     if bodies.len() > MAX_BODIES {
         return Err(bad(CMD, format!("{} bodies is more than the {MAX_BODIES} a flattened copy takes", bodies.len())));
     }
-    let names: BTreeSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+    let names: BTreeSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect_btree_set();
     if let Some(unknown) = opts.bodies.keys().find(|n| !names.contains(n.as_str())) {
         return Err(bad(CMD, format!("no body `{unknown}`")));
     }
@@ -158,7 +159,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
             map.entry(old).and_modify(|previous| *previous = None).or_insert(new);
         }
     }
-    let map: BTreeMap<String, Option<String>> = map.into_iter().filter(|(_, new)| new.is_some()).collect();
+    let map: BTreeMap<String, Option<String>> = map.into_iter().filter(|(_, new)| new.is_some()).collect_btree_map();
     let (none, none_bodies) = (BTreeMap::new(), BTreeMap::new());
     let rename = |text: &str| -> Option<String> {
         if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
@@ -185,7 +186,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
         };
         let dropped: Vec<String> = doc.assembly.joints.iter().filter(|j| on_mesh(j)).map(|j| j.name.clone()).collect();
         if !dropped.is_empty() {
-            let ids: BTreeSet<u64> = doc.assembly.joints.iter().filter(|j| on_mesh(j)).map(|j| j.id).collect();
+            let ids: BTreeSet<u64> = doc.assembly.joints.iter().filter(|j| on_mesh(j)).map(|j| j.id).collect_btree_set();
             doc.assembly.joints.retain(|j| !ids.contains(&j.id));
             left_out.push(format!("joints on a body kept as a mesh: {}", dropped.join(", ")));
         }
@@ -279,7 +280,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     }
     flat.design_notes = Default::default();
     if !doc.plugin_data.is_empty() {
-        let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect();
+        let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect_btree_set();
         left_out.push(format!("plugin data ({})", plugins.into_iter().collect::<Vec<_>>().join(", ")));
         flat.plugin_data.clear();
     }

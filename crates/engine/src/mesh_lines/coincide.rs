@@ -4,6 +4,7 @@
 //! another kind of line (#19507), so the body's line draws that stretch and the sketch's is
 //! left out.
 use cad_values::Vec2;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 use super::projection::{Line, Path};
@@ -95,7 +96,7 @@ fn end(run: &mut Vec<Vec2>, result: &mut Vec<Path>, hidden: bool) {
 
 /// Sorted, joined spans.
 fn union(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    spans.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f64, f64)> = Vec::new();
     for (lo, hi) in spans {
         match out.last_mut() {
@@ -227,7 +228,7 @@ impl Grid {
                 cells.extend((c0..=c1).map(|c| r * self.columns + c));
             }
         }
-        cells.sort_unstable();
+        cells.sort_erased();
         cells.dedup();
         cells
     }

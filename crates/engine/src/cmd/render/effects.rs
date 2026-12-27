@@ -2,6 +2,7 @@
 use crate::schema::render_info::{AgingDescription, EffectsDescription};
 use crate::{Result, Session, params::bad};
 use serde_json::Value;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_render::job::{
     aging::{AgingKind, AgingLayer},
     looks::{LookKind, LookLayer},
@@ -81,7 +82,7 @@ pub(super) fn resolve_aging(
         return Ok(Default::default());
     }
     let identities = super::surface_bindings::targets(session, command)?;
-    let visible: std::collections::BTreeMap<_, _> = scene.meshes.iter().enumerate().map(|(i, body)| (body.name.as_str(), i)).collect();
+    let visible: std::collections::BTreeMap<_, _> = scene.meshes.iter().enumerate().map(|(i, body)| (body.name.as_str(), i)).collect_btree_map();
     saved
         .resolve(|target| {
             let name = identities

@@ -14,6 +14,7 @@ use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::picks::EdgeBeside;
+use solidcraft_math::SliceSort as _;
 
 use crate::body::Body;
 use crate::iso::IsoLine;
@@ -59,7 +60,7 @@ pub fn comb_edge_near(body: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
                 let Some((curve, d, k)) = coarse_near(body, index, at) else { continue };
                 coarse.push((d, index, k, curve));
             }
-            coarse.sort_by(|a, b| a.0.total_cmp(&b.0));
+            coarse.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
             let mut best: Option<(f64, usize)> = None;
             for (_, index, k, curve) in coarse.iter().take(PICK_REFINED) {
                 let Some(d) = nearest_on(curve, *k, at) else { continue };

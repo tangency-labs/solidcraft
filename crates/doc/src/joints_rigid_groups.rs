@@ -3,6 +3,7 @@
 //! The joint solver, mass properties and URDF export see the record as those rigid joints
 //! ([`Document::rigid_group_joints`]); the joint list shows it as one row.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use cad_values::Vec3;
@@ -41,7 +42,7 @@ impl Document {
 
     /// The occurrences a rigid group holds that are still in the design.
     pub fn rigid_group_members(&self, group: &RigidGroup) -> Vec<u64> {
-        let live: BTreeSet<u64> = self.occurrences.iter().filter(|o| o.parent != 0).map(|o| o.id).collect();
+        let live: BTreeSet<u64> = self.occurrences.iter().filter(|o| o.parent != 0).map(|o| o.id).collect_btree_set();
         group.members.iter().copied().filter(|m| live.contains(m)).collect()
     }
 
@@ -53,11 +54,11 @@ impl Document {
         if self.assembly.rigid_groups.is_empty() {
             return Vec::new();
         }
-        let taken: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
+        let taken: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect_btree_set();
         let mut next = u64::MAX;
         let mut out = Vec::new();
         let mut held = BTreeSet::new();
-        let by_id: std::collections::BTreeMap<u64, &crate::Occurrence> = self.occurrences.iter().map(|o| (o.id, o)).collect();
+        let by_id: std::collections::BTreeMap<u64, &crate::Occurrence> = self.occurrences.iter().map(|o| (o.id, o)).collect_btree_map();
         let mut first_of: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for o in &self.occurrences {
             first_of.entry(o.component).or_insert(o.id);

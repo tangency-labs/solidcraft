@@ -17,6 +17,7 @@ use serde_json::Value;
 use solidcraft_doc::ModelState;
 use solidcraft_doc::weld::{MAX_WELDS, TYPES, WeldRecord, WeldSettings, WeldSpans};
 use solidcraft_doc::weld_build::WeldNotice;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -347,7 +348,7 @@ fn chosen<'a>(welds: &'a [WeldRecord], request: &WeldExportParams) -> Result<Vec
             && request.weld_type.as_ref().is_none_or(|types| types.contains(&weld.settings.weld_type))
     };
     let mut chosen: Vec<&WeldRecord> = welds.iter().filter(kept).collect();
-    chosen.sort_by_key(|weld| (weld.number, weld.id));
+    chosen.sort_by_key_erased(|weld| (weld.number, weld.id));
     Ok(chosen)
 }
 

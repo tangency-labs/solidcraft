@@ -6,6 +6,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 use std::collections::HashMap;
 
 use solidcore_record::Vec3;
@@ -67,7 +68,7 @@ fn combinatorics(hs: &[HalfSpace]) -> Result<(Vec<Vec3>, Vec<(usize, Vec<usize>)
         let u = h.n.any_perp();
         let w = h.n.cross(u);
         let mut ordered = on.clone();
-        ordered.sort_by(|a, b| {
+        ordered.sort_by_erased(|a, b| {
             let ang = |i: usize| verts.get(i).map(|v| (*v - c).dot(w).det_atan2((*v - c).dot(u))).unwrap_or(0.0);
             ang(*a).total_cmp(&ang(*b))
         });

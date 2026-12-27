@@ -17,6 +17,7 @@
 //! to resolve is left to the solve as it is, so it reports what it reported before.
 //! [`Collapsed::fold`] reports what the solve says of a rigid joint on the pair's own joints.
 
+use solidcraft_geom::CollectBTree as _;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,14 +62,14 @@ pub(super) fn collapse(doc: &Document, asm: &Assembly, st: &ModelState, held: &H
     for (image, source) in doc.mirror_occurrence_sources() {
         copies.entry(image).or_insert(source);
     }
-    let linked: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
-    let driven: BTreeSet<u64> = held.keys().map(|(id, _)| *id).collect();
+    let linked: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect_btree_set();
+    let driven: BTreeSet<u64> = held.keys().map(|(id, _)| *id).collect_btree_set();
     let params = Params::new(doc);
     let base = joint_values(asm);
     // As `build` does: a component's bodies grouped once, only when a geometry side needs them.
     let by_component = LazyCell::new(|| bodies_by_component(doc, st));
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
-    let mut taken: BTreeSet<u64> = asm.joints.iter().chain(also_taken).map(|j| j.id).collect();
+    let mut taken: BTreeSet<u64> = asm.joints.iter().chain(also_taken).map(|j| j.id).collect_btree_set();
     let mut next = u64::MAX;
     let (mut made, mut replaced) = (Vec::new(), BTreeSet::new());
     let (mut members, mut values, mut pairs) = (BTreeMap::new(), Values::new(), Vec::new());
@@ -158,8 +159,8 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     let tree = Tree {
         joints: joints.iter().map(|j| (j.id, *j)).collect(),
         frames,
-        fixed: BTreeMap::from([(a, IDENTITY)]),
-        parent: BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))]),
+        fixed: solidcraft_geom::btree_map_from([(a, IDENTITY)]),
+        parent: solidcraft_geom::btree_map_from([(b, (a, first.id, first.a.occurrence == a))]),
         order: vec![b],
         stored: Values::new(),
     };
@@ -185,7 +186,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         if let Some(free) = pair_freedom(&tree, a, joints, vals) {
             return free == 0;
         }
-        let mut dof = BTreeMap::from([(a, 0), (b, first.kind.dofs().len())]);
+        let mut dof = solidcraft_geom::btree_map_from([(a, 0), (b, first.kind.dofs().len())]);
         loop_dof(&tree, &closing, &asm, vals, &mut dof);
         dof.get(&b) == Some(&0)
     };

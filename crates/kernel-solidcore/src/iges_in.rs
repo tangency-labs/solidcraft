@@ -10,6 +10,7 @@
 
 use cad_geom::det::DetMath;
 use solidcore_record::brep::{Curve, Frame};
+use solidcraft_math::SliceSort as _;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1703,7 +1704,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
         "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad},#{sr}))REPRESENTATION_CONTEXT('',''))"
     ));
     let mut seqs: Vec<usize> = f.des.keys().copied().collect();
-    seqs.sort();
+    seqs.sort_erased();
     // Entities used by others (a B-rep's faces, a trimmed surface's curves) are not roots;
     // physically dependent entities have status digits 01 in columns 3–4, but files are lax:
     // collect references instead.
@@ -1889,12 +1890,12 @@ fn open_edges_text(sw: &Sewer, faces: &[FaceB]) -> String {
         }
     }
     let mut loose: Vec<usize> = uses.iter().filter(|(_, c)| **c != (1, 1)).map(|(e, _)| *e).collect();
-    loose.sort_unstable();
+    loose.sort_erased();
     if loose.is_empty() {
         return String::new();
     }
     let mut ends: Vec<usize> = loose.iter().filter_map(|e| sw.edges.get(*e)).flat_map(|ed| ed.v).collect();
-    ends.sort_unstable();
+    ends.sort_erased();
     ends.dedup();
     let count = format!("{} edge{} without one face use in each direction", loose.len(), if loose.len() == 1 { " is" } else { "s are" });
     // Diagnostics must not turn a large open boundary into quadratic import work.

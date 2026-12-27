@@ -22,6 +22,7 @@
 //!
 //! Without the variable, a build with the feature makes the very same bodies as one without it.
 
+use solidcraft_math::SliceSort as _;
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_kernel_api::body_values::Penetration;
@@ -1294,7 +1295,7 @@ impl HeldBody for Loopback {
         let Some(mut edges) = LoopbackKernel::indices(edges) else {
             return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
         };
-        edges.sort_unstable();
+        edges.sort_erased();
         edges.dedup();
         let merged = crate::body::planar_regularize::merge_edges(&self.body, &edges);
         Some(

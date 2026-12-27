@@ -3,6 +3,8 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_ui_kit::prefs_navigation::{ARCBALL_SENSITIVITY, HOME_FIT_SIZE, LOOK_AT_SPEED, WHEEL_ZOOM_SPEED};
 use std::collections::BTreeMap;
@@ -3279,7 +3281,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let mut jobs = crate::space_mouse::button_jobs(app, &device);
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
-    let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
+    let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect_btree_set();
     numbers.extend(app.space_mouse.seen.iter());
     // A measured device lists all its keys from the start, also those without a job yet, in
     // printed order; any other button follows by number.
@@ -3288,7 +3290,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
-    let long_numbers: std::collections::BTreeSet<u8> = long_jobs.keys().copied().chain(app.space_mouse.seen_long.iter()).collect();
+    let long_numbers: std::collections::BTreeSet<u8> = long_jobs.keys().copied().chain(app.space_mouse.seen_long.iter()).collect_btree_set();
     numbers.extend(long_numbers.iter().copied());
     let held = |number: u8| held_everywhere || long_numbers.contains(&number);
     let any_held = numbers.iter().any(|&number| held(number));
@@ -3925,7 +3927,7 @@ fn calibrations_that_read<'de, D: serde::Deserializer<'de>>(
 /// The saved set of devices that read as text; anything else in it is dropped, not the whole set.
 fn devices_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<std::collections::BTreeSet<String>, D::Error> {
     let saved = Vec::<serde_json::Value>::deserialize(saved)?;
-    Ok(saved.into_iter().filter_map(|device| device.as_str().map(str::to_owned)).collect())
+    Ok(saved.into_iter().filter_map(|device| device.as_str().map(str::to_owned)).collect_btree_set())
 }
 
 /// The saved button jobs that still read. A job this version doesn't know (from a newer release)
@@ -4254,7 +4256,7 @@ fn effective_theme_options(
             OptionNoticeKind::Clamped => Kind::OutOfRange,
         },
     }));
-    notices.sort_by(|a, b| a.id.cmp(&b.id));
+    notices.sort_by_erased(|a, b| a.id.cmp(&b.id));
     (values, notices)
 }
 
@@ -4426,7 +4428,7 @@ fn theme_options_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::theme_options_list(ui, &file.id, solidcraft_ui_text::tr_label(&file.name), &rows, &mut values, &theme_options_text())
     })
     .inner;
-    let changes: BTreeMap<_, _> = values.into_iter().filter(|(id, value)| before.get(id) != Some(value)).collect();
+    let changes: BTreeMap<_, _> = values.into_iter().filter(|(id, value)| before.get(id) != Some(value)).collect_btree_map();
     if reset || !changes.is_empty() {
         let update = if reset { json!({}) } else { json!(changes) };
         let params = json!({"theme_options": {(file.id.clone()): update}});

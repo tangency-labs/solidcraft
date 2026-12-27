@@ -369,7 +369,7 @@ fn encoded(name: String, img: image::DynamicImage, limit: usize) -> Result<Attac
     let opaque = opaque(&img);
     loop {
         let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| failed(&name, e))?;
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(|e| failed(&name, e))?;
         let mut sent = (png.len() <= limit).then_some(("image/png", png));
         if sent.is_none() && opaque {
             let mut jpeg = Vec::new();

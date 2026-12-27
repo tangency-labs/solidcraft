@@ -51,7 +51,9 @@ impl Loader {
                 .enumerate()
                 .filter_map(|(i, b)| (!b.reference_ready() && b.placed_definition().is_none_or(|id| seen.insert(id))).then_some(i))
                 .collect();
-            queue.sort_by_key(|&i| world.bodies.get(i).and_then(|b| b.placed_definition()).and_then(|id| counts.get(&id)).copied().unwrap_or(1));
+            solidcraft_math::sort::by_key(&mut queue, |&i| {
+                world.bodies.get(i).and_then(|b| b.placed_definition()).and_then(|id| counts.get(&id)).copied().unwrap_or(1)
+            });
             // Only a content-named release can reuse disk entries across visits.
             let build = web_sys::window()
                 .and_then(|w| w.document())

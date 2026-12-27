@@ -237,6 +237,7 @@ enum Kind {
 
 mod imp {
     use solidcraft_geom::prelude::*;
+    use solidcraft_math::CollectBTree as _;
     use std::collections::BTreeSet;
 
     use solidcore_record::Vec3;
@@ -812,7 +813,8 @@ mod imp {
     /// them.
     pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
         let topology = body.topology();
-        let ends: BTreeSet<usize> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect();
+        let ends: BTreeSet<usize> =
+            (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect_btree_set();
         let vertices: Vec<Vec3> = ends.into_iter().filter_map(|v| body.vertex_point(v)).collect();
         let reach = pick_tolerance(body);
         picks
@@ -1225,7 +1227,7 @@ mod imp {
                     }
                 }
             }
-            let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
+            let comp_set: BTreeSet<usize> = comp.iter().copied().collect_btree_set();
             let mut around: BTreeSet<FaceOrigin> = BTreeSet::new();
             let mut border: BTreeSet<usize> = BTreeSet::new();
             for &u in &comp {
@@ -1288,7 +1290,7 @@ mod imp {
                 EdgeOrigin::Edge { operand: 0, edge } => Some(*edge),
                 _ => None,
             })
-            .collect();
+            .collect_btree_set();
         (0..body.edge_count()).filter(|e| !kept.contains(e) && !picked.contains(e)).collect()
     }
 }

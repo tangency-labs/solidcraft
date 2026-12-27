@@ -6,6 +6,7 @@ use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::part;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 
 use crate::body::Body;
 use crate::history::{BodyHistory, History};
@@ -245,7 +246,7 @@ pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Op
                     to_upgrade.push(j);
                 }
             }
-            to_upgrade.sort_unstable();
+            to_upgrade.sort_erased();
             to_upgrade.dedup();
             if to_upgrade.len() > 1 {
                 let upgraded: Vec<solidcraft_geom::Aabb3> = crate::par::map_on_threads(&to_upgrade, 16, |&idx| {
@@ -284,7 +285,7 @@ pub(crate) fn grown_bounds(bodies: &[Body]) -> Result<Vec<(solidcraft_geom::Aabb
     }
     let measured = crate::par::map_on_threads(&order, 16, |&i| bodies.get(i).map(grown));
     let mut done: Vec<(usize, Option<Option<Result<_>>>)> = order.into_iter().zip(measured).collect();
-    done.sort_unstable_by_key(|(i, _)| *i);
+    done.sort_by_key_erased(|(i, _)| *i);
     done.into_iter().map(|(_, r)| r.flatten().unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into())))).collect()
 }
 
@@ -409,7 +410,7 @@ fn grown_inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
 /// Whether any two of `boxes` meet, swept along x: only boxes whose x ranges overlap are compared.
 fn any_two_meet(boxes: &[solidcraft_geom::Aabb3]) -> bool {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&i, &j| boxes.get(i).map(|b| b.min.x).unwrap_or(0.0).total_cmp(&boxes.get(j).map(|b| b.min.x).unwrap_or(0.0)));
+    order.sort_by_erased(|&i, &j| boxes.get(i).map(|b| b.min.x).unwrap_or(0.0).total_cmp(&boxes.get(j).map(|b| b.min.x).unwrap_or(0.0)));
     for (k, &i) in order.iter().enumerate() {
         let Some(a) = boxes.get(i) else { continue };
         for &j in order.iter().skip(k + 1) {
@@ -430,7 +431,7 @@ fn any_two_meet(boxes: &[solidcraft_geom::Aabb3]) -> bool {
 /// `non_exact_pairs` and returns `false`.
 fn any_two_meet_pairs(entries: &[(solidcraft_geom::Aabb3, bool)], non_exact_pairs: &mut Vec<(usize, usize)>) -> bool {
     let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by(|&i, &j| entries.get(i).map(|e| e.0.min.x).unwrap_or(0.0).total_cmp(&entries.get(j).map(|e| e.0.min.x).unwrap_or(0.0)));
+    order.sort_by_erased(|&i, &j| entries.get(i).map(|e| e.0.min.x).unwrap_or(0.0).total_cmp(&entries.get(j).map(|e| e.0.min.x).unwrap_or(0.0)));
     for (k, &i) in order.iter().enumerate() {
         let Some(&(a, exact_a)) = entries.get(i) else { continue };
         for &j in order.iter().skip(k + 1) {
@@ -463,7 +464,7 @@ pub fn overlapping_piece_pairs(pieces: &[Body]) -> Vec<[usize; 2]> {
             _ => unboxed.push(i),
         }
     }
-    boxed.sort_by(|(_, a), (_, b)| a.min.x.total_cmp(&b.min.x));
+    boxed.sort_by_erased(|(_, a), (_, b)| a.min.x.total_cmp(&b.min.x));
     let mut candidates: Vec<[usize; 2]> = Vec::new();
     for (k, &(i, ba)) in boxed.iter().enumerate() {
         for &(j, bb) in boxed.iter().skip(k + 1) {
@@ -483,7 +484,7 @@ pub fn overlapping_piece_pairs(pieces: &[Body]) -> Vec<[usize; 2]> {
             candidates.push([u.min(other), u.max(other)]);
         }
     }
-    candidates.sort_unstable();
+    candidates.sort_erased();
     candidates.dedup();
     candidates
 }

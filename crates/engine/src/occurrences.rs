@@ -1,6 +1,7 @@
 //! Exact placement identity and session view/authoring state.
 use crate::{EngineError, Result, Sel, Session, Visibility};
 use solidcraft_doc::{FeatureKind, IDENTITY, Mat, PlaneRef, mat_mul};
+use solidcraft_geom::CollectBTree as _;
 
 #[derive(Clone, Debug)]
 pub struct OccurrenceBody {
@@ -613,7 +614,7 @@ impl Session {
         renames: &std::collections::BTreeMap<String, String>,
     ) {
         self.rename_comb_bodies(renames);
-        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect_btree_set();
         if wanted.is_empty() {
             return;
         }
@@ -663,7 +664,7 @@ impl Session {
             if previous.occurrences == self.doc.occurrences {
                 return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
-            let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect();
+            let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect_btree_map();
             if !self.doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
                 return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
@@ -712,7 +713,7 @@ impl Session {
         renames: &std::collections::BTreeMap<String, String>,
     ) {
         self.rename_comb_bodies(renames);
-        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
+        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect_btree_set();
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
         let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
@@ -1983,7 +1984,7 @@ impl Session {
             .into_iter()
             .filter(|(_, source, _, _, _)| removed.contains(source))
             .map(|(world, ..)| world)
-            .collect()
+            .collect_btree_set()
     }
 
     /// Drops occurrence `id`'s pending move, its records and an exploded view's record of it, as

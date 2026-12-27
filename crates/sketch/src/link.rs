@@ -8,6 +8,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::edge_ends::same_place;
+use solidcraft_geom::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -1054,8 +1055,8 @@ const MAX_FAMILY: usize = 512;
 /// past [`MAX_FAMILY`] circles a side, unless as many of each pair by rank.
 fn pair_by_radius(old: &[(usize, f64, bool)], new: &[(usize, f64)]) -> Option<Vec<(usize, usize)>> {
     let (mut a, mut b) = (old.to_vec(), new.to_vec());
-    a.sort_by(|x, y| x.1.total_cmp(&y.1));
-    b.sort_by(|x, y| x.1.total_cmp(&y.1));
+    a.sort_by_erased(|x, y| x.1.total_cmp(&y.1));
+    b.sort_by_erased(|x, y| x.1.total_cmp(&y.1));
     // A circle whose radius is not a number, or not apart by more than MERGE_TOL from a
     // neighbour's on its side, cannot be told apart: it is paired with none.
     let blurred = |rs: Vec<f64>| -> Vec<bool> {
@@ -1764,7 +1765,7 @@ impl Sketch {
     /// Which curves are hidden sources of cut pieces (#8979), by index: [`Self::cut_source_of`]
     /// for every curve at once, for a loop over the sketch's curves.
     pub fn cut_sources(&self) -> Vec<bool> {
-        let named: std::collections::BTreeSet<&str> = self.curves.iter().filter_map(|c| c.cut_from.as_deref()).collect();
+        let named: std::collections::BTreeSet<&str> = self.curves.iter().filter_map(|c| c.cut_from.as_deref()).collect_btree_set();
         self.curves.iter().map(|c| c.link.is_some() && named.contains(c.id.as_str())).collect()
     }
 
@@ -2331,7 +2332,7 @@ impl Sketch {
             free_held.retain(|i| !pairs.iter().any(|(h, _)| h == i));
             free_fresh.retain(|j| !pairs.iter().any(|(_, f)| f == j));
             pairs.extend(free_held.into_iter().zip(free_fresh));
-            pairs.sort_unstable();
+            pairs.sort_erased();
             moved.then_some(pairs)
         })
         .flatten();
@@ -2535,7 +2536,7 @@ impl Sketch {
             let at = |p: usize| -> Vec<(usize, u8)> {
                 let mut v: Vec<(usize, u8)> =
                     inc.get(&p).into_iter().flatten().filter(|(k, _)| *k != idx).filter_map(|&(k, role)| Some((matched_id(k)?, role))).collect();
-                v.sort_unstable();
+                v.sort_erased();
                 v
             };
             let (a, b) = (at(e0), at(e1));
@@ -2984,7 +2985,7 @@ impl Sketch {
                         })
                         .map(|(i, q)| (i, p.dist(*q)))
                         .collect();
-                    candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
+                    candidates.sort_by_erased(|x, y| x.1.total_cmp(&y.1));
                     if let Some((i, d)) = candidates.first()
                         && *d < 0.1
                         && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.5)
@@ -3119,7 +3120,7 @@ impl Sketch {
                             })
                             .map(|(i, q)| (i, p.dist(*q)))
                             .collect();
-                        candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
+                        candidates.sort_by_erased(|x, y| x.1.total_cmp(&y.1));
                         matches!(candidates.first(), Some((i, d)) if *i == fresh_i && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.75))
                     })
                     });
@@ -3193,8 +3194,9 @@ impl Sketch {
                 Some((std::mem::discriminant(&self.curves.get(*ci)?.kind), self.curve_link_geom(*ci)?.spot(), self.curves.get(*ci)?.construction))
             })
             .collect();
-        let before: std::collections::BTreeSet<String> = self.constraints.iter().map(|c| c.id.clone()).collect();
-        let old_ids: std::collections::BTreeSet<String> = curves.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.clone())).collect();
+        let before: std::collections::BTreeSet<String> = self.constraints.iter().map(|c| c.id.clone()).collect_btree_set();
+        let old_ids: std::collections::BTreeSet<String> =
+            curves.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.clone())).collect_btree_set();
         // Curves that are the same geometry as held ones are those (a junction the reading left
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
@@ -3219,7 +3221,7 @@ impl Sketch {
         )?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
-        let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();
+        let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect_btree_set();
         let dropped: Vec<String> = before.into_iter().filter(|c| !kept.contains(c.as_str())).collect();
         if was.iter().any(|(.., construction)| *construction) && was.len() <= 4096 {
             // A curve that took an old curve's id took its line type with it; only new ones look.
@@ -3248,7 +3250,7 @@ impl Sketch {
         let was: Vec<Vec2> = if aligned {
             stored.points.iter().map(|p| p.pos).collect()
         } else {
-            let by_id: std::collections::BTreeMap<&str, Vec2> = stored.points.iter().map(|p| (p.id.as_str(), p.pos)).collect();
+            let by_id: std::collections::BTreeMap<&str, Vec2> = stored.points.iter().map(|p| (p.id.as_str(), p.pos)).collect_btree_map();
             self.points.iter().map(|p| by_id.get(p.id.as_str()).copied().unwrap_or(p.pos)).collect()
         };
         self.points.iter().zip(&was).any(|(p, w)| p.pos != *w).then_some(was)
@@ -3280,14 +3282,14 @@ impl Sketch {
         }
         let mut out = self.clone();
         let points: std::collections::BTreeMap<&str, Vec2> =
-            stored.points.iter().filter(|p| !in_text(&p.link)).map(|p| (p.id.as_str(), p.pos)).collect();
+            stored.points.iter().filter(|p| !in_text(&p.link)).map(|p| (p.id.as_str(), p.pos)).collect_btree_map();
         for p in out.points.iter_mut().filter(|p| !in_text(&p.link)) {
             if let Some(pos) = points.get(p.id.as_str()) {
                 p.pos = *pos;
             }
         }
         let curves: std::collections::BTreeMap<&str, &Curve> =
-            stored.curves.iter().filter(|c| !in_text(&c.link)).map(|c| (c.id.as_str(), c)).collect();
+            stored.curves.iter().filter(|c| !in_text(&c.link)).map(|c| (c.id.as_str(), c)).collect_btree_map();
         for c in out.curves.iter_mut().filter(|c| !in_text(&c.link)) {
             let Some(d) = curves.get(c.id.as_str()) else { continue };
             match (&mut c.kind, &d.kind) {
@@ -3497,7 +3499,7 @@ impl Sketch {
     /// Pieces cut from a linked curve that a rebuild took away (#8979) become ordinary curves of
     /// the sketch where they lie: they no longer name a source.
     pub(crate) fn release_cut_pieces(&mut self) {
-        let linked: std::collections::BTreeSet<String> = self.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+        let linked: std::collections::BTreeSet<String> = self.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect_btree_set();
         for c in &mut self.curves {
             if c.cut_from.as_ref().is_some_and(|f| !linked.contains(f)) {
                 c.cut_from = None;

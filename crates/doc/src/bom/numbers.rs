@@ -10,6 +10,7 @@
 //! printed drawing never comes to mean another part, and a part put back gets its number again.
 //! A renumber keeps locked numbers and skips them.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -171,7 +172,7 @@ fn number_level(rows: &mut [Row], numbers: &HashMap<&RowKey, &ItemNumber>, highe
         }
         number_level(&mut row.children, numbers, highest);
     }
-    rows.sort_by_key(|r| r.item);
+    rows.sort_by_key_erased(|r| r.item);
     let mut uses: HashMap<u32, usize> = HashMap::new();
     for row in rows.iter() {
         *uses.entry(row.item).or_default() += 1;
@@ -235,7 +236,7 @@ pub fn number(tree: &mut Tree, request: &Request, how: Numbering) -> Result<Opti
             renumber(&mut bom.rows, start, step, order, &mut items)?;
         }
     }
-    items.sort_by(|a, b| a.key.cmp(&b.key));
+    items.sort_by_erased(|a, b| a.key.cmp(&b.key));
     let new = ItemNumbers {
         source: request.source,
         view: request.view,
@@ -253,7 +254,7 @@ pub fn number(tree: &mut Tree, request: &Request, how: Numbering) -> Result<Opti
 /// number.
 fn renumber(rows: &mut [Row], start: u32, step: u32, order: Order, out: &mut Vec<ItemNumber>) -> Result<()> {
     if order == Order::List {
-        rows.sort_by(list_order);
+        rows.sort_by_erased(list_order);
     }
     let locked: HashSet<u32> = rows.iter().filter(|r| r.locked).map(|r| r.item).collect();
     let mut next = start;

@@ -507,7 +507,7 @@ pub mod application {
         }
         // The source order represents the two stacks. Chrome belongs to the engine;
         // moving it here changes no spacing, and every gap still comes from Spec::gap.
-        items.sort_by_key(|i| match i.zone {
+        crate::sort::by_key(&mut items, |i| match i.zone {
             Zone::Start => 0,
             Zone::Centre => 1,
             Zone::End => 2,
@@ -617,7 +617,7 @@ pub mod application {
             managed_labeled: managed.is_some_and(|p| p.step == 0),
             reserved_offers: true,
         };
-        p.overflow.sort_by_key(|id| spec.items.iter().position(|i| &i.id == id));
+        crate::sort::by_key(&mut p.overflow, |id| spec.items.iter().position(|i| &i.id == id));
         p.application = Some(g);
         p
     }

@@ -3,6 +3,7 @@ use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
 pub(crate) use solidcraft_feature_forms::fitting::StarFit;
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 mod association;
@@ -492,7 +493,7 @@ fn root_sheets(
     for mut region in regions {
         let area =
             |wire: &Vec<[f64; 2]>| wire.iter().zip(wire.iter().cycle().skip(1)).take(wire.len()).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>();
-        region.wires.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        region.wires.sort_by_erased(|a, b| area(b).total_cmp(&area(a)));
         if region.wires.iter().filter(|w| area(w) > 0.0).count() != 1 {
             return Err(DocError::Invalid("a root trim requires one exterior boundary".into()));
         }

@@ -33,6 +33,7 @@
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
+use solidcraft_math::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -569,7 +570,7 @@ pub fn write_pmi(
             if let Some(m) = t.material {
                 records.push(("GEOMETRIC_TOLERANCE_WITH_MODIFIERS", format!("(.{}.)", m.word())));
             }
-            records.sort_by(|a, b| a.0.cmp(b.0));
+            records.sort_by_erased(|a, b| a.0.cmp(b.0));
             let body: String = records.iter().map(|(name, params)| format!("{name}({params})")).collect();
             out.add(&format!("({body})"))
         };

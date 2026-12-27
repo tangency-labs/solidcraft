@@ -1,3 +1,4 @@
+use crate::sort::CollectBTree as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -378,7 +379,7 @@ struct AxisLimit {
 fn distribute(items: &[AxisLimit], available: f32) -> Vec<f32> {
     let mut sizes: Vec<_> = items.iter().map(|item| item.min).collect();
     let mut remaining = (f64::from(available) - sizes.iter().map(|v| f64::from(*v)).sum::<f64>()).max(0.0);
-    let tiers: std::collections::BTreeSet<_> = items.iter().filter(|item| item.preferred.is_some()).map(|item| item.priority).collect();
+    let tiers: std::collections::BTreeSet<_> = items.iter().filter(|item| item.preferred.is_some()).map(|item| item.priority).collect_btree_set();
     for tier in tiers.iter().rev() {
         let requested: f64 = items
             .iter()

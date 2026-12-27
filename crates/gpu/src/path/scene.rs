@@ -1,4 +1,5 @@
 //! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the scene centre (the camera target only when the scene cannot be centred) for f32.
+use solidcraft_geom::SliceSort as _;
 #[path = "planar_patches.rs"]
 mod planar_patches;
 use rayon::prelude::*;
@@ -598,7 +599,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
         let mut authored_optical = false;
         let mut faces = reserved(body.faces.len())?;
         faces.extend(body.faces.iter());
-        faces.sort_unstable_by_key(|f| f.face);
+        faces.sort_by_key_erased(|f| f.face);
         if faces.windows(2).any(|f| f[0].face == f[1].face) {
             return Err(invalid("duplicate face appearance"));
         }
@@ -1009,7 +1010,7 @@ fn validate_medium(triangles: &[Triangle], sources: &[usize], name: &str, cancel
         }
         six_volume += (triangle.p[0] - origin).dot((triangle.p[1] - origin).cross(triangle.p[2] - origin));
     }
-    edges.sort_unstable();
+    edges.sort_erased();
     for edge in edges.chunks(2) {
         let [a, b] = edge else {
             return Err(refuse("volume glass requires a closed mesh; use thin_wall_thickness_mm for sheets"));
@@ -1056,7 +1057,7 @@ fn validate_vertex_links(edges: &mut [MediumEdge], parents: &mut [usize], cancel
         *a = (if first.2 > 0 { first.0 } else { first.1 }, second.2.unsigned_abs() as usize - 1, first.2.unsigned_abs() as i32);
         *b = (if second.2 > 0 { second.0 } else { second.1 }, first.2.unsigned_abs() as usize - 1, second.2.unsigned_abs() as i32);
     }
-    edges.sort_unstable();
+    edges.sort_erased();
     let mut start = 0;
     while start < edges.len() {
         cancel.check()?;

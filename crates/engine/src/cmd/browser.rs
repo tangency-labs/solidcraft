@@ -5,6 +5,8 @@
 //! by name, a sketch or construction plane by feature id. Expand All / Collapse All return the
 //! tree keys the UI opens or closes; they do not change the design.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeSet, HashSet};
 
 use std::collections::BTreeMap;
@@ -1217,7 +1219,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The outermost placements to hide whole: each draws something and all of it shows now.
     let mut placements: Vec<Vec<u64>> = s.doc.placements().into_iter().map(|(_, path, _)| path).filter(|path| !path.is_empty()).collect();
-    placements.sort_by_key(Vec::len);
+    placements.sort_by_key_erased(Vec::len);
     placements.dedup();
     let mut hidden: HashSet<Vec<u64>> = HashSet::new();
     let mut hidden_occurrences: Vec<Vec<u64>> = Vec::new();
@@ -1435,7 +1437,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
         }
         if visible {
-            let mut shown: BTreeSet<_> = s.visibility.shown_component_origins.iter().cloned().collect();
+            let mut shown: BTreeSet<_> = s.visibility.shown_component_origins.iter().cloned().collect_btree_set();
             shown.extend(keys.iter().filter_map(|key| crate::origins::folder_path(key)));
             if shown.len() > crate::origins::MAX_SHOWN {
                 return Err(bad(cmd, "at most 10000 component origins can be shown at once"));
@@ -3330,7 +3332,7 @@ pub(super) fn member_pins(s: &Session, fid: u64) -> Option<BTreeMap<String, Stri
         if !f.body_names.is_empty() {
             return None;
         }
-        let mut pinned: BTreeMap<String, String> = lines.iter().filter_map(|l| Some((l.clone(), names.get(l)?.clone()))).collect();
+        let mut pinned: BTreeMap<String, String> = lines.iter().filter_map(|l| Some((l.clone(), names.get(l)?.clone()))).collect_btree_map();
         for (n, id) in made.iter().zip(found) {
             // A body no member is found for, or found for a member already pinned (one tube cut in three or more
             // pieces by a single other gives its later pieces one id), keeps its name unpinned, rather than unpinning
@@ -3349,7 +3351,7 @@ pub(super) fn member_pins(s: &Session, fid: u64) -> Option<BTreeMap<String, Stri
             return None;
         }
     }
-    Some(lines.into_iter().zip(made).collect())
+    Some(lines.into_iter().zip(made).collect_btree_map())
 }
 
 /// Whether the `i`-th new body of `f` is numbered by the body counter (`BodyN`): it has no stored
@@ -3686,7 +3688,8 @@ fn follow_moved_body(s: &mut Session, old: &str, new: &str) {
         }
     }
     let mut opacity = (*v.opacity).clone();
-    opacity.rename_bodies(&BTreeMap::from([(old.to_string(), new.to_string())]), &BTreeSet::from([new.to_string()]));
+    opacity
+        .rename_bodies(&solidcraft_geom::btree_map_from([(old.to_string(), new.to_string())]), &solidcraft_geom::btree_set_from([new.to_string()]));
     if opacity != *v.opacity {
         v.opacity = opacity.into();
     }
@@ -3754,8 +3757,8 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
         && let Some(new_body) = renames.get(&anchor.target.body)
     {
         let prev_body = anchor.target.body.clone();
-        let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
-        let bodies = BTreeMap::from([(prev_body.clone(), new_body.clone())]);
+        let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+        let bodies = solidcraft_geom::btree_map_from([(prev_body.clone(), new_body.clone())]);
         anchor.remap_target(&ids, &bodies)?;
         for link in &mut sketch.links {
             if link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == prev_body) {
@@ -3767,7 +3770,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
         && let Some(anchor) = super::sketch::face::anchor_mut(plane)
         && renames.contains_key(&anchor.target.body)
     {
-        let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+        let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
         anchor.remap_target(&ids, renames)?;
     }
     {
@@ -3780,7 +3783,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
             if let Some(anchor) = super::sketch::face::anchor_mut(plane)
                 && renames.contains_key(&anchor.target.body)
             {
-                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
                 anchor.remap_target(&ids, renames)?;
             }
         }
@@ -3791,7 +3794,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
                 && let Some(anchor) = super::sketch::face::anchor_mut(plane)
                 && renames.contains_key(&anchor.target.body)
             {
-                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
                 anchor.remap_target(&ids, renames)?;
             }
         }
@@ -3801,7 +3804,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
             if let Some(anchor) = super::sketch::face::anchor_mut(&mut support.plane)
                 && renames.contains_key(&anchor.target.body)
             {
-                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
                 anchor.remap_target(&ids, renames)?;
             }
         }
@@ -3811,7 +3814,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
             if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane)
                 && renames.contains_key(&anchor.target.body)
             {
-                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                let ids = solidcraft_geom::btree_map_from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
                 anchor.remap_target(&ids, renames)?;
             }
         }
@@ -4011,7 +4014,7 @@ fn apply_feature_body_renames(
             });
             (old.as_str(), from)
         })
-        .collect();
+        .collect_btree_map();
 
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
@@ -4147,7 +4150,7 @@ fn apply_feature_body_renames(
                 .iter()
                 .filter(|(old, _)| first_ref.get(old.as_str()).is_none_or(|from| *from <= i))
                 .map(|(o, t)| (o.clone(), t.clone()))
-                .collect();
+                .collect_btree_map();
             if !own.is_empty() {
                 remap_feature_bodies(f, cmd, &own, has_chain)?;
             }
@@ -4197,7 +4200,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     // the join (#30840).
     let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
     let pairs = vec![(old.clone(), name.to_string())];
-    let renames = BTreeMap::from([(old.clone(), name.to_string())]);
+    let renames = solidcraft_geom::btree_map_from([(old.clone(), name.to_string())]);
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
@@ -4336,7 +4339,7 @@ pub(super) fn rename_import_bodies_batch(
             break;
         };
         let mut cycle_indices: Vec<usize> = path[cycle_start..].to_vec();
-        cycle_indices.sort_unstable();
+        cycle_indices.sort_erased();
         let cycle_olds: HashSet<&str> = cycle_indices.iter().map(|&i| pending[i].0.as_str()).collect();
         let mut invalid: Option<(usize, String)> = None;
         for &i in &cycle_indices {
@@ -4381,7 +4384,7 @@ pub(super) fn rename_import_bodies_batch(
     let before_doc = s.doc.clone();
     let placed = s.doc.body_frames_with_source(&st);
     let pairs: Vec<(String, String)> = planned.iter().map(|(old, name, ..)| (old.clone(), name.clone())).collect();
-    let renames_btree: BTreeMap<String, String> = pairs.iter().cloned().collect();
+    let renames_btree: BTreeMap<String, String> = pairs.iter().cloned().collect_btree_map();
 
     if apply_feature_body_renames(s, cmd, fid, &pairs, &renames_btree, &st).is_err() {
         // Fall back to sequential per-body renames to isolate a single body's anchor/JSON error.
@@ -4587,7 +4590,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
         let sketch = trial.doc_mut().sketch_mut(id)?;
         if let Some(mut visible) = visible_geometry {
             let constraints: std::collections::BTreeMap<_, _> =
-                sketch.constraints.iter().map(|constraint| (constraint.id.clone(), constraint.clone())).collect();
+                sketch.constraints.iter().map(|constraint| (constraint.id.clone(), constraint.clone())).collect_btree_map();
             for constraint in &mut visible.constraints {
                 if let Some(original) = constraints.get(&constraint.id) {
                     if std::mem::discriminant(&constraint.kind) != std::mem::discriminant(&original.kind) {

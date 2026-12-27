@@ -1,3 +1,4 @@
+use crate::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::geometry::Point;
@@ -131,7 +132,7 @@ impl Zone {
 }
 
 pub fn all_zones() -> BTreeSet<Zone> {
-    [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect()
+    [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect_btree_set()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -844,7 +845,7 @@ fn canonical_arrangement(layout: &Layout) -> Option<Layout> {
             column.0 = arrangement_id(&mut columns, &column.0, "column")?;
         }
     }
-    canonical.extent_priority_context.records.sort_by(|left, right| left.target.cmp(&right.target));
+    crate::sort::by(&mut canonical.extent_priority_context.records, |left, right| left.target.cmp(&right.target));
     Some(canonical)
 }
 
@@ -896,7 +897,7 @@ pub fn next_section_id_with_reservations(layout: &Layout, reserved: &BTreeSet<Se
     for id in reserved {
         valid_id(&id.0)?;
     }
-    let mut used: BTreeSet<&str> = layout.sections.iter().map(|s| s.id.0.as_str()).collect();
+    let mut used: BTreeSet<&str> = layout.sections.iter().map(|s| s.id.0.as_str()).collect_btree_set();
     used.extend(reserved.iter().map(|id| id.0.as_str()));
     for instance in &layout.instances {
         used.insert(&instance.memory.section.0);
@@ -931,7 +932,7 @@ pub fn next_column_id_with_reservations(layout: &Layout, reserved: &BTreeSet<Col
     for id in reserved {
         valid_id(&id.0)?;
     }
-    let mut used: BTreeSet<&str> = layout.columns.iter().map(|c| c.id.0.as_str()).collect();
+    let mut used: BTreeSet<&str> = layout.columns.iter().map(|c| c.id.0.as_str()).collect_btree_set();
     used.extend(reserved.iter().map(|id| id.0.as_str()));
     used.extend(layout.sections.iter().filter_map(|s| s.column.as_ref().map(|c| c.0.as_str())));
     for instance in &layout.instances {

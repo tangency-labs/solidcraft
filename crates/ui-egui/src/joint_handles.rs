@@ -2,6 +2,7 @@
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_engine::geom::CollectBTree as _;
 use solidcraft_engine::geom::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -96,8 +97,8 @@ pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelStat
 }
 
 fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
-    let mine: BTreeMap<u64, &Mat> = design.occurrences.iter().map(|o| (o.id, &o.transform)).collect();
-    pose.occurrences.iter().filter(|o| mine.get(&o.id).is_some_and(|m| **m != o.transform)).map(|o| (o.id, o.transform)).collect()
+    let mine: BTreeMap<u64, &Mat> = design.occurrences.iter().map(|o| (o.id, &o.transform)).collect_btree_map();
+    pose.occurrences.iter().filter(|o| mine.get(&o.id).is_some_and(|m| **m != o.transform)).map(|o| (o.id, o.transform)).collect_btree_map()
 }
 
 pub(crate) fn selected_occurrence(app: &SolveApp) -> Option<u64> {
@@ -295,7 +296,7 @@ impl Blocked {
             .iter()
             .filter(|j| !j.suppressed && (j.a.occurrence == occurrence || j.b.occurrence == occurrence))
             .map(|j| j.id)
-            .collect();
+            .collect_btree_set();
         let mut conflicts = Vec::new();
         if !on_part.is_empty() {
             let solution = joints::solve_holding_with_analysis(doc, &app.session.model.state(), &joints::Held::new(), joints::Analysis::Placement);

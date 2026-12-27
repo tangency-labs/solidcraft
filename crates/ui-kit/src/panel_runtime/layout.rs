@@ -42,7 +42,7 @@ pub fn resolve_usable_region(domain: LogicalRect, obstacles: &[LogicalRect]) -> 
             clipped.push(*obstacle);
         }
     }
-    rows.sort_by(f32::total_cmp);
+    crate::sort::f32_total(&mut rows);
     rows.dedup();
     let mut free: Vec<LogicalRect> = Vec::new();
     let mut previous_row = BTreeMap::new();
@@ -104,7 +104,7 @@ fn free_intervals(domain: LogicalRect, obstacles: &[LogicalRect], top: f32, end:
         .filter(|bounds| bounds.origin.y < end && bottom(**bounds) > top)
         .map(|bounds| (bounds.origin.x.max(domain.origin.x), right(*bounds).min(right(domain))))
         .collect();
-    blocked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    crate::sort::by(&mut blocked, |a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut free = Vec::new();
     let mut cursor = domain.origin.x;
     for (left, end) in blocked {
@@ -155,7 +155,7 @@ impl HostUsableRegion {
         for obstacle in &self.obstacles {
             rows.extend([(obstacle.origin.y - padded.height).clamp(min_y, max_y), bottom(*obstacle).clamp(min_y, max_y)]);
         }
-        rows.sort_by(f32::total_cmp);
+        crate::sort::f32_total(&mut rows);
         rows.dedup();
         let mut best: Option<(f64, LogicalRect)> = None;
         for top in rows {
@@ -238,7 +238,7 @@ impl HostUsableRegion {
         for obstacle in &self.obstacles {
             rows.extend([obstacle.origin.y.max(self.domain.origin.y), bottom(*obstacle).min(bottom(self.domain))]);
         }
-        rows.sort_by(f32::total_cmp);
+        crate::sort::f32_total(&mut rows);
         rows.dedup();
         let mut best: Option<LogicalRect> = None;
         for (index, &top) in rows.iter().enumerate() {

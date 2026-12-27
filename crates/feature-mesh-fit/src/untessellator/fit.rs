@@ -10,6 +10,7 @@ use super::mesh::{Mesh, exact_key};
 use super::par::par_map;
 use super::surface::{Kind, Surface};
 use cad_geom::det::DetMath;
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -90,7 +91,7 @@ pub fn gather(tris: &[usize], mesh: &Mesh) -> Gather {
     let c = &mesh.curvature;
     let mut a: Vec<f64> = tris.iter().filter(|&&t| c.valid[t]).map(|&t| c.k1[t].abs()).collect();
     let kmajor = if a.len() >= 3 {
-        a.sort_by(|x, y| cmp_f64(*x, *y));
+        a.sort_by_erased(|x, y| cmp_f64(*x, *y));
         Some(a[a.len() / 2])
     } else {
         None
@@ -547,7 +548,7 @@ fn fit_torus(g: &Gather) -> Option<Fit> {
     });
     // more starts: the other flat offsets, the curvature's tube radius, the candidates above
     let mut starts: Vec<Fit> = Vec::new();
-    minima.sort_by(|a, b| cmp_f64(a.planar, b.planar));
+    minima.sort_by_erased(|a, b| cmp_f64(a.planar, b.planar));
     let mut tube_starts: Vec<Probe> = minima.into_iter().take(4).collect();
     if let Some(h) = hint {
         for sgn in [1.0, -1.0] {
@@ -1051,7 +1052,7 @@ fn mad_of(a: &[f64]) -> f64 {
         return f64::INFINITY;
     }
     let mut s: Vec<f64> = a.iter().map(|v| v.abs()).collect();
-    s.sort_by(|p, q| cmp_f64(*p, *q));
+    s.sort_by_erased(|p, q| cmp_f64(*p, *q));
     1.4826 * s[s.len() / 2]
 }
 
@@ -1061,7 +1062,7 @@ fn mad_of(a: &[f64]) -> f64 {
 fn refine_best(g: &Gather, pos: &Pos, starts: Vec<Fit>, dedupe: bool) -> Option<Fit> {
     let (_, ext) = extent_of(pos);
     let mut ordered: Vec<(f64, usize, Fit)> = starts.into_iter().enumerate().map(|(i, s)| (mad_of(&normal_misfit(&s.surface, g)), i, s)).collect();
-    ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    ordered.sort_by_erased(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
     let mut cands: Vec<(Fit, Vec<f64>)> = Vec::new();
     let mut axes: Vec<V3> = Vec::new();
     for (_, _, s) in ordered {
@@ -1221,7 +1222,7 @@ fn fit_uncached(kind: Kind, tris: &[usize], mesh: &Mesh) -> Option<Fit> {
                 }
             }
             best.map(|b| {
-                found.sort_by(|a, c| cmp_f64(axis_cost(Some(a)), axis_cost(Some(c))));
+                found.sort_by_erased(|a, c| cmp_f64(axis_cost(Some(a)), axis_cost(Some(c))));
                 let mut starts = vec![b];
                 starts.extend(found);
                 refine_best(&g, &pos, starts, true).unwrap_or(b)
@@ -1294,7 +1295,7 @@ fn classify_uncached(tris: &[usize], mesh: &Mesh) -> Option<Fit> {
     }
     let best_residual = candidates.iter().map(|c| c.residual).fold(f64::INFINITY, f64::min).max(6e-8 * big);
     let mut acceptable: Vec<Fit> = candidates.iter().copied().filter(|c| c.rel_residual <= TOL && c.residual <= 4.0 * best_residual).collect();
-    acceptable.sort_by(|a, b| a.kind().rank().cmp(&b.kind().rank()).then(cmp_f64(a.rel_residual, b.rel_residual)));
+    acceptable.sort_by_erased(|a, b| a.kind().rank().cmp(&b.kind().rank()).then(cmp_f64(a.rel_residual, b.rel_residual)));
     let best = acceptable.first().copied().or_else(|| candidates.iter().min_by(|a, b| cmp_f64(a.rel_residual, b.rel_residual)).copied())?;
     (best.rel_residual <= MAX_TOL).then_some(best)
 }

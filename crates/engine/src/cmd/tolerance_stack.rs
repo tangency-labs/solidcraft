@@ -502,7 +502,7 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         0.0
     };
-    samples.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut samples);
 
     let monte_carlo = MonteCarloSummary {
         trials,

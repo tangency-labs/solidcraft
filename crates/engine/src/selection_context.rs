@@ -6,6 +6,7 @@
 //! and the headless session.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
@@ -255,7 +256,7 @@ impl Context {
         );
         if placed {
             let mut groups = self.groups.clone();
-            groups.sort_by_key(|(n, _)| *n);
+            groups.sort_by_key_erased(|(n, _)| *n);
             for (n, label) in groups {
                 // The same mark as in the message (made safe the same way).
                 out.push('\n');

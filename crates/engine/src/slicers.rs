@@ -7,6 +7,7 @@
 //! that claims 3MF or STL files is listed too, even when it is not a slicer we know by name. Nothing here runs a
 //! program except [`Slicer::open`].
 
+use solidcraft_geom::SliceSort as _;
 use std::path::{Path, PathBuf};
 
 use crate::slicer_icon;
@@ -425,7 +426,7 @@ pub fn detect_in(env: &Env) -> Vec<Slicer> {
     mac_apps(env, &mut add);
     windows_programs(env, &mut add);
     // Told apart by their program, so the result does not depend on the order they were found in.
-    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.sort_by_erased(|a, b| a.1.cmp(&b.1));
     let mut out: Vec<Slicer> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
     for (s, _, origin) in &found {
@@ -465,7 +466,7 @@ pub fn detect_in(env: &Env) -> Vec<Slicer> {
     }
     tell_apart_in(&mut out, env.home.as_deref());
     let order = |s: &Slicer| (TARGETS.iter().position(|k| k.id == s.base_id()).unwrap_or(usize::MAX), s.name.to_lowercase(), s.id.clone());
-    out.sort_by_key(order);
+    out.sort_by_key_erased(order);
     out
 }
 
@@ -828,7 +829,7 @@ fn mac_apps(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
         let folder = |p: &&PathBuf| !file_name(p).ends_with(".app") && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
         // By name, so which folders are looked into does not change from one run to the next.
         let mut folders: Vec<&PathBuf> = top.iter().filter(folder).collect();
-        folders.sort();
+        folders.sort_erased();
         let nested: Vec<PathBuf> = folders.into_iter().take(MAX_NESTED_FOLDERS).flat_map(|d| entries(d)).collect();
         for app in top.into_iter().chain(nested) {
             let name = file_name(&app);

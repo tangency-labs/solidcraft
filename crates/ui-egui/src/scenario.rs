@@ -44,6 +44,8 @@
 //! The same files drive the live app over the control channel for screenshots.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectJsonMap as _;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -71,7 +73,7 @@ fn with_dir(v: Value, dir: &str) -> Value {
     match v {
         Value::String(t) => Value::String(t.replace("$DIR", dir)),
         Value::Array(a) => Value::Array(a.into_iter().map(|x| with_dir(x, dir)).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, with_dir(x, dir))).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, with_dir(x, dir))).collect_json_map()),
         other => other,
     }
 }
@@ -142,7 +144,7 @@ fn widget_centres(nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], te
     if !exact.is_empty() {
         // AccessKit node order is not paint order. A tooltip can repeat its button's text;
         // prefer the click target, but retain plain labels for row and visibility lookups.
-        exact.sort_by_key(|(passive, _)| *passive);
+        exact.sort_by_key_erased(|(passive, _)| *passive);
         return exact.into_iter().map(|(_, at)| at).collect();
     }
     // A menu button's label ends with its shortcut ("Save Ctrl+S").

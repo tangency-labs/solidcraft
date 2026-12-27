@@ -11,6 +11,8 @@ pub(crate) use solidcraft_feature_sheet_metal::ConvertedEdge;
 use solidcraft_feature_sheet_metal::{
     Development, Joint, JointKind, Zone, crossings, join_stretches, overlap_across, shared_edge_ways, shared_sides, zone_middle, zones_cross,
 };
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
@@ -148,7 +150,7 @@ where
     for tag in tags {
         all.extend(tag.as_ref().filter(|s| !s.is_empty())?.iter().copied());
     }
-    all.sort();
+    all.sort_erased();
     all.dedup();
     (!all.is_empty()).then_some(all)
 }
@@ -255,7 +257,7 @@ pub(crate) fn compose_regions(
                 };
                 all.extend(lp.get(s.segment)?.as_ref().filter(|s| !s.is_empty())?.iter().copied());
             }
-            all.sort();
+            all.sort_erased();
             all.dedup();
             (!all.is_empty()).then_some(all)
         };
@@ -791,7 +793,7 @@ pub(crate) fn refuse_overlaps(
     // The panels that joint `j` holds on the side of `child`, each with the zone of the bend it
     // hangs from (a panel a seam joins hangs from its neighbour's): `z` for `child`.
     let beyond = |j: usize, child: usize, z: usize| {
-        let mut hang = BTreeMap::from([(child, z)]);
+        let mut hang = solidcraft_geom::btree_map_from([(child, z)]);
         let mut queue = vec![(child, z)];
         while let Some((p, from)) = queue.pop() {
             for &(k, q, zk) in held.get(p).map_or(&[][..], Vec::as_slice) {
@@ -814,7 +816,7 @@ pub(crate) fn refuse_overlaps(
             Piece::Tab(w, p) => hang.contains_key(&p).then_some(w),
             Piece::Zone(w) => (w == z || both(w)).then_some(w),
         };
-        pieces.iter().enumerate().filter_map(|(k, (x, _))| from(*x).map(|w| (k, w))).collect()
+        pieces.iter().enumerate().filter_map(|(k, (x, _))| from(*x).map(|w| (k, w))).collect_btree_map()
     };
     let seamed = |p: usize, q: usize| {
         sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Seam) && ((j.a.panel, j.b.panel) == (p, q) || (j.a.panel, j.b.panel) == (q, p)))
@@ -1035,7 +1037,7 @@ fn holes_apart(region: &Region2) -> Vec<bool> {
             other.push((i, h, hb));
         }
     }
-    finite.sort_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x));
+    finite.sort_by_erased(|a, b| a.2.min.x.total_cmp(&b.2.min.x));
     for (pos, &(i, hi, bi)) in finite.iter().enumerate() {
         for &(j, hj, bj) in finite.get(pos + 1..).unwrap_or(&[]) {
             if bj.min.x > bi.max.x {

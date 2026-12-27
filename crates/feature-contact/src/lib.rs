@@ -21,6 +21,7 @@
 
 use cad_geom::axis_geom::{cone_radius_within, direction_in_plane, is_square_to, points_to_axis, span_along_axis, winding_turn};
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 
 mod curves;
 mod pair;
@@ -254,7 +255,7 @@ pub fn outlines(body: &Body) -> Vec<Outline> {
     }
     let mut read: Vec<Outline> = axes.into_iter().filter_map(|n| outline_along(body, &surfaces, n)).collect();
     // Those that are the part all the way through before those with holes across them.
-    read.sort_by_key(|o| (o.layers.iter().any(|l| l.least.is_some()), o.layers.len()));
+    read.sort_by_key_erased(|o| (o.layers.iter().any(|l| l.least.is_some()), o.layers.len()));
     read
 }
 
@@ -411,7 +412,7 @@ fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Opti
     // a boss lost between them could be deeper than a touch.
     let same = 1e-9 * body.size().max(1.0);
     let near = same.min(READ);
-    levels.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut levels);
     levels.dedup_by(|x, y| (*x - *y).abs() <= near);
     if levels.len() > MAX_LEVELS || levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
         return None;
@@ -630,7 +631,7 @@ fn clear_level(lo: f64, hi: f64, bands: &[&Band]) -> Option<f64> {
         return Some(0.5 * (lo + hi));
     }
     let mut taken: Vec<(f64, f64)> = bands.iter().map(|b| (b.lo, b.hi)).collect();
-    taken.sort_by(|x, y| x.0.total_cmp(&y.0));
+    taken.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let (mut from, mut widest) = (lo, (0.0, lo));
     for (l, h) in taken.into_iter().chain([(hi, hi)]) {
         if l - from > widest.0 {
@@ -648,7 +649,7 @@ fn cut_levels(layer: &Layer, bands: &[&Band], same: f64) -> Option<Vec<f64>> {
     let near = same.min(READ);
     let inside = bands.iter().flat_map(|b| [b.lo, b.hi]).filter(|l| *l > layer.lo + near && *l < layer.hi - near);
     let mut levels: Vec<f64> = [layer.lo, layer.hi].into_iter().chain(inside).collect();
-    levels.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut levels);
     levels.dedup_by(|x, y| (*x - *y).abs() <= near);
     (!levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same))).then_some(levels)
 }

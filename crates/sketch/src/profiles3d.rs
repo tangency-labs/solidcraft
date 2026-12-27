@@ -14,6 +14,7 @@
 //! Wire points are taken in the sketch's component frame (the frame of the `plane` passed in);
 //! linked World-space wires take no part.
 
+use solidcraft_geom::sort::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -200,7 +201,8 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    candidates.sort_by(|x, y| x.n.x.total_cmp(&y.n.x).then(x.n.y.total_cmp(&y.n.y)).then(x.n.z.total_cmp(&y.n.z)).then(x.off.total_cmp(&y.off)));
+    candidates
+        .sort_by_erased(|x, y| x.n.x.total_cmp(&y.n.x).then(x.n.y.total_cmp(&y.n.y)).then(x.n.z.total_cmp(&y.n.z)).then(x.off.total_cmp(&y.off)));
 
     let mut out: Vec<Profile3D> = Vec::new();
     let mut seen: HashSet<(i64, i64, i64, i64, String)> = HashSet::new();
@@ -343,7 +345,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                 (cand.off * 1e4).round() as i64,
                 {
                     let mut ids: Vec<&str> = outer.iter().map(String::as_str).chain(holes.iter().flatten().map(String::as_str)).collect();
-                    ids.sort_unstable();
+                    ids.sort_erased();
                     ids.join("|")
                 },
             );
@@ -476,7 +478,7 @@ fn add_cycle_planes(edges: &[Edge3], pts: &[Vec3], candidates: &mut Vec<Candidat
         add_spanning_plane(ids, pts, candidates);
     }
     for (v, l) in near.iter_mut().enumerate() {
-        l.sort_unstable();
+        l.sort_erased();
         l.dedup();
         let Some(&c) = pts.get(v) else { continue };
         for (i, &x) in l.iter().enumerate() {

@@ -2,6 +2,7 @@
 //! behind the parameters dialog — list, add, rename, favourite, comment, users, dependency
 //! graph, CSV/JSON import and export, expression evaluation and autocomplete.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
@@ -871,7 +872,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     // Favourites first; otherwise the table order (user, sketch, feature).
-    rows.sort_by_key(|r| !r.favorite);
+    rows.sort_by_key_erased(|r| !r.favorite);
     let cycles = solidcraft_doc::cycles(&s.doc.all_param_exprs());
     let count = rows.len();
     let include_groups = bool_(p, "include_user_groups") == Some(true);
@@ -1360,7 +1361,7 @@ fn matching(all: &[solidcraft_doc::ParamRow], text: &str, groups: &[String], cat
         out.push(Completion { text: path.clone(), kind: CompletionKind::Group, detail: String::new() });
     }
     let mut rows: Vec<_> = all.iter().filter_map(|r| completion_rank(&r.name, &word).map(|rank| (rank, r))).collect();
-    rows.sort_by_key(|(rank, r)| (*rank, !r.favorite, r.source != "user"));
+    rows.sort_by_key_erased(|(rank, r)| (*rank, !r.favorite, r.source != "user"));
     for (_, r) in rows.into_iter().take(if catalog { usize::MAX } else { 200 }) {
         // The completion shows the parameter's own unit, so it reads `display_value`; a text
         // parameter shows its words, quoted (#29737), not a number it has none of.

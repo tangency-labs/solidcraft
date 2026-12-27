@@ -8,6 +8,7 @@ use solidcraft_doc::{
     render_optics::{OpticalBindings, OpticalMaterial, SavedOptics},
     render_settings::RenderJob,
 };
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_render::ProductScene;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -20,7 +21,7 @@ fn resolve_each<T>(
 ) -> Result<Vec<T>> {
     bindings.validate().map_err(|e| bad(command, e.to_string()))?;
     let identities = super::surface_bindings::targets(s, command)?;
-    let visible: BTreeMap<_, _> = scene.meshes.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let visible: BTreeMap<_, _> = scene.meshes.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect_btree_map();
     let mut result = Vec::new();
     result.try_reserve_exact(bindings.len()).map_err(|_| bad(command, "optical request allocation failed"))?;
     for binding in bindings.iter() {

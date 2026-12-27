@@ -10,6 +10,7 @@
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::HeldQueries;
 use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused};
+use solidcraft_math::SliceSort as _;
 
 use crate::topology::Numbering;
 
@@ -179,7 +180,7 @@ impl<'a> HeldQuery<'a> {
             .into_iter()
             .filter_map(|id| self.face_index(id))
             .collect();
-        faces.sort_unstable();
+        faces.sort_erased();
         faces
     }
 

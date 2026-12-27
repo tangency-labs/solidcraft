@@ -16,6 +16,7 @@
 //! any more is `gone`.
 
 use serde_json::{Value, json};
+use solidcraft_geom::SliceSort as _;
 
 use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, persistent_name};
 use solidcraft_geom::prelude::*;
@@ -293,7 +294,7 @@ fn edge_face_names(b: &ModelBody) -> Vec<String> {
     (0..topology.edge_count())
         .map(|e| {
             let mut n: Vec<&str> = topology.edge_faces(e).iter().filter_map(|&f| faces.get(f).map(String::as_str)).collect();
-            n.sort_unstable();
+            n.sort_erased();
             n.dedup();
             n.join("|")
         })
@@ -313,8 +314,8 @@ fn same_edge_faces(a: &str, b: &str) -> bool {
     }
     let mut x: Vec<&str> = a.split('|').collect();
     let mut y: Vec<&str> = b.split('|').collect();
-    x.sort_unstable();
-    y.sort_unstable();
+    x.sort_erased();
+    y.sort_erased();
     x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| persistent_name::same_face(p, q))
 }
 

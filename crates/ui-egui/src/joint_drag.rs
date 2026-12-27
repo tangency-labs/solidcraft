@@ -33,6 +33,7 @@
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -409,13 +410,13 @@ pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelStat
 
 /// Every joint's values in `doc`.
 fn values(doc: &Document) -> BTreeMap<u64, Vec<f64>> {
-    doc.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect()
+    doc.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect_btree_map()
 }
 
 /// The occurrences `pose` places otherwise than `design`, and where (in their parents).
 fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
-    let mine: BTreeMap<u64, &Mat> = design.occurrences.iter().map(|o| (o.id, &o.transform)).collect();
-    pose.occurrences.iter().filter(|o| mine.get(&o.id).is_some_and(|m| **m != o.transform)).map(|o| (o.id, o.transform)).collect()
+    let mine: BTreeMap<u64, &Mat> = design.occurrences.iter().map(|o| (o.id, &o.transform)).collect_btree_map();
+    pose.occurrences.iter().filter(|o| mine.get(&o.id).is_some_and(|m| **m != o.transform)).map(|o| (o.id, o.transform)).collect_btree_map()
 }
 
 /// What a frame reaches for with the pointer at `target` in the drag's plane, the part placed by

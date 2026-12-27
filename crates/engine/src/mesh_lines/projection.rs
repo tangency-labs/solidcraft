@@ -4,6 +4,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 #[cfg(test)]
 use solidcraft_geom::Mesh;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::Camera;
 use std::collections::BTreeMap;
@@ -265,7 +266,7 @@ pub(super) fn merge_lines(lines: impl IntoIterator<Item = Line>, eps: f64) -> Ve
     }
     let mut result = Vec::new();
     for (_, (origin, dir, mut events)) in groups {
-        events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        events.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         // How many visible and hidden stretches of each owner lie here, and the nearest of their
         // depths (one entry without owners).
         let mut active: BTreeMap<Option<Owner>, (i32, i32, f64)> = BTreeMap::new();

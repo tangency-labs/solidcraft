@@ -83,7 +83,7 @@ pub(crate) fn of_failure(events: &[Event], command: &str, error: &str, commit: &
         }
     }
     // what the failing call needs, back to the records it starts from
-    let mut keep: BTreeSet<usize> = BTreeSet::from([at]);
+    let mut keep: BTreeSet<usize> = solidcraft_math::btree_set_from([at]);
     let mut needed: Vec<u64> = match &events[at] {
         Event::Call { inputs, .. } => inputs.clone(),
         _ => Vec::new(),

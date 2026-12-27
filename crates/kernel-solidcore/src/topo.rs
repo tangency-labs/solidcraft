@@ -8,6 +8,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -456,7 +457,7 @@ fn walk(edge: usize, ends_of: impl Fn(usize) -> Option<[u32; 2]>, mut next: impl
             }
         }
     }
-    out.sort_unstable();
+    out.sort_erased();
     out
 }
 

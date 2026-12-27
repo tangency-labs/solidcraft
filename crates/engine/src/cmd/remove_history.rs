@@ -19,6 +19,8 @@
 //! of a face that a later feature cut into pieces goes to every piece. A reference that still fails
 //! is reported, never dropped silently.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
@@ -412,7 +414,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let all = s.body_features();
     let built = all.get(&name).cloned().unwrap_or_default();
     let order: HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-    let shared: BTreeSet<u64> = all.iter().filter(|(body, _)| **body != name).flat_map(|(_, list)| list.iter().copied()).collect();
+    let shared: BTreeSet<u64> = all.iter().filter(|(body, _)| **body != name).flat_map(|(_, list)| list.iter().copied()).collect_btree_set();
     let place = |id: &u64| order.get(id).copied().unwrap_or(usize::MAX);
     let last_built = built.iter().map(place).max();
     // An unlinked single-body import (owning no child subcomponents) can be updated in place so
@@ -450,7 +452,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // other bodies: those stay too.
     let last_kept = built.iter().filter(|id| shared.contains(id) || fixed(**id)).map(place).max();
     let mut removable: Vec<u64> = built.iter().copied().filter(|id| last_kept.is_none_or(|k| place(id) > k)).collect();
-    removable.sort_by_key(place);
+    removable.sort_by_key_erased(place);
     let in_place_import = removable
         .first()
         .copied()
@@ -470,7 +472,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // The other bodies as they are, each measured only if a trial gives back a different body
     // for it ([`trial`]): measuring every body of a large design was most of the command's time.
     let others: BTreeMap<String, (&ModelBody, u64)> =
-        state.bodies.iter().filter(|b| b.name != name).map(|b| (b.name.clone(), (b, s.doc.model_body_component(b)))).collect();
+        state.bodies.iter().filter(|b| b.name != name).map(|b| (b.name.clone(), (b, s.doc.model_body_component(b)))).collect_btree_map();
     let want = (shape(&before)?, s.doc.model_body_component(&before));
     // The earliest start that keeps every other body as it is wins; a start later keeps more of
     // this body's history.
@@ -554,7 +556,7 @@ fn trial(
 ) -> Result<Trial> {
     let mut doc = (*s.doc).clone();
     let in_place = in_place_import.filter(|id| removable.first() == Some(id));
-    let mut gone: BTreeSet<u64> = removable.iter().copied().collect();
+    let mut gone: BTreeSet<u64> = removable.iter().copied().collect_btree_set();
     if let Some(orig_id) = in_place {
         gone.remove(&orig_id);
     }
@@ -619,7 +621,7 @@ fn trial(
         doc.features.retain(|f| f.id != base && Some(f.id) != remove);
         let at = doc.feature_index(last).map_or(doc.features.len(), |i| i + 1);
         let mut added = added;
-        added.sort_by_key(|f| f.id != remove.unwrap_or(u64::MAX));
+        added.sort_by_key_erased(|f| f.id != remove.unwrap_or(u64::MAX));
         for (k, f) in added.into_iter().enumerate() {
             doc.features.insert(at + k, f);
         }
@@ -628,13 +630,13 @@ fn trial(
     // The body's face names, each to the base feature's face it became; a name another body's
     // face also has is left alone.
     // Only this body's names are looked for: the other bodies' names are read, never copied.
-    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect_btree_set();
     // The other bodies' names are slow to work out on a large design (a third of a second at 743
     // bodies, #33250), and only matter when the design names one of this body's faces: they are
     // read only then. Whether it does is asked of the renaming itself, with every name of the body
     // moved, over the whole design (every string it holds, more than the renaming and rebinding
     // below reach), so any spelling it reads counts, an older design's included.
-    let every: BTreeMap<String, Option<String>> = own.iter().map(|n| ((*n).to_owned(), Some(format!("F{base}:face:0")))).collect();
+    let every: BTreeMap<String, Option<String>> = own.iter().map(|n| ((*n).to_owned(), Some(format!("F{base}:face:0")))).collect_btree_map();
     // The features that go are left out: their own picks of the body's faces are deleted with them.
     let used = serde_json::to_value(&*s.doc).map_or(true, |mut v| {
         if let Some(Value::Array(features)) = v.get_mut("features") {
@@ -660,11 +662,11 @@ fn trial(
         let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
         map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
     }
-    let map: BTreeMap<String, Option<String>> = map.into_iter().filter(|(_, new)| new.is_some()).collect();
+    let map: BTreeMap<String, Option<String>> = map.into_iter().filter(|(_, new)| new.is_some()).collect_btree_map();
     // The attachments that name the body's faces by what made them (a sketch on a face, a face's
     // appearance, a print face) move to the base feature's faces, measured on the design built
     // with the removed features left out (suppressed), and keep their sketches where they were.
-    let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
+    let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect_btree_map();
     let mut first = doc.clone();
     for f in first.features.iter_mut().filter(|f| gone.contains(&f.id)) {
         f.suppressed = true;
@@ -682,7 +684,7 @@ fn trial(
     let rename = |text: &str| renamed_text(text, &map);
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
-    let later: BTreeSet<u64> = doc.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
+    let later: BTreeSet<u64> = doc.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect_btree_set();
     for f in doc.features.iter_mut().filter(|f| later.contains(&f.id) && !gone.contains(&f.id)) {
         moved(f, &rename)?;
     }
@@ -717,9 +719,9 @@ fn trial(
     }
     let after = model.state();
     let mut names: Vec<&str> = after.bodies.iter().map(|b| b.name.as_str()).filter(|n| *n != name).collect();
-    names.sort_unstable();
+    names.sort_erased();
     let mut expected: Vec<&str> = others.keys().map(String::as_str).collect();
-    expected.sort_unstable();
+    expected.sort_erased();
     if names != expected {
         return Err(bad(CMD, format!("removing the history of {name} would change which other bodies the design has")));
     }

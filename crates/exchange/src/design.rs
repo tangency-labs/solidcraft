@@ -1,6 +1,7 @@
 //! An opened design: its parameters, and snapshots of it with overrides and edits applied to a
 //! copy.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -64,7 +65,7 @@ impl Design {
         let mut budget = Budget { faces: MAX_FACES, triangles: MAX_TRIANGLES, control_points: MAX_CONTROL_POINTS };
         let bodies =
             chosen.into_iter().map(|b| convert::body(&doc, b, tolerance, options.mass, options.record, &mut budget)).collect::<Result<Vec<_>>>()?;
-        let used: BTreeSet<&str> = bodies.iter().filter_map(|b| b.material.as_ref().map(|m| m.as_str())).collect();
+        let used: BTreeSet<&str> = bodies.iter().filter_map(|b| b.material.as_ref().map(|m| m.as_str())).collect_btree_set();
         let materials = used.into_iter().map(|m| convert::material(&doc, m)).collect();
         let features = convert::features(&doc, &state, &bodies);
         Ok(Snapshot {

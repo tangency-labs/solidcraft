@@ -3,6 +3,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use solidcraft_engine::geom::Aabb3;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_viewport::Camera;
 
@@ -84,8 +85,8 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
         xs.extend([r.left(), r.right()]);
         ys.extend([r.top(), r.bottom()]);
     }
-    xs.sort_by(f32::total_cmp);
-    ys.sort_by(f32::total_cmp);
+    xs.sort_by_erased(f32::total_cmp);
+    ys.sort_by_erased(f32::total_cmp);
     let mut best = Rect::from_min_size(view.min, vec2(0.0, 0.0));
     for (i, &left) in xs.iter().enumerate() {
         for &right in xs.iter().skip(i + 1) {

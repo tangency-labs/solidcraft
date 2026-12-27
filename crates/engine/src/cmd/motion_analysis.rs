@@ -3,6 +3,8 @@
 //! joint values and a point's path with their velocities and accelerations; `motion.interference`
 //! answers the pairs of parts that pass through each other along the way.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -408,8 +410,8 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
                 return Err(bad(cmd, "list two or more occurrences to check against each other"));
             }
             if let Some(other) = other {
-                let list: BTreeSet<_> = list.into_iter().collect();
-                let other: BTreeSet<_> = other.into_iter().collect();
+                let list: BTreeSet<_> = list.into_iter().collect_btree_set();
+                let other: BTreeSet<_> = other.into_iter().collect_btree_set();
                 let both = list.union(&other).copied().collect();
                 crossing = Some((list, other));
                 vec![both]
@@ -463,7 +465,7 @@ fn against_parts(s: &Session, v: &Value, selected: &[u64], cmd: &str) -> Result<
     // Include only top-level occurrences and the root. ContactGeometry tags each
     // body with its deepest listed ancestor. This keeps a selected assembly together
     // and lets a selected child check against the rest of its parent.
-    let selected: BTreeSet<_> = selected.iter().copied().collect();
+    let selected: BTreeSet<_> = selected.iter().copied().collect_btree_set();
     Ok(s.doc.active_occurrences().filter(|o| o.parent == 0).map(|o| o.id).chain(std::iter::once(0)).filter(|id| !selected.contains(id)).collect())
 }
 
@@ -670,7 +672,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         ));
     }
     let mut list: Vec<(&(MemberKey, MemberKey), &Collision)> = found.iter().collect();
-    list.sort_by_key(|(_, c)| c.samples.first().copied().unwrap_or(usize::MAX));
+    list.sort_by_key_erased(|(_, c)| c.samples.first().copied().unwrap_or(usize::MAX));
     let collisions: Vec<CollidingPair> = list
         .iter()
         .map(|(_, c)| {

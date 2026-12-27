@@ -1,6 +1,8 @@
 //! Quad extrusion without compacting control IDs or changing surviving face slots.
 use super::{Cage, EdgeCrease, Result, VertexCrease, bad, key};
 use cad_values::Vec3;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_kernel::form_services::form_cage::{self as kernel, ExtrusionSelection};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +25,7 @@ pub(super) fn displaced(cage: &Cage, vertex: usize, delta: Vec3) -> Result<Vec3>
 }
 
 fn transfer_creases(source: &Cage, cage: &mut Cage, cap: &BTreeMap<usize, usize>) {
-    let available: BTreeSet<_> = cage.faces.iter().flat_map(|f| edges(f)).map(|[a, b]| key(a, b)).collect();
+    let available: BTreeSet<_> = cage.faces.iter().flat_map(|f| edges(f)).map(|[a, b]| key(a, b)).collect_btree_set();
     let mut edge_creases = BTreeMap::new();
     for c in &source.edge_creases {
         let [a, b] = c.edge;
@@ -41,7 +43,7 @@ fn transfer_creases(source: &Cage, cage: &mut Cage, cap: &BTreeMap<usize, usize>
         let &vertex = cap.get(&c.vertex)?;
         (vertex != c.vertex).then_some(VertexCrease { vertex, sharpness: c.sharpness })
     }));
-    cage.vertex_creases.sort_by_key(|c| c.vertex);
+    cage.vertex_creases.sort_by_key_erased(|c| c.vertex);
 }
 
 /// Move selected quad slots to the cap and append walls. The original control

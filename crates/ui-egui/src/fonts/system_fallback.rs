@@ -8,6 +8,7 @@
 //! and character, and the font it gets is appended to that family's fallback chain, so the rest
 //! of the script follows from it.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -102,7 +103,7 @@ fn chars_of(db: &fontdb::Database, id: fontdb::ID) -> Option<Box<[(u32, u32)]>> 
         }
         Some(chars)
     })??;
-    chars.sort_unstable();
+    chars.sort_erased();
     chars.dedup();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for c in chars {

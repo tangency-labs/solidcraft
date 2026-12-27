@@ -2,6 +2,7 @@
 
 use super::geom::*;
 use cad_geom::det::DetMath;
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::HashMap;
 
 /// One edge to a neighbouring facet and the dihedral angle across it, in degrees.
@@ -70,7 +71,7 @@ impl Mesh {
         let (lo, hi) = bounds(&positions);
         let diagonal = hypot3(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
         let mut sizes: Vec<f64> = areas.iter().map(|a| a.max(0.0).sqrt()).collect();
-        sizes.sort_by(|a, b| cmp_f64(*a, *b));
+        sizes.sort_by_erased(|a, b| cmp_f64(*a, *b));
         let median_size = sizes.get(count / 2).copied().filter(|v| *v > 0.0).unwrap_or(1.0);
         let mut mesh = Mesh {
             count,
@@ -277,7 +278,7 @@ pub fn pair_edges(idx: &[u32], v: &[V3]) -> Vec<i64> {
                 (angle, forward, t, corner)
             })
             .collect();
-        items.sort_by(|x, y| cmp_f64(x.0, y.0).then(((x.1 != 1) as i32).cmp(&((y.1 != 1) as i32))).then(x.2.cmp(&y.2)));
+        items.sort_by_erased(|x, y| cmp_f64(x.0, y.0).then(((x.1 != 1) as i32).cmp(&((y.1 != 1) as i32))).then(x.2.cmp(&y.2)));
         let n = items.len();
         for i in 0..n {
             if items[i].1 != -1 {
@@ -303,7 +304,7 @@ fn step_angle(adjacency: &[Vec<Edge>]) -> f64 {
             }
         }
     }
-    angles.sort_by(|p, q| cmp_f64(*p, *q));
+    angles.sort_by_erased(|p, q| cmp_f64(*p, *q));
     if angles.is_empty() { 0.0 } else { angles[angles.len() / 2] }
 }
 

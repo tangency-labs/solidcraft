@@ -5,6 +5,7 @@
 //! from the folder. Explicit `plugin.run` calls use the native component host and honour
 //! `disabled_plugins`; listing or enabling a package never executes its code.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::path::Path;
 
 use egui::RichText;
@@ -348,7 +349,7 @@ fn scan_packages(dir: &Path) -> (Vec<(Plugin, bool)>, Vec<Skipped>) {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.'))
         .take(1024)
         .collect();
-    folders.sort_by_key(|entry| entry.path());
+    folders.sort_by_key_erased(|entry| entry.path());
     for entry in folders {
         let Some(folder) = entry.file_name().into_string().ok() else {
             skipped.push(Skipped { folder: String::new(), reason: "the folder name is not text".into() });
@@ -359,7 +360,7 @@ fn scan_packages(dir: &Path) -> (Vec<(Plugin, bool)>, Vec<Skipped>) {
             Err(reason) => skipped.push(Skipped { folder, reason }),
         }
     }
-    skipped.sort_by(|a, b| a.folder.cmp(&b.folder));
+    skipped.sort_by_erased(|a, b| a.folder.cmp(&b.folder));
     (plugins, skipped)
 }
 
@@ -408,7 +409,7 @@ pub(crate) fn inventory<'a>(dir: Option<&Path>, inspected: impl Iterator<Item = 
         }
     }
     let mut plugins: Vec<_> = packages.into_values().map(|(plugin, _)| plugin).collect();
-    plugins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    plugins.sort_by_erased(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     (plugins, skipped)
 }
 
@@ -487,7 +488,7 @@ fn same_grants(
 /// may still use a grant taken back here; the next sync tries again.
 pub(crate) fn persist_grants(app: &mut SolveApp) -> Result<(), String> {
     for grants in app.session.plugin_state.grants.values_mut() {
-        grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
+        grants.folders.sort_by_erased(|a, b| a.name.cmp(&b.name));
     }
     app.preferences.plugin_grants.clone_from(&app.session.plugin_state.grants);
     let saved = sync_store(app);

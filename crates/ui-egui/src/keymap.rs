@@ -4,6 +4,8 @@
 //! Delete, Ctrl+Z…) can't be bound. Changes are kept between runs.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_engine::geom::CollectJsonMap as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -211,7 +213,7 @@ impl Keymap {
     /// One key is saved as a string, as before a command could have several, so older versions
     /// still read it.
     pub fn prefs(&self) -> Value {
-        Value::Object(self.custom.iter().map(|(id, keys)| (id.clone(), keys_value(keys))).collect())
+        Value::Object(self.custom.iter().map(|(id, keys)| (id.clone(), keys_value(keys))).collect_json_map())
     }
     pub fn load(&mut self, v: &Value) {
         self.custom =
@@ -1317,7 +1319,7 @@ fn shortcut_groups<'a, K>(commands: Vec<(&'a CommandSpec, K, &'a str, String)>) 
         }
     }
     for (_, rows) in &mut groups {
-        rows.sort_by_cached_key(|(c, _, label)| (label.to_lowercase(), c.id));
+        rows.sort_by_cached_key_erased(|(c, _, label)| (label.to_lowercase(), c.id));
     }
     groups
 }

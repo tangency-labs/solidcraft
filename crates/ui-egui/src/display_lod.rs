@@ -16,6 +16,7 @@
 //! B-rep never change.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -282,7 +283,7 @@ impl Lod {
             candidates.into_iter().filter(|c| self.shown.contains_key(&c.id) || refinement_for(c.err_px, 0, MAX_REFINE) > 0).collect();
         // The bodies that need it most first, within the triangle budget.
         let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by(|&a, &b| candidates[b].err_px.total_cmp(&candidates[a].err_px));
+        order.sort_by_erased(|&a, &b| candidates[b].err_px.total_cmp(&candidates[a].err_px));
         let mut remaining = TRIANGLE_BUDGET;
         let mut wanted: Vec<(usize, u8)> = Vec::new();
         let mut requests: Vec<(usize, u8)> = Vec::new();
@@ -397,7 +398,7 @@ impl Lod {
     /// Plan the requested steps: off the UI thread, a few at a time, the most needed first (the
     /// web has no threads: one per frame, right away).
     fn start(&mut self, q: DisplayQuality, candidates: &[Candidate<'_>], mut requests: Vec<(usize, u8)>) {
-        requests.sort_by(|a, b| candidates[b.0].err_px.total_cmp(&candidates[a.0].err_px));
+        requests.sort_by_erased(|a, b| candidates[b.0].err_px.total_cmp(&candidates[a.0].err_px));
         #[cfg(not(target_arch = "wasm32"))]
         for (i, k) in requests {
             if self.jobs.len() >= MAX_JOBS {
@@ -447,7 +448,7 @@ impl Lod {
             return;
         }
         let mut by_age: Vec<((usize, DisplayQuality, u8), u64, usize)> = self.cache.iter().map(|(k, e)| (*k, e.used, e.bytes)).collect();
-        by_age.sort_by_key(|(_, used, _)| *used);
+        by_age.sort_by_key_erased(|(_, used, _)| *used);
         for (key, used, bytes) in by_age {
             if total <= CACHE_BYTES || used == self.clock {
                 break;

@@ -8,6 +8,8 @@ use super::{
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::SurfaceJet;
 use std::collections::BTreeSet;
@@ -23,7 +25,7 @@ pub fn preview(cage: &Cage, order: usize, levels: usize) -> Result<super::Surfac
     let evaluator = if order == 2 { quadratic_extension(cage)? } else { cage.clone() };
     let mut surface = evaluator.surface(levels)?;
     surface.vertices.truncate(cage.points.len());
-    let edges: BTreeSet<_> = cage.edges()?.into_iter().map(|e| key(e[0], e[1])).collect();
+    let edges: BTreeSet<_> = cage.edges()?.into_iter().map(|e| key(e[0], e[1])).collect_btree_set();
     surface.boundaries.retain(|(e, _)| edges.contains(&key(e[0], e[1])));
     let mut mesh = solidcraft_geom::Mesh::default();
     let mut remap = vec![None; surface.mesh.positions.len()];
@@ -207,7 +209,7 @@ pub fn quadratic_extension(cage: &Cage) -> Result<Cage> {
         return Err(bad("G2 Match requires bounded quad topology"));
     }
     let topology = cage.topology()?;
-    let boundary: BTreeSet<_> = ring.iter().copied().collect();
+    let boundary: BTreeSet<_> = ring.iter().copied().collect_btree_set();
     // An explicitly pinned corner keeps the ordinary open-boundary evaluation
     // rules. Extending such a loop would let inner controls round its straight
     // runs even though the corner point itself remained pinned.
@@ -229,7 +231,7 @@ pub fn quadratic_extension(cage: &Cage) -> Result<Cage> {
         candidates.into_iter().next().ok_or_else(|| bad("missing inward control"))
     };
     let inner = ring.iter().map(|&v| neighbors(v, &boundary)).collect::<Result<Vec<_>>>()?;
-    let excluded: BTreeSet<_> = boundary.iter().copied().chain(inner.iter().copied()).collect();
+    let excluded: BTreeSet<_> = boundary.iter().copied().chain(inner.iter().copied()).collect_btree_set();
     let second = inner.iter().map(|&v| neighbors(v, &excluded)).collect::<Result<Vec<_>>>()?;
     let mut out = cage.clone();
     let start = out.points.len();
@@ -316,7 +318,7 @@ fn jets_in_patches(patches: &[solidcraft_geom::bspline::NurbsSurface], stations:
 }
 fn nearby(domain: Domain<'_>, ring: &[usize], order: usize) -> Result<Vec<usize>> {
     let topology = domain.cage.topology()?;
-    let mut selected: BTreeSet<_> = ring.iter().copied().collect();
+    let mut selected: BTreeSet<_> = ring.iter().copied().collect_btree_set();
     for _ in 0..order {
         let previous = selected.clone();
         for v in previous {
@@ -329,7 +331,7 @@ fn nearby(domain: Domain<'_>, ring: &[usize], order: usize) -> Result<Vec<usize>
             return Err(bad("Match is limited to 256 nearby controls"));
         }
     }
-    let chosen: BTreeSet<_> = ring.iter().copied().collect();
+    let chosen: BTreeSet<_> = ring.iter().copied().collect_btree_set();
     for other in domain.loops()? {
         if other.iter().any(|v| !chosen.contains(v)) {
             for v in other {
@@ -476,8 +478,9 @@ pub fn match_domain(
     if seen.len() != cage.points.len() {
         return Err(bad("Match requires one connected cage"));
     }
-    let boundary: BTreeSet<_> = ring.iter().copied().collect();
-    let corners: BTreeSet<_> = cage.vertex_creases.iter().filter(|c| c.sharpness >= 10.0 && boundary.contains(&c.vertex)).map(|c| c.vertex).collect();
+    let boundary: BTreeSet<_> = ring.iter().copied().collect_btree_set();
+    let corners: BTreeSet<_> =
+        cage.vertex_creases.iter().filter(|c| c.sharpness >= 10.0 && boundary.contains(&c.vertex)).map(|c| c.vertex).collect_btree_set();
     let mut corner_edges: Vec<_> = if config.order > 0 {
         topology
             .edges
@@ -491,7 +494,7 @@ pub fn match_domain(
     if let Some(symmetry) = symmetry {
         let reflected = corner_edges.iter().map(|&e| reflected_edge(symmetry, e)).collect::<Result<Vec<_>>>()?;
         corner_edges.extend(reflected);
-        corner_edges.sort_unstable();
+        corner_edges.sort_erased();
         corner_edges.dedup();
     }
     let prepared = if corner_edges.is_empty() { None } else { Some(cage.with_creases(&corner_edges, &[], 10.0)?) };
@@ -500,7 +503,7 @@ pub fn match_domain(
     if let Some(symmetry) = symmetry {
         let partners = controls.iter().map(|&i| partner(symmetry, i)).collect::<Result<Vec<_>>>()?;
         controls.extend(partners);
-        controls.sort_unstable();
+        controls.sort_erased();
         controls.dedup();
         if controls.len() > 256 {
             return Err(bad("symmetric Match is limited to 256 nearby controls"));

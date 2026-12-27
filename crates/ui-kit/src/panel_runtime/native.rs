@@ -1,4 +1,5 @@
 //! Desktop registrations, startup and placement for shared panel viewports.
+use crate::sort::CollectBTree as _;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -400,7 +401,7 @@ impl NativeHostAdapter for DesktopNativeAdapter {
         {
             return Ok(());
         }
-        let mut hosts: std::collections::BTreeSet<_> = self.0.borrow().hosts.keys().cloned().collect();
+        let mut hosts: std::collections::BTreeSet<_> = self.0.borrow().hosts.keys().cloned().collect_btree_set();
         for effect in effects {
             match effect {
                 HostEffect::CreateNative { host, section } => {

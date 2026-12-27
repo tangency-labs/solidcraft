@@ -301,7 +301,7 @@ impl ImportCache {
     pub fn write(&self, key: &str, doc: &Document, model: &solidcraft_doc::SavedModel, reply: &Value) -> Result<()> {
         let path = self.path(key).ok_or_else(|| invalid("import cache key"))?;
         let bytes = write_design_container_with_cache(doc, DesignCompression::Fast, None, Some(model))?;
-        let mut reader = DesignContainerReader::new(Cursor::new(&bytes))?;
+        let mut reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;
         if reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest()).is_err() {
             return Err(invalid("import model was not stored"));
         }
@@ -441,7 +441,7 @@ impl ImportCache {
                 entries.push((meta.modified().map_err(invalid)?, path, meta.len()));
             }
         }
-        entries.sort();
+        entries.sort_erased();
         Ok(entries)
     }
 

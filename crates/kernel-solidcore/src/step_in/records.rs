@@ -7,6 +7,7 @@
 //! The records are saved in the design: it reopens without the original file, as a STEP import
 //! does. They come back from a file, so they are checked as hostile input before any is used.
 
+use solidcraft_math::SliceSort as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -325,7 +326,7 @@ fn renumbered(nodes: &[StepNode], kept: &[Option<usize>], made: &[ImportedBody])
                 }
                 at = at.saturating_add(1);
             }
-            left_out.sort_by_key(|l| l.at);
+            left_out.sort_by_key_erased(|l| l.at);
             StepNode {
                 name: n.name.clone(),
                 occurrence: n.occurrence.clone(),

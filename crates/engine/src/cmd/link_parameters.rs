@@ -47,7 +47,8 @@ impl LinkParameters {
 
 /// The parameters a selection carries, as the link stores them.
 pub(super) fn parameters_map(c: Option<SelectedConfiguration>) -> BTreeMap<String, String> {
-    c.and_then(|c| c.parameters).map(|p| p.pairs().iter().cloned().collect()).unwrap_or_default()
+    use solidcraft_geom::CollectBTree as _;
+    c.and_then(|c| c.parameters).map(|p| p.pairs().iter().cloned().collect_btree_map()).unwrap_or_default()
 }
 
 /// The same as a command parameter (`null` when there are none).

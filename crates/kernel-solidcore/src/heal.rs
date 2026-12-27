@@ -7,6 +7,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 
 use crate::Result;
 use crate::body::Body;
@@ -91,7 +92,7 @@ pub(crate) fn smlib_edges_for_record(keep_record: &[usize], record_edge_count: u
             out.push(piece.edge);
         }
     }
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     out
 }

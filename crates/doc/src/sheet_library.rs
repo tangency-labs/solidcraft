@@ -18,6 +18,7 @@
 //! the value. A pack from a newer version is read for what this version knows, and the fields
 //! it skipped are named.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::OnceLock;
@@ -376,7 +377,7 @@ fn read_json(text: &str) -> Result<ReadPack, PackError> {
         }
         Some(_) => return Err(PackError::Field { what: "sources must be a list" }),
     };
-    let ids: BTreeSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+    let ids: BTreeSet<&str> = sources.iter().map(|s| s.id.as_str()).collect_btree_set();
     if ids.len() != sources.len() {
         return Err(PackError::Field { what: "sources must each have their own id" });
     }

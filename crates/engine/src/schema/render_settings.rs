@@ -6,6 +6,7 @@
 //! it, with serde's message (`invalid type: …`) or the setup name rules'. Whether a setup exists,
 //! and whether the patched setup is valid, stay the handlers' to check.
 
+use solidcraft_geom::CollectJsonMap as _;
 use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -75,7 +76,7 @@ fn saved_job_schema() -> Value {
 /// The schema of a setup patch. Publish the job discriminator and common
 /// fields; the handler validates the complete patched setup.
 pub(super) fn setup_patch_schema(description: &str) -> Schema {
-    let mut properties: Map<String, Value> = SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(Map::new()))).collect();
+    let mut properties: Map<String, Value> = SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(Map::new()))).collect_json_map();
     properties.insert("job".into(), saved_job_schema());
     json_schema!({
         "description": description,

@@ -3,6 +3,8 @@
 //! belong to their feature's component unless moved; occurrences place components (instances
 //! share contents, "paste new" copies them) and can be grounded and moved.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -994,7 +996,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let feature_bodies: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.body_names.clone())).collect();
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
-        s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
+        s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect_btree_set();
     let mut removed = solidcraft_doc::RemovedTree::default();
     for &id in ids {
         // A parent removed before it took it along.
@@ -1017,7 +1019,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let d = s.doc_mut();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
     d.forget_input_marks(&gone_inputs);
-    let gone: BTreeSet<u64> = removed.components.iter().copied().collect();
+    let gone: BTreeSet<u64> = removed.components.iter().copied().collect_btree_set();
     let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, owners)| {
         let skipped: Vec<u64> = owners.iter().filter(|(_, c)| c.is_some_and(|c| gone.contains(&c))).map(|(k, _)| *k).collect();
         (!skipped.is_empty()).then_some((feature, made, skipped))
@@ -1068,7 +1070,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         f.pin_body_names(&made, &[], None);
         if let FeatureKind::Import { skip, .. } = &mut f.kind {
             skip.extend(skipped);
-            skip.sort_unstable();
+            skip.sort_erased();
             skip.dedup();
         }
     }
@@ -1076,7 +1078,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     remove_emptied_folders(d, &held);
     // The configuration columns of the deleted bodies go too: a new body may take their names.
     let surviving: std::collections::BTreeSet<&str> =
-        d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
+        d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect_btree_set();
     let gone_bodies: Vec<(u64, String)> = feature_bodies
         .into_iter()
         .filter(|(feature, _)| removed.deleted.contains(feature))
@@ -1163,9 +1165,10 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
     // A linked assembly's parts stay where its design has them, joints or no joints: the ones
     // that hold them are the link's to keep, and there is nothing to unlock.
     let kept: std::collections::BTreeSet<u64> =
-        s.doc.links.values().filter_map(|link| link.tree.as_ref()).flat_map(|tree| tree.occurrences.values().copied()).collect();
+        s.doc.links.values().filter_map(|link| link.tree.as_ref()).flat_map(|tree| tree.occurrences.values().copied()).collect_btree_set();
     if !kept.is_empty() {
-        let held: std::collections::BTreeSet<u64> = s.doc.assembly.joints.iter().filter(|j| kept.contains(&j.b.occurrence)).map(|j| j.id).collect();
+        let held: std::collections::BTreeSet<u64> =
+            s.doc.assembly.joints.iter().filter(|j| kept.contains(&j.b.occurrence)).map(|j| j.id).collect_btree_set();
         gone.retain(|id| !held.contains(id));
     }
     let group = s.doc.rigid_group_of(id).map(|g| g.id);
@@ -2121,7 +2124,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| bad(cmd, e.to_string()))?;
 
-        let occ_ids: BTreeSet<u64> = captured_moves.iter().map(|m| m.occurrence).collect();
+        let occ_ids: BTreeSet<u64> = captured_moves.iter().map(|m| m.occurrence).collect_btree_set();
         for id in &occ_ids {
             s.clear_pending_move(*id);
         }
@@ -2191,7 +2194,8 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         s.pending_move_records.iter().filter(|r| uncaptured.contains_key(&r.occurrence)).map(|r| r.step.clone()).collect();
     let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-6);
     let fast_ok = s.doc.compute_capture_position_step(&vals, &captured_moves).ok().is_some_and(|updates| {
-        let step_ok: BTreeMap<u64, Mat> = updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect();
+        let step_ok: BTreeMap<u64, Mat> =
+            updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect_btree_map();
         uncaptured.iter().all(|(&id, target_mat)| step_ok.get(&id).is_some_and(|m| close(m, target_mat)))
     });
     if !fast_ok {
@@ -2226,7 +2230,8 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if let Ok(updates) = s.doc.compute_capture_position_step(&vals, &captured_moves) {
-            let final_ok: BTreeMap<u64, Mat> = updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect();
+            let final_ok: BTreeMap<u64, Mat> =
+                updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect_btree_map();
             for (&id, &target_mat) in &uncaptured {
                 if !final_ok.get(&id).is_some_and(|m| close(m, &target_mat)) {
                     replace_with_delta(&s.doc, &mut captured_moves, id, &target_mat);
@@ -2571,7 +2576,7 @@ pub fn pin_picked_placements_in(s: &Session, kind: &mut FeatureKind, own: u64, s
     let doc = s.design_document();
     let Some(inverse) = solidcraft_doc::mat_inverse(&doc.component_transform(own)) else { return };
     let mut owners = s.doc.model_body_components(state);
-    owners.sort_unstable();
+    owners.sort_erased();
     owners.dedup();
     for component in owners.into_iter().filter(|c| *c != own) {
         let placement = solidcraft_doc::mat_mul(&inverse, &doc.component_transform(component));

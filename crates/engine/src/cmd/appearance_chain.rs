@@ -1,5 +1,6 @@
 //! Read the shared document appearance chain and replace exact saved overrides.
 
+use solidcraft_geom::CollectBTree as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,7 +94,7 @@ fn scope(s: &Session, cmd: &str, value: &Value) -> Result<AppearanceScope> {
     let mut scope = AppearanceScope::default();
     if object.contains_key("bodies") {
         let state = s.model.state();
-        let bodies: BTreeSet<_> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+        let bodies: BTreeSet<_> = state.bodies.iter().map(|b| b.name.as_str()).collect_btree_set();
         // A placed copy's name means the body it shows (#9740). Built once, and only when a
         // name is not the model's own.
         let mut placed: Option<BTreeMap<String, String>> = None;
@@ -111,13 +112,13 @@ fn scope(s: &Session, cmd: &str, value: &Value) -> Result<AppearanceScope> {
     if object.contains_key("components") {
         // Build indexes once: 10000 repeated component targets must not scan a
         // 10000-component design once per target.
-        let ids: BTreeSet<_> = s.doc.components.iter().map(|c| c.id).collect();
+        let ids: BTreeSet<_> = s.doc.components.iter().map(|c| c.id).collect_btree_set();
         let mut names = BTreeMap::new();
         for component in &s.doc.components {
             names.entry(component.name.as_str()).and_modify(|id| *id = None).or_insert(Some(component.id));
         }
         // A placement's name (`K:2`) means its component (#9740).
-        let placements: BTreeMap<_, _> = s.doc.occurrences.iter().rev().map(|o| (o.name.as_str(), o.component)).collect();
+        let placements: BTreeMap<_, _> = s.doc.occurrences.iter().rev().map(|o| (o.name.as_str(), o.component)).collect_btree_map();
         for target in list("components")? {
             let id = match target {
                 Value::String(_) => {

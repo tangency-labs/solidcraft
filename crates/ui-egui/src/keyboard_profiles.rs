@@ -16,6 +16,7 @@
 //! other command that could not share it; every other key stays SolidCraft's. A key the app keeps
 //! for itself (`keymap::RESERVED`) is never applied, and is listed instead (`LeftOut`).
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -67,7 +68,7 @@ pub fn all() -> &'static [Profile] {
                 }
             })
             .collect();
-        profiles.sort_by_key(|p| p.label.to_lowercase());
+        profiles.sort_by_key_erased(|p| p.label.to_lowercase());
         profiles
     });
     &PROFILES

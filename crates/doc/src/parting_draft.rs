@@ -35,6 +35,8 @@
 //! - Enlarge: both sides grow to one outline at the parting line. The larger value of
 //!   height × tan(angle) sets the growth for both sides. With equal angles the taller side
 //!   sets it. Otherwise a steeper angle on the shorter side can set it.
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -398,7 +400,7 @@ fn made_by(doc: &Document, mb: &ModelBody, name: &str) -> Option<(usize, String,
     let body_at = doc.features.iter().position(|f| f.id == mb.feature);
     let later = body_at.is_some_and(|b| {
         at > b && goes_after_the_draft(feature) && {
-            let on_body: BTreeSet<u64> = crate::naming::face_names(mb).iter().filter_map(|n| feature_id(n)).collect();
+            let on_body: BTreeSet<u64> = crate::naming::face_names(mb).iter().filter_map(|n| feature_id(n)).collect_btree_set();
             !doc.features.iter().skip(at + 1).any(|g| on_body.contains(&g.id) && shapes_the_body(g))
         }
     });
@@ -426,7 +428,7 @@ fn some_later(doc: &Document, mb: &ModelBody, names: &[String]) -> (Vec<String>,
             _ => others = true,
         }
     }
-    later.sort();
+    later.sort_erased();
     (later.into_iter().map(|(_, f)| f).collect(), others)
 }
 
@@ -475,7 +477,7 @@ pub(crate) fn rounds_advice(doc: &Document, mb: &ModelBody, faces: &[(String, bo
         }
     }
     let names = |mut l: Vec<(usize, String)>| -> Vec<String> {
-        l.sort();
+        l.sort_erased();
         l.into_iter().map(|(_, f)| f).collect()
     };
     RoundsAdvice { later: names(later), square: names(square), full: names(full), unnamed }
@@ -1061,7 +1063,7 @@ fn operands_of(h: Option<&History>, face: usize) -> BTreeSet<usize> {
                     FaceOrigin::Face { operand, .. } | FaceOrigin::Offset { operand, .. } | FaceOrigin::Edge { operand, .. } => Some(operand),
                     _ => None,
                 })
-                .collect()
+                .collect_btree_set()
         })
         .unwrap_or_default()
 }
@@ -1083,7 +1085,7 @@ impl Side {
 
     /// The faces of the body before the feature that this side has a piece of.
     fn input_faces(&self) -> BTreeSet<usize> {
-        (0..self.cut.body.face_count()).filter_map(|k| from_face(self.cut.body.history(), k, 0)).collect()
+        (0..self.cut.body.face_count()).filter_map(|k| from_face(self.cut.body.history(), k, 0)).collect_btree_set()
     }
 
     /// The side tag of each face of `drafted`: `role` for a piece of a face the parting plane
@@ -1211,7 +1213,7 @@ pub(crate) fn evaluate(
     }
     // The kept faces of a side cut from it (faces from a kept face of the body).
     let kept_on = |piece: &Traced| -> BTreeSet<usize> {
-        (0..piece.body.face_count()).filter(|&k| from_face(piece.body.history(), k, 0).is_some_and(|f| kept_input.contains(&f))).collect()
+        (0..piece.body.face_count()).filter(|&k| from_face(piece.body.history(), k, 0).is_some_and(|f| kept_input.contains(&f))).collect_btree_set()
     };
 
     // Faces are refused side by side, after the cut ([`refused_on_side`]): a face's draft
@@ -1334,7 +1336,7 @@ pub(crate) fn evaluate(
             let (message, groups) = refusal_details(doc, &mb, &sorted.refused, angle_on(side), &mb_facts);
             return Err(refusal_error(&mb, message, refused_head(&groups, angle_on(side)), groups));
         }
-        let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
+        let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect_btree_map();
         let faces = report(doc, &mb, &done, &mb_facts);
         // Nothing is cut, so every wall keeps its name.
         let kept = kept_names(doc, &mb, &done);
@@ -1418,7 +1420,7 @@ pub(crate) fn evaluate(
     let neg = next_side()?;
     // The faces the plane cuts: those with a piece on each side. Only their pieces get side tags
     // (`#[F<n>:split:pos]`); a wall on one side is only tilted and keeps its name.
-    let crossing: BTreeSet<usize> = pos.input_faces().intersection(&neg.input_faces()).copied().collect();
+    let crossing: BTreeSet<usize> = pos.input_faces().intersection(&neg.input_faces()).copied().collect_btree_set();
 
     if split {
         let named = |k: usize, fallback: String| -> String { f.body_names.get(k).filter(|n| !n.trim().is_empty()).cloned().unwrap_or(fallback) };

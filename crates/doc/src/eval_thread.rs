@@ -884,7 +884,7 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     if spans.len() <= 1 {
         return None;
     }
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    spans.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     // Only merge overlapping spans or zero-width seams within the body's own tolerance so thin
     // solid webs between separate coaxial bores are still tested by `gap_clear`.
     let touch_tol = body.tolerance().max(1e-6);
@@ -1329,7 +1329,7 @@ fn with_taper(law: &[(f64, f64)], turns: f64, rate: f64) -> Vec<(f64, f64)> {
         }
     };
     let mut ts: Vec<f64> = law.iter().map(|(t, _)| *t).chain([0.0, turns]).collect();
-    ts.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut ts);
     ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     ts.into_iter().map(|t| (t, at(t) + rate * t)).collect()
 }

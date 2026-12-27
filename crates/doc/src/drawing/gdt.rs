@@ -31,6 +31,7 @@
 //! [`MAX_FEATURE_FRAMES`] frames and [`MAX_DATUM_FEATURES`] datum features, each listed by id.
 
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
@@ -251,7 +252,7 @@ pub enum Attention {
 
 /// The next free datum letter after `taken`: A, B, ... Z (without I, O and Q), then AA, AB, ...
 pub fn next_letter<'a>(taken: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let taken: std::collections::BTreeSet<&str> = taken.into_iter().collect();
+    let taken: std::collections::BTreeSet<&str> = taken.into_iter().collect_btree_set();
     let singles = LETTERS.chars().map(String::from);
     let doubles = LETTERS.chars().flat_map(|a| LETTERS.chars().map(move |b| format!("{a}{b}")));
     singles.chain(doubles).find(|letters| !taken.contains(letters.as_str()))

@@ -15,6 +15,7 @@
 //! automatic range: the colours span exactly what is shown.
 
 use crate::point_cloud::{ColorBy, Filter, Keep, On, PALETTE, PointCloud, Source};
+use solidcraft_geom::SliceSort as _;
 
 /// Most bins of one histogram.
 pub const MAX_BINS: usize = 8192;
@@ -554,7 +555,7 @@ fn spread(out: &mut Bins, slot: usize, part: &Part, f: [f64; 3], m: f64) {
                 // The share of the triangle's area: twice the area in its own coordinates.
                 let area = ((b[0] - first[0]) * (d[1] - first[1]) - (b[1] - first[1]) * (d[0] - first[0])).abs();
                 let mut q = [at(f, *first), at(f, b), at(f, d)];
-                q.sort_by(f64::total_cmp);
+                solidcraft_geom::sort_f64(&mut q);
                 out.tent(slot, q, m * area);
             }
         }
@@ -582,7 +583,7 @@ pub fn label_changes(c: &PointCloud, g: &Geometry, label: &str, property: &str) 
             }
         }
     }
-    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    at.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<f64> = at.windows(2).filter(|w| w[0].1 != w[1].1).map(|w| w[1].0).collect();
     out.dedup();
     out

@@ -36,6 +36,7 @@
 //! Reports are folders `crashes/<time>-<signature>/` holding `report.json`, and when known
 //! `design.sc` (`design.solidcraft` in reports from earlier releases), `replay.json` and `minidump.dmp`. Nothing is ever sent anywhere.
 
+use solidcraft_geom::SliceSort as _;
 use std::backtrace::Backtrace;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1976,7 +1977,7 @@ fn report_ids(dir: &Path) -> Vec<String> {
         .filter(|n| valid_id(n) && n != "sessions" && sig_of(n).is_some() && n.len() == 32)
         .take(1000)
         .collect();
-    v.sort();
+    v.sort_erased();
     v
 }
 

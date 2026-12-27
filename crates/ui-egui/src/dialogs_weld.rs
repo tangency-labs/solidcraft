@@ -11,6 +11,7 @@ use solidcraft_engine::doc::kernel::Body;
 use solidcraft_engine::doc::weld::{WeldPick, WeldSettings};
 use solidcraft_engine::doc::weld_build::{WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
+use solidcraft_engine::geom::SliceSort as _;
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Debug, Default)]
@@ -1762,7 +1763,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // the groups in the order the builder reads them, so a stud's stud and a butt's plates come first
     let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
     let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();
-    groups.sort_by_key(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
+    groups.sort_by_key_erased(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
     let mut items: Vec<Sel> = groups.into_iter().flat_map(|(_, list)| list).filter_map(sel_of).collect();
     // a floating weld (T79): its sketch curves and contours, its preparation and its side of the
     // sketch

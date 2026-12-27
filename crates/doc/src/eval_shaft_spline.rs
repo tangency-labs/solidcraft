@@ -338,7 +338,7 @@ fn built(body: Body, segment: &dyn Fn(usize) -> Option<String>, caps: [&str; 2])
                         None => return Vec::new(),
                     }
                 }
-                roles.sort();
+                roles.sort_erased();
                 roles
             })
             .collect()

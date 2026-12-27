@@ -2,6 +2,7 @@
 //! one folder per report, `report.json` (the ticket, what was uploaded already) and its files.
 //! Nothing in it is a secret: the token stays in the keyring and is read when a report goes.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::path::{Path, PathBuf};
 
 use super::payload::Outgoing;
@@ -84,7 +85,7 @@ pub fn save(folder: &Path, report: &Outgoing) -> Result<(), String> {
 pub fn list(dir: &Path) -> Vec<PathBuf> {
     let waits = |p: &PathBuf| std::fs::metadata(p.join("report.json")).is_ok_and(|m| m.is_file() && m.len() > 0);
     let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(waits).collect();
-    all.sort();
+    all.sort_erased();
     all
 }
 

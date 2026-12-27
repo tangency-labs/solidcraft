@@ -27,6 +27,8 @@
 //! conic ([`cone`]).
 
 use solidcraft_geom::prelude::*;
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use solidcore_ops::cap::{is_face_on_plane, is_point_on_plane};
@@ -405,7 +407,7 @@ impl Shared {
         let on = |pl: &(Vec3, f64)| on_plane(x, *pl, tol) && on_plane(y, *pl, tol);
         let mut candidates: Vec<(Vec3, f64)> = plane.filter(on).into_iter().collect();
         let mut others: Vec<(usize, (Vec3, f64))> = planes.iter().map(|(f, p)| (*f, *p)).filter(|(_, p)| on(p)).collect();
-        others.sort_by_key(|(f, _)| *f);
+        others.sort_by_key_erased(|(f, _)| *f);
         candidates.extend(others.into_iter().map(|(_, p)| p));
         for c in cones.values() {
             if !(c.on_wall(x, tol) && c.on_wall(y, tol)) || c.ruling(x, y, tol) {
@@ -486,7 +488,8 @@ fn wraps_loops(
             _ => false,
         })
     };
-    let borders = |u: &AUse| -> BTreeSet<usize> { efaces.get(&u.edge).into_iter().flatten().copied().filter(|x| del.contains(x)).collect() };
+    let borders =
+        |u: &AUse| -> BTreeSet<usize> { efaces.get(&u.edge).into_iter().flatten().copied().filter(|x| del.contains(x)).collect_btree_set() };
     let mut ends: Option<(f64, f64)> = None;
     for l in loops {
         let on: Vec<usize> = (0..l.len()).filter(|k| l.get(*k).is_some_and(|u| gap_edge(u.edge))).collect();
@@ -646,7 +649,7 @@ fn fill_on_planes(
     };
     // The other side of each edge used once, by where it starts, with the face that uses it.
     let mut open: Vec<u32> = uses.iter().filter(|(_, us)| us.len() == 1).map(|(e, _)| *e).collect();
-    open.sort_unstable();
+    open.sort_erased();
     let mut next: HashMap<u32, (usize, AUse)> = HashMap::new();
     for e in &open {
         let Some((fi, u)) = uses.get(e).and_then(|us| us.first()).cloned() else { continue };
@@ -1145,7 +1148,7 @@ fn stranded_faces(rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
         .filter(|(f, _)| !del.contains(f))
         .filter(|(f, edges)| {
             let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
-            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
+            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect_btree_set();
             across().any(|g| del.contains(&g)) && met.len() <= 1
         })
         .map(|(f, _)| f)
@@ -1456,11 +1459,11 @@ fn rejoin_split_pieces(body: &Body, rec: &Brep, del: &BTreeSet<usize>, size: f64
         }
         seams.push(*e as usize);
     }
-    let staying: BTreeSet<usize> = (0..n).filter(|f| !del.contains(f)).map(|f| crate::heal::find(&mut group, f)).collect();
+    let staying: BTreeSet<usize> = (0..n).filter(|f| !del.contains(f)).map(|f| crate::heal::find(&mut group, f)).collect_btree_set();
     if seams.is_empty() || !del.iter().all(|f| staying.contains(&crate::heal::find(&mut group, *f))) {
         return Ok(None);
     }
-    seams.sort_unstable();
+    seams.sort_erased();
     let (joined, history) = match join(body, &seams) {
         Ok(Some(joined)) => joined,
         Ok(None) => return Ok(None),
@@ -1654,7 +1657,7 @@ fn heal_by_wedge(
         _ => return Ok(None),
     };
     // the planes in face order, so the wedge is the same on every run
-    let ordered: BTreeMap<usize, (Vec3, f64)> = planes.iter().map(|(f, pl)| (*f, *pl)).collect();
+    let ordered: BTreeMap<usize, (Vec3, f64)> = planes.iter().map(|(f, pl)| (*f, *pl)).collect_btree_map();
     let listed: Vec<(usize, [f64; 3], f64)> = ordered.iter().map(|(f, (n, d))| (*f, arr(*n), *d)).collect();
     let Some(w) = wedge([a, b], gap, &listed, tol) else { return Ok(None) };
     if body.classify_point(Vec3::from(w.middle))? != crate::PointClass::OnBoundary {
@@ -1701,7 +1704,7 @@ pub(crate) fn on_neighbours<I: IntoIterator<Item = usize>>(body: &Body, result: 
         .into_iter()
         .map(|f| {
             let mut origins: Vec<FaceOrigin> = f.origins.into_iter().flat_map(map).collect();
-            origins.sort_unstable();
+            origins.sort_erased();
             origins.dedup();
             let change = match (origins.len(), f.change) {
                 (0, _) => Change::Generated,
@@ -2247,7 +2250,7 @@ fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Resu
 /// that was not picked is still in the result ([`heal_extending_curved`]).
 fn heal_extending(body: &Body, rec: &Brep, del: &BTreeSet<usize>, closing: Closing) -> Result<Option<Body>> {
     let neighbours: BTreeSet<usize> =
-        rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
+        rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect_btree_set();
     let ring = matches!(closing, Closing::Ring);
     let healed = match heal_from_extensions(body, del, &neighbours, closing) {
         Ok(Some(healed)) => healed,
@@ -2370,7 +2373,7 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
             .flatten()
             .copied()
             .filter(|&f| f != face)
-            .collect::<BTreeSet<_>>()
+            .collect_btree_set()
     };
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
@@ -2832,7 +2835,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, rebound: &BTreeSet<usize>, 
     let fallback = del.first().copied().unwrap_or(0);
     fill_on_planes(&mut asm, &planes, size * 1e-6, &mut history, &closed_by, fallback)?;
     hold_end_vertices(&mut asm);
-    history.sort_by_key(|(fi, _)| *fi);
+    history.sort_by_key_erased(|(fi, _)| *fi);
     let finished = asm.finish().map_err(|e| {
         log::debug!("delete_faces assembly finish failed: {e}");
         fail(OPEN_GAP)
@@ -3030,7 +3033,7 @@ impl Gap {
         if !body.regularization_protected && body.split_lines().is_none() {
             let gap_e = |e: &u32| efaces.get(e).is_some_and(|fs| fs.iter().any(|x| del.contains(x)));
             let near: BTreeSet<usize> =
-                efaces.values().filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().copied().filter(|f| !del.contains(f)).collect();
+                efaces.values().filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().copied().filter(|f| !del.contains(f)).collect_btree_set();
             let cyls: Vec<(usize, Vec3, Vec3, f64)> = near
                 .iter()
                 .filter_map(|&f| match surf_of(rec, f) {
@@ -3076,7 +3079,7 @@ impl Gap {
                         *x = t;
                     }
                 }
-                fs.sort_unstable();
+                fs.sort_erased();
                 fs.dedup();
             }
         }
@@ -3131,7 +3134,7 @@ impl Gap {
         }
         // The deleted faces' vertices, and the corners across the gap: three neighbour planes
         // meeting near the deleted faces, or a plane pair's line meeting a mover.
-        let gap_vertices: BTreeSet<u32> = vfaces.iter().filter(|(_, fs)| fs.iter().any(|f| del.contains(f))).map(|(v, _)| *v).collect();
+        let gap_vertices: BTreeSet<u32> = vfaces.iter().filter(|(_, fs)| fs.iter().any(|f| del.contains(f))).map(|(v, _)| *v).collect_btree_set();
         let gap: Aabb3 = gap_vertices.iter().filter_map(|v| asm.point(*v)).collect();
         let near_gap = gap.inflated(gap.diagonal().max(size * 1e-3));
         let on = |p: Vec3, f: usize| {
@@ -3289,8 +3292,11 @@ impl Gap {
         let curved = |e: &u32| !matches!(asm.edges.get(*e as usize).map(|x| &x.curve), Some(Curve::Line { .. }));
         let round = |f: &usize| del.contains(f) && matches!(surf_of(rec, *f), Some(Surf::Cylinder { .. }));
         let mitres: Vec<u32> = efaces.iter().filter(|(e, fs)| curved(e) && fs.iter().any(round)).map(|(e, _)| *e).collect();
-        let mitred: BTreeMap<usize, Wrap> =
-            movers.iter().filter(|(m, _)| mitres.iter().any(|e| efaces.get(e).is_some_and(|fs| fs.contains(m)))).map(|(m, w)| (*m, *w)).collect();
+        let mitred: BTreeMap<usize, Wrap> = movers
+            .iter()
+            .filter(|(m, _)| mitres.iter().any(|e| efaces.get(e).is_some_and(|fs| fs.contains(m))))
+            .map(|(m, w)| (*m, *w))
+            .collect_btree_map();
         let mut cone_gap_edges: Vec<u32> = efaces
             .iter()
             .filter(|(e, fs)| {
@@ -3298,7 +3304,7 @@ impl Gap {
             })
             .map(|(e, _)| *e)
             .collect();
-        cone_gap_edges.sort_unstable();
+        cone_gap_edges.sort_erased();
         for e in cone_gap_edges {
             let Some(edge) = asm.edges.get(e as usize) else { continue };
             let [va, vb] = edge.vertices;
@@ -3421,7 +3427,7 @@ impl Gap {
                         before.len() >= 3 && after.len() < 3
                     })
             })
-            .collect::<BTreeSet<usize>>()
+            .collect_btree_set::<usize>()
             .into_iter()
             .collect()
     }

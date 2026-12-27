@@ -17,6 +17,7 @@
 //! A blind tapped hole is given a bottoming clearance of two thread pitches: the longest screw
 //! stops that far short of the floor.
 
+use solidcraft_geom::SliceSort as _;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -181,7 +182,7 @@ impl Scene {
         for stack in &out.stacks {
             let mut layers: Vec<Layer> =
                 stack.layers.iter().filter(|l| solids.get(l.body).is_some()).map(|l| Layer { t0: l.t[0], t1: l.t[1], d: l.d }).collect();
-            layers.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+            layers.sort_by_erased(|a, b| a.t0.total_cmp(&b.t0));
             runs.push(Run { axis: stack.axis, start: stack.start, layers });
         }
         for h in &out.lone {
@@ -367,7 +368,7 @@ pub(crate) fn clears_floor(to: f64, floor: f64, tapped: bool, pitch: f64) -> boo
 /// The standard lengths of a family with one, shortest first.
 pub(crate) fn lengths_of(family: &str) -> Option<Vec<f64>> {
     let mut l = super::family_lengths(family)?;
-    l.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut l);
     Some(l)
 }
 

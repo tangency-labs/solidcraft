@@ -1,5 +1,6 @@
 //! Bodies: a welded triangle mesh with the B-rep's faces, edges and corners on it.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -315,7 +316,7 @@ impl Face {
     /// The mesh vertices the face's triangles use, each once, in ascending order.
     pub fn mesh_vertices(&self) -> Vec<MeshVertex> {
         let mut v: Vec<MeshVertex> = self.triangles.iter().flatten().copied().collect();
-        v.sort_unstable();
+        v.sort_erased();
         v.dedup();
         v
     }

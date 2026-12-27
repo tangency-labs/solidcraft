@@ -13,6 +13,7 @@
 //! touches the profile: the follower stays in contact, as a spring would hold it.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -209,7 +210,7 @@ fn touches_turning(poly: &Ring<Vec2>, pivot: Vec2, arm: f64, r: f64, start: f64,
             }
         }
     }
-    out.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut out);
     out
 }
 
@@ -624,7 +625,7 @@ pub fn sketch_profile<'a>(sk: &'a crate::SolvedSketch, curves: &[String]) -> Opt
     if curves.len() > MAX_PROFILE_POINTS {
         return None;
     }
-    let named: std::collections::BTreeSet<&String> = curves.iter().collect();
+    let named: std::collections::BTreeSet<&String> = curves.iter().collect_btree_set();
     let shared = |p: &solidcraft_sketch::Profile| p.outer_curves.iter().filter(|c| named.contains(c)).count();
     let area = |p: &solidcraft_sketch::Profile| p.region.outer.signed_area().abs();
     sk.profiles
@@ -789,7 +790,7 @@ fn hops(doc: &Document, from: u64, skip: [u64; 2]) -> std::collections::BTreeMap
         join(o.id, WORLD, 0);
     }
     // Breadth first with free steps taken first (each occurrence settled once, at its least cost).
-    let mut cost = std::collections::BTreeMap::from([(from, 0usize)]);
+    let mut cost = solidcraft_geom::btree_map_from([(from, 0usize)]);
     let mut done = std::collections::BTreeSet::new();
     let mut queue = std::collections::VecDeque::from([from]);
     while let Some(o) = queue.pop_front() {

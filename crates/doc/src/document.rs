@@ -1,5 +1,7 @@
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
@@ -282,11 +284,11 @@ impl<'de> Deserialize<'de> for WholeProfileBoundary {
             holes: Vec<Vec<String>>,
         }
         let Written { mut outer, mut holes } = Written::deserialize(deserializer)?;
-        outer.sort();
+        outer.sort_erased();
         for hole in &mut holes {
-            hole.sort();
+            hole.sort_erased();
         }
-        holes.sort();
+        holes.sort_erased();
         Ok(Self { outer, holes })
     }
 }
@@ -8091,7 +8093,7 @@ impl Feature {
             }
             return Some((names, layout.made_slots.clone()));
         }
-        let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect();
+        let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect_btree_set();
         let copied = sources.checked_sub(left.len()).filter(|c| *c > 0)?;
         if sources < 2 || left.is_empty() || !made.len().is_multiple_of(copied) {
             return None;
@@ -8518,7 +8520,7 @@ pub struct BodyNameLog {
 
 fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, step: &[(String, String)]) {
     use std::collections::{BTreeMap, HashSet};
-    let step_map: BTreeMap<&str, &str> = step.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let step_map: BTreeMap<&str, &str> = step.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect_btree_map();
     let was_in_cur: HashSet<String> = cur.keys().cloned().collect();
     let was_values: HashSet<String> = cur.values().cloned().collect();
     let targets: HashSet<&str> = step.iter().map(|(_, b)| b.as_str()).collect();
@@ -9209,7 +9211,8 @@ pub struct TimelineGroup {
 /// The first feature-history folder whose own and nested features do not form one
 /// uninterrupted run in the timeline.
 pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGroup]) -> Option<ObjectId> {
-    let positions: std::collections::BTreeMap<u64, usize> = features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
+    let positions: std::collections::BTreeMap<u64, usize> =
+        features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect_btree_map();
     let mut stats = std::collections::BTreeMap::new();
     let mut children = std::collections::BTreeMap::new();
     for group in groups {
@@ -9228,7 +9231,7 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
             *child_count = child_count.saturating_add(1);
         }
     }
-    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect();
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect_btree_map();
     let mut pending: Vec<ObjectId> = groups.iter().filter(|group| children.get(&group.id) == Some(&0)).map(|group| group.id).collect();
     while let Some(id) = pending.pop() {
         let (count, first, last) = stats.get(&id).copied().unwrap_or_default();
@@ -9258,7 +9261,7 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
 /// `inner`, directly or through its nested folders: where a new folder made of them goes. `None`
 /// when one of them is in no folder, when no folder holds them all, or when both lists are empty.
 pub fn common_timeline_group(groups: &[TimelineGroup], features: &[u64], inner: &[ObjectId]) -> Option<ObjectId> {
-    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect();
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect_btree_map();
     let parent = |id: ObjectId| parents.get(&id).copied().flatten().filter(|parent| parents.contains_key(parent));
     let holders: std::collections::BTreeMap<u64, ObjectId> =
         groups.iter().flat_map(|group| group.features.iter().map(|feature| (*feature, group.id))).collect();
@@ -9879,7 +9882,7 @@ impl Document {
             return None;
         }
         let mut expected = previous.clone();
-        let bodies = std::collections::BTreeMap::from([(old.clone(), new.clone())]);
+        let bodies = solidcraft_geom::btree_map_from([(old.clone(), new.clone())]);
         for (f, g) in expected.features.iter_mut().zip(&self.features) {
             f.body_names.clone_from(&g.body_names);
             // The recorded request is naming provenance, just like the evaluated pin.
@@ -9938,7 +9941,7 @@ impl Document {
                 FeatureKind::Sketch { sketch, .. } => sketch.driven_dimension_params().into_iter().map(String::as_str).collect::<Vec<_>>(),
                 _ => Vec::new(),
             });
-            stored.chain(feature_inputs).chain(driven).collect()
+            stored.chain(feature_inputs).chain(driven).collect_btree_set()
         }
         let (before, after) = (names(previous), names(self));
         let mut gone = before.difference(&after);
@@ -10893,7 +10896,7 @@ impl Document {
         if let Some(second) = matches.next() {
             let mut ids = vec![first.id, second.id];
             ids.extend(matches.map(|component| component.id));
-            ids.sort_unstable();
+            ids.sort_erased();
             let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
             return Err(DocError::Invalid(format!("ambiguous component `{key}`; matching IDs: {ids}; use a numeric component ID")));
         }
@@ -11161,7 +11164,7 @@ impl Document {
         let after = self.features.get(marker)?.id;
         let direct = |feature| self.timeline_groups.iter().find(|group| group.features.contains(&feature)).map(|group| group.id);
         let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
-            self.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+            self.timeline_groups.iter().map(|group| (group.id, group.parent)).collect_btree_map();
 
         let mut before_ancestors = std::collections::BTreeSet::new();
         let mut current = direct(before);
@@ -11359,10 +11362,10 @@ impl Document {
         }
         if let Some(group_id) = insertion_group {
             let positions: std::collections::BTreeMap<u64, usize> =
-                self.features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
+                self.features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect_btree_map();
             if let Some(group) = self.timeline_groups.iter_mut().find(|group| group.id == group_id) {
                 group.features.push(id);
-                group.features.sort_by_key(|feature| positions.get(feature).copied().unwrap_or(usize::MAX));
+                group.features.sort_by_key_erased(|feature| positions.get(feature).copied().unwrap_or(usize::MAX));
             }
         }
         self.name_feature_inputs(id);
@@ -11432,7 +11435,7 @@ impl Document {
                 _ => None,
             })
             .flatten()
-            .collect();
+            .collect_btree_set();
         if !patterned.is_empty() {
             self.remove_occurrences(&patterned);
         }

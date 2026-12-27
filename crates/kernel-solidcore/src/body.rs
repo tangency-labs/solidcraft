@@ -4,6 +4,8 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
@@ -901,7 +903,7 @@ fn span_of(record: &Brep) -> f64 {
 fn held_span(body: &dyn solidcraft_kernel_api::HeldBody) -> Option<f64> {
     use solidcraft_kernel_api::{HeldLoop, HeldShell};
     let topology = body.topology()?.ok()?;
-    let mut vertices: std::collections::BTreeSet<u64> = topology.edges.iter().flat_map(|e| e.vertices).collect();
+    let mut vertices: std::collections::BTreeSet<u64> = topology.edges.iter().flat_map(|e| e.vertices).collect_btree_set();
     for face in &topology.faces {
         vertices.extend(face.loops.iter().filter_map(|l| match l {
             HeldLoop::Vertex(v) => Some(*v),
@@ -3120,7 +3122,7 @@ impl Body {
                     Ok((*face as usize, d))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            out.sort_by_key(|&(f, _)| f);
+            out.sort_by_key_erased(|&(f, _)| f);
             Ok(out)
         })())
     }
@@ -3288,17 +3290,17 @@ impl Body {
                         return Err(KernelError::Invalid("invalid cap curve signature".into()));
                     }
                     let mut outer = outer.clone();
-                    outer.sort();
+                    outer.sort_erased();
                     outer.dedup();
                     let mut holes = holes.clone();
                     for hole in &mut holes {
                         if hole.is_empty() {
                             return Err(KernelError::Invalid("empty cap hole signature".into()));
                         }
-                        hole.sort();
+                        hole.sort_erased();
                         hole.dedup();
                     }
-                    holes.sort();
+                    holes.sort_erased();
                     if holes.windows(2).any(|pair| pair[0] == pair[1]) || holes.iter().flatten().any(|id| outer.binary_search(id).is_ok()) {
                         return Err(KernelError::Invalid("ambiguous cap hole signature".into()));
                     }
@@ -4474,7 +4476,7 @@ impl Body {
             let span = |s: &((f64, f64), (f64, f64))| (s.0.0.min(s.1.0), s.0.0.max(s.1.0), s.0.1.min(s.1.1), s.0.1.max(s.1.1));
             let crosses = |all: &[((f64, f64), (f64, f64))]| {
                 let mut order: Vec<&((f64, f64), (f64, f64))> = all.iter().collect();
-                order.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+                order.sort_by_erased(|a, b| span(a).0.total_cmp(&span(b).0));
                 let mut open: Vec<&((f64, f64), (f64, f64))> = Vec::new();
                 for s in order {
                     let (u0, _, v0, v1) = span(s);
@@ -5114,7 +5116,7 @@ impl Body {
             }
             result.push((area, opening));
         }
-        result.sort_by(|a, b| b.0.total_cmp(&a.0));
+        result.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
         Ok(result)
     }
 
@@ -5695,7 +5697,7 @@ impl Body {
                     Ok(solidcraft_kernel_api::FaceHit { face, ..h })
                 })
                 .collect::<Result<_>>()?;
-            hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+            hits.sort_by_erased(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
         }
         let form = self.exact_form("faces along a ray")?;
@@ -6418,7 +6420,7 @@ impl Body {
                         let on: std::collections::BTreeSet<u32> = (0..faces.rec.edges.len())
                             .filter(|e| faces.rec.edges.get(*e).is_some_and(|x| x.vertices.contains(&(v as u32))))
                             .flat_map(|e| faces.faces_of(e))
-                            .collect();
+                            .collect_btree_set();
                         (None, Some(v), on.into_iter().map(|f| f as usize).collect())
                     }
                 };

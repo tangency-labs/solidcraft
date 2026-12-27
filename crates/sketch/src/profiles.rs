@@ -13,6 +13,7 @@
 use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
 use std::sync::{Arc, OnceLock};
@@ -653,7 +654,7 @@ fn complete_loop(tags: &[Option<(Piece, bool)>], expected: &std::collections::Ha
         }
         ids.push(sk.curves.get(ci)?.id.clone());
     }
-    ids.sort();
+    ids.sort_erased();
     if ids.windows(2).any(|w| w[0] == w[1]) {
         return None;
     }
@@ -2567,7 +2568,7 @@ fn islands(sk: &Sketch, curves: &[usize]) -> Vec<Vec<usize>> {
         }
     }
     // Sweep along x: a box meets only boxes still open when it starts.
-    boxes.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+    boxes.sort_by_erased(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
     let mut parent: Vec<usize> = (0..curves.len()).collect();
     let mut open: Vec<usize> = Vec::new();
     let mut pairs = 0usize;
@@ -2966,7 +2967,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         .flatten()
         .filter(|p| p.is_finite())
         .collect();
-    curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    curve_ends.sort_by_erased(|a, b| a.x.total_cmp(&b.x));
     for &ci in curves {
         let Some(c) = sk.curves.get(ci) else { continue };
         if c.construction || c.centerline || c.infinite {
@@ -3236,7 +3237,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
     }
     for p in &mut partners {
-        p.sort_unstable();
+        p.sort_erased();
         p.dedup();
     }
     // Lines (and arcs) lying on a line (or an arc) are one path with it, carried by it: another
@@ -3428,7 +3429,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let mut edges: Vec<Edge> = Vec::new();
     for (k, (ci, sh)) in shapes.iter().enumerate() {
         let mut ts = cuts.get(k).cloned().unwrap_or_default();
-        ts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         // Cuts closer than a few tolerances are one cut (tangent touches give near-double roots);
         // a cut apart is one cut only with a cut within the tolerance of it.
         // A weak cut gives way to the other: it only adds a cut where there was none.
@@ -4068,7 +4069,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
     if on.is_empty() {
         return poly;
     }
-    on.sort_by(|a, b| a.0.total_cmp(&b.0));
+    on.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     on.dedup_by(|a, b| a.1.dist(b.1) <= tol);
     // Split the segment at each end in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
@@ -4261,7 +4262,7 @@ thread_local! {
 /// Only loops of nearly equal area whose boxes meet are compared, so a long list stays cheap.
 fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<&'a Loop2>, area_of: impl Fn(usize) -> f64) -> Vec<usize> {
     let mut by_area: Vec<usize> = kids.to_vec();
-    by_area.sort_by(|&a, &b| area_of(a).total_cmp(&area_of(b)));
+    by_area.sort_by_erased(|&a, &b| area_of(a).total_cmp(&area_of(b)));
     let areas: Vec<f64> = by_area.iter().map(|&k| area_of(k)).collect();
     // Each loop once, in area order: as compared (counter-clockwise), its size and its box.
     let loops: Vec<Option<(Region2, f64, Option<Aabb2>)>> = by_area
@@ -4312,7 +4313,7 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
             None => near.extend(lo..n),
         }
         // Nearest in area order first, as a scan back from this one meets them.
-        near.sort_unstable();
+        near.sort_erased();
         for &m in near.iter().rev() {
             let Some(&j) = by_area.get(m) else { continue };
             if dropped.contains(&j) {
@@ -4371,16 +4372,12 @@ pub enum CurvePick {
 /// another curve lies on (a side drawn on a projected edge, #20503) may stand for that curve.
 pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, CurvePick> {
     use std::collections::BTreeSet;
-    let want: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let want: BTreeSet<&str> = ids.iter().map(String::as_str).collect_btree_set();
     if want.is_empty() {
         return Err(CurvePick::Missing);
     }
-    let mut hits: Vec<usize> = profiles
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.outer_curves.iter().map(String::as_str).collect::<BTreeSet<_>>() == want)
-        .map(|(i, _)| i)
-        .collect();
+    let mut hits: Vec<usize> =
+        profiles.iter().enumerate().filter(|(_, p)| p.outer_curves.iter().map(String::as_str).collect_btree_set() == want).map(|(i, _)| i).collect();
     if hits.is_empty() {
         // Every piece is a listed curve or lies on one, and every listed curve names a piece.
         let covers = |p: &Profile| {
@@ -4402,7 +4399,7 @@ pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, 
         _ => {
             fn sorted(v: &[String]) -> Vec<&str> {
                 let mut v: Vec<&str> = v.iter().map(String::as_str).collect();
-                v.sort_unstable();
+                v.sort_erased();
                 v
             }
             let exact = sorted(ids);
@@ -5121,7 +5118,7 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
             }
         }
     }
-    endpoints.sort_by(|a, b| a.0.total_cmp(&b.0));
+    endpoints.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
 
     let mut checked: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
     let mut splits: std::collections::BTreeMap<usize, Vec<f64>> = std::collections::BTreeMap::new();
@@ -5178,7 +5175,7 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
             new_alive.push(true);
             continue;
         };
-        ts.sort_by(f64::total_cmp);
+        solidcraft_geom::sort_f64(&mut ts);
         let mut cuts: Vec<f64> = Vec::with_capacity(ts.len() + 2);
         cuts.push(0.0);
         for t in ts {
@@ -5331,7 +5328,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             // the round-off of the tangents, which went round two regions touching there as one.
             let next_tol = (best_next_dist + MERGE_TOL).min(tol);
             nearby.retain(|&(_, dist)| dist <= next_tol);
-            nearby.sort_by_key(|&(k, _)| k);
+            nearby.sort_by_key_erased(|&(k, _)| k);
             let leaving = nearby.iter().filter_map(|&(k, _)| rest.get(k).map(|s| (*s, k)));
             match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
                 Some(k) => cur = k,

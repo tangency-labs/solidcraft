@@ -1,6 +1,8 @@
 //! Classic ribbon placement and interaction for the command-search description.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 
 #[cfg(test)]
 use crate::modules::command_search::command_score;
@@ -242,7 +244,7 @@ pub(crate) fn design_rows(app: &SolveApp, query: &str) -> Vec<DesignRow> {
     if cache.as_ref().is_none_or(|(uid, revision, _)| (*uid, *revision) != (app.session.uid, app.session.revision)) {
         let doc = &app.session.doc;
         let params = doc.param_rows();
-        let values: std::collections::BTreeMap<_, _> = params.iter().take(20_000).map(|p| (p.name.as_str(), p)).collect();
+        let values: std::collections::BTreeMap<_, _> = params.iter().take(20_000).map(|p| (p.name.as_str(), p)).collect_btree_map();
         let mut rows = Vec::new();
         for feature in doc.features.iter().take(10_000) {
             let value = feature
@@ -276,7 +278,7 @@ pub(crate) fn design_rows(app: &SolveApp, query: &str) -> Vec<DesignRow> {
             (rank > 0).then_some((rank, row.clone()))
         })
         .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.label.cmp(&b.1.label)));
+    rows.sort_by_erased(|a, b| b.0.cmp(&a.0).then(a.1.label.cmp(&b.1.label)));
     rows.into_iter().take(24).map(|(_, row)| row).collect()
 }
 

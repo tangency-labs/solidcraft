@@ -4,6 +4,7 @@
 //! `envelopes: true` check each envelope instead of the bodies inside it: one box for an imported
 //! assembly of hundreds of parts.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -52,7 +53,7 @@ impl Envelopes {
             .map(|b| (b.name.clone(), body_paths.get(&b.name).cloned().unwrap_or_default()))
             .collect();
         // Outermost first: it stands in for everything inside it, inner envelopes included.
-        envelopes.sort_by_key(|(_, path)| path.len());
+        envelopes.sort_by_key_erased(|(_, path)| path.len());
         let mut holder = HashMap::new();
         for b in &world.bodies {
             let path = body_paths.get(&b.name).map_or(&[][..], Vec::as_slice);

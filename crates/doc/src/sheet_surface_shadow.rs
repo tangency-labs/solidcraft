@@ -31,6 +31,8 @@ use cad_geom::cylinder::plane_square_through_wall;
 use cad_geom::det::DetMath;
 use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -931,7 +933,7 @@ pub(crate) fn shadow(
     sag: f64,
 ) -> Result<Vec<Region2>, String> {
     let rec = q.record();
-    let mine: BTreeSet<usize> = walls.iter().copied().collect();
+    let mine: BTreeSet<usize> = walls.iter().copied().collect_btree_set();
     let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
         let surface = RecordEvaluator::default().surface(&face.surface).ok()?;
         // Its side from a point of its edges where the record's own normal is had.
@@ -1055,7 +1057,7 @@ pub(crate) fn shadow(
                     let count = edges.len();
                     let edge = edges.get_mut(i).ok_or_else(|| crate::DocError::Missing { what: "wall edge", index: i, count }.to_string())?;
                     edge.corners.push((t, f));
-                    edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    edge.corners.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
                 }
             }
             folds.push(Piece(path, Vec::new(), Some(f)));
@@ -1635,7 +1637,7 @@ fn crossed(loops: &[Loop2], joints: &[Vec2], tol: f64) -> Option<Vec2> {
 /// Closed outlines as regions: each inside another is a hole of the smallest around it.
 fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
     let mut loops: Vec<Loop2> = loops.into_iter().map(|l| l.ccw()).collect();
-    loops.sort_by(|a, b| b.signed_area().abs().total_cmp(&a.signed_area().abs()));
+    loops.sort_by_erased(|a, b| b.signed_area().abs().total_cmp(&a.signed_area().abs()));
     let mut regions: Vec<Region2> = Vec::new();
     for l in loops {
         let p = l.segs.first().ok_or("an outline of the cut has no segments")?.mid();

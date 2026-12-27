@@ -1,3 +1,4 @@
+use crate::sort::CollectBTree as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -819,7 +820,7 @@ fn validate_snapshot_for_read(id: &SectionId, snapshot: &SectionSnapshot, migrat
 /// New live entries attach before their next surviving live neighbour, rather
 /// than consuming a dormant slot or reversing a run of newly added entries.
 fn merge_visible_order<T: Clone + Ord>(saved: &[T], live: &[T], dormant: &std::collections::BTreeSet<T>) -> Vec<T> {
-    let survivors: std::collections::BTreeSet<_> = saved.iter().filter(|id| live.contains(id)).cloned().collect();
+    let survivors: std::collections::BTreeSet<_> = saved.iter().filter(|id| live.contains(id)).cloned().collect_btree_set();
     let mut live_survivors = live.iter().filter(|id| survivors.contains(*id));
     let mut merged = Vec::new();
     for id in saved {
@@ -858,7 +859,7 @@ fn refresh_section_memory(
     for (id, snapshot) in &envelope.section_snapshots {
         validate_snapshot_for_read(id, snapshot, migrated_v1)?;
     }
-    let dormant_sections: std::collections::BTreeSet<_> = envelope.quarantine.iter().filter_map(|item| item.section.clone()).collect();
+    let dormant_sections: std::collections::BTreeSet<_> = envelope.quarantine.iter().filter_map(|item| item.section.clone()).collect_btree_set();
     let live_order: Vec<_> = envelope.layout.sections.iter().map(|section| section.id.clone()).collect();
     let mut saved_order = envelope.section_order.clone();
     if saved_order.is_empty() {
@@ -872,7 +873,7 @@ fn refresh_section_memory(
                 missing.push((snapshot.index, id.clone()));
             }
         }
-        missing.sort();
+        crate::sort::ord(&mut missing);
         for (index, id) in missing {
             saved_order.insert(index.min(saved_order.len()), id);
         }
@@ -899,8 +900,12 @@ fn refresh_section_memory(
             Some(previous) => (previous.data.clone(), previous.projected.clone()),
             None => (serde_json::json!({}), None),
         };
-        let dormant_tabs: std::collections::BTreeSet<_> =
-            envelope.quarantine.iter().filter(|item| item.section.as_ref() == Some(&section.id)).map(|item| item.instance.clone()).collect();
+        let dormant_tabs: std::collections::BTreeSet<_> = envelope
+            .quarantine
+            .iter()
+            .filter(|item| item.section.as_ref() == Some(&section.id))
+            .map(|item| item.instance.clone())
+            .collect_btree_set();
         let previous_section: Option<Section> = previous
             .map(|snapshot| serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid section memory")))
             .transpose()?;
@@ -1603,7 +1608,7 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
             complete.push(id);
         }
     }
-    missing.sort();
+    crate::sort::ord(&mut missing);
     for (rank, id) in missing {
         if !complete.contains(&id) {
             complete.insert(rank.min(complete.len()), id);
@@ -1625,7 +1630,7 @@ fn migrate_wire(raw: &mut serde_json::Value, registry: &PanelRegistry) -> PanelR
         }
     }
     // Retain dormant column records as identity/order/width data, never paint.
-    let saved_columns: std::collections::BTreeSet<_> = columns.columns.iter().map(|c| c.id.clone()).collect();
+    let saved_columns: std::collections::BTreeSet<_> = columns.columns.iter().map(|c| c.id.clone()).collect_btree_set();
     if let Some(snapshots) = raw.get_mut("section_snapshots").and_then(|v| v.as_object_mut()) {
         for snapshot in snapshots.values_mut() {
             if let Some(data) = snapshot.get_mut("data") {
@@ -1782,7 +1787,7 @@ fn decode_inner(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId,
         .iter()
         .filter(|section| unknown.iter().any(|p| section.tabs.contains(&p.id)))
         .map(|section| section.id.clone())
-        .collect();
+        .collect_btree_set();
     // Refresh from the saved live layout BEFORE newly unknown members are
     // removed. A previous fully-restored snapshot is opaque metadata, not an
     // authority that can overwrite intervening saved edits.
@@ -1805,7 +1810,7 @@ fn decode_inner(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId,
         envelope.quarantine.push(QuarantinedPanel { instance: instance.id.clone(), kind: instance.kind, instance_data, section });
         envelope.layout.instances.retain(|p| p.id != instance.id);
     }
-    let retained: std::collections::BTreeSet<_> = envelope.layout.instances.iter().map(|p| p.id.clone()).collect();
+    let retained: std::collections::BTreeSet<_> = envelope.layout.instances.iter().map(|p| p.id.clone()).collect_btree_set();
     for section in &mut envelope.layout.sections {
         section.tabs.retain(|id| retained.contains(id));
         if !section.tabs.contains(&section.active)
@@ -1894,7 +1899,8 @@ fn restore_quarantine_for_read(
             let mut saved: Section = serde_json::from_value(snapshot.data.clone()).map_err(|_| error(Rule::Schema, "invalid quarantined section"))?;
             apply_section_priorities(&working.layout.extent_priority_context, &mut saved);
             if let Some(section) = candidate.sections.iter_mut().find(|s| s.id == saved.id) {
-                let members: std::collections::BTreeSet<_> = section.tabs.iter().cloned().chain(std::iter::once(instance.id.clone())).collect();
+                let members: std::collections::BTreeSet<_> =
+                    section.tabs.iter().cloned().chain(std::iter::once(instance.id.clone())).collect_btree_set();
                 section.tabs = saved
                     .tabs
                     .iter()
@@ -1930,7 +1936,7 @@ fn restore_quarantine_for_read(
         }
         // Rank against the full saved order, not an index clamped into a partial
         // list. Sorting also includes surviving sections with no snapshot.
-        candidate.sections.sort_by_key(|section| working.section_order.iter().position(|id| *id == section.id).unwrap_or(MAX_SECTIONS));
+        crate::sort::by_key(&mut candidate.sections, |section| working.section_order.iter().position(|id| *id == section.id).unwrap_or(MAX_SECTIONS));
         if validate(&candidate, registry).is_ok() {
             if working.retained_data.len() >= MAX_INSTANCES && !working.retained_data.contains_key(&item.instance) {
                 remaining.push(item.clone());
@@ -1987,7 +1993,7 @@ fn validate_retained_layout(layout: &Layout, registry: &PanelRegistry) -> PanelR
     }
     let mut known = layout.clone();
     known.instances.retain(|instance| registry.get(&instance.kind).is_ok());
-    let ids: std::collections::BTreeSet<_> = known.instances.iter().map(|instance| instance.id.clone()).collect();
+    let ids: std::collections::BTreeSet<_> = known.instances.iter().map(|instance| instance.id.clone()).collect_btree_set();
     for section in &mut known.sections {
         section.tabs.retain(|id| ids.contains(id));
         if !section.tabs.contains(&section.active)

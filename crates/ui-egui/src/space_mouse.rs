@@ -7,6 +7,7 @@
 //! OpenAxis) and hands it on as a cap's reading through [`cap_shares_frame`], the drag-like
 //! messages of older device apps included ([`drag_travel`]), so every 3D mouse setting applies.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::time::Duration;
 
 pub use solidcraft_space_mouse::ButtonSet;
@@ -304,7 +305,7 @@ fn measured_ids(device: &str) -> Option<(u16, u16)> {
 pub fn default_button_jobs(device: &str) -> std::collections::BTreeMap<u8, ButtonJob> {
     let table = measured_ids(device).and_then(|(vendor, product)| solidcraft_space_mouse::buttons::defaults(vendor, product));
     let mut jobs: std::collections::BTreeMap<u8, ButtonJob> =
-        table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect();
+        table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect_btree_map();
     if device.starts_with("smed ") && device_ids(device) == Some(ENTERPRISE) {
         jobs.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
     }
@@ -344,7 +345,7 @@ pub fn known_buttons(device: &str) -> Vec<u8> {
 /// The measured long-press jobs of `device` (the Enterprise's T, R and F give the opposite views).
 pub fn default_long_button_jobs(device: &str) -> std::collections::BTreeMap<u8, ButtonJob> {
     let table = measured_ids(device).and_then(|(vendor, product)| solidcraft_space_mouse::buttons::long_defaults(vendor, product));
-    table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect()
+    table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect_btree_map()
 }
 
 /// Whether a button may do anything now: only where navigation and the keyboard shortcuts would
@@ -422,7 +423,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
     let before = std::mem::replace(&mut app.space_mouse.held, egui::Modifiers::NONE);
     // Each button with a job for either kind of press: its short job, and its long job (the short
     // one when it has none of its own).
-    let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect();
+    let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect_btree_set();
     let mut non_modifier_active = false;
     for number in numbers {
         let short = jobs.get(&number);

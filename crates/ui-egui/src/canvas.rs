@@ -14,6 +14,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -2728,7 +2729,7 @@ fn clear_in_two_axes(rect: egui::Rect, obstacles: &[egui::Rect], view: Option<eg
             *x = x.clamp(v.left(), (v.right() - size.x).max(v.left()));
         }
     }
-    xs.sort_unstable_by(f32::total_cmp);
+    xs.sort_by_erased(f32::total_cmp);
     xs.dedup();
     let mut best: Option<(f64, egui::Rect)> = None;
     let mut gap = |x: f32, low: f32, high: f32| {
@@ -2753,7 +2754,7 @@ fn clear_in_two_axes(rect: egui::Rect, obstacles: &[egui::Rect], view: Option<eg
                 bands.push((o.top() - DIALOG_GAP - size.y, o.bottom() + DIALOG_GAP));
             }
         }
-        bands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        bands.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let mut low = top;
         for &(start, end) in &bands {
             if end < low {

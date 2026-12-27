@@ -77,6 +77,8 @@
 //! [`title_block_paper`]: solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group
 
 use cad_geom::circle_points;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -1283,7 +1285,7 @@ fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option
         _ => draw(s, &[], &own, &[], &mut PreparedBodies::default(), None, id, &view),
     };
     let centre_strokes = drawn.frame.map_or_else(Vec::new, |frame| {
-        let frames = BTreeMap::from([(id, (frame, Vec2::ZERO))]);
+        let frames = solidcraft_geom::btree_map_from([(id, (frame, Vec2::ZERO))]);
         let marks = marks::centre_groups(s, d, &frames, Some(&own));
         marks::centre_strokes(&marks)
     });
@@ -1348,7 +1350,7 @@ fn off_room(d: &Drawing, sheet: u64, centre: Vec2) -> Option<Vec<Aabb2>> {
 
 /// [`neighbours`] of each of the views of `boxes`, by id.
 fn all_neighbours(d: &Drawing, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> BTreeMap<u64, Vec<Aabb2>> {
-    boxes.iter().map(|(id, ..)| (*id, neighbours(d, *id, boxes))).collect()
+    boxes.iter().map(|(id, ..)| (*id, neighbours(d, *id, boxes))).collect_btree_map()
 }
 
 /// The last drawn boundary relative to the view centre, when available for a thumbnail.
@@ -1534,7 +1536,7 @@ fn built_sheet(
     )?;
     // After the views, as they need the views' frames: one read for the sheet's dimensions, each on
     // the session its view drew from.
-    let frames: BTreeMap<u64, ViewFrame> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
+    let frames: BTreeMap<u64, ViewFrame> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect_btree_map();
     let wanted = dimensions_on(drawing, on.iter().map(|(id, ..)| *id));
     let group = |view: u64| on.binary_search_by_key(&view, |(id, ..)| *id).ok().and_then(|at| on.get(at)).map(|(_, v, _)| v.line_group.value);
     let boxes: Vec<_> = drawn.iter().map(|(id, centre, lines, _)| (*id, *centre, lines.boundary)).collect();
@@ -1542,7 +1544,8 @@ fn built_sheet(
     // Construct centre annotations in view-local paper coordinates before dimensions, so linear
     // dimensions anchored to a hole or circle centre can start their extension lines past the end
     // of the centre mark or centreline. GD&T frames still follow dimensions (`datum_lines`).
-    let mark_frames: BTreeMap<u64, (ViewFrame, Vec2)> = assembly.placed.iter().map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect();
+    let mark_frames: BTreeMap<u64, (ViewFrame, Vec2)> =
+        assembly.placed.iter().map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect_btree_map();
     let centre_marks = marks::centre_groups(s, drawing, &mark_frames, shown.get(&Choice::default()));
     let mut strokes_by_view: BTreeMap<u64, Vec<(Vec2, Vec2)>> = BTreeMap::new();
     for mark in &centre_marks {
@@ -1575,7 +1578,7 @@ fn built_sheet(
             marks.extend(marks::unframed(drawing, state.view, &state.status));
         }
     }
-    marks.sort_by_key(|mark| (matches!(mark.kind, ObjectKind::CentreLine), mark.object));
+    marks.sort_by_key_erased(|mark| (matches!(mark.kind, ObjectKind::CentreLine), mark.object));
     let local_marks = marks.clone();
     for mark in &mut marks {
         if let (Some(group), Some((_, centre))) = (&mark.group, assembly.placed.get(&mark.view)) {
@@ -1616,8 +1619,8 @@ fn built_sheet(
     let recorded = if from_copy {
         Vec::new()
     } else {
-        let drawn_ids: BTreeSet<u64> = views.iter().filter(|view| view.status == Status::Drawn).map(|view| view.view).collect();
-        let resolved: BTreeMap<u64, DrawnView> = on.iter().map(|(id, view, _)| (*id, view.clone())).collect();
+        let drawn_ids: BTreeSet<u64> = views.iter().filter(|view| view.status == Status::Drawn).map(|view| view.view).collect_btree_set();
+        let resolved: BTreeMap<u64, DrawnView> = on.iter().map(|(id, view, _)| (*id, view.clone())).collect_btree_map();
         drawn
             .into_iter()
             .filter(|(id, ..)| drawn_ids.contains(id))
@@ -3444,7 +3447,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
         let boundary = boundary.unwrap_or(Aabb2 { min: Vec2::ZERO, max: Vec2::ZERO });
         let x = boundary.center().x;
         let mut under: Vec<&Aabb2> = beside.iter().filter(|b| b.min.x < x + half.x && b.max.x > x - half.x).collect();
-        under.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        under.sort_by_erased(|a, b| a.min.y.total_cmp(&b.min.y));
         let mut bottom = boundary.max.y + LABEL_GAP_MM;
         for b in under {
             if b.min.y < bottom + 2.0 * half.y && b.max.y > bottom {
@@ -3514,12 +3517,12 @@ pub(crate) fn sheet_note_line_mm(d: &Drawing, at: usize) -> f64 {
 
 /// The dimensions, the notes and the balloons of `views` of `d`, by view and id.
 fn dimensions_on(d: &Drawing, views: impl Iterator<Item = u64>) -> Vec<Annotation> {
-    let views: BTreeSet<u64> = views.collect();
+    let views: BTreeSet<u64> = views.collect_btree_set();
     let dimensions = d.dimensions.iter().filter(|record| views.contains(&record.view)).map(|record| Annotation::Dimension(record.clone()));
     let notes = d.notes.iter().filter_map(|note| Some(Annotation::Note(note.clone(), note.anchor.view().filter(|view| views.contains(view))?)));
     let balloons = d.balloons.iter().filter(|balloon| views.contains(&balloon.view)).map(|balloon| Annotation::Balloon(balloon.clone()));
     let mut on: Vec<Annotation> = dimensions.chain(notes).chain(balloons).collect();
-    on.sort_by_key(|record| (record.view(), record.id()));
+    on.sort_by_key_erased(|record| (record.view(), record.id()));
     on
 }
 
@@ -4070,7 +4073,7 @@ impl Assembly {
 /// `joined` without its bands, band by band. The sort is stable, so what shares a band keeps the
 /// order it joined in.
 fn in_paint_order<T>(mut joined: Vec<(u8, T)>) -> Vec<T> {
-    joined.sort_by_key(|(band, _)| *band);
+    joined.sort_by_key_erased(|(band, _)| *band);
     joined.into_iter().map(|(_, one)| one).collect()
 }
 
@@ -4255,7 +4258,7 @@ struct ViewRun {
 /// last of equal ones, which is the one painted last.
 fn paint_by_position(groups: &mut Vec<(u8, Group)>, objects: &mut Vec<(u8, SheetObject)>, first: (usize, usize), joined: &[ViewRun]) {
     let mut order: Vec<usize> = (0..joined.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_by_erased(|&a, &b| {
         let (a, b) = (&joined[a].key, &joined[b].key);
         // Top of the sheet first: the larger y.
         b[0].total_cmp(&a[0])
@@ -4431,7 +4434,7 @@ pub(crate) fn views_on(s: &Session, d: &Drawing, sheet: u64) -> Result<Vec<(u64,
 fn resolved_on(d: &Drawing, sheet: u64) -> Result<Vec<(u64, ResolvedView, Vec2)>> {
     let fail = |e: DocError| bad(CMD, e.to_string());
     let mut on: Vec<u64> = d.views.iter().filter(|v| v.sheet == sheet).map(|v| v.id).collect();
-    on.sort_unstable();
+    on.sort_erased();
     on.into_iter()
         .map(|id| -> Result<(u64, ResolvedView, Vec2)> { Ok((id, d.resolve_view(id).map_err(fail)?, d.view_centre(id).map_err(fail)?)) })
         .collect()
@@ -4462,21 +4465,21 @@ fn symbols_on(d: &Drawing, sheet: u64) -> Vec<SymbolMark> {
             Some(SymbolMark { placed: placed.clone(), symbol: symbol.clone(), line_group })
         })
         .collect();
-    on.sort_unstable_by_key(|mark| mark.placed.id);
+    on.sort_by_key_erased(|mark| mark.placed.id);
     on
 }
 
 /// The sketches on sheet `sheet`: its own, and its views' (drawn through their view).
 fn sketches_on(d: &Drawing, sheet: u64) -> Vec<&Arc<SheetSketch>> {
     let mut on: Vec<_> = d.sketches.iter().filter(|record| d.sketch_sheet(record) == Some(sheet)).collect();
-    on.sort_unstable_by_key(|record| record.id);
+    on.sort_by_key_erased(|record| record.id);
     on
 }
 
 fn fills_on(d: &Drawing, sheet: u64) -> Vec<&Arc<SketchFill>> {
-    let on: BTreeSet<_> = sketches_on(d, sheet).into_iter().map(|sketch| sketch.id).collect();
+    let on: BTreeSet<_> = sketches_on(d, sheet).into_iter().map(|sketch| sketch.id).collect_btree_set();
     let mut fills: Vec<_> = d.fills.iter().filter(|fill| on.contains(&fill.sketch)).collect();
-    fills.sort_unstable_by_key(|fill| fill.id);
+    fills.sort_by_key_erased(|fill| fill.id);
     fills
 }
 
@@ -4904,7 +4907,7 @@ fn uses_centre_strokes(record: &Annotation) -> bool {
 /// scanning the host model only when the view has an automatic centre-marks rule.
 fn fresh_centre_marks(s: &Session, d: &Drawing, view: u64, frame: Option<ViewFrame>) -> Vec<Mark> {
     let Some(frame) = frame else { return Vec::new() };
-    let frames = BTreeMap::from([(view, (frame, Vec2::ZERO))]);
+    let frames = solidcraft_geom::btree_map_from([(view, (frame, Vec2::ZERO))]);
     let automatic = d.view(view).is_some_and(|v| v.centre_marks.is_some()) && crate::drawing_view::unsupported_centre_view(d, view).is_none();
     let shown = if automatic {
         let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
@@ -5090,7 +5093,7 @@ impl Cache {
         let mut over = held.saturating_sub(most);
         if over > 0 && sources > 0 {
             let mut views: Vec<_> = self.views.values_mut().collect();
-            views.sort_by_key(|entry| entry.serial);
+            views.sort_by_key_erased(|entry| entry.serial);
             for entry in views {
                 if over == 0 {
                     break;
@@ -5234,7 +5237,7 @@ impl Cache {
     /// What sheet `record` of `d`, holding the views `on` ([`views_on`]), is assembled from now.
     fn inputs(&self, d: &Drawing, record: &Sheet, on: &[(u64, DrawnView, Vec2)]) -> Inputs {
         let serial = |id: &u64| self.views.get(id).map_or(0, |e| e.serial);
-        let ids: BTreeSet<_> = on.iter().map(|(id, _, _)| *id).collect();
+        let ids: BTreeSet<_> = on.iter().map(|(id, _, _)| *id).collect_btree_set();
         let marks = d.centre_marks.iter().filter(|mark| ids.contains(&mark.view)).cloned().collect();
         let lines = d.centre_lines.iter().filter(|line| ids.contains(&line.view)).cloned().collect();
         let circles = d.centre_circles.iter().filter(|circle| ids.contains(&circle.view)).cloned().collect();
@@ -5388,11 +5391,11 @@ impl Cache {
         keep: impl Fn(Option<&DimensionEntry>) -> bool,
     ) -> Vec<Annotation> {
         let fresh = on.iter().filter(|(id, view, _)| self.fresh(*id, state, view));
-        let serials: BTreeMap<u64, u64> = fresh.filter_map(|(id, ..)| self.views.get(id).map(|e| (*id, e.serial))).collect();
+        let serials: BTreeMap<u64, u64> = fresh.filter_map(|(id, ..)| self.views.get(id).map(|e| (*id, e.serial))).collect_btree_map();
         // An ordinate set laid out to keep off other views that have moved or changed since, or among a
         // paper of another size, is read again: its own sheet's (`on` may hold several sheets').
         let near = all_neighbours(d, &self.boxes(on));
-        let centre_keys: BTreeMap<u64, ViewCentreKey> = serials.keys().map(|&id| (id, ViewCentreKey::of(d, id))).collect();
+        let centre_keys: BTreeMap<u64, ViewCentreKey> = serials.keys().map(|&id| (id, ViewCentreKey::of(d, id))).collect_btree_map();
         let current = |record: &Annotation, serial: u64| {
             let kept_off = match record {
                 Annotation::Dimension(r) if keeps_off_views(r) => near.get(&r.view).map_or(&[][..], Vec::as_slice),
@@ -5534,12 +5537,12 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
     let fills = fills_on(&d, sheet);
     let (source, context) = cache.sketch_inputs(&s.doc, &d);
     let stale_sketches = sketches.iter().filter(|record| !cache.fresh_sketch(record.id, &source, &context)).map(|record| record.id).collect();
-    let kept: BTreeSet<u64> = d.sketches.iter().map(|record| record.id).collect();
+    let kept: BTreeSet<u64> = d.sketches.iter().map(|record| record.id).collect_btree_set();
     cache.sketches.retain(|id, _| kept.contains(id));
     let stale_fills = fills.iter().filter(|fill| !cache.fresh_fill(fill.id, &source, &context)).map(|fill| fill.id).collect();
-    let kept: BTreeSet<_> = d.fills.iter().map(|fill| fill.id).collect();
+    let kept: BTreeSet<_> = d.fills.iter().map(|fill| fill.id).collect_btree_set();
     cache.fills.retain(|id, _| kept.contains(id));
-    let kept: BTreeSet<_> = d.fills.iter().map(|fill| fill.sketch).collect();
+    let kept: BTreeSet<_> = d.fills.iter().map(|fill| fill.sketch).collect_btree_set();
     cache.fill_regions.retain(|id, _| kept.contains(id));
     let stale = on.iter().filter(|(id, view, _)| !cache.fresh(*id, &state, view)).map(|(id, ..)| *id).collect();
     let out_of_date = cache.stale_dimensions(&d, &on, &state, &lettering, revision);
@@ -5725,8 +5728,9 @@ fn provider_marks(
     states: &[ViewState],
     dimensions: &gdt::DimensionLines,
 ) -> (Vec<Mark>, BTreeMap<u64, Vec<Mark>>) {
-    let fresh: BTreeSet<_> = on.iter().filter(|(id, view, _)| s.drawing_scenes.fresh(*id, state, view)).map(|(id, ..)| *id).collect();
-    let frames: BTreeMap<_, _> = placed.iter().filter(|(id, _)| fresh.contains(id)).map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect();
+    let fresh: BTreeSet<_> = on.iter().filter(|(id, view, _)| s.drawing_scenes.fresh(*id, state, view)).map(|(id, ..)| *id).collect_btree_set();
+    let frames: BTreeMap<_, _> =
+        placed.iter().filter(|(id, _)| fresh.contains(id)).map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect_btree_map();
     // A view drawing another configuration or placement is never scanned; its rule reports why.
     let automatic = frames
         .keys()
@@ -5808,7 +5812,7 @@ fn provider_marks(
             group.why = Some(why.into());
         }
     }
-    groups.sort_by_key(|group| (matches!(group.kind, ObjectKind::CentreLine), group.object));
+    groups.sort_by_key_erased(|group| (matches!(group.kind, ObjectKind::CentreLine), group.object));
     (groups, updates)
 }
 /// How long one [`step`] draws a picture's bands: about half a frame at 60 Hz, so the window keeps
@@ -6135,7 +6139,7 @@ impl ViewJob {
         // The view's dimensions and notes through its new frame, taken in the same swap as its lines.
         let frame = drawn.frame.map(|frame| (frame, ticket.resolved.line_group.value));
         let dimensions = dimensions_on(&drawing, std::iter::once(ticket.view));
-        let frames = drawn.frame.map(|frame| BTreeMap::from([(ticket.view, (frame, Vec2::ZERO))])).unwrap_or_default();
+        let frames = drawn.frame.map(|frame| solidcraft_geom::btree_map_from([(ticket.view, (frame, Vec2::ZERO))])).unwrap_or_default();
         let centre_marks = if drawn.frame.is_some() { marks::centre_groups(from, &drawing, &frames, Some(&shown)) } else { Vec::new() };
         let centre_strokes = marks::centre_strokes(&centre_marks);
         // `from` is the session the view draws from (its row's copy, or the design when the row can't be
@@ -6385,7 +6389,7 @@ fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], 
 /// never read their records, as that would make the copy; their jobs do.
 fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
     let sessions = ViewSessions::new(s);
-    on.iter().filter(|(_, view, _)| sessions.choice(view).evaluates()).map(|(id, ..)| *id).collect()
+    on.iter().filter(|(_, view, _)| sessions.choice(view).evaluates()).map(|(id, ..)| *id).collect_btree_set()
 }
 
 /// Brings the cache to `d`, the drawing open, and `state`, before anything reads or draws from it:
@@ -6468,7 +6472,8 @@ fn set_waiting_dimensions(
     let cache = &s.drawing_scenes;
     let frame = |view: u64| cache.views.get(&view).and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
     let near = all_neighbours(d, &cache.boxes(on));
-    let centre_strokes: BTreeMap<u64, Vec<(Vec2, Vec2)>> = cache.views.iter().map(|(&id, e)| (id, centre_strokes_for_view(s, d, id, e))).collect();
+    let centre_strokes: BTreeMap<u64, Vec<(Vec2, Vec2)>> =
+        cache.views.iter().map(|(&id, e)| (id, centre_strokes_for_view(s, d, id, e))).collect_btree_map();
     let shape = |view: u64| {
         let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
         let strokes = centre_strokes.get(&view).map_or(&[][..], Vec::as_slice);
@@ -6753,7 +6758,7 @@ fn finish_picture(s: &mut Session, done: PictureDone) -> bool {
 fn keep_pixels(s: &mut Session, view: u64, source: u64, pixels: Pixels) {
     let cache = &mut s.drawing_scenes;
     let Some(entry) = cache.views.get_mut(&view) else { return };
-    let drawn: BTreeSet<u64> = pictures_of(&entry.drawn).map(|p| p.source).collect();
+    let drawn: BTreeSet<u64> = pictures_of(&entry.drawn).map(|p| p.source).collect_btree_set();
     entry.pixels.retain(|source, _| drawn.contains(source));
     entry.pixels.insert(source, pixels);
     cache.serial += 1;
@@ -6820,7 +6825,7 @@ fn live_scene_drawings(s: &Session) -> BTreeSet<u64> {
             let drawing = owners.next()?;
             owners.next().is_none().then_some(drawing.id)
         })
-        .collect()
+        .collect_btree_set()
 }
 
 /// Release a closed tile's world states and in-flight work, keeping the existing bounded

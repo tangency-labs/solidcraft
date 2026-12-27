@@ -16,6 +16,7 @@ use crate::model::Sketch;
 #[cfg(feature = "solver-profiling")]
 use crate::profiling::{self, Phase};
 use crate::union_find::{find, union};
+use solidcraft_geom::sort::SliceSort as _;
 
 #[cfg(test)]
 #[path = "redundancy_tests.rs"]
@@ -209,7 +210,7 @@ fn classify_rows(j: &Mat, owner: &[usize], block_count: usize, support: Option<u
                 }
             }
         }
-        by.sort_unstable();
+        by.sort_erased();
     }
     (dependent, by)
 }
@@ -280,7 +281,7 @@ pub fn determined_by(sk: &Sketch, ci: usize) -> Vec<usize> {
     let mut lifted = super::lifted_pose(sk, &lay, &x);
     let (_, by) = dependent_blocks(sk, &lay, &sub, &vars, &mut x, lifted.as_deref_mut(), Some(sub.len().saturating_sub(1)));
     let mut out: Vec<usize> = by.iter().filter_map(|k| sub.get(*k).and_then(|(b, _)| block_constraint(b))).collect();
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     out
 }

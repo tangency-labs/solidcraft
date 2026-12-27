@@ -9,6 +9,7 @@ use crate::{
     tool_form::{Content, Field},
 };
 use serde_json::{Map, Value, json};
+use solidcraft_engine::geom::CollectJsonMap as _;
 use solidcraft_engine::{Sel, doc::FeatureKind};
 
 #[derive(Clone, Debug)]
@@ -242,7 +243,7 @@ fn fill_plate(params: &mut Value, inspect: &Value, generated: &mut Option<Value>
             }
         }
     } else if let Some(m) = params.as_object_mut() {
-        let chamfer: Map<String, Value> = CHAMFERS.iter().map(|k| ((*k).to_string(), json!("0 mm"))).collect();
+        let chamfer: Map<String, Value> = CHAMFERS.iter().map(|k| ((*k).to_string(), json!("0 mm"))).collect_json_map();
         let mut plate = sides;
         if let Some(p) = plate.as_object_mut() {
             p.insert("thickness".into(), json!("10 mm"));

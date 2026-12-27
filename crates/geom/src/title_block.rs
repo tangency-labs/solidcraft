@@ -19,6 +19,7 @@
 //! line covers it.
 
 use serde::{Deserialize, Serialize};
+use solidcraft_math::SliceSort as _;
 
 use crate::Aabb2;
 use crate::cell::{self, CellAlign, Content, Fit, Format, PaperText, Part, Source, is_snake_case};
@@ -437,8 +438,8 @@ impl TitleBlockLayout {
             across.extend([a.y, b.y].into_iter().filter(|y| *y != min.y && *y != max.y).map(|y| (y, a.x, b.x)));
             down.extend([a.x, b.x].into_iter().filter(|x| *x != min.x && *x != max.x).map(|x| (x, a.y, b.y)));
         }
-        across.sort_by(|p, q| q.0.total_cmp(&p.0).then(p.1.total_cmp(&q.1)));
-        down.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        across.sort_by_erased(|p, q| q.0.total_cmp(&p.0).then(p.1.total_cmp(&q.1)));
+        down.sort_by_erased(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
         let line = |a, b| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: self.cell_line_mm, pattern: None };
         items.extend(joined(&across).into_iter().map(|(y, x0, x1)| line(Vec2::new(x0, y), Vec2::new(x1, y))));
         items.extend(joined(&down).into_iter().map(|(x, y0, y1)| line(Vec2::new(x, y0), Vec2::new(x, y1))));

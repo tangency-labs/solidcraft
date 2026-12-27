@@ -42,6 +42,7 @@
 //! position as well, it goes beside or above the title block when that holds it larger than
 //! the sheet's centre does (#29386).
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -952,7 +953,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let descendants: Vec<u64> = s.drawing(EDIT)?.with_projected(&BTreeSet::from([id])).into_iter().filter(|v| *v != id).collect();
+    let descendants: Vec<u64> = s.drawing(EDIT)?.with_projected(&solidcraft_geom::btree_set_from([id])).into_iter().filter(|v| *v != id).collect();
     let apart = found.exploded.is_some() || found.pose.is_some() || found.overlays.is_some() || found.configuration.is_some();
     if apart || set.visual_style.is_some() || set.reference_style.is_some() || set.linked.is_some() || set.shows.is_some() {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
@@ -1493,7 +1494,7 @@ fn position_result(s: &Session, sessions: &mut ViewSessions, choice: &Choice, po
         Pose::Study(at) => match at.drawn(&s.doc.assembly.studies) {
             Some((m, step)) => {
                 // Each joint it keys once, as `motion.play` lists them.
-                let keyed: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect();
+                let keyed: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect_btree_set();
                 (keyed.into_iter().collect(), Some(StudyStepResult { id: m.id, name: m.name.clone(), step }))
             }
             None => (Vec::new(), None),

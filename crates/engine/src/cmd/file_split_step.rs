@@ -2,6 +2,7 @@
 //! part file, each assembly node as a design that `component.insert_design`s its children. Bodies
 //! owned directly by an assembly node stay in that assembly file alongside the child links.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -738,7 +739,7 @@ fn save_assembly(
         })
         .collect();
     // Stable order: by child component id, then transform bits.
-    placements.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| format!("{:?}", a.1).cmp(&format!("{:?}", b.1))));
+    placements.sort_by_erased(|a, b| a.0.cmp(&b.0).then_with(|| format!("{:?}", a.1).cmp(&format!("{:?}", b.1))));
 
     for (child, transform, occ_name) in placements {
         let file = child_files.get(&child).ok_or_else(|| EngineError::Other(format!("split: no file for component {child}")))?;

@@ -1,3 +1,4 @@
+use crate::sort::CollectBTree as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1553,7 +1554,7 @@ fn apply(
             }
             // A height in a gap between the admitted ones snaps to the nearer.
             let height = resolve_bottom_height(&bottom_height_ranges(layout, registry, shown)?, height).unwrap_or(height);
-            let members: BTreeSet<_> = layout.sections.iter().filter(|s| shown(s)).flat_map(|s| s.tabs.iter().cloned()).collect();
+            let members: BTreeSet<_> = layout.sections.iter().filter(|s| shown(s)).flat_map(|s| s.tabs.iter().cloned()).collect_btree_set();
             for target in layout.sections.iter_mut().filter(|s| shown(s)) {
                 target.size.height = height;
             }

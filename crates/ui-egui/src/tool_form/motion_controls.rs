@@ -1,6 +1,7 @@
 //! Shared rendering for time series, keyframes and playback controls.
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::Transport;
 
@@ -120,7 +121,7 @@ pub(super) fn key_strip(ui: &mut egui::Ui, keys: &[u32], total: u32, now: u32, t
     // One diamond per pixel column: a study keyed at every step has several keys to a pixel, and
     // drew thousands of diamonds over each other at every frame while it played.
     let mut columns: Vec<i32> = keys.iter().map(|s| x(*s).round() as i32).collect();
-    columns.sort_unstable();
+    columns.sort_erased();
     columns.dedup();
     for q in columns.into_iter().map(|c| pos2(c as f32, r.center().y)) {
         p.add(egui::Shape::convex_polygon(

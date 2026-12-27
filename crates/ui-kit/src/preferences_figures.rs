@@ -286,7 +286,7 @@ fn paint_view_background(p: &Painter, rect: Rect, radius: f32, [top, bottom]: [C
         })
         .chain([rect.top(), rect.center().y, rect.bottom()])
         .collect();
-    rows.sort_by(f32::total_cmp);
+    crate::sort::f32_total(&mut rows);
     rows.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     let mut mesh = egui::Mesh::default();
     for (i, &y) in rows.iter().enumerate() {

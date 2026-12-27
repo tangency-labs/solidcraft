@@ -8,6 +8,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+use solidcraft_geom::CollectBTree as _;
 mod airfoil;
 pub mod at_work;
 pub mod blend;
@@ -2262,7 +2263,7 @@ fn export_step_bodies(
     let names = names.map(|(names, _)| names);
     let mut resolved = std::collections::BTreeMap::new();
     if let Some(names) = names {
-        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect_btree_map();
         for (body, wanted) in names {
             let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
             let placed = bodies.get(index).ok_or(IoError::Empty)?;

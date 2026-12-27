@@ -29,7 +29,7 @@ pub fn split_edges(brep: &Brep, at: &[(u32, f64)], eval: &impl RecordEval) -> Re
     let mut source: Vec<u32> = Vec::with_capacity(brep.edges.len() + at.len());
     let mut pieces: Vec<Vec<(u32, [f64; 2])>> = Vec::with_capacity(brep.edges.len());
     for (e, (edge, ts)) in brep.edges.iter().zip(cuts.iter_mut()).enumerate() {
-        ts.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut *ts);
         ts.dedup();
         let curve = if ts.is_empty() { None } else { Some(eval.curve(edge.parameters()).map_err(|_| Invalid("a split edge's curve"))?) };
         let [a, b] = edge.interval;

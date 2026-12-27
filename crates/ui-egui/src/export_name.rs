@@ -5,6 +5,7 @@
 //! An empty template uses the export's default name; `{body}` chooses the body explicitly.
 //! The Send to Slicer file name preference names the file a slicer is sent the same way ([`sent`]).
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use solidcraft_engine::doc::metadata::{Owner, keys};
@@ -120,7 +121,7 @@ pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> St
 /// The name of the body group that holds exactly `bodies`, counting the groups inside it; the
 /// outermost one when a group holds nothing but another.
 fn group_of<'a>(groups: &'a [BrowserGroup], bodies: &[String]) -> Option<&'a str> {
-    let wanted: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+    let wanted: BTreeSet<&str> = bodies.iter().map(String::as_str).collect_btree_set();
     if wanted.is_empty() {
         return None;
     }

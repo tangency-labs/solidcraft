@@ -11,6 +11,7 @@
 //!
 //! How folders and the automatic component fold combine is in `timeline_fold`.
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
@@ -158,7 +159,7 @@ pub(crate) fn spans(ids: &[u64], folders: &[TimelineGroup], joints: &HashMap<Obj
         }
     }
     let mut by_depth: Vec<(usize, ObjectId, Option<ObjectId>)> = folders.iter().filter_map(|g| kept(&g.id).map(|(p, d)| (d, g.id, p))).collect();
-    by_depth.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    by_depth.sort_by_erased(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     for (_, id, parent) in &by_depth {
         if let (Some(parent), Some((lo, hi))) = (parent, run.get(id).copied()) {
             let entry = run.entry(*parent).or_insert((lo, hi));
@@ -188,7 +189,7 @@ fn build(
             Span { id: *id, start, end: stop, joints: joints.get(id).map_or(0, Vec::len), children: build(Some(*id), stop, children, run, joints) }
         })
         .collect();
-    out.sort_by_key(|s| (s.start, s.start == s.end, s.id));
+    out.sort_by_key_erased(|s| (s.start, s.start == s.end, s.id));
     out
 }
 

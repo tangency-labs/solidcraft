@@ -1,4 +1,5 @@
 //! Window-scoped presentation of completed sketch edits; orchestration owns event delivery.
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use egui::{Rect, Ui};
@@ -114,7 +115,7 @@ fn notice_band(safe: Rect, size: egui::Vec2, obstacles: &[Rect], gap: f32) -> Re
     }
     let mut bottoms = vec![safe.bottom()];
     bottoms.extend(obstacles.iter().take(32).map(|obstacle| obstacle.top() - gap).filter(|bottom| bottom.is_finite() && *bottom <= safe.bottom()));
-    bottoms.sort_by(|a, b| b.total_cmp(a));
+    bottoms.sort_by_erased(|a, b| b.total_cmp(a));
     bottoms.dedup();
     for bottom in bottoms {
         if bottom - size.y < safe.top() {

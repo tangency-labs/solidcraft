@@ -1,4 +1,5 @@
 //! Bounded wavefront work, stepped one complete pass at a time by the image host.
+use solidcraft_geom::SliceSort as _;
 use std::{
     sync::{
         Arc, Mutex,
@@ -603,7 +604,7 @@ impl Device {
                 exact.push(tuple)
             }
         }
-        exact.sort_unstable();
+        exact.sort_erased();
         exact.dedup();
         for p in records {
             let bytes = p.as_chunks::<4>().0;

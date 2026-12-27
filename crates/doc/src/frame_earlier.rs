@@ -38,6 +38,7 @@
 //! is fitted, so its tool stops at its line's end there, as a T-junction's does.
 //! Earlier tubes and their copies are only read, never changed.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cad_values::{Region2, Vec2, Vec3};
@@ -195,7 +196,7 @@ pub fn earlier_tools(
                 None => {
                     let mut all: Vec<usize> = (0..source.points.len()).collect();
                     let length = |k: &usize| source.segments.get(*k).map_or(0.0, |(_, a, b)| a.dist(*b));
-                    all.sort_by(|j, k| length(k).total_cmp(&length(j)));
+                    all.sort_by_erased(|j, k| length(k).total_cmp(&length(j)));
                     all
                 }
             };

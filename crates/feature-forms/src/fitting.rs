@@ -3,6 +3,7 @@
 //! at the same parameters, or to the nearest point of the patch where no fit passes that way.
 use super::{Cage, Result, bad};
 use cad_values::Vec3;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::form_services::form_subdivision::{converged_limit, crease_limit, smooth_limit};
@@ -194,10 +195,11 @@ fn at(points: &[Vec3], i: usize) -> Result<Vec3> {
 impl super::Net<'_> {
     /// [`Cage::limit_vertices`] of an all-quad net with its points at `points`.
     pub(super) fn limit_vertices(&self, points: &[Vec3], topology: &super::Topology) -> Result<Vec<Vec3>> {
-        let sharp_edges: BTreeSet<_> = self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| super::key(c.edge[0], c.edge[1])).collect();
-        let sharp_vertices: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect();
-        let edge_values: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (super::key(c.edge[0], c.edge[1]), c.sharpness)).collect();
-        let vertex_values: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        let sharp_edges: BTreeSet<_> =
+            self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| super::key(c.edge[0], c.edge[1])).collect_btree_set();
+        let sharp_vertices: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect_btree_set();
+        let edge_values: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (super::key(c.edge[0], c.edge[1]), c.sharpness)).collect_btree_map();
+        let vertex_values: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect_btree_map();
         // The creases at each point, in their order, for its corner fan.
         let mut edge_creases_at = vec![Vec::new(); points.len()];
         for (i, crease) in self.edge_creases.iter().enumerate() {
@@ -334,7 +336,7 @@ impl super::Net<'_> {
         if used.len() > 256 || faces.is_empty() {
             return Err(bad("corner fan budget exceeded"));
         }
-        let ids: BTreeMap<_, _> = used.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let ids: BTreeMap<_, _> = used.iter().enumerate().map(|(i, &v)| (v, i)).collect_btree_map();
         let points = used.into_iter().map(|v| at(points, v)).collect::<Result<Vec<_>>>()?;
         let faces = faces.into_iter().map(|f| f.iter().map(|v| ids[v]).collect()).collect();
         let edge_creases = edges
@@ -562,8 +564,9 @@ impl Cage {
             return Ok(Vec::new());
         }
         // A smaller sharpness decays: the limit surface is smooth there.
-        let creased: BTreeSet<_> = self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| super::key(c.edge[0], c.edge[1])).collect();
-        let pinned: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect();
+        let creased: BTreeSet<_> =
+            self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| super::key(c.edge[0], c.edge[1])).collect_btree_set();
+        let pinned: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect_btree_set();
         // Each point's root corners, by the next point along the root.
         let mut corners = vec![BTreeMap::new(); self.points.len()];
         for (root, face) in self.faces.iter().enumerate() {

@@ -1014,7 +1014,7 @@ fn names<E: serde::de::Error>(m: &Map<String, Value>) -> Result<Option<StringLis
     match m.get("bodies") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            let p = Value::Object(Map::from_iter([("bodies".to_string(), v.clone())]));
+            let p = Value::Object(solidcraft_geom::json_map_from([("bodies".to_string(), v.clone())]));
             match crate::params::string_list("file.export", &p, "bodies") {
                 Ok(list) => Ok(Some(StringList(list))),
                 Err(crate::EngineError::BadParams { msg, .. }) => Err(refuse(msg)),

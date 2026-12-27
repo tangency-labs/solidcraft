@@ -1114,8 +1114,8 @@ impl Sort {
     pub fn apply<T>(self, items: &mut [T], key: impl Fn(&T) -> &str) {
         match self {
             Sort::Listed => {}
-            Sort::Ascending => items.sort_by(|a, b| natural_cmp(key(a), key(b))),
-            Sort::Descending => items.sort_by(|a, b| natural_cmp(key(b), key(a))),
+            Sort::Ascending => crate::sort::by(items, |a, b| natural_cmp(key(a), key(b))),
+            Sort::Descending => crate::sort::by(items, |a, b| natural_cmp(key(b), key(a))),
         }
     }
 }

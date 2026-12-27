@@ -1,5 +1,6 @@
 //! A snapshot's internal consistency: what [`super::Snapshot::validate`] checks.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use super::{Body, Bounds, Knots, Snapshot, Surface};
@@ -11,7 +12,7 @@ fn check(ok: bool, why: impl FnOnce() -> String) -> Result {
 }
 
 pub(super) fn snapshot(s: &Snapshot) -> Result {
-    let materials: BTreeSet<&str> = s.materials.iter().map(|m| m.name.as_str()).collect();
+    let materials: BTreeSet<&str> = s.materials.iter().map(|m| m.name.as_str()).collect_btree_set();
     let mut names = BTreeSet::new();
     for b in &s.bodies {
         check(names.insert(b.name.as_str()), || format!("two bodies are named `{}`", b.name))?;

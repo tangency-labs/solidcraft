@@ -193,7 +193,7 @@ impl Hierarchy {
             return Err(bad("select 1..256 faces of one four-sided interior region"));
         }
         let source = self.skin_layout()?;
-        let selected: BTreeSet<_> = faces.iter().copied().collect();
+        let selected: BTreeSet<_> = faces.iter().copied().collect_btree_set();
         if selected.len() != faces.len() || selected.iter().any(|&id| source.faces.get(id).is_none_or(Vec::is_empty)) {
             return Err(bad("select distinct active faces to erase and fill"));
         }
@@ -203,7 +203,7 @@ impl Hierarchy {
             .enumerate()
             .filter_map(|(cell, owner)| owner.filter(|id| selected.contains(id)).map(|_| cell))
             .take(MAX_FILL_CELLS + 1)
-            .collect();
+            .collect_btree_set();
         if cells.is_empty() || cells.len() > MAX_FILL_CELLS {
             return Err(bad("the selected Erase and Fill region exceeds its evaluator cell budget"));
         }
@@ -289,7 +289,8 @@ impl Hierarchy {
         let rims = cage.boundary_loops_where(|cell| skin.owners.get(cell).is_some_and(Option::is_some))?;
         // The boundary routine refuses shared or branching rim vertices.
         // A saved first corner therefore identifies one whole opening.
-        let openings: BTreeMap<_, _> = rims.iter().enumerate().flat_map(|(index, rim)| rim.iter().map(move |&vertex| (vertex, index))).collect();
+        let openings: BTreeMap<_, _> =
+            rims.iter().enumerate().flat_map(|(index, rim)| rim.iter().map(move |&vertex| (vertex, index))).collect_btree_map();
         let closes_skin = rims.len() == self.quad_cap_faces().count();
         let mut occupied = BTreeSet::new();
         self.quad_caps()
@@ -585,9 +586,9 @@ struct PickedRims {
 
 fn picked_rims(cage: &Cage, layout: &Layout, edges: &[[usize; 2]], vertices: &[usize]) -> Result<PickedRims> {
     let mut segments = BTreeSet::new();
-    let mut points: BTreeSet<_> = vertices.iter().copied().collect();
+    let mut points: BTreeSet<_> = vertices.iter().copied().collect_btree_set();
     if !points.is_empty() {
-        let visible: BTreeSet<_> = layout.faces.iter().flatten().copied().collect();
+        let visible: BTreeSet<_> = layout.faces.iter().flatten().copied().collect_btree_set();
         if !points.is_subset(&visible) {
             return Err(bad("pick visible logical rim points"));
         }
@@ -629,7 +630,7 @@ fn free_rim_sides(
     max_sides: usize,
     original_only: bool,
 ) -> Result<Vec<FreeRimSide>> {
-    let next: BTreeMap<_, _> = pairs(rim).collect();
+    let next: BTreeMap<_, _> = pairs(rim).collect_btree_map();
     let mut covered = BTreeSet::new();
     let mut sides = BTreeMap::new();
     for (edge, path) in &layout.paths {
@@ -713,7 +714,7 @@ fn missing_disk(
         .copied()
         .find(|&id| owners.get(id) == Some(&None))
         .ok_or_else(|| bad("this free rim has no retained material to fill"))?;
-    let mut boundary: BTreeSet<_> = pairs(rim).map(|(a, b)| (b, a)).collect();
+    let mut boundary: BTreeSet<_> = pairs(rim).map(|(a, b)| (b, a)).collect_btree_set();
     let mut pending = vec![start];
     let mut cells = BTreeSet::new();
     let mut vertices = BTreeSet::new();

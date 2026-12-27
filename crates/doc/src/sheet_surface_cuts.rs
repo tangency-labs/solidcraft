@@ -43,6 +43,8 @@
 //! several pieces says nothing of it: every piece is as much the sheet as any other.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::BTreeSet;
@@ -543,7 +545,7 @@ fn coplanar_flat_panel_wall(
             _ => None,
         })
         .collect();
-    candidates.sort_unstable();
+    candidates.sort_erased();
     candidates.dedup();
     if candidates.is_empty() {
         return false;
@@ -935,7 +937,7 @@ impl Near {
                 out.extend(self.cells.get(&(x + dx, y + dy)).into_iter().flatten());
             }
         }
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
         Some(out)
     }
@@ -1773,7 +1775,7 @@ fn roots01(c: &[f64]) -> Vec<f64> {
             let mut stops = vec![0.0];
             stops.extend(roots01(&derivative(c)));
             stops.push(1.0);
-            stops.sort_by(f64::total_cmp);
+            solidcraft_geom::sort_f64(&mut stops);
             let mut out = Vec::new();
             for w in stops.windows(2) {
                 let &[mut lo, mut hi] = w else { continue };
@@ -1886,7 +1888,7 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
                 t => center.y + radius * (start + sweep * t).det_sin(),
             };
             let count_stops = |stops: &mut [f64]| {
-                stops.sort_by(f64::total_cmp);
+                solidcraft_geom::sort_f64(stops);
                 stops
                     .windows(2)
                     .filter(|w| {
@@ -1944,7 +1946,7 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
             let mut stops = vec![0.0];
             stops.extend(roots01(&plus(&times(&derivative(y), w), &times(y, &derivative(w)), -1.0)));
             stops.push(1.0);
-            stops.sort_by(f64::total_cmp);
+            solidcraft_geom::sort_f64(&mut stops);
             let level = plus(y, w, -p.y);
             let at = |t: f64| if t >= 1.0 { end } else { curve_at(s, &curve, t) };
             stops
@@ -2488,7 +2490,7 @@ fn left(
             .fold(f64::MAX, f64::min)
     };
     let holder = |p: Vec2| (0..left.len()).min_by(|&i, &j| gap(&left[i], p).total_cmp(&gap(&left[j], p)));
-    let held: BTreeSet<usize> = holders.iter().filter_map(|p| holder(*p)).collect();
+    let held: BTreeSet<usize> = holders.iter().filter_map(|p| holder(*p)).collect_btree_set();
     let keep = match held.len() {
         0 => largest(&left, tol),
         1 => held.first().copied().unwrap_or(0),
@@ -3029,7 +3031,7 @@ fn onto_panels(
         if strict && here.is_empty() && bands.is_empty() && untouched(&before, &after, tol) {
             continue;
         }
-        let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
+        let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect_btree_set();
         let others: Vec<usize> = here.iter().copied().filter(|f| !bored.contains(f) && !cs_faces.contains(f)).collect();
         // A wall that leans by so little that it moves no farther across the thickness than the
         // outline's ends are joined within ([`Lean::Slight`]) is square, its faces' outlines one
@@ -3751,7 +3753,7 @@ mod tests {
                 turn += PI;
             }
             stops.push(1.0);
-            stops.sort_by(f64::total_cmp);
+            solidcraft_geom::sort_f64(&mut stops);
             let y_at = |t: f64| match t {
                 t if t <= 0.0 => s.start().y,
                 t if t >= 1.0 => end.y,

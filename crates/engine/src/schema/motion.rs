@@ -1,5 +1,6 @@
 //! Contracts and result types for the commands in `cmd/motion.rs`.
 
+use solidcraft_geom::SliceSort as _;
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -804,7 +805,7 @@ pub(crate) fn parse_study_configs(items: &[Value]) -> Result<Vec<solidcraft_doc:
         };
         out.push(solidcraft_doc::motion::StudyConfigKey { step, config: config.to_string() });
     }
-    out.sort_by_key(|k| k.step);
+    out.sort_by_key_erased(|k| k.step);
     Ok(out)
 }
 
@@ -829,7 +830,7 @@ pub(crate) fn parse_study_params(items: &[Value]) -> Result<Vec<solidcraft_doc::
         };
         out.push(solidcraft_doc::motion::StudyParamKey { step, name: name.to_string(), value });
     }
-    out.sort_by_key(|k| k.step);
+    out.sort_by_key_erased(|k| k.step);
     Ok(out)
 }
 
