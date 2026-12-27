@@ -734,6 +734,27 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
+    offset_picked(b, (&sb, order), picked, at, distance)
+}
+
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, where a point could
+/// name another face that lies there too (#41893). `None` where that order is not known.
+pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<(Body, Vec<usize>)>> {
+    const NAME: &str = "offset faces";
+    if let Some(&face) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{NAME}: no face {face}")));
+    }
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let Some(numbers) = order.as_ref() else { return Ok(None) };
+    let input = crate::offset::with_same_surface(b, faces);
+    let smlib = in_smlib_order(NAME, &input, numbers)?;
+    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(Some)
+}
+
+/// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its
+/// numbering, and `at` the points that picked the faces, where points did.
+fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
+    const NAME: &str = "offset faces";
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
     let apart = solidcore_ops::boolean::kept_so_far();
@@ -751,7 +772,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
             return Ok((moved, picked.input));
         }
     };
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         one_meant(&settled)?;
