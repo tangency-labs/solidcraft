@@ -197,7 +197,7 @@ job (§5.1).
 | `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin | the original planar face | after the manifold check refuses the result | `offset_executive/p2.rs`, `separated_mitre_face` |
 | `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face (or a planar cap of an edge at the vertex) holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::Unsound` (`FaceWithoutArea`, `EdgeWithoutInterval`) | a shell's result, after its difference and the edge clean-up, has a face whose parameter domain has no area (a point, or no width in u or v) or an edge whose parameter interval is empty: closed and manifold, yet no record of it validates (solidcraft#35746: a quarter ring rounded r 3 on its open end, wall 0.5, whose difference leaves a point face on the outer round) | the face's surface kind; nothing for an edge | at the shell's final gate, one pass over the faces' domains and the edges' intervals, no geometry evaluated | `offset_executive/p2.rs`; `topology/brep/validation/soundness.rs`, `empty_parameters` |
+| `OffsetFailure::Unsound` (`FaceWithoutArea`, `EdgeWithoutInterval`) | a shell's result, after its difference and the edge clean-up, has a face whose parameter domain has no area (a point, or no width in u or v) or an edge whose parameter interval is empty: closed and manifold, yet no record of it validates (solidcraft#35746: a quarter ring rounded r 3 on its open end, wall 0.5, whose difference left the outer round a domain of a point until the cavity's merge splits were joined away, #35926) | the face's surface kind; nothing for an edge | at the shell's final gate, one pass over the faces' domains and the edges' intervals, no geometry evaluated | `offset_executive/p2.rs`; `topology/brep/validation/soundness.rs`, `empty_parameters` |
 
 The loop-gap search's own failures are defects, not refusals (class `stage_failed`, status `SM_ERR`): the gaps are in the offset loops the kernel built, so the input is not what fails (#21059).
 
@@ -1251,6 +1251,19 @@ the far side's cavity ending under material whose own inset left none there, a w
 than the one asked for. From the wall at which N1's and N2's insets no longer meet at all
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
+
+**A strip beside an opening that its inset runs backwards** (`eliminated_strip::beside_opening`).
+A plane strip P has a reflex edge with an open face N2, which stays, and a convex edge with a face
+N1, which is inset. From some wall on, P' meets N2's plane past N1', and the cavity built from it
+cuts into the wall of N1. P is then left out where N1' meets the open face, and otherwise the shell
+is refused. Nothing is wrong, though, where the cavity ends short of all of that. What is too much
+is the wedge between N1', P' and N2, cut off by the insets of the faces at the strip's two ends:
+six corners, each of three planes. Where all six lie less than the wall inside one outer side of
+the body, or outside it, the wedge is in that side's wall and the cavity never reaches it
+(`in_an_outer_wall`). The side is a plane face that is inset, has the whole body on its inner side
+and no open face on its plane. The other faces do not matter, so N2 and the outer side may have any
+number of edges (`a_block_open_at_the_side_of_a_slot_keeps_its_walls`,
+`solidcore-ops/tests/shell_slots_meet.rs`).
 
 **Holes in line whose offsets overlap.** Two slots of one width in line grow by the wall
 w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
