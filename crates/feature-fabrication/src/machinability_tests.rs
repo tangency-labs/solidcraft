@@ -209,7 +209,7 @@ fn a_shadow_ray_goes_as_far_as_the_body() {
     assert!(wall > 4.69 && wall < 50.0, "{wall}");
     let ball = far(Some(Surface::Sphere { frame: frame([0.0, 0.0, 0.0]), radius: 40.0 }));
     assert!(ball > 80.0 && ball < 1000.0, "{ball}");
-    let torus = Surface::Torus { frame: frame([0.0, 0.0, 0.0]), major_radius: 5.0, minor_radius: 1.0 };
+    let torus = Surface::Torus { frame: frame([0.0, 0.0, 0.0]), major_radius: 5.0, minor_radius: 1.0, tube_start: 0.0 };
     assert_eq!(far(Some(torus)), f64::INFINITY);
 }
 
