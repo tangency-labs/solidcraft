@@ -779,6 +779,38 @@ fn a_kept_offset_of_a_torus_is_a_torus() {
     assert!((tubes[0] - 23.0).abs() < 1e-3 && (tubes[1] - 25.0).abs() < 1e-3, "{tubes:?}");
 }
 
+/// The seam of a kept offset gives way to the rims it ends on, as any seam does (#41013): a closed
+/// quartic from (0, 0) round (12, 0) and back, smooth where it closes, is extruded 10 and moved 0.5,
+/// one face each time, which meets itself at an upright line. Picked at either end of that line, as
+/// Ruled Surface, Surface Patch and Surface Extend pick, the edge is the rim there.
+#[test]
+fn a_kept_offsets_seam_gives_way_to_its_rims() {
+    use crate::smooth_edges::runs_down_its_face;
+    use crate::surfaces::nearest_rim_edge;
+    use solidcore_ops::eval_curve::ExactCurve;
+    use solidcore_record::{Plane, Seg2, Vec2};
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (at, (x, y)) in p.iter_mut().zip([(0.0, 0.0), (0.0, -5.0), (12.0, 0.0), (0.0, 5.0), (0.0, 0.0)]) {
+        *at = Vec2::new(x, y);
+    }
+    let tube = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Bezier { n: 4, p }]], 0.0, 10.0).unwrap();
+    let kept = offset_surface(&tube, &[0], 0.5, 0.01).unwrap();
+    assert!(kept.face_count() == 1 && kept.record().faces[0].keeps_offset());
+    for (what, body) in [("source", &tube), ("kept", &kept)] {
+        let record = body.record();
+        let seams: Vec<usize> = (0..record.edges.len()).filter(|&e| record.edges[e].uses.len() == 2).collect();
+        let [seam] = seams[..] else { panic!("{what}: one upright line: {seams:?}") };
+        assert!(runs_down_its_face(record, seam), "{what}");
+        let edge = &record.edges[seam];
+        let line = ExactCurve::read(edge.parameters()).unwrap();
+        for t in edge.interval {
+            let end = line.point(t).unwrap();
+            let taken = nearest_rim_edge(record, end, body.size() * 0.05).map(|(_, e)| e);
+            assert!(taken.is_some_and(|e| e != seam), "{what} at {end:?}: {taken:?}");
+        }
+    }
+}
+
 /// The two halves of a turned face, offset, are one surface still: the profile of
 /// [`a_turned_spline_keeps_its_offset_as_its_definition`] turned 0-90 and 90-180 degrees about x,
 /// sewn along the edge they share and moved 0.5, each half kept as its offset. Their definitions
