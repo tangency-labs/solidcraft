@@ -220,14 +220,14 @@ impl<'a> BoreStarts<'a> {
     }
 }
 
-/// The name of a face without what tells the pieces of a split face apart, and without the last
-/// `copies`; with those kept when it doesn't end in them (a face made after its body was copied).
+/// The name of a face without what tells the pieces of a split face apart, and without the
+/// `copies` it ends in. A name that doesn't end in them (a face made after its body was copied)
+/// gets them added, so that it isn't taken for a face of the body copied.
 fn key(name: &FaceName, copies: &[Suffix]) -> String {
     let mut suffixes: Vec<Suffix> = name.suffixes.iter().filter(|s| matches!(s, Suffix::Copy { .. })).cloned().collect();
     if suffixes.ends_with(copies) {
         suffixes.truncate(suffixes.len() - copies.len());
     } else {
-        // Its own name would read as the face of the body copied: it is neither.
         suffixes.extend_from_slice(copies);
     }
     FaceName { base: name.base.clone(), suffixes }.to_string()

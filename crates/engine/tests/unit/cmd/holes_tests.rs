@@ -1383,7 +1383,7 @@ fn a_hole_through_stacked_copies_starts_on_the_same_side_in_each() {
 
 /// A bore through both walls of a tube is a hole in each, both drilled the same way, and the one
 /// left after the other wall is cut off keeps its start, also when the face it starts on is
-/// skimmed (#41973).
+/// skimmed (as built; turned over after that, nothing tells its ends apart) (#41973).
 #[test]
 fn a_hole_through_both_walls_of_a_tube_starts_on_the_drilled_side_of_each() {
     let tube = |z: f64, down: f64| {
