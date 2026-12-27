@@ -284,3 +284,85 @@ fn recorded_body_creation_rebinds_body_name_so_fillet_replays_on_empty_design() 
     assert_eq!(fresh.doc.features.len(), 2);
     assert!(volume_mm3(&mut fresh) > 7000.0 && volume_mm3(&mut fresh) < 8000.0);
 }
+
+#[test]
+fn recorder_strips_view_rebinds_sketch_and_compound_feature_tags() {
+    let mut s = strict_session();
+    // Distractor box and sketch so the recorded resources are named Body2 / Sketch2.
+    s.execute("solid.box", &json!({ "length": 10, "width": 10, "height": 10, "corner": [-40, 0, 0] })).unwrap();
+    s.execute("sketch.create", &json!({ "plane": "XY" })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    s.execute("recorder.start", &json!({})).unwrap();
+    let created = s.execute("solid.box", &json!({ "length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new" })).unwrap();
+    let body = created["created_bodies"][0].as_str().unwrap().to_owned();
+    let box_feat = created["feature"].as_u64().unwrap();
+
+    let sk = s.execute("sketch.create", &json!({ "plane": "XY", "offset": 10 })).unwrap();
+    let sk_name = sk["name"].as_str().unwrap().to_owned();
+    assert_eq!(sk_name, "Sketch2");
+    s.execute("sketch.point", &json!({ "point": [10, 10], "id": "pt1" })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.hole", &json!({ "body": &body, "sketch": &sk_name, "points": ["pt1"], "diameter": 6, "depth": 10 })).unwrap();
+    s.execute("recorder.stop", &json!({})).unwrap();
+
+    let expected_vol = 30.0 * 20.0 * 10.0 - std::f64::consts::PI * 3.0 * 3.0 * 10.0;
+    let recorded_vol = {
+        let m = s.execute("inspect.measure", &json!({ "bodies": [&body] })).unwrap();
+        m["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    assert!((recorded_vol - expected_vol).abs() < 5.0, "recorded={recorded_vol} expected={expected_vol}");
+
+    let ts = s.recorder.emit_typescript();
+    assert!(ts.contains("const sketch1 = step2.name ?? \"Sketch2\";"), "{ts}");
+    assert!(ts.contains("sketch: sketch1"), "{ts}");
+
+    // Preflight passes cleanly and replay on an empty design matches volume exactly.
+    let pre = s.execute("recorder.preflight", &json!({ "source": &ts })).unwrap();
+    assert_eq!(pre["ok"], true, "{pre:?}");
+    let mut fresh = strict_session();
+    fresh.execute("recorder.replay", &json!({ "source": &ts })).unwrap();
+    assert!((volume_mm3(&mut fresh) - recorded_vol).abs() < 1e-3);
+
+    // Compound `|` topology tag rebinding rewrites every bound `F<id>:` segment, and
+    // transient `view` tab ids are stripped from `sketch.create*` parameters.
+    let mut compound_rec = crate::recorder::Recorder::default();
+    compound_rec.start(None, None, None, false);
+    let box_step_spec = crate::find_command("solid.box").unwrap();
+    let sketch_create_spec = crate::find_command("sketch.create").unwrap();
+    let fillet_step_spec = crate::find_command("solid.fillet").unwrap();
+    compound_rec.note_command(
+        box_step_spec,
+        &json!({ "length": 10, "width": 10, "height": 10 }),
+        &json!({ "created_bodies": ["Body3"], "feature": box_feat }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    compound_rec.note_command(
+        sketch_create_spec,
+        &json!({ "plane": "XY", "offset": 10, "view": 7 }),
+        &json!({ "name": "Sketch2" }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    let compound_tag = format!("F{box_feat}:+z|F{box_feat}:-x");
+    compound_rec.note_command(
+        fillet_step_spec,
+        &json!({ "body": "Body3", "edges": [compound_tag], "radius": 1 }),
+        &json!({}),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    let compound_ts = compound_rec.emit_typescript();
+    assert!(!compound_ts.contains("view:"), "transient view param leaked:\n{compound_ts}");
+    assert!(compound_ts.contains("`F${step1.feature}:+z|F${step1.feature}:-x`"), "{compound_ts}");
+}

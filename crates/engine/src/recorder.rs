@@ -53,8 +53,11 @@ pub struct RecordedStep {
     /// TypeScript binds created bodies to local variables instead of hardcoding `Body3`.
     pub created_bodies: Vec<String>,
     /// Feature id created by this command (from `reply.feature`), used so emitted TypeScript
-    /// rebinds topology face/edge tags like `F6:+z` to `` `F${step1.feature}:+z` ``.
+    /// rebinds topology face/edge tags like `F6:+z` and `F6:+z|F6:-x`.
     pub created_feature: Option<u64>,
+    /// Sketch name created by this command (from `reply.name` on `sketch.create*`), used so
+    /// emitted TypeScript rebinds `sketch: "Sketch2"` when replayed on a different design.
+    pub created_sketch: Option<String>,
     /// Stable undo snapshot id created by this command, if it pushed an undo step.
     pub undo_step_id: Option<StepId>,
 }
@@ -248,7 +251,7 @@ impl Recorder {
             self.bump();
             return;
         }
-        let cleaned = clean_params(given_params);
+        let cleaned = clean_params(spec.id, given_params);
         if serde_json::to_string(&cleaned).is_ok_and(|s| s.len() > MAX_STEP_PARAMS_BYTES) {
             return;
         }
@@ -258,6 +261,9 @@ impl Recorder {
         self.next_id = self.next_id.saturating_add(1);
         let created_bodies = extract_created_bodies(reply);
         let created_feature = reply.get("feature").and_then(Value::as_u64);
+        let created_sketch = matches!(spec.id, "sketch.create" | "sketch.create3d")
+            .then(|| reply.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+            .flatten();
         self.steps.push(RecordedStep {
             id,
             enabled: true,
@@ -267,6 +273,7 @@ impl Recorder {
             params: cleaned,
             created_bodies,
             created_feature,
+            created_sketch,
             undo_step_id,
         });
         self.bump();
@@ -290,18 +297,20 @@ impl Recorder {
         let _ = writeln!(out);
         let bindable: BTreeSet<&'static str> = script_api::script_commands().into_iter().collect();
 
-        // Collect all body names and `F<id>:` topology references used by later steps so we bind
-        // newly created bodies and feature ids to local variables (`step1`, `body1`). That way a
-        // script recorded on a populated design replays cleanly on an empty or different design.
+        // Collect all body names, sketch names, and `F<id>:` topology references used by later
+        // steps so we bind newly created resources to local variables (`step1`, `body1`, `sketch1`).
         let mut referenced_bodies = BTreeSet::new();
+        let mut referenced_sketches = BTreeSet::new();
         let mut referenced_features = BTreeSet::new();
         for step in &enabled {
             collect_referenced_bodies(&step.params, &mut referenced_bodies);
+            collect_referenced_sketches(&step.params, &mut referenced_sketches);
             collect_referenced_features(&step.params, &mut referenced_features);
         }
 
         let mut bindings = EmitBindings::default();
         let mut next_body_var: usize = 1;
+        let mut next_sketch_var: usize = 1;
 
         for (i, step) in enabled.iter().enumerate() {
             if i > 0 {
@@ -320,8 +329,9 @@ impl Recorder {
             let to_bind_bodies: Vec<(usize, &String)> =
                 step.created_bodies.iter().enumerate().filter(|(_, name)| referenced_bodies.contains(name.as_str())).collect();
             let bind_feature = step.created_feature.filter(|fid| referenced_features.contains(fid));
+            let bind_sketch = step.created_sketch.as_ref().filter(|name| referenced_sketches.contains(name.as_str()));
 
-            if to_bind_bodies.is_empty() && bind_feature.is_none() {
+            if to_bind_bodies.is_empty() && bind_feature.is_none() && bind_sketch.is_none() {
                 let _ = writeln!(out, "{call};");
             } else {
                 let step_var = format!("step{step_num}");
@@ -335,6 +345,13 @@ impl Recorder {
                     let fallback = serde_json::to_string(body_name).unwrap_or_else(|_| "\"Body1\"".to_owned());
                     let _ = writeln!(out, "const {var} = {step_var}.created_bodies?.[{idx}] ?? {fallback};");
                     bindings.body_vars.insert(body_name.clone(), var);
+                }
+                if let Some(sketch_name) = bind_sketch {
+                    let var = format!("sketch{next_sketch_var}");
+                    next_sketch_var = next_sketch_var.saturating_add(1);
+                    let fallback = serde_json::to_string(sketch_name).unwrap_or_else(|_| "\"Sketch1\"".to_owned());
+                    let _ = writeln!(out, "const {var} = {step_var}.name ?? {fallback};");
+                    bindings.sketch_vars.insert(sketch_name.clone(), var);
                 }
             }
         }
@@ -387,13 +404,14 @@ fn is_replay_context_command(id: &str) -> bool {
     )
 }
 
-/// Strip transient live-gesture flags from recorded parameters.
-fn clean_params(raw: &Value) -> Value {
+/// Strip transient UI/gesture flags from recorded parameters.
+fn clean_params(cmd_id: &str, raw: &Value) -> Value {
+    let strip_view = matches!(cmd_id, "sketch.create" | "sketch.create3d" | "sketch.edit" | "drawing.sketch.create" | "drawing.sketch.edit");
     match raw {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                if k == "live" {
+                if k == "live" || (strip_view && k == "view") {
                     continue;
                 }
                 out.insert(k.clone(), v.clone());
@@ -508,10 +526,33 @@ fn format_ts_key(key: &str) -> String {
 #[derive(Default)]
 struct EmitBindings {
     body_vars: BTreeMap<String, String>,
+    sketch_vars: BTreeMap<String, String>,
     feature_vars: BTreeMap<u64, String>,
 }
 
-/// Parse a topology face/edge tag like `"F6:+z"` into `(6, "+z")`.
+fn collect_referenced_sketches(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k == "sketch"
+                    && let Some(s) = v.as_str()
+                {
+                    out.insert(s.to_owned());
+                } else {
+                    collect_referenced_sketches(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_referenced_sketches(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse one topology segment like `"F6:+z"` into `(6, "+z")`.
 fn split_feature_tag(s: &str) -> Option<(u64, &str)> {
     let rest = s.strip_prefix('F')?;
     let (digits, suffix) = rest.split_once(':')?;
@@ -525,8 +566,10 @@ fn split_feature_tag(s: &str) -> Option<(u64, &str)> {
 fn collect_referenced_features(value: &Value, out: &mut BTreeSet<u64>) {
     match value {
         Value::String(s) => {
-            if let Some((fid, _)) = split_feature_tag(s) {
-                out.insert(fid);
+            for part in s.split('|') {
+                if let Some((fid, _)) = split_feature_tag(part) {
+                    out.insert(fid);
+                }
             }
         }
         Value::Array(arr) => {
@@ -541,6 +584,27 @@ fn collect_referenced_features(value: &Value, out: &mut BTreeSet<u64>) {
         }
         _ => {}
     }
+}
+
+/// Rewrite every bound `F<id>:<suffix>` segment inside a single or compound (`|`) topology tag.
+fn rewrite_feature_tag(s: &str, feature_vars: &BTreeMap<u64, String>) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::new();
+    for (idx, part) in s.split('|').enumerate() {
+        if idx > 0 {
+            out.push('|');
+        }
+        if let Some((fid, suffix)) = split_feature_tag(part)
+            && let Some(step_var) = feature_vars.get(&fid)
+        {
+            changed = true;
+            let escaped = escape_ts_template(suffix);
+            let _ = write!(out, "F${{{step_var}.feature}}:{escaped}");
+        } else {
+            out.push_str(&escape_ts_template(part));
+        }
+    }
+    changed.then(|| format!("`{out}`"))
 }
 
 fn escape_ts_template(s: &str) -> String {
@@ -569,11 +633,8 @@ fn format_ts_params(value: &Value, bindings: &EmitBindings) -> String {
 fn format_ts_value(value: &Value, bindings: &EmitBindings, indent_step: Option<usize>, depth: usize) -> String {
     match value {
         Value::String(s) => {
-            if let Some((fid, suffix)) = split_feature_tag(s)
-                && let Some(step_var) = bindings.feature_vars.get(&fid)
-            {
-                let escaped = escape_ts_template(suffix);
-                return format!("`F${{{step_var}.feature}}:{escaped}`");
+            if let Some(rewritten) = rewrite_feature_tag(s, &bindings.feature_vars) {
+                return rewritten;
             }
             serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
         }
@@ -630,6 +691,12 @@ fn format_ts_field(key: &str, value: &Value, bindings: &EmitBindings, indent_ste
     if is_single_body_key(key)
         && let Some(name) = value.as_str()
         && let Some(var) = bindings.body_vars.get(name)
+    {
+        return var.clone();
+    }
+    if key == "sketch"
+        && let Some(name) = value.as_str()
+        && let Some(var) = bindings.sketch_vars.get(name)
     {
         return var.clone();
     }
