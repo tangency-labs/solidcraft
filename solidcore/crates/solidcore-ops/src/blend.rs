@@ -94,7 +94,7 @@ use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    watching_seams_to_clear, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -6343,6 +6343,9 @@ fn blend_routes(
         // over the face, or (tangency-labs/solidcraft#18424) a wall whose foot is left open,
         // ending on the picked edge where the face narrows to a point (the edge of the
         // narrowing face picked alone is refused so).
+        // (#41081) A chamfer over a post is refused as past its faces with none of its edge kept,
+        // where the post stands between its contact line and the edge: that is so of the part
+        // with the post only. One too wide for the part itself has no wall planned.
         Err(refused)
             if matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
@@ -6354,7 +6357,9 @@ fn blend_routes(
                     Error::FaceClosesToPoint { .. }
                         | Error::NoRoom
                         | Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
+                            why: Some(
+                                RoomReason::RunsIntoMaterial | RoomReason::OverflowKeepsNothing
+                            ),
                             ..
                         }
                 ) =>
@@ -11258,6 +11263,8 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    /// The outlines on the face of what covers some of those: the blend is not open over them.
+    pub aside_feet: Vec<solidcore_record::Region2>,
     /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
     pub unopened: bool,
     /// The lids of the holes that something standing beside them covers in part.
@@ -11351,6 +11358,11 @@ pub fn raised_ordered(
                         };
                         (plane, solidcore_convert::record_region2(region))
                     })
+                    .collect(),
+                aside_feet: raised
+                    .aside_feet
+                    .iter()
+                    .map(solidcore_convert::record_region2)
                     .collect(),
                 unopened: raised.unopened,
                 covered: raised
@@ -14257,7 +14269,9 @@ fn chamfer_sides_impl_in(
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
-/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too,
+/// end must not cost the chamfer its setback (solidcraft#38020). Where no such seam was met
+/// ([`watching_seams_to_clear`]) that run is left out, as it would only be refused again after
+/// the same proofs (solidcraft#41144). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
@@ -14284,7 +14298,8 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
-    let refused = match attempt() {
+    let (first, seam_to_clear) = watching_seams_to_clear(&attempt);
+    let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
@@ -14292,12 +14307,14 @@ fn held_or_one_offset<T>(
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
-    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
-        Ok(built) => return Ok(built),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e);
+    if seam_to_clear {
+        match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Err(_) => {}
         }
-        Err(_) => {}
     }
     let note = crate::session::note();
     let code = crate::session::code_now();
