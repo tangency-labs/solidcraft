@@ -1880,6 +1880,35 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     picked
 }
 
+/// The dropdown [`super::segmented`] shows when its words don't fit side by side. Like a segment,
+/// an option picked again counts, and option `n` answers to `targets[n]` too. Tokens: the dropdown's.
+pub(super) fn dropdown_in_place_of_segments(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], targets: &[&str]) -> bool {
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let row = label(ui).to_string();
+    let mut picked = false;
+    let mut restore_focus = false;
+    let trigger = dropdown_menu(ui, id, text, |ui| {
+        for (index, option) in options.iter().enumerate() {
+            let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
+            picked |= response.clicked();
+            // Non-pointer activation does not trigger the popup's click-to-close.
+            if response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {
+                ui.close();
+                restore_focus = true;
+            }
+            for target in std::iter::once(format!("dialog:{row}:{option}")).chain(targets.get(index).map(|target| (*target).to_string())) {
+                solidcraft_ui_registry::publish_target(&target, response.rect);
+            }
+        }
+    });
+    note_choice_width(ui, options.iter().copied(), 0.0);
+    if restore_focus {
+        trigger.request_focus();
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    picked
+}
+
 /// [`dropdown`] over a long list, its options under group headings, that opens with its current
 /// choice in the middle of its view, the options on either side of it shown ([`dropdown`] always
 /// opens at the top of its list). `headings` puts a heading over the option at its index; headings
@@ -1916,6 +1945,7 @@ pub fn dropdown_grouped(ui: &mut Ui, id: &str, selected: &mut usize, options: &[
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(was_open, open));
+    note_choice_width(ui, options.iter().copied(), 0.0);
     trigger
 }
 
@@ -2277,7 +2307,7 @@ fn cell_editor_frame(
         .hint_text(solidcraft_ui_text::tr_label(hint))
         .font(if frame { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) })
         .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-        .text_color(if invalid { t.form_error } else { t.form_ink })
+        .text_color(if invalid { t.error_ink() } else { t.form_ink })
         .clip_text(true);
     let editor = if reserve > 0.0 {
         let inset = cell_inset.round() as i8;
@@ -2404,10 +2434,13 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
     let (ctx, enabled) = (ui.ctx().clone(), ui.is_enabled());
     let focus_color = solidcraft_theme::TabAccent::number_focus_color(ui);
     let area = Container::new(&ctx, Surface::Popup).area(id.with("wide")).fixed_pos(rect.min).constrain(true).order(egui::Order::Foreground);
+    // An imported theme's fill may be translucent. The editor lies over other cells, so it is
+    // painted as that fill looks on the dialog body, which its error text is chosen for.
+    let popup_background = solidcraft_theme::composite(t.control_fill, t.dialog_body.to_opaque());
     let shown = area.show(&ctx, |ui| {
         ui.visuals_mut().selection.stroke.color = focus_color;
         let frame = Container::popup_frame(ui.style())
-            .fill(t.control_fill)
+            .fill(popup_background)
             .stroke(egui::Stroke::NONE)
             .corner_radius(t.control_radius)
             .inner_margin(0.0)
@@ -2428,7 +2461,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                             .corner_radius(t.control_radius),
                     )
                     .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-                    .text_color(if invalid { t.form_error } else { t.form_ink });
+                    .text_color(if invalid { t.error_ink_over(popup_background) } else { t.form_ink });
                 let mut response = ui.add(editor);
                 // The area's first frame is a sizing pass that disables its widgets, and egui
                 // takes the focus from a disabled one: hand it straight back.
@@ -2451,10 +2484,11 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                 publish(ui, &response, egui::Role::TextInput);
                 let (text, error) = note;
                 if !text.is_empty() {
+                    let ink = if error { t.error_report_ink_over(popup_background) } else { t.form_dim };
                     ui.add_space(t.space_2);
                     ui.horizontal(|ui| {
                         ui.add_space(inset);
-                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if error { t.form_error } else { t.form_dim })).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(ink)).wrap());
                     });
                     ui.add_space(t.space_2);
                 }
