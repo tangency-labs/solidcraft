@@ -26323,6 +26323,8 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
             .unwrap();
         end_parted(h, bore)
     };
+    // the hole across takes all of the lower edge of that end
+    let end_edge = |h: f64| end_parted(h, x_cylinder(5.0, 13.4, 7.2, 1.0, 20.0));
     // the tip of a drill over a thin pin in the pocket
     let drilled = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -26382,7 +26384,7 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 52] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 54] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -26507,6 +26509,12 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
             false,
         ),
         (
+            "a hole's end, its edge taken by a hole",
+            &end_edge,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
             "a hole's end parted by a slot, under it",
             &end_slot,
             &[1.0],
@@ -26521,6 +26529,12 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         (
             "a hole's end parted by a hole, under it",
             &end_bore,
+            &[1.0],
+            true,
+        ),
+        (
+            "a hole's end, its edge taken by a hole, under it",
+            &end_edge,
             &[1.0],
             true,
         ),

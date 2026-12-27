@@ -1540,6 +1540,15 @@ impl Deck {
         self.is_between() && self.sides(p, tol).contains(&Some(!self.solid))
     }
 
+    /// Whether it would take `p` too, by all that is known of it. Where `p` is not taken, it has an
+    /// end before that, which none of its faces goes on to (a cross hole has taken all of the edge
+    /// between the two).
+    fn may_go_past(&self, p: Point3, tol: f64) -> bool {
+        let within = |&side: &Option<bool>| side == Some(self.solid);
+        self.sides(p, tol).iter().all(within)
+            && self.tapers.iter().all(|t| t.signed_distance(p) < -tol)
+    }
+
     /// Whether nothing of the `wall`, an upright cone, comes out from under it: a hole still covers
     /// all of it at the new plane, `depth` over the old one, or a post, no higher than the moved
     /// faces, none of it at the old one.
@@ -2041,8 +2050,8 @@ struct Told<'a> {
 /// At the first edge of the moved faces that way it is as they are just before it (the solid, if one
 /// of them is there) if that edge is not one of the deck's. If it is, there is the solid past a hole
 /// and past the foot of a post, and the void past the end of a post that goes no higher than the
-/// moved faces; it can be either where the post runs out level, and where nothing tells whether the
-/// edge is one of the deck's. Where there is no such edge there is the void. From there back, each
+/// moved faces; it can be either where the post runs out level, where nothing tells whether the
+/// edge is one of the deck's, and where a hole would go on past it ([`Deck::may_go_past`]). Where there is no such edge there is the void. From there back, each
 /// of the `walls` under the deck has the void before it and the solid behind: for certain one that
 /// is beside the moved faces elsewhere and ends no lower than the wall asked about, at `height` over
 /// the old plane (one that ends lower may have ended at a step before that wall); any other may, or
@@ -2078,6 +2087,9 @@ fn can_be(
         },
         Some((_, Some(true))) => solid = true,
         Some((_, None)) => return Ok([true; 2]),
+        Some((_, Some(false))) if !deck.solid && deck.may_go_past(from + way * far, m.tol) => {
+            return Ok([true; 2]);
+        }
         Some((_, Some(false))) if deck.solid => {
             for &f in m.picked {
                 solid = solid || point_on_face(k, b, f, from + way * (0.5 * far), m.tol)?.is_some();
