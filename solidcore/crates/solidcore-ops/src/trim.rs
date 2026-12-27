@@ -1036,10 +1036,11 @@ pub fn trim_faces_by_curves(
     keep_picked(Body::new(cut), &lines, points, pick_tolerance)
 }
 
-/// A copy of `body` with each face cut along its own `chains`, as [`trim_faces_by_curves`] cuts
-/// it, and every piece kept: its history says which face each piece is of, so a caller that takes
-/// some away goes by the face, not by a point another sheet of the body may hold too. A solid stays
-/// one, proved as any other operation's result is.
+/// A copy of `body` with each face cut along its own `chains` (the face by its place in the body's
+/// list of faces, [`Body::own_order`], which its record may number otherwise), as
+/// [`trim_faces_by_curves`] cuts it, and every piece kept: its history says which face each piece is
+/// of, so a caller that takes some away goes by the face, not by a point another sheet of the body
+/// may hold too. A solid stays one, proved as any other operation's result is.
 ///
 /// # Errors
 /// As [`trim_faces_by_curves`], but for its points; [`Error::NotSolidBecause`] for a solid that is
@@ -2388,13 +2389,13 @@ mod tests {
     #[test]
     fn a_solid_with_a_face_cut_is_proved_solid() {
         let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-        let (record, order) = cube.to_record().unwrap();
-        let top = (0..record.faces.len())
-            .find(|&f| {
-                let d = cube.face_distances(&order, f, &[[5.0, 5.0, 10.0]]).unwrap();
-                d.first().copied().flatten().is_some_and(|d| d < 1e-9)
-            })
-            .unwrap();
+        // the face by its place in the body's list, which the record numbers its own way
+        let list = cube.own_order();
+        let at_top = |f: &usize| {
+            let d = cube.face_distances(&list, *f, &[[5.0, 5.0, 10.0]]);
+            d.unwrap()[0].is_some_and(|d| d < 1e-9)
+        };
+        let top = (0..list.faces.len()).find(at_top).unwrap();
         let line = Curve::Line {
             start: [4.0, 0.0, 10.0],
             end: [4.0, 10.0, 10.0],
