@@ -113,7 +113,9 @@
 //!   turning back (`touch_between`), and that touch is where the edge's two faces carry the old
 //!   vertex, `trim_extended_edge` ends the curve there. Neither the two places where a dip
 //!   within the tolerance crosses the offset nor the place where another neighbour's extension
-//!   stops is the corner. Solidcore-native, no fork commit.
+//!   stops is the corner. A curve the solve gives only those two places for, each a touch by
+//!   itself, stays within the tolerance between them, and the touch there counts too (#41702).
+//!   Solidcore-native, no fork commit.
 //! - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the
 //!   wall collapses and the face beyond a collapsed round is tangent to one of the curve's
 //!   faces along an original edge T, `trim_extended_edge` ends the curve where T's offset
@@ -4648,7 +4650,7 @@ fn runs_along_plane(
 /// Not upstream (#40370): where `curve` touches `surface` (over `domain`) between `ends` (each a
 /// parameter and the surface's parameters there), a stretch on which it stays within `tol` of
 /// the surface: it comes up to the surface, or dips through it, and turns back. `None` where
-/// it does not: it runs along the surface, or crosses it and goes on.
+/// it does not: it runs along the surface, crosses it and goes on, or dips past `tol`.
 ///
 /// Along the curve, its height over the surface changes at the sine of the angle between them.
 /// Where that sine has one sign at one end and the other at the other, it is zero between: the
@@ -4723,7 +4725,10 @@ fn touch_between(
             // the two ends stand off to one side of it
             let size = p_lo.max_dimension();
             let off = |h: f64| !within_contact_tol((h - height).abs(), 0.0, size);
-            let touch = (h_lo - height) * (h_hi - height) > 0.0 && off(h_lo) && off(h_hi);
+            let touch = (h_lo - height) * (h_hi - height) > 0.0
+                && off(h_lo)
+                && off(h_hi)
+                && height.abs() <= tol;
             return Ok(touch.then_some(point));
         }
         if (sine > 0.0) == (s_hi > 0.0) {
@@ -8258,6 +8263,7 @@ impl OffsetGeometryCreation {
                 // Note that the adjacent surface intersection overrides tangent intersections
                 // Test the solutions to see if they are not nearly tangent.
                 face_solutions.push((solutions.len(), solutions.len()));
+                let mut grazes: Vec<(f64, Point2)> = Vec::new();
                 for sol in sols2.as_slice() {
                     // Not upstream (WR-495): a curve that lies on the surface all the way
                     // (the exact circle on a neighbour's offset plane, its one coincident
@@ -8350,7 +8356,19 @@ impl OffsetGeometryCreation {
                         if let Some(range) = face_solutions.last_mut() {
                             range.1 = solutions.len();
                         }
+                    } else if sol.solution_type == SolutionType::SingleValue {
+                        grazes.push((sol.start.param(0)?, uv));
                     }
+                }
+                // Not upstream (#41702): the two places where a dip within the tolerance crosses
+                // the surface, each read as a touch above, hold one touch between them (below).
+                // The solve may give that one too, between the two
+                grazes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for apart in [1, 2] {
+                    let pairs = grazes.iter().zip(grazes.iter().skip(apart));
+                    stretches.extend(
+                        pairs.map(|(&lo, &hi)| (ext_surface, ext_domain, tol_3d, [lo, hi])),
+                    );
                 }
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
@@ -15965,6 +15983,25 @@ mod tests {
         assert!(touch(&within, -0.4, 0.9).is_none());
         let shallow = over_the_plane(9e-6, 0.0, false);
         assert!(touch(&shallow, -1.0, 1.0).is_none());
+    }
+
+    /// solidcraft#41702: between the two places where a curve dips through the plane there is a
+    /// touch as long as the dip is within the tolerance: at 0.9 of it, not at 1.1.
+    #[test]
+    fn a_dip_past_the_tolerance_is_no_touch() {
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let touch = |dip: f64| {
+            let curve = over_the_plane(dip, 1.0 / 3.0, true);
+            let crossing = (6.0 * dip).sqrt();
+            let end = |x: f64| ((1.0 + x) / 2.0, Point2::new(x, 0.0));
+            let ends = [end(-crossing), end(crossing)];
+            touch_between(&k, &curve, ends, &plane, &domain, 1e-5).unwrap()
+        };
+        assert!(touch(9e-6).unwrap().x.abs() < 1e-12);
+        assert!(touch(1.1e-5).is_none());
     }
 
     /// solidcraft#16806: a curve that crosses a surface on a cubic passes through it. The cubic
