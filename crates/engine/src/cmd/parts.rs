@@ -59,10 +59,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
         .params(
-            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | washer | set_screw | dowel_pin | \
+            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | hex_nut_flange | washer | set_screw | dowel_pin | \
          parallel_pin_unhardened | bearing | \
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
-         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer, iso_4035, iso_2338 | \
+         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer, iso_4035, iso_4161, iso_2338 | \
          wood_screw | tee_nut); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, else the largest that fits it, \"parts.hole_size\" asks the same); \
          length? (mm, inch parts too; screws, bolts, set screws, pins, wood screws; a tee nut's overall height, one of its size's; default a standard length near 2.5 d, a tee nut's lowest height); \
@@ -120,6 +120,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
     ("hex_nut_thin", "Thin hex nut", "ISO 4035"),
+    ("hex_nut_flange", "Hex flange nut", "ISO 4161"),
     ("washer", "Plain washer", "ISO 7089"),
     ("washer_narrow", "Plain washer, narrow series", "ISO 7092 / DIN 433"),
     ("spring_washer", "Spring washer", "DIN 127"),
@@ -155,6 +156,8 @@ const FAMILY_ALIASES: &[(&str, &str)] = &[
     ("narrow_washer", "washer_narrow"),
     ("din_127", "spring_washer"),
     ("iso_4035", "hex_nut_thin"),
+    ("iso_4161", "hex_nut_flange"),
+    ("flange_nut", "hex_nut_flange"),
     ("iso_2338", "parallel_pin_unhardened"),
 ];
 
@@ -319,6 +322,22 @@ const HEX_BOLT: [(&str, f64, f64); 14] = [
     ("M24", 36.0, 15.0),
     ("M30", 46.0, 18.7),
 ];
+
+/// ISO 4161, the hexagon nut with flange: (size, across flats s, height m, flange diameter dc, flange edge thickness c).
+/// The largest s, m and dc the standard allows, as the other nuts have, and its smallest c.
+const FLANGE_NUT: [(&str, f64, f64, f64, f64); 8] = [
+    ("M5", 8.0, 5.0, 11.8, 1.0),
+    ("M6", 10.0, 6.0, 14.2, 1.1),
+    ("M8", 13.0, 8.0, 17.9, 1.2),
+    ("M10", 15.0, 10.0, 21.8, 1.5),
+    ("M12", 18.0, 12.0, 26.0, 1.8),
+    ("M14", 21.0, 14.0, 29.9, 2.1),
+    ("M16", 24.0, 16.0, 34.5, 2.4),
+    ("M20", 30.0, 20.0, 42.8, 3.0),
+];
+
+/// How steeply a flange nut's flange rises from its edge to the hexagon: the middle of ISO 4161's 15 to 25 degrees.
+const FLANGE_SLOPE: f64 = 20.0;
 
 /// ISO 4032: (size, across flats s, height m).
 const HEX_NUT: [(&str, f64, f64); 14] = [
@@ -1337,6 +1356,9 @@ enum Shape {
     /// A cylinder down −z with a socket in its top (set screw), or plain (pin). `foot` is what its
     /// tip looks like: flat, rounded (a pin), or a cone or a dog point (a set screw's).
     Rod { d: f64, pitch: Option<f64>, len: f64, socket: Option<(f64, f64)>, foot: Foot },
+    /// A hexagon nut on a round flange (ISO 4161), z 0…m: the flange is `c` thick at its edge, `flange` across, and
+    /// rises to the hexagon at [`FLANGE_SLOPE`]. Only the hexagon's free end is chamfered.
+    FlangeNut { d: f64, pitch: f64, s: f64, m: f64, flange: f64, c: f64 },
     /// A tee nut: a flange of diameter `flange` and thickness `c` on z 0…c, a barrel down −z to
     /// an overall height `h`, and a bore of the thread's diameter through both.
     TeeNut { d: f64, pitch: f64, barrel: f64, flange: f64, c: f64, h: f64 },
@@ -1476,6 +1498,11 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, s, m) = HEX_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4032"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
+        }
+        "hex_nut_flange" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let &(_, s, m, flange, c) = FLANGE_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).ok_or_else(|| need("ISO 4161"))?;
+            Shape::FlangeNut { d, pitch, s, m, flange, c }
         }
         "hex_nut_thin" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
@@ -1759,16 +1786,16 @@ fn revolve_profile(s: &mut Session, segs: &[Seg], op: &str, body_name: Option<&s
 
 /// A hex nut's face chamfer: `width` off the face, down to the wall at 20 degrees, on both faces.
 /// A width of 0 leaves the nut square.
-fn nut_chamfer(s: &mut Session, af: f64, height: f64, width: f64) -> Result<()> {
+fn nut_chamfer(s: &mut Session, af: f64, height: f64, width: f64, both: bool) -> Result<()> {
     let (w, r_hex) = (width.max(0.0), af / 3.0_f64.sqrt());
     if w <= 0.0 {
         return Ok(());
     }
     let drop = w * 20.0_f64.to_radians().det_tan();
-    let loops = vec![
-        vec![Seg::Line(vec![(r_hex - w, height), (r_hex, height - drop), (r_hex, height)])],
-        vec![Seg::Line(vec![(r_hex, drop), (r_hex, 0.0), (r_hex - w, 0.0)])],
-    ];
+    let mut loops = vec![vec![Seg::Line(vec![(r_hex - w, height), (r_hex, height - drop), (r_hex, height)])]];
+    if both {
+        loops.push(vec![Seg::Line(vec![(r_hex, drop), (r_hex, 0.0), (r_hex - w, 0.0)])]);
+    }
     revolve_loops(s, &loops, "cut", None)
 }
 
@@ -1906,6 +1933,7 @@ fn threaded(family: &str) -> bool {
             | "hex_bolt"
             | "hex_nut"
             | "hex_nut_thin"
+            | "hex_nut_flange"
             | "set_screw"
             | "set_screw_cone"
             | "set_screw_dog"
@@ -1958,6 +1986,7 @@ fn modeled_turns(family: &str, sh: &Shape) -> Option<(f64, f64)> {
         }
         Shape::Rod { pitch: Some(p), len, .. } => Some((len, p)),
         Shape::Nut { pitch: Some(p), m, .. } => Some((m, p)),
+        Shape::FlangeNut { pitch, m, .. } => Some((m, pitch)),
         Shape::TeeNut { pitch, h, .. } => Some((h, pitch)),
         // ISO 7379's thread is the size the shoulder is named by, and it is cut at the tip.
         Shape::Shoulder { thread, thread_length, .. } => metric(&format!("M{thread}")).map(|(_, p)| (thread_length, p)),
@@ -2141,7 +2170,7 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
         Shape::Nut { d, pitch, s: af, m, chamfer } => {
             hex(s, af, 0.0, m, "new", body_name)?;
             cyl(s, d, -1.0, m + 1.0, "cut")?;
-            nut_chamfer(s, af, m, chamfer)?;
+            nut_chamfer(s, af, m, chamfer, true)?;
             if let Some(p) = pitch {
                 thread(s, mode, (d, p), Vec3::new(d / 2.0, 0.0, m / 2.0), Vec3::new(d / 2.0, 0.0, 0.1 * m), None, false)?;
             }
@@ -2225,6 +2254,17 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
         }
         Shape::Ring { d_in, d_out, h } => {
             revolve(s, &[(d_in / 2.0, 0.0), (d_out / 2.0, 0.0), (d_out / 2.0, h), (d_in / 2.0, h)], "new", body_name)?;
+        }
+        // The flange first, up to where its slope is well inside the hexagon; then the hexagon, which starts inside the
+        // flange, so that no two of their faces lie in one plane.
+        Shape::FlangeNut { d, pitch, s: af, m, flange, c } => {
+            let (rim, inside) = (flange / 2.0, 0.45 * af);
+            let top = c + (rim - inside) * FLANGE_SLOPE.to_radians().det_tan();
+            revolve(s, &[(0.0, 0.0), (rim, 0.0), (rim, c), (inside, top), (0.0, top)], "new", body_name)?;
+            hex(s, af, c / 2.0, m, "join", None)?;
+            cyl(s, d, -1.0, m + 1.0, "cut")?;
+            nut_chamfer(s, af, m, nut_face_chamfer(af), false)?;
+            thread(s, mode, (d, pitch), Vec3::new(d / 2.0, 0.0, m / 2.0), Vec3::new(d / 2.0, 0.0, 0.1 * m), None, false)?;
         }
         // One outline: the bore's wall, the barrel down to the foot, the flange's underside out to
         // its rim, and its top back to the bore. The thread is on the bore, flange and barrel, and
@@ -2356,6 +2396,13 @@ fn family_sizes(id: &str) -> Vec<Value> {
             .collect(),
         "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
         "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
+        "hex_nut_flange" => FLANGE_NUT
+            .iter()
+            .map(|r| {
+                let (d, pitch) = metric(r.0).unzip();
+                json!({"size": r.0, "d": d, "pitch": pitch, "across_flats": r.1, "height": r.2, "flange_diameter": r.3, "flange_thickness": r.4})
+            })
+            .collect(),
         "hex_nut_thin" => ISO_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
         "washer" => WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
         "washer_narrow" => NARROW_WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
@@ -2506,6 +2553,7 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "hex_bolt" => "ISO 4017",
         "hex_nut" => "ISO 4032",
         "hex_nut_thin" => "ISO 4035",
+        "hex_nut_flange" => "ISO 4161",
         "washer" => "ISO 7089",
         "washer_narrow" => "ISO 7092",
         "set_screw" => "ISO 4026",
@@ -2573,6 +2621,7 @@ fn label(family: &str) -> &'static str {
         "set_screw" | "set_screw_gost" | "set_screw_cone" | "set_screw_dog" => "Set Screw",
         "dowel_pin" | "dowel_pin_gost" | "parallel_pin_unhardened" => "Dowel Pin",
         "hex_nut_thin" | "hex_nut_thin_gost" => "Thin Hex Nut",
+        "hex_nut_flange" => "Flange Nut",
         "washer_large_gost" => "Large Washer",
         "washer_narrow" => "Narrow Washer",
         "hex_cap_screw_inch" => "Hex Cap Screw",
@@ -6029,6 +6078,7 @@ mod tests {
             ("washer_uss", "1/2", "5/8"),
             ("wood_screw", "4", "5"),
             ("tee_nut", "M6", "M8"),
+            ("hex_nut_flange", "M6", "M20"),
         ] {
             let mut s = Session::default();
             let part = run(&mut s, "parts.insert", json!({"family": family, "size": size}));
@@ -6337,6 +6387,51 @@ mod tests {
         assert!(s.execute("parts.resize", &json!({"component": comp, "length": 12})).is_err());
         let mut bad = Session::default();
         assert!(bad.execute("parts.insert", &json!({"family": "tee_nut", "size": "M12"})).is_err());
+    }
+
+    /// Every ISO 4161 flange nut (#42071) has the table's flange, hexagon and height, and exactly the volume that those
+    /// give: worked out here by integrating the hexagon, the flange's slope and the chamfer over an angle of 30 degrees.
+    /// Its flat side seats on the bolt's part, and it is named, numbered, resized and modelled as the other nuts are.
+    #[test]
+    fn a_flange_nut_has_the_sizes_and_the_volume_of_its_table() {
+        let l = run(&mut Session::default(), "parts.library", json!({"family": "iso_4161"}));
+        let rows = l["sizes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 8, "{l}");
+        let slope = 20.0_f64.to_radians().det_tan();
+        for row in rows {
+            let of = |k: &str| row[k].as_f64().unwrap();
+            let (size, d, af, m, dc, c) =
+                (row["size"].as_str().unwrap(), of("d"), of("across_flats"), of("height"), of("flange_diameter"), of("flange_thickness"));
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "hex_nut_flange", "size": size}));
+            let (lo, hi) = bbox(&s, &format!("Flange Nut {size}"));
+            assert!((hi.x - lo.x - dc).abs() < 1e-3, "{size}: {lo:?} {hi:?}");
+            assert!(lo.z.abs() < 1e-6 && (hi.z - m).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+            let corner = af / 3.0_f64.sqrt();
+            let chamfer = corner - 0.12 * af;
+            // The solid's top over the radius `r`, where the hexagon reaches out to `flat`.
+            let top = |r: f64, flat: f64| if r < flat { m - (r - chamfer).max(0.0) * slope } else { c + (dc / 2.0 - r) * slope };
+            let (n, mut want) = (400, 0.0);
+            for a in 0..n {
+                let flat = af / 2.0 / ((f64::from(a) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_6).det_cos();
+                for (from, to) in [(d / 2.0, flat), (flat, dc / 2.0)] {
+                    let step = (to - from) / f64::from(n);
+                    want += (0..n).map(|i| from + (f64::from(i) + 0.5) * step).map(|r| top(r, flat) * r * step).sum::<f64>();
+                }
+            }
+            want *= std::f64::consts::TAU / f64::from(n);
+            let got = volume(&mut s);
+            assert!((got / want - 1.0).abs() < 1e-4, "{size}: {got} mm3 for {want}");
+        }
+        // The nut turns out of its size, keeps its thread, and takes the place of the one that was there.
+        let mut s = Session::default();
+        let r = run(&mut s, "parts.insert", json!({"family": "flange_nut", "size": "M8"}));
+        assert_eq!(part_number(&s, "Flange Nut").as_deref(), Some("ISO 4161 M8"));
+        assert!(s.model.state().threads.iter().any(|t| t.designation.starts_with("M8")), "{:?}", s.model.state().threads);
+        run(&mut s, "parts.resize", json!({"component": r["component"], "size": "M6", "thread": "modeled"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(part_number(&s, "Flange Nut").as_deref(), Some("ISO 4161 M6"));
+        assert!(Session::default().execute("parts.insert", &json!({"family": "hex_nut_flange", "size": "M4"})).is_err());
     }
 
     /// A narrow washer seats on a hole's face as a plain one does, and resizes in place.

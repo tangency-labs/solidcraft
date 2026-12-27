@@ -195,9 +195,19 @@ pub mod form_cage {
         refused("Form radial box")
     }
 
-    /// Refused: no kernel offsets controls.
-    pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
-        refused("Form control offset")
+    /// Refused: no kernel aims a limit offset.
+    pub fn offset_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], count: usize, distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel bounds the aims of a limit offset.
+    pub fn bound_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel offsets a limit surface.
+    pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset")
     }
 
     /// Refused: no kernel measures whether a face's corners lie on one line.
