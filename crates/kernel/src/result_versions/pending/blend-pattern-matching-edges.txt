@@ -1,1 +1,0 @@
-blend: patterned blends skip copies whose edges do not match (#27935)

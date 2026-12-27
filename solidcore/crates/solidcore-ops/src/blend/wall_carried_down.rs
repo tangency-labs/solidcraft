@@ -6,9 +6,10 @@
 //! decides whether it holds and lays out the construction's tools
 //! ([`solidcore::blend::wall_carried_down`], whose note gives the construction); where it holds,
 //! this builds the blend from the kernel's own blends and booleans. A round is built this way
-//! first and nothing else is tried; a chamfer only after every other route has refused it, and
-//! where this does not build either, that refusal stands. In the list below, a chamfer of the
-//! same size stands where a round is named:
+//! first and nothing else is tried (where only the contact point is known to be off the face,
+//! the executives go first: [`When::BlendRefused`]); a chamfer only after every other route has
+//! refused it, and where this does not build either, that refusal stands. In the list below, a
+//! chamfer of the same size stands where a round is named:
 //! - at each touch point, the round of a local model of the three surfaces that meet there,
 //!   which the executives build with its tangent end, kept inside a small wedge;
 //! - everywhere else, what the round takes off the body less everything above the face it rolls
@@ -16,8 +17,8 @@
 //! - the pieces joined, the result checked, and the body takes it.
 
 use solidcore::blend::wall_carried_down::{
-    edge_between, lie_on, marks_of, may_apply, plan, same_volume, stands_upright, Prism, Stroke,
-    TangentEnd, WallCarriedDown,
+    edge_between, lie_on, marks_of, may_apply, plan, plan_off_the_face, same_volume,
+    stands_upright, Prism, Stroke, TangentEnd, WallCarriedDown,
 };
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::math::Vec3;
@@ -226,15 +227,26 @@ fn refusal(plan: &WallCarriedDown, size: f64) -> Error {
     }
 }
 
+/// When [`blend_ending_under_a_wall`] is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    /// Before the executives run: the contact line is under the wall at the touch point.
+    First,
+    /// After the executives refused the round: the contact point is off the face, whatever is
+    /// there ([`plan_off_the_face`]), such as the straight wall that carries on the arc at the
+    /// touch point, or a second boss close by.
+    BlendRefused,
+}
+
 /// (#29160) The blend of `asked`, a round or an equal chamfer as `kind` says, where the event of
 /// the module doc holds: built as that doc says, on a copy of `body` taken before anything else is
 /// tried, and `body` takes the result. The faces the rounds made, by index in the result's face
 /// list, are [`Blended::made`]. A cheap read of `body`'s topology ([`may_apply`]) comes first,
 /// so a round of any other edges costs no copy.
 ///
-/// `None`, `body` untouched, where the event does not hold (the sizes differ, an index is past
-/// the edge list, or the kernel has no plan), and, for a chamfer, where the construction does
-/// not build. Then the blend goes on as before.
+/// `None`, `body` untouched, where the event does not hold as `when` reads it (the sizes differ,
+/// an index is past the edge list, or the kernel has no plan), and, for a chamfer, where the
+/// construction does not build. Then the blend goes on as before.
 ///
 /// # Errors
 /// Once the event holds, `body` untouched: for a round, [`Error::TooLarge`] ([`refusal`])
@@ -248,6 +260,7 @@ pub(super) fn blend_ending_under_a_wall(
     asked: Asked<'_>,
     kind: Blend,
     options: BlendOptions,
+    when: When,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -288,7 +301,11 @@ pub(super) fn blend_ending_under_a_wall(
         let Some(picked) = picked(b, &edge_order, edges) else {
             return Ok(Ok(None));
         };
-        let Some(plan) = plan(k, b, &picked, size)? else {
+        let planned = match when {
+            When::First => plan(k, b, &picked, size)?,
+            When::BlendRefused => plan_off_the_face(k, b, &picked, size)?,
+        };
+        let Some(plan) = planned else {
             return Ok(Ok(None));
         };
         // where the edges to round are in the native edge list, which a copy keeps: the picked

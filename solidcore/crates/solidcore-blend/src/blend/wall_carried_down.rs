@@ -204,10 +204,20 @@ pub struct WallCarriedDown {
     pub carried_on: Vec<(EdgeId, usize)>,
     /// An estimate of the largest radius whose contact line is on its face at every end where
     /// this one's is off it: the least width of the face there, square to the edge up to the
-    /// wall's trace; 0 where a trace gives none. Not shown to build.
+    /// wall's trace; 0 where that trace is not met ([`plan_off_the_face`]). Not shown to build.
     pub fits: f64,
     /// The middle of the picked edge at the end that estimate is for.
     pub at: Point3,
+}
+
+/// Where a contact point off its face counts as the event of the module's note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffTheFace {
+    /// Only where the way to it from the edge meets the trace of the wall at the touch point.
+    UnderThatWall,
+    /// Wherever it is off the face: it may be under another part of the same wall, or off the
+    /// face for a reason of its own.
+    Anywhere,
 }
 
 /// The plan of the round of radius `size` on `edges`; `None` where the event does not hold or
@@ -221,6 +231,32 @@ pub fn plan(
     b: &mut Brep,
     edges: &[EdgeId],
     size: f64,
+) -> Result<Option<WallCarriedDown>> {
+    plan_where(k, b, edges, size, OffTheFace::UnderThatWall)
+}
+
+/// [`plan`] where a contact point is off the face, though the way to it does not meet the trace
+/// of the wall at the touch point: it may be under a face that carries the wall on, or beside a
+/// second wall. The executives build some of these rounds, so this is for one they refused.
+///
+/// # Errors
+/// As [`plan`]'s.
+pub fn plan_off_the_face(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    size: f64,
+) -> Result<Option<WallCarriedDown>> {
+    plan_where(k, b, edges, size, OffTheFace::Anywhere)
+}
+
+/// [`plan`], a contact point off its face counting as `counts` says.
+fn plan_where(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    size: f64,
+    counts: OffTheFace,
 ) -> Result<Option<WallCarriedDown>> {
     if !(size > 0.0 && size.is_finite()) || edges.is_empty() {
         return Ok(None);
@@ -244,6 +280,7 @@ pub fn plan(
         up: ground.up,
         size,
         tol,
+        counts,
     };
     let mut ends = Vec::new();
     let mut carried_on = Vec::new();
@@ -421,19 +458,22 @@ fn leaves_alongside(
     Ok(false)
 }
 
-/// The face's normal, the radius and the distance under which two points are one, as the
-/// plan's tests read them.
+/// The face's normal, the radius, the distance under which two points are one and where a contact
+/// point off the face counts, as the plan's tests read them.
 #[derive(Clone, Copy)]
 struct Contact {
     up: Vec3,
     size: f64,
     tol: f64,
+    counts: OffTheFace,
 }
 
 /// Whether the round's contact point at the point `at` of picked edge `e` (on face `top`, its
-/// side face `side`) is off `top`: `at` moved `size` along `top`, square to the edge and away
-/// from the side face. Where it is, the width of `top` there in that direction up to the
-/// trace of `wall` (0 where the trace is not met); else `None`.
+/// side face `side`) is off `top` under `wall`: `at` moved `size` along `top`, square to the edge
+/// and away from the side face, lies off `top` and the segment to it meets `wall`'s trace before
+/// reaching it. Where it does, the width of `top` there in that direction up to `wall`'s trace;
+/// else `None`, or, where a point off the face counts [anywhere](OffTheFace::Anywhere), the width
+/// up to that trace, 0 where there is none.
 fn runs_under(
     k: &Kernel,
     b: &mut Brep,
@@ -444,7 +484,12 @@ fn runs_under(
     wall: &Trace,
     contact: Contact,
 ) -> Result<Option<f64>> {
-    let Contact { up, size, tol } = contact;
+    let Contact {
+        up,
+        size,
+        tol,
+        counts,
+    } = contact;
     let Some((t, _)) = leaves(k, b, e, at)? else {
         return Ok(None);
     };
@@ -457,7 +502,15 @@ fn runs_under(
     if point_on_face(k, b, top, at + inward * size, tol)?.is_some() {
         return Ok(None);
     }
-    Ok(Some(wall.across(at, inward, up).unwrap_or(0.0)))
+    // `at + inward * size` may be off `top` for another reason (for instance, `at` itself is a
+    // tangent end against a second wall at the other end of `e`, or a cutout opens beside `at`).
+    // It runs under `wall` only where the segment from `at` to the contact point crosses `wall`'s
+    // trace.
+    let width = wall.across(at, inward, up);
+    Ok(match counts {
+        OffTheFace::UnderThatWall => width.filter(|w| *w < size + tol),
+        OffTheFace::Anywhere => Some(width.unwrap_or(0.0)),
+    })
 }
 
 /// The edge of `b` between the points `ends`, either way round; `None` where there is none.
