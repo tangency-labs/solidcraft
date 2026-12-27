@@ -20650,8 +20650,14 @@ fn assert_open_end_refusal_and_fit(
 /// SolidCraft #21938: r=5 shaft with a flat cut by the plane x = 3 + z tan 8°. Both ends of
 /// the open arc lie on the bottom cap, so each side edge's far vertex lies back on the
 /// fillet's other face G. Rounds of 4 and 5.05 name the cylinder-rim interior peak
-/// `8 cos 8° / (1 + cos 8°) - FitMargin` (~3.970 mm) and chamfers of 1 and 2 name ~0.977 mm
-/// instead of ~1e-12 mm or a bare corner edge error; every named size builds a valid solid.
+/// `8 cos 8° / (1 + cos 8°) - FitMargin` (~3.970 mm) instead of ~1e-12 mm or a bare corner edge
+/// error, and the size named builds a valid solid.
+///
+/// Chamfers of 1 and 2 name a size just under `5 tan 4° = 0.34963` (#40576). At the arc's vertex
+/// (5, 0, 2 / tan 8°) the shaft's and the flat's normals are 8° apart, so the ball that holds a
+/// setback `d` there has the radius `d / tan 4°`, and at the shaft's own radius it folds. Until
+/// #40576 this test had ~0.977 mm here: that solid is valid but has the wrong size, as one offset
+/// along the arc cuts 0.166 mm at the vertex for the 0.977 asked, and 75 % more in all.
 #[test]
 fn open_shaft_flat_end_refusals_name_the_interior_peak_that_fits() {
     rig_fixes();
@@ -20697,27 +20703,47 @@ fn open_shaft_flat_end_refusals_name_the_interior_peak_that_fits() {
         Some(dflat_peak),
         false,
     );
-    let c1 = assert_open_end_refusal_and_fit(
-        "dflat",
-        &base,
-        p,
-        Blend::Chamfer,
-        1.0,
-        FitKind::Distance,
-        None,
-        true,
-    );
-    let c2 = assert_open_end_refusal_and_fit(
-        "dflat",
-        &base,
-        p,
-        Blend::Chamfer,
-        2.0,
-        FitKind::Distance,
-        None,
-        false,
-    );
+    let limit = 5.0 * det::tan(4_f64.to_radians());
+    let chamfer = |d: f64| {
+        let body = base.copy().unwrap();
+        let e = solidcore_ops::pick::edges(&body, &[p], 0.05)
+            .unwrap()
+            .expect("pick");
+        let made = blend(&body, Blend::Chamfer, &e, &[d], &[], Corners::Filled);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        (made, body)
+    };
+    let [c1, c2] = [1.0, 2.0].map(|d| match chamfer(d).0 {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Distance,
+            ..
+        }) => size,
+        other => panic!("dflat chamfer {d}: expected TooLarge, got {other:?}"),
+    });
+    assert!(c1 < limit && c1 > 0.945 * limit, "{c1} of {limit}");
     assert!((c1 - c2).abs() < 1e-6, "chamfer fits {c1} vs {c2}");
+    // so close under the limit the band is not fitted: refused with the same size, where one
+    // offset stood in for it and cut 0.058 mm at the vertex
+    match chamfer(0.98 * limit).0 {
+        Err(Error::TooLarge { size, .. }) => assert!((size - c1).abs() < 1e-6, "{size}, not {c1}"),
+        other => panic!("dflat chamfer 0.98 of {limit}: expected TooLarge, got {other:?}"),
+    }
+    // the size named builds, and is held on both faces at the vertex
+    let (made, body) = chamfer(c1);
+    made.unwrap_or_else(|e| panic!("dflat chamfer {c1}: {e:?}"));
+    body.check_solid().unwrap();
+    let top = 2.0 / det::tan(8_f64.to_radians());
+    let sin8 = det::sin(8_f64.to_radians());
+    let edge_near = |at: [f64; 3]| {
+        let picked = solidcore_ops::pick::edges(&body, &[at], 1e-4).unwrap();
+        !matches!(picked, Err(solidcore_ops::pick::Miss::None(_)))
+    };
+    let on_flat = |d: f64| [5.0 - d * sin8, 0.0, top - d * cos8];
+    let on_shaft = |d: f64| [5.0, 0.0, top + d];
+    assert!(edge_near(on_flat(c1)) && edge_near(on_shaft(c1)));
+    // and not less there: the shaft's seam does not come down past its border
+    assert!(!edge_near(on_shaft(0.9 * c1)));
 }
 
 /// SolidCraft #21938: r=3 boss with a 30° sloped top and a side slot x in [s0, s1]. The side
@@ -44704,7 +44730,7 @@ fn a_chamfer_round_a_shaft_s_slanted_end_builds_up_to_its_fold_limit() {
         };
         assert_eq!(off, 0.0, "refused, yet changed");
         assert_eq!(kind, FitKind::Distance);
-        assert!(size < limit && size > 0.985 * limit, "{size} of {limit}");
+        assert!(size < limit && size > 0.945 * limit, "{size} of {limit}");
         named = size;
     }
     // the size named builds, and right
@@ -44768,7 +44794,7 @@ fn a_chamfer_along_half_a_shaft_s_slanted_end_builds_up_to_its_fold_limit() {
         };
         assert_eq!(off, 0.0, "refused, yet changed");
         assert_eq!(kind, FitKind::Distance);
-        assert!(size < limit && size > 0.985 * limit, "{size} of {limit}");
+        assert!(size < limit && size > 0.945 * limit, "{size} of {limit}");
         // built once before it was named
         assert!(shown, "none named for {d} at {tilt} degrees");
         if tilt > 38.5 && d < 1.01 * limit {
@@ -44812,7 +44838,7 @@ fn two_distances_round_a_shaft_s_slanted_end_build_up_to_the_fold_limit() {
         assert_eq!(off, 0.0, "refused, yet changed");
         // two distances are sized by the factor on both
         assert_eq!(kind, FitKind::Scale);
-        assert!(rel(size * over, 0.99) < 1e-3, "{size} at {over}");
+        assert!(rel(size * over, 0.95) < 1e-3, "{size} at {over}");
         // and the factor named builds
         builds(size * over * limit);
     }

@@ -13900,7 +13900,7 @@ fn held_or_one_offset<T>(
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         folded_chamfers, noting_narrow_rims, open_chains_held_stationwise,
-        with_open_chains_one_offset,
+        with_open_chains_one_offset, with_sizes_searched,
     };
     let before = open_chains_held_stationwise();
     let folded = folded_chamfers();
@@ -13956,6 +13956,18 @@ fn held_or_one_offset<T>(
         }
     }
     if folds_just_above {
+        // built, but not to a solid: that names no size, and asked as in a search the fold does
+        if !matches!(refused, Error::TooLarge { .. }) {
+            let named =
+                crate::body::expecting_unchanged(body, edits, || with_sizes_searched(&attempt));
+            return named.map_err(|e| match e {
+                Error::TooLarge { .. }
+                | Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::ChangedMeanwhile => e,
+                _ => refused,
+            });
+        }
         return Err(refused);
     }
     match refused {

@@ -262,7 +262,7 @@ pub fn folded_chamfers() -> FoldedChamfers {
 }
 
 /// `f`, a search that tries sizes for the largest that fits: a chamfer of one edge that folds at
-/// most a hundredth above the size tried is refused at once, naming the size it names above the
+/// most a twentieth above the size tried is refused at once, naming the size it names above the
 /// fold. So near it one can build, but each takes a minute and more, and a search would end on
 /// several (#40576).
 pub fn with_sizes_searched<T>(f: impl FnOnce() -> T) -> T {

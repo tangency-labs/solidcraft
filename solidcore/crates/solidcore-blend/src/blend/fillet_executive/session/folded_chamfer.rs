@@ -13,8 +13,14 @@ use crate::{EntityRef, Kernel, Result, SolidError};
 const OP: &str = "blend::fillet_executive::session::folded_chamfer";
 
 /// The part of the size a chamfer folds at that a refusal names. Closer under it the band turns
-/// ever tighter where it would fold, and takes ever longer to fit or is not fitted at all.
-const NAMED: f64 = 0.99;
+/// ever tighter where it would fold, and takes ever longer to fit or is not fitted at all: on a
+/// 5 mm shaft's end cut at 80 degrees 0.98 of it still builds, at 82 degrees 0.97, at 85 degrees
+/// 0.95, and one offset then stood in for it, 0.02 mm of 0.21 mm held where it is widest.
+const NAMED: f64 = 0.95;
+
+/// How far over the size asked a fold is looked for: a little past the size [`NAMED`] of it, so
+/// that no one offset stands in for a size named either.
+const READ: f64 = 1.001 / NAMED;
 
 /// The size that fits a chamfer that folds at the size asked, or a little above it.
 #[derive(Debug, Clone, Copy)]
@@ -149,7 +155,7 @@ impl FilletSession<'_> {
         }
         let solver = self.objects.solvers.get_mut(solver.0 as usize);
         match solver.and_then(Option::as_mut) {
-            Some(solver) => held_fold(k, target, solver, 1.0 / NAMED, run_on),
+            Some(solver) => held_fold(k, target, solver, READ, run_on),
             None => Ok(None),
         }
     }
@@ -173,13 +179,19 @@ impl FilletSession<'_> {
                 alone = alone && !joins_another(target, &pieces, end, edges)?;
             }
         }
+        // the size asked may be the one a refusal names, and not build: then a smaller one
+        let named = if factor * NAMED < 1.0 - 1.0e-6 {
+            factor * NAMED
+        } else {
+            factor * NAMED * NAMED
+        };
         Ok(Fold {
             edge: id,
             at_size: factor < 1.0,
             setback,
             fits: alone.then_some(match setback {
-                Some(d) => (factor * NAMED * d, FitKind::Radius),
-                None => (factor * NAMED, FitKind::Scale),
+                Some(d) => (named * d, FitKind::Radius),
+                None => (named, FitKind::Scale),
             }),
         })
     }
