@@ -1536,7 +1536,7 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *percentage = "12,5".into();
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":12.5}), "a decimal comma");
-    if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
+    if let Kind::MeshReduce { mode, count, percentage, .. } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
         assert_eq!(*mode, 0);
@@ -1546,11 +1546,32 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *mode = 1;
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42}));
+    // Replace source mesh is sent only when ticked.
+    if let Kind::MeshReduce { replace_source, .. } = &mut d.kind {
+        *replace_source = true;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"replace_source":true}));
     if let Kind::MeshReduce { count, .. } = &mut d.kind {
         *count = "0".into();
     }
     assert!(apply_commands(&h.app, &d).is_err());
 }
+
+/// Convert Mesh's Replace source mesh starts ticked, the command's default, and is sent only
+/// when unticked.
+#[test]
+fn mesh_convert_sends_replace_source_only_when_unticked() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "mesh.convert").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
+    assert!(apply_commands(&h.app, &d).unwrap()[0].1.get("replace_source").is_none());
+    if let Kind::MeshConvert { replace_source, .. } = &mut d.kind {
+        assert!(*replace_source);
+        *replace_source = false;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["replace_source"], json!(false));
+}
+
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
@@ -4873,7 +4894,7 @@ fn pattern_skip_uses_the_viewports_selection_shape_modifiers_and_navigation() {
     assert_eq!(skipped(&h), [4], "the toggle modifier can restore a boxed marker");
     h.step(&json!({"click": two})).unwrap();
 
-    h.app.preferences.nav = "alias".into();
+    h.app.preferences.navigation.nav = "alias".into();
     let camera = h.app.cam;
     h.step(&json!({"drag": diagonal, "shift": true, "alt": true})).unwrap();
     assert_ne!(h.app.cam, camera, "Alias's navigation chord still moves the view");
@@ -5768,7 +5789,7 @@ fn coil_revolutions_arrows_step_whole_turns() {
 fn chamfer_paste_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.nav = "blender".into();
+    h.app.preferences.navigation.nav = "blender".into();
     h.call("ui.view", json!({"view":"front"}));
     h.step(&json!({"start":"solid.chamfer"})).unwrap();
     h.frames(4);
@@ -8094,6 +8115,38 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let first = scenario::rect_of("dialog:extent1").unwrap();
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
+}
+
+/// #9083: Revolve and Coil cut off the choices themselves ("One …", "Two …", "Symm…"). Choices
+/// that don't fit side by side are a dropdown now, and the card widens for a dropdown's longest
+/// choice, so nothing the card shows is cut.
+#[test]
+fn revolve_coil_pattern_and_thread_cards_cut_off_no_choice() {
+    fn each(shape: &egui::Shape, f: &mut impl FnMut(&egui::epaint::TextShape)) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| each(shape, f)),
+            egui::Shape::Text(text) => f(text),
+            _ => {}
+        }
+    }
+    let mut h = fixture();
+    for command in ["solid.revolve", "solid.coil", "solid.pattern.rectangular", "solid.thread"] {
+        h.call("ui.start", json!({"command": command}));
+        h.frames_after_sketch_refresh(8);
+        let card = crate::scenario::rect_of("dialog:card").unwrap_or_else(|| panic!("{command}: its card is open"));
+        let mut cut = Vec::new();
+        for clipped in &h.shapes {
+            each(&clipped.shape, &mut |text| {
+                if card.contains(text.pos) && text.galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == '…')) {
+                    cut.push(text.galley.text().to_string());
+                }
+            });
+        }
+        assert!(cut.is_empty(), "{command}: cut off: {cut:?}");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(4);
+    }
 }
 
 /// Audit what a command can open, even when the current selection cannot

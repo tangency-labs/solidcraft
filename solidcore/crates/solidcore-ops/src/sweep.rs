@@ -5623,6 +5623,83 @@ mod tests {
         }
     }
 
+    /// `section`, of lines, with every coordinate typed to the nearest `1 / scale`.
+    fn typed(mut section: Vec<Curve>, scale: f64) -> Vec<Curve> {
+        for curve in &mut section {
+            if let Curve::Line { start, end } = curve {
+                for c in start.iter_mut().chain(end) {
+                    *c = (*c * scale).round() / scale;
+                }
+            }
+        }
+        section
+    }
+
+    /// The groove of the test above turned 17 and 33 degrees, its corners typed as rounded numbers.
+    /// Its floor then turns a little from section to section (0.5 wide and typed to 0.01, by up to
+    /// 0.014 / 0.5, over a degree), and its sides cross as before, by 0.69, far more than any
+    /// rounding here.
+    ///
+    /// The open one, 10, 5 and 5 wide, still builds. With the middle section at parameter 1/2 its
+    /// width has the mean (10 + 4 * 5 + 5) / 6 = 35/6, and the groove, 10 wider at its mouth and 15
+    /// deep, the mean section 15 (35/6 + 5) = 162.5, so V = 60 (60 * 30 - 162.5) = 98250. The
+    /// middle section really lies at the mean share of the corners' ways, 30.104 of 60.104 for the
+    /// at most half of them that move 2.5 aside and 30 of 60 for the rest: at most 0.0005 off 1/2,
+    /// which moves V by less than 1. A corner typed to 10^-n moves by at most 0.71 * 10^-n, and the
+    /// curve through the sections carries at most 5/4 of that; along an outline of less than 210
+    /// that is less than 60 * 210 * 0.71 * 5/4 * 10^-n, or 11200 * 10^-n.
+    #[test]
+    fn a_turned_groove_with_corners_typed_to_a_few_decimals_is_judged_alike() {
+        let groove = |width: f64, degrees: f64, scale: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 10.0), (30.0, width), (60.0, width)]
+                .into_iter()
+                .map(|(x, w)| typed(turned(grooved(x, w, 15.0, 0.0), degrees), scale))
+                .collect()
+        };
+        for degrees in [17.0, 33.0] {
+            for scale in [1.0e2, 1.0e3, 1.0e4, 1.0e6, 1.0e8] {
+                let message = loft(&groove(0.5, degrees, scale), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{degrees} {scale}: {message}"
+                );
+                let body = loft(&groove(5.0, degrees, scale), 2, true).expect("an open groove");
+                let got = body.volume(1.0e-3).expect("volume");
+                let within = 1.0 + 11_200.0 / scale;
+                assert!((got - 98_250.0).abs() < within, "{degrees} {scale}: {got}");
+            }
+        }
+    }
+
+    /// The step whose edge turns round with its walls leaving to opposite sides never crosses,
+    /// typed to a few decimals either: 6104 mm³ as in its own test, within the rounding of its
+    /// corners (an outline of 40, as reckoned above: 60 * 40 * 0.71 * 5/4 * 10^-n).
+    #[test]
+    fn a_turned_step_with_corners_typed_to_a_few_decimals_builds() {
+        for scale in [1.0e2, 1.0e3, 1.0e4, 1.0e6] {
+            let sections: Vec<Vec<Curve>> = [(0.0, 8.0, 5.0), (30.0, 12.0, 7.0), (60.0, 8.0, 5.0)]
+                .into_iter()
+                .map(|(x, w, h)| {
+                    let corners = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    typed(turned(outline(x, &corners), 17.0), scale)
+                })
+                .collect();
+            let body = loft(&sections, 2, true).expect("a step never crosses itself");
+            let got = body.volume(1.0e-3).expect("volume");
+            let within = 0.01 + 2_130.0 / scale;
+            assert!((got - 6104.0).abs() < within, "{scale}: {got}");
+        }
+    }
+
     /// A square of side 20 turned 40 degrees from each section to the next, three sections 30
     /// apart: its edges turn round through 80 degrees, rightly. Equal turns space the middle
     /// section at parameter 1/2, so x = 60t, and with tau = 2t - 1 the corners at t are those of

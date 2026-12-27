@@ -754,6 +754,31 @@ fn a_kept_offset_counts_as_its_net() {
     }
 }
 
+/// A torus held as a spline is one still where its offset is kept (#38605's reading, of the net that
+/// stands for the offset): the side of a barrel, an arc of radius 24 about a point 10 past the axis,
+/// turned half round it and moved 1 to either side. The arcs of 25 and 23 about the same point make
+/// the tori of tube radius 25 and 23 about the ring of radius 10, read from across the axis, so -10.
+#[test]
+fn a_kept_offset_of_a_torus_is_a_torus() {
+    use crate::surface_kind::{FaceSurface, face_surface};
+    use solidcore_record::{Plane, Seg2, Vec2};
+    let (centre, angle) = (Vec2::new(-10.0, 13.0), (13.0_f64 / 24.0).det_asin());
+    let chain = vec![vec![Seg2::Arc { center: centre, radius: 24.0, start: -angle, sweep: 2.0 * angle }]];
+    let side = crate::surfaces::revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, std::f64::consts::PI).unwrap();
+    let mut tubes = Vec::new();
+    for d in [1.0, -1.0] {
+        let kept = offset_surface(&side, &[0], d, 0.01).unwrap();
+        assert!(kept.record().faces[0].keeps_offset(), "{d}");
+        let found = face_surface(&kept, 0);
+        let Some(FaceSurface::Torus { center, axis, major, minor }) = found else { panic!("{d}: a torus: {found:?}") };
+        assert!((major + 10.0).abs() < 1e-3 && center.dist(Vec3::new(0.0, 13.0, 0.0)) < 1e-3, "{d}: {major} about {center:?}");
+        assert!(axis.vec().y.abs() > 1.0 - 1e-6, "{d}: {axis:?}");
+        tubes.push(minor);
+    }
+    tubes.sort_by(f64::total_cmp);
+    assert!((tubes[0] - 23.0).abs() < 1e-3 && (tubes[1] - 25.0).abs() < 1e-3, "{tubes:?}");
+}
+
 /// The two halves of a turned face, offset, are one surface still: the profile of
 /// [`a_turned_spline_keeps_its_offset_as_its_definition`] turned 0-90 and 90-180 degrees about x,
 /// sewn along the edge they share and moved 0.5, each half kept as its offset. Their definitions

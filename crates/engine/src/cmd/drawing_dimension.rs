@@ -16,6 +16,7 @@ use cad_geom::dimension_snap::{Distances, Drawn, Snap, SnapKind, Snaps};
 use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
+use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{
     AngleArm, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing, DimensionTolerance, EdgePick,
     Extreme, LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace,
@@ -27,6 +28,7 @@ use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{self, LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::{ByNumber, Drawing, kept_by_number};
 use solidcraft_doc::ids;
+use solidcraft_feature_drawing::view_break;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
@@ -2140,6 +2142,79 @@ fn cylinder_outline(
         }
     };
     Some(Outline { seen, way })
+}
+
+/// How near, in paper mm, a traced edge's projection runs to the outline that hides it: both are the
+/// same line or circle, so only rounding lies between them.
+const TRACED_MM: f64 = 0.05;
+/// How far along the picked stroke from the click the second point a traced edge must pass lies, in
+/// paper mm: an edge only crossing the outline there is not the one it traces.
+const TRACED_STEP_MM: f64 = 0.5;
+
+/// The edge that the outline of face `face` (named as a picked outline's face is, on body `body`,
+/// placed through `path`) traces in view `view` at `point_mm`, a point of the sheet in paper mm from
+/// its lower-left corner on the picked `stroke`: of the edges between that face and another, the
+/// nearest whose line or circle, as the view draws it (turned, broken or a detail), runs along the
+/// stroke there, whether or not the view draws it. Seen square, a fillet is drawn by its outline
+/// alone and the edge under it is not (#33115, #33716). `round` asks for a circle or an arc only.
+/// None where no edge of the face runs there, such as along a cylinder's whole outline.
+#[allow(clippy::too_many_arguments)]
+pub fn traced_edge(s: &Session, view: u64, body: &str, face: usize, path: &[u64], stroke: &[Seg2], point_mm: Vec2, round: bool) -> Option<usize> {
+    let d = s.drawing(ADD).ok()?;
+    let basis = d.resolve_view(view).ok()?.basis;
+    let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
+    // Two points of the picked stroke, from the view's centre as its frame draws them (turned with the
+    // view): at the click, and a step along.
+    let (seg, t) = stroke
+        .iter()
+        .map(|seg| (seg, seg.closest_param(point_mm)))
+        .min_by(|(a, t), (b, u)| a.point_at(*t).dist(point_mm).total_cmp(&b.point_at(*u).dist(point_mm)))?;
+    let length = seg.point_at(0.0).dist(seg.point_at(0.5)) + seg.point_at(0.5).dist(seg.point_at(1.0));
+    let step = if length > 0.0 { (TRACED_STEP_MM / length).min(0.5) } else { return None };
+    let along = [t, if t < 0.5 { t + step } else { t - step }].map(|t| seg.point_at(t) - on.centre);
+
+    let faced = EdgePick::Index { body: body.to_owned(), index: face };
+    let id = d.centre_marks.iter().map(|m| m.id).max().map_or(1, |id| id + 1);
+    let mut left = view_break::MAX_CUT_WORK;
+    let mut best: Option<(usize, f64)> = None;
+    for index in s.doc.face_border_edges(&s.model, &faced, path) {
+        let pick = EdgePick::Index { body: body.to_owned(), index };
+        // The edge as the frame draws it, unbroken: a straight edge by its ends, a circle by the
+        // centre and radius a centre mark on it reads (face on).
+        let drawn = match s.doc.edge_line(&s.model, &pick, path) {
+            Ok([a, b]) if !round => vec![Seg2::Line { a: on.frame.to_paper(a), b: on.frame.to_paper(b) }],
+            Ok(_) => continue,
+            Err(_) => {
+                let Ok(edge) = s.doc.edge_reference(&s.model, &pick, path) else { continue };
+                let mut probe = (**d).clone();
+                probe.add_centre_marks([Arc::new(CentreMark { id, view, edge, overshoot_mm: 0.0, end_overshoot_mm: None })]);
+                let Ok(resolved) = s.doc.resolve_centre_marks(&s.model, &probe, &[id]) else { continue };
+                let Some(resolved) = resolved.first() else { continue };
+                let (Status::Ok, Some(centre), Some(radius)) = (&resolved.status, resolved.centre, resolved.radius_mm) else { continue };
+                // An open arc seen at an angle has a centre to mark too, but the view draws it as an
+                // ellipse: no outline runs along the circle.
+                if resolved.projected_radii_mm.is_none_or(|seen| seen.iter().any(|r| (r - radius).abs() > 1e-6 * radius)) {
+                    continue;
+                }
+                let at = on.frame.to_paper(centre);
+                let radius = on.frame.to_paper(centre + basis.x * radius).dist(at);
+                [0.0, std::f64::consts::PI].map(|start| Seg2::Arc { center: at, radius, start, sweep: std::f64::consts::PI }).to_vec()
+            }
+        };
+        let drawn = match &on.breaks {
+            Some(breaks) => {
+                let Ok(cut) = view_break::stroke(&on.frame, breaks, &drawn, TRACED_MM / 2.0, &mut left) else { continue };
+                cut.runs.into_iter().flatten().collect()
+            }
+            None => drawn,
+        };
+        let gaps = along.map(|p| drawn.iter().map(|seg| seg.point_at(seg.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min));
+        let gap = gaps[0].max(gaps[1]);
+        if gap <= TRACED_MM && best.is_none_or(|(_, nearest)| gap < nearest) {
+            best = Some((index, gap));
+        }
+    }
+    best.map(|(index, _)| index)
 }
 
 /// How a command's answer says where a reference stands with the model: the status's word, why
