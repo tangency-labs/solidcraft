@@ -14987,7 +14987,10 @@ pub(crate) fn followed_edge_refill(s: &Session, body: Option<&str>, name: &str, 
             Some((.., frame)) => apply_point(&mat_inverse(frame)?, saved),
             None => saved,
         };
-        naming::locate_edge(b, name, own).ok().map(|hit| (b, hit))
+        // On another body than the pick's (one it was stitched into), an edge numbered by its place
+        // may be another one: it has to be at the pick.
+        let sure = |hit: &naming::EdgeHit| body == Some(b.name.as_str()) || hit.on_point || hit.verified;
+        naming::locate_edge(b, name, own).ok().filter(sure).map(|hit| (b, hit))
     })?;
     world_sel(s, &st, source, hit.edge, hit.point, true)
 }
