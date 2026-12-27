@@ -14760,6 +14760,12 @@ pub(crate) fn edge_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     edge_sel_on(s, None, p0)
 }
 
+/// [`edge_sel`] of a point already where the model shows it, as [`face_sel_shown`].
+pub(crate) fn edge_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    edge_sel(s, p0)
+}
+
 /// [`edge_sel`], searching only the body called `only` when given (a pick saved on that body).
 /// Matches the exact world name when present, else any placed occurrence whose definition name is
 /// `only` (for bodies under a nested or repeated occurrence such as `Sheet (Assembly/Leaf)`).
@@ -14962,6 +14968,36 @@ fn world_sel(
         .unwrap_or_else(|| (source.name.clone(), point));
     crate::open_meshing::session_world(s).body(&body)?;
     Some(if edge { Sel::Edge { body, index, point } } else { Sel::Face { body, index, point } })
+}
+
+/// The edge called `name` a patch follows, on `body` or else on another body, where it is shown now.
+/// `saved`: its pick, in the body's own frame, or with `shown` where the model shows it.
+pub(crate) fn followed_edge_refill(s: &Session, body: Option<&str>, name: &str, saved: Vec3, shown: bool) -> Option<Sel> {
+    use solidcraft_engine::doc::{apply_point, mat_inverse, naming};
+
+    if name.is_empty() {
+        return None;
+    }
+    let st = s.model.state();
+    let frames = s.doc.body_frames_with_source(&st);
+    let (named, others): (Vec<_>, Vec<_>) = st.bodies.iter().partition(|b| body == Some(b.name.as_str()));
+    let (source, hit) = named.into_iter().chain(others).find_map(|b| {
+        let frame = frames.iter().find(|(_, definition, ..)| shown && definition == b.definition_name());
+        let own = match frame {
+            Some((.., frame)) => apply_point(&mat_inverse(frame)?, saved),
+            None => saved,
+        };
+        naming::locate_edge(b, name, own).ok().map(|hit| (b, hit))
+    })?;
+    let mut sel = world_sel(s, &st, source, hit.edge, hit.point, true)?;
+    // Into the body's frame and back rounds: a pick still on its edge is the saved one.
+    if let Sel::Edge { point, .. } = &mut sel
+        && shown
+        && point.dist(saved) < 1e-9
+    {
+        *point = saved;
+    }
+    Some(sel)
 }
 
 /// A feature's face picks, searched only on the body the feature names (where the command finds
@@ -17864,7 +17900,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
-                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
+                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names, &f.edge_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
             // A path along a body's edges shows the edges the feature's stored names find (#35212).
