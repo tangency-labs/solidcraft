@@ -253,3 +253,54 @@ fn an_overflow_beside_a_mitred_end_that_does_not_build_names_the_size_that_does(
     assert!((0.6..0.7).contains(&size), "{size}");
     round(&make(), size).unwrap();
 }
+
+/// The round's other end is where its edge runs on, tangentially, into an arc that is not picked:
+/// it is cut square there, and the overflow and the mitred end build beside it as beside any
+/// other. Only a bend there is left to the refusal (`blend_chamfer_corner.rs`
+/// `chamfers_that_end_at_a_bend_and_past_narrow_faces_take_the_bend_s_sliver_too`).
+#[test]
+fn a_round_over_a_holes_rim_ends_in_a_mitre_and_where_its_edge_runs_on_smoothly() {
+    all_fixes();
+    let start = 20.0;
+    let hole = Hole {
+        x: 40.0,
+        radius: 3.0,
+        gap: 0.25,
+    };
+    for r in [0.6, 0.61, 1.0, 2.0, 2.4] {
+        // the wall y = 10 turns out along an arc of 10 from x = 20 down
+        let b = make_box([0.0; 3], [LENGTH, 10.0, 22.0]).unwrap();
+        let arm = make_box([0.0; 3], [10.0, 40.0, 22.0]).unwrap();
+        let b = boolean::boolean(b, arm, BooleanOp::Union).unwrap().unwrap();
+        let e = edge_at(&b, [10.0, 10.0, 11.0]);
+        blend(&b, Blend::Round, &[e], &[10.0], &[], Corners::Filled).unwrap();
+        let b = drilled(b, &[hole]);
+        let on_arc = 20.0 - 10.0 * det::sqrt(0.5);
+        chamfer(
+            &b,
+            &[
+                [30.0, 10.0, 0.0],
+                [on_arc, on_arc, 0.0],
+                [10.0, 30.0, 0.0],
+                [LENGTH, 10.0, 11.0],
+            ],
+        );
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [30.0, FOOT, 0.0]);
+        if let Err(e) = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+            panic!("r {r}: {e:?}");
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let took = before - b.volume(1e-12).unwrap();
+        // the same part from x = 20 on: as long a round less, its section the same all along
+        let want = taken(r, Left::Square, &[hole]) - start * section(r);
+        assert!((took - want).abs() < 1e-6, "r {r}: {took} for {want}");
+    }
+}
+
+/// The area of the section of the round of radius `r` between the wall and the chamfer: the two
+/// tangents' kite less the ball's sector.
+fn section(r: f64) -> f64 {
+    let half = std::f64::consts::FRAC_PI_8;
+    r * r * (det::sqrt(2.0) - 1.0 - half)
+}

@@ -321,6 +321,58 @@ pub fn end_at_smooth_vertex(
     )
 }
 
+/// How far, in degrees, the edges at a smooth vertex may bend and still run on as one: the angle
+/// two tangent curves are taken as tangent within ([`DEFAULT_ANGLE_TOL`]).
+///
+/// [`DEFAULT_ANGLE_TOL`]: crate::nurbs::crv_common::DEFAULT_ANGLE_TOL
+const RUNS_ON_STRAIGHT_DEG: f64 = crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
+
+/// Not the fork's (tangency-labs/solidcore#3497): whether `corner` is an End at a smooth vertex
+/// ([`end_at_smooth_vertex`]) whose edge bends there: it runs on into the next edge within the
+/// corner's tangency tolerance, but not straight on ([`RUNS_ON_STRAIGHT_DEG`]). Its blend is cut
+/// square to its edge at the bend, which leaves the sliver the blend's own surface would still
+/// take off past it.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without the corner's vertex or edge uses; those of
+/// [`continuing_edges`] and of the edges' end tangents.
+pub(crate) fn ends_square_at_a_bend(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+) -> Result<bool> {
+    if corner.blend.map(|b| b.end) != Some(super::BlendEnd::AtSmooth) {
+        return Ok(false);
+    }
+    let fil_eu = corner
+        .solver_eus
+        .as_deref()
+        .and_then(<[EdgeuseId]>::first)
+        .copied()
+        .ok_or_else(|| filleted_eus_not_given(corner))?;
+    let all = corner
+        .all_eus
+        .as_ref()
+        .ok_or_else(|| bad_input(OP, CornerInput::RingNotSet, None))?;
+    let vertex = corner_vertex(corner)?;
+    let tol = rad_to_deg(corner.tangency_tol_radians);
+    let next = continuing_edges_inner(k, target, vertex, fil_eu, all, tol, &[], false, true, true)?;
+    let fil_edge = edge_of(target, fil_eu)?;
+    let Some(leave) = leaving_vertex(k, target, fil_edge, vertex)? else {
+        return Ok(true);
+    };
+    for e in next {
+        if let Some(on) = leaving_vertex(k, target, e, vertex)? {
+            // the sine: the cosine of so small an angle is one
+            let bend = leave.cross(on).length();
+            if leave.dot(on) < 0.0 && bend <= det::sin(RUNS_ON_STRAIGHT_DEG * (PI / 180.0)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Not the fork's: whether a face C of the blended edge (of `fil_eu`) closes to a point at
 /// `vertex` before an end face E: another of C's edges, sharp and of the blend's
 /// convexity, leaves `vertex` along the blended edge, within `tan_tol_deg`, and its face

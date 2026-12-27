@@ -1202,9 +1202,12 @@ Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
 An overflowing blend can end on more than one face, where two chamfers meet in a mitre: there the End
 has no end rib. The blend then runs on past that End, its rails not trimmed there, and the same crease
 trim cuts it on each end face it meets. Two blends that reach each other past such Ends, where no
-corner joins them, are refused: what lies under both would be taken off twice. Tests:
+corner joins them, are refused: what lies under both would be taken off twice. So is such an overflow
+beside a blend cut square where its edge bends within the tangency tolerance: it leaves a
+sliver past the bend, which equal chamfers cut as their half-spaces take off. Tests:
 `round_over_a_cliff_beside_a_mitred_end.rs`, `blend_chamfer_corner.rs`
-`blends_that_reach_each_other_past_narrow_end_faces_are_refused`.
+`blends_that_reach_each_other_past_narrow_end_faces_are_refused` and
+`chamfers_that_end_at_a_bend_and_past_narrow_faces_take_the_bend_s_sliver_too`.
 
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare

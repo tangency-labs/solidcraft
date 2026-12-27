@@ -6016,7 +6016,8 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     }
 
     fn creation_merged_ends_run_on(
-        &self,
+        &mut self,
+        k: &Kernel,
         executive: &FilletExecutive<FilletObject>,
     ) -> Result<bool> {
         let mut found = false;
@@ -6028,6 +6029,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 .corners
                 .get(id.0 as usize)
                 .ok_or_else(|| invalid("corner is not live"))?;
+            if crate::blend::blend_corner::end::ends_square_at_a_bend(k, self.target, corner)? {
+                return Ok(false);
+            }
             // a corner with edges of its own needs no merge
             let (true, &[start, end]) = (corner.edges.is_empty(), corner.vertices.as_slice())
             else {

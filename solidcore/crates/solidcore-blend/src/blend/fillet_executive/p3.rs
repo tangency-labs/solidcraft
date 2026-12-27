@@ -2416,12 +2416,17 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// global merge are Ends on more than one end face (more than three edges of one convexity
     /// at the vertex: two rail ends and no end rib). In a cliff overflow such an End runs on
     /// past its end faces, and the trim at creases cuts it where it meets them. `false` by
-    /// default, and where another corner needs the merge. Only a live session has corners to
-    /// judge.
+    /// default, where another corner needs the merge, and where a blend ends cut square at a bend
+    /// of its edge: refused, chamfers there still get their turn as separate cuts, which take the
+    /// bend's sliver too. Only a live session has corners to judge.
     ///
     /// # Errors
     /// Those of the corner lookups.
-    fn creation_merged_ends_run_on(&self, _executive: &FilletExecutive<O>) -> Result<bool> {
+    fn creation_merged_ends_run_on(
+        &mut self,
+        _k: &Kernel,
+        _executive: &FilletExecutive<O>,
+    ) -> Result<bool> {
         Ok(false)
     }
 
@@ -3872,7 +3877,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     NoRoomReason::OverflowWithRollover,
                     "Fillet Error: a rail leaves the face it rolls on while a rail rolls over a tangent edge (not supported together)",
                 ))
-            } else if self.options.global_merge && !access.creation_merged_ends_run_on(self)? {
+            } else if self.options.global_merge && !access.creation_merged_ends_run_on(k, self)? {
                 Some((
                     NoRoomReason::OverflowWithGlobalMerge,
                     OVERFLOW_WITH_MERGED_END,

@@ -4360,6 +4360,75 @@ fn blends_that_reach_each_other_past_narrow_end_faces_are_refused() {
     }
 }
 
+/// Two sloped ridges whose upper ends bend into the top's edge, by 24.8 degrees and by 8.8, and
+/// whose lower ends lie on more than one narrow face. Within 10 degrees an edge runs on as one,
+/// and a blend that ends there is cut square, which leaves the sliver the chamfer would still take
+/// past the bend. Both ridges chamfered at once are cut as half-spaces instead: running on past
+/// the lower ends must not take that turn from them (tangency-labs/solidcore#3497).
+///
+/// Each volume is that of the part's planes and the two chamfers', the part being convex.
+#[test]
+fn chamfers_that_end_at_a_bend_and_past_narrow_faces_take_the_bend_s_sliver_too() {
+    all_fixes();
+    let make = || {
+        let swept = |points: &[[f64; 3]], direction, length| {
+            let lines: Vec<_> = points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            extrude(&lines, direction, length, 0.0, DraftCorner::default(), true).unwrap()
+        };
+        let half = [
+            [14.95, 0.0],
+            [8.75, 5.479370070736391],
+            [0.0, 36.918209183137904],
+            [0.0, 70.08241964264434],
+            [2.978183136616046, 97.55849433497674],
+            [9.178183136616047, 100.0],
+        ];
+        let left = half.iter().rev().map(|&[x, y]| [x, y, -10.0]);
+        let right = half.iter().map(|&[x, y]| [50.0 - x, y, -10.0]);
+        let outline: Vec<_> = left.chain(right).collect();
+        let side = [
+            [-10.0, 0.0, 0.0],
+            [-10.0, 100.0, 0.0],
+            [-10.0, 100.0, 23.169697313005095],
+            [-10.0, 97.33950619959982, 27.00080838558135],
+            [-10.0, 70.08241964264434, 30.0],
+            [-10.0, 36.918209183137904, 30.0],
+            [-10.0, 2.804715522231313, 17.44259620151293],
+            [-10.0, 0.0, 13.40380584949984],
+        ];
+        solidcore_ops::boolean::boolean(
+            swept(&outline, [0.0, 0.0, 1.0], 60.0),
+            swept(&side, [1.0, 0.0, 0.0], 70.0),
+            solidcore_ops::BooleanOp::Intersect,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let picks = [
+        [4.375, 21.19878962693715, 24.213577160780275],
+        [1.4772233014758474, 83.71096292112207, 28.500404192790675],
+    ];
+    for (d, want) in [
+        (0.3, 123_261.560_543_814),
+        (1.0, 123_231.971_560_331),
+        (1.36, 123_203.527_191_626),
+        (2.0, 123_129.317_923_925),
+    ] {
+        let b = make();
+        let faces = b.counts().unwrap()[0];
+        let edges = picks.map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-6, "{d}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces + 2, "{d}");
+    }
+}
+
 /// The L of solidcraft#41764, 12 high, its inside corner's edge upright at the origin and its
 /// walls 30 long, with the wall `y = 0`'s foot chamfered `first`, then the wall `x = 0`'s
 /// `second`, each its height up the wall and its width along the floor.
