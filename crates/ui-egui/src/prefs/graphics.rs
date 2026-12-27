@@ -459,7 +459,12 @@ fn look_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.preferences.viewport_look == ViewportLook::Even {
         let mut percent = f64::from(app.preferences.viewport_even_light);
         ui_kit::row(ui, tr!(app, "prefs.viewport_even_light"), |ui| {
-            let response = ui_kit::slider(ui, &mut percent, 50.0..=150.0, ui_kit::Slider { format: |v| format!("{v:.0} %"), ..Default::default() });
+            let response = ui_kit::slider(
+                ui,
+                &mut percent,
+                50.0..=150.0,
+                ui_kit::Slider { format: |v| format!("{v:.0} %"), integer: true, ..Default::default() },
+            );
             crate::scenario::publish_target("prefs:viewport_even_light", response.rect);
             if response.changed() {
                 app.preferences.viewport_even_light = percent.round() as u8;

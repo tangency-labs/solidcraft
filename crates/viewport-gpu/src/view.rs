@@ -9726,8 +9726,8 @@ mod glass_tests {
         );
         queue.submit([encoder.finish()]);
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let bytes = read.slice(..).get_mapped_range().ok()?.to_vec();
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU draws the picture");
+        let bytes = read.slice(..).get_mapped_range().expect("the picture is read back").to_vec();
         let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
         bytes.get(at..at + 4).and_then(|p| p.try_into().ok())
     }
