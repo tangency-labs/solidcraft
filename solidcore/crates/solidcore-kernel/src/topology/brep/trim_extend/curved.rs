@@ -1409,7 +1409,14 @@ fn ended_at(k: &Kernel, c: &Curve, last: bool, q: Point3, tol: f64) -> Result<Cu
     let mut cut = c.copy(k)?;
     if matches!(c.kind(), CurveKind::BSpline(_)) {
         let ivl = c.natural_interval();
-        let foot = c.drop_point(k, &ivl, q, None, tol, None, SolverOperation::Minimize)?;
+        // (looked for on the half that ends there: a curve that closes has its other end there too)
+        let mid = ivl.evaluate(0.5);
+        let half = if last {
+            Extent1d::from_raw(mid, ivl.max())
+        } else {
+            Extent1d::from_raw(ivl.min(), mid)
+        };
+        let foot = c.drop_point(k, &half, q, None, tol, None, SolverOperation::Minimize)?;
         let mut kept = if last {
             Extent1d::from_raw(ivl.min(), foot.parameter)
         } else {
