@@ -383,10 +383,19 @@ fn any_mitre_first(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
 /// Of a mitre's refusal and a swept turn's, the one to report: the size refusal whose largest
 /// fit is larger when both are size refusals, else the mitre's.
 fn larger_fit(mitred: Error, swept: Error) -> Error {
-    match (&mitred, &swept) {
-        (Error::TooLarge { size: m, .. }, Error::TooLarge { size: s, .. }) if s > m => swept,
-        _ => mitred,
+    if fits_more(&mitred, &swept) {
+        swept
+    } else {
+        mitred
     }
+}
+
+/// Whether both are size refusals and the largest fit of `second` is the larger.
+fn fits_more(first: &Error, second: &Error) -> bool {
+    matches!(
+        (first, second),
+        (Error::TooLarge { size: a, .. }, Error::TooLarge { size: b, .. }) if b > a
+    )
 }
 
 /// `turn` and `edge_turns` with each [`Turn::MitreFirst`] made `to`.
@@ -5598,7 +5607,8 @@ fn blend_impl_in(
     if band_seams_asked() {
         return or_split_at_crossings(run);
     }
-    or_with_poles_off(None, || {
+    let asked = SecondRun::Edges(body, edges, picked_ends(body, edges));
+    or_with_poles_off(&asked, || {
         match with_band_seams(false, || or_split_at_crossings(run)) {
             (Err(refused), true) if !stops(&refused) => {
                 match with_band_seams(true, || or_split_at_crossings(run)).0 {
@@ -5624,10 +5634,9 @@ fn stops(e: &Error) -> bool {
 /// its parameterisation, and refuses a blend at any size past it. Refused both times: the first
 /// refusal, or of two size refusals the one whose largest fit is larger.
 ///
-/// `unchanged`: a body whose failed `run` leaves it as open to change as it was, with that count.
-/// The second run is then kept only where no other call changed it meanwhile
-/// ([`crate::body::expecting_unchanged`]).
-fn or_with_poles_off<T>(unchanged: Option<(&Body, u64)>, run: impl Fn() -> Result<T>) -> Result<T> {
+/// The second run blends only the body the first was asked for (`asked`), and a refusal is
+/// returned with its own note, code and words.
+fn or_with_poles_off<T>(asked: &SecondRun, run: impl Fn() -> Result<T>) -> Result<T> {
     if poles_asked() {
         return run();
     }
@@ -5636,21 +5645,58 @@ fn or_with_poles_off<T>(unchanged: Option<(&Body, u64)>, run: impl Fn() -> Resul
         Err(refused) if pole && !stops(&refused) => refused,
         made => return made,
     };
-    let note = crate::session::note();
-    let code = crate::session::code_now();
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let again = || with_poles_off(run);
-    let made = match unchanged {
-        Some((body, edits)) => crate::body::expecting_unchanged(body, edits, again),
-        None => again(),
+    let made = match *asked {
+        SecondRun::Body(body, edits) => crate::body::expecting_unchanged(body, edits, again),
+        SecondRun::Edges(body, edges, ref ends) => {
+            if picked_ends(body, edges) != *ends {
+                return Err(Error::ChangedMeanwhile);
+            }
+            again()
+        }
     };
     match made {
         Err(e) if !stops(&e) => {
+            if fits_more(&refused, &e) {
+                return Err(e);
+            }
             crate::session::note_back(note);
-            crate::session::code_back(code);
-            Err(larger_fit(refused, e))
+            crate::session::failure_back(failed);
+            Err(refused)
         }
         made => made,
     }
+}
+
+/// What a second run of a blend must find as the first did ([`or_with_poles_off`]).
+enum SecondRun<'a> {
+    /// The body, and how many times it had been open to change: a refused run leaves that count.
+    Body(&'a Body, u64),
+    /// The body's picked edges, for a blend whose refused run doesn't leave the count (a round
+    /// fires rays at the body): each still the edge it was ([`picked_ends`]).
+    Edges(&'a Body, &'a [usize], PickedEnds),
+}
+
+/// The numbers of a body's faces and edges, and each picked edge with the points it ends at.
+type PickedEnds = (usize, usize, Vec<Option<(EdgeId, [Option<[f64; 3]>; 2])>>);
+
+/// Which edges the indices `edges` name in `body`'s list as it is now: another call that changes
+/// the body can leave an index on another edge.
+fn picked_ends(body: &Body, edges: &[usize]) -> PickedEnds {
+    let b = body.lock();
+    let at = |v: solidcore::Result<Option<VertexId>>| {
+        let p = b.vertex(v.ok()??).ok()?.point;
+        Some([p.x, p.y, p.z])
+    };
+    let picks = edges.iter().map(|&i| {
+        let e = *b.edge_list().get(i)?;
+        Some((
+            e,
+            [at(edge::start_vertex(&b, e)), at(edge::end_vertex(&b, e))],
+        ))
+    });
+    (b.face_list().len(), b.edge_list().len(), picks.collect())
 }
 
 /// What `run` ([`blend_routes`]) makes, and where it is refused and a session saw a round whose
@@ -13954,7 +14000,7 @@ fn held_or_one_offset<T>(
     if kind != Blend::Chamfer {
         return held_or_one_offset_as_placed(body, attempt, round_the_rim);
     }
-    or_with_poles_off(Some((body, body.edits_now())), || {
+    or_with_poles_off(&SecondRun::Body(body, body.edits_now()), || {
         held_or_one_offset_as_placed(body, &attempt, &round_the_rim)
     })
 }

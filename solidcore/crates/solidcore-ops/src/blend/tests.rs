@@ -25,6 +25,107 @@ fn laws_are_checked_as_their_data() {
     ));
 }
 
+/// A ball of radius 10 with a bore of radius 6 through its centre leaning 45 degrees, and the
+/// bore's rim on the upper side (#41978). A pole of the ball lies 1.418 from it, so a round of 1
+/// is refused until the ball is placed with its poles off the rim.
+#[allow(clippy::disallowed_methods)] // finds the edges the test picks, not ops computing geometry
+fn ball_with_a_leaning_bore() -> (Body, Vec<usize>) {
+    let tool = crate::make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+    let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_4);
+    tool.transform(&lean.unwrap()).unwrap();
+    let ball = crate::make_sphere([0.0; 3], 10.0).unwrap();
+    let part = crate::boolean::boolean(ball, tool, crate::BooleanOp::Subtract);
+    let part = part.unwrap().unwrap();
+    let rim = measure_body("rim", &part, |k, b| {
+        let mut rim = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let at = curve.evaluate_point(k, along.evaluate(0.5))?;
+            let height = (at.x + at.z) * std::f64::consts::FRAC_1_SQRT_2;
+            if edge::faces(b, e, None)?.len() == 2 && (height - 8.0).abs() < 1e-6 {
+                rim.push(i);
+            }
+        }
+        Ok(rim)
+    })
+    .unwrap();
+    assert!(!rim.is_empty());
+    (part, rim)
+}
+
+/// One run of a round of 1 on `rim`, with none of the tries around it.
+fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
+    blend_routes(
+        body,
+        None,
+        Blend::Round,
+        rim,
+        &[1.0],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+        InTurn::No,
+        SplitEnds::No,
+    )
+}
+
+/// Of two refusals beside a ball's pole the one returned comes with its own words: the first's,
+/// or the second's where its largest fit is larger.
+#[test]
+fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let too_large = |size: f64| Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why: None,
+        builds: false,
+        below: None,
+    };
+    for (second, words) in [(too_large(0.2), "first"), (too_large(0.9), "second")] {
+        let runs = std::cell::Cell::new(0);
+        let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+        let made = or_with_poles_off(&asked, || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                assert!(round_once(&body, &rim).is_err());
+                crate::session::failure_back((None, Some("first".into())));
+                Err::<(), _>(too_large(0.5))
+            } else {
+                crate::session::failure_back((None, Some("second".into())));
+                Err(second.clone())
+            }
+        });
+        assert_eq!(runs.get(), 2, "a pole beside the rim");
+        let first = words == "first";
+        assert_eq!(made, Err(if first { too_large(0.5) } else { second }));
+        assert_eq!(crate::session::failed_so_far().1.as_deref(), Some(words));
+    }
+}
+
+/// Another call that changes the body between the two runs beside a ball's pole: the picks may
+/// name other edges now, so the second run doesn't start.
+#[test]
+fn a_body_changed_before_the_second_run_beside_a_pole_is_left_alone() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let runs = std::cell::Cell::new(0);
+    let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+    let made = or_with_poles_off(&asked, || {
+        runs.set(runs.get() + 1);
+        let made = round_once(&body, &rim);
+        body.transform(&crate::affine::translation([1.0, 0.0, 0.0]).unwrap())
+            .unwrap();
+        made
+    });
+    assert_eq!(made.err(), Some(Error::ChangedMeanwhile));
+    assert_eq!(runs.get(), 1);
+}
+
 /// The crease trim's refusal (a blend past its faces would crease the face that runs on
 /// tangentially from a face it rolls on) names why: its rail leaves the face it rolls on.
 #[test]
