@@ -69,7 +69,7 @@ pub(super) struct Send<'a> {
     /// #35939), not the bodies of one placed component as one object (#27495).
     pub separate: bool,
     pub format: Format,
-    /// Only for [`Dest::Path`]; the slicer folder's file is always standard.
+    /// Mesh tessellation options for STL and 3MF (ignored for STEP).
     pub quality: solidcraft_io::MeshOptions,
     pub dest: Dest<'a>,
     /// Only for [`Dest::Folder`]: the file's name without extension, already checked with
@@ -178,7 +178,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
+    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate, r.quality.quality)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the

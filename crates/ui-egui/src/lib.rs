@@ -2425,6 +2425,7 @@ impl SolveApp {
         }
         // Before a design given at start opens: its paths follow the network preferences.
         prefs::sync_surface_analysis(self);
+        prefs::sync_auto_hide_sketches(self);
         crate::plugins::sync_policy(self);
         prefs::apply_network(&self.preferences);
         // Before a file given at start opens: the largest file it may be (#4086).
@@ -2650,6 +2651,7 @@ impl SolveApp {
         // Every command, so a question asked before an agent's send can show what would start.
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
+        self.session.auto_hide_sketches = self.preferences.auto_hide_sketches;
         self.session.view_up_axis = self.cam.up;
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);

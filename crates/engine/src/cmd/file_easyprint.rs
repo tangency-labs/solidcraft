@@ -29,13 +29,22 @@ pub(super) struct Exported {
 /// file too: the bodies are turned before they are written, those of one placed component
 /// together, as in a 3MF). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
+#[cfg(test)]
 pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
-    export_bodies_as(s, cmd, named, format, false)
+    export_bodies_as(s, cmd, named, format, false, solidcraft_io::MeshQuality::Standard)
 }
 
 /// [`export_bodies`], with `separate` writing each body of a 3MF as an object of its own, laid on
-/// its own print face, so the slicer can arrange the bodies of one component apart (#35939).
-pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format: Format, separate: bool) -> Result<Exported> {
+/// its own print face, so the slicer can arrange the bodies of one component apart (#35939), and
+/// `quality` saying how closely a mesh follows curved faces (a STEP has no mesh).
+pub(super) fn export_bodies_as(
+    s: &Session,
+    cmd: &str,
+    named: &[String],
+    format: Format,
+    separate: bool,
+    quality: solidcraft_io::MeshQuality,
+) -> Result<Exported> {
     let mut bodies = named.to_vec();
     if bodies.is_empty() {
         bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
@@ -63,7 +72,7 @@ pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format:
             format,
             &s.doc.name,
             &s.doc.metadata,
-            solidcraft_io::MeshQuality::Standard,
+            quality,
             None,
         )
     };
@@ -100,11 +109,12 @@ pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
         Some("stl") => Format::STL_BINARY,
         Some(other) => return Err(bad(cmd, format!("unknown mesh format `{other}` (3mf, stl)"))),
     };
+    let quality = super::mesh_quality(p, cmd)?;
     let upload = s.easyprint_upload.clone().ok_or_else(|| bad(cmd, "not supported yet: this app has no way to reach EasyPrint"))?;
     if !bool_(p, "consent").unwrap_or(false) {
         return Err(bad(cmd, "this uploads the model to Printables' servers: ask the user, then pass `consent: true`"));
     }
-    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &super::named_bodies(s, cmd, p)?, format)?;
+    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies_as(s, cmd, &super::named_bodies(s, cmd, p)?, format, false, quality.quality)?;
     if bytes.len() > MAX_BYTES {
         let mb = bytes.len().div_ceil(1_000_000);
         return Err(bad(cmd, format!("the model is {mb} MB and EasyPrint takes {} MB at most: send fewer bodies", MAX_BYTES / 1_000_000)));

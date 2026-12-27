@@ -429,6 +429,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "wait?: block|return|no (default block: a slicer that drops a file at a cold start is started alone and the call waits up to 10 s for it to be ready, then sends; return: start it and answer {starting}; no: send now); ",
             "single_instance?: bool (default true: PrusaSlicer, SuperSlicer and Cura load the file in the window that is open; OrcaSlicer and Bambu Studio do it only with their own setting for one window on, and the reply's one_window_setting names that setting when it is off); ",
             "format?: 3mf|stl|3mf-tagged|step (default 3mf, in millimetres; a 3MF that can't be written goes as STL; step: the bodies as exact B-rep with their colours, which the slicer meshes itself, for slicers that read STEP); ",
+            "quality?: standard|fine|finest (STL and 3MF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); ",
             "name?: the file's name without extension, as the slicer shows it (default: the body's name when one body is sent, else the design's, and a code that tells designs and body selections apart; a given name is used as it is, so two sends under one name share one file; not used with copy_to, whose file is named the same way without the code; refused when it is blank, over 240 bytes, starts or ends with a space or a dot, holds / \\ : * ? \" < > | or a control character, or is a name Windows keeps for a device, such as CON or NUL); ",
             "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design, or the body when one is sent, with the next free -v<N>, and the reply has `version` and `copy`; ",
             "copy_overwrite?: bool (default false; with copy_to: one file named after the design or the one body, replaced each time) → saves the bodies in this user's slicer folder and opens the file in the slicer. The file name stays the same for the same design and bodies, so sending again replaces it (use the slicer's Reload from disk); with copy_to the slicer opens the file in that folder instead",
@@ -461,7 +462,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "consent: bool (required: true only once the user has agreed to upload the model to Printables' servers; it stays there for 30 minutes and opening it needs a Printables sign-in); ",
             "bodies?: [names] (default: the selected bodies); ",
-            "format?: 3mf|stl (default 3mf, in millimetres) → uploads the bodies to EasyPrint, Printables' slicer in the browser, and opens it in the browser. 100 MB at most. Works in the desktop app and the browser build; ",
+            "format?: 3mf|stl (default 3mf, in millimetres); ",
+            "quality?: standard|fine|finest (how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard) → uploads the bodies to EasyPrint, Printables' slicer in the browser, and opens it in the browser. 100 MB at most. Works in the desktop app and the browser build; ",
             "the CLI has no way to upload yet",
         )),
     CommandSpec::new("file.slicers", "Installed Slicers", crate::checked!("file.slicers", slicers))
@@ -7522,6 +7524,7 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
             Some(other) => return Err(bad(cmd, format!("unknown format `{other}` (stl, 3mf, 3mf-tagged, step)"))),
         };
         let spec = str_(p, "slicer").ok_or_else(|| bad(cmd, "give `slicer` (see file.slicers)"))?;
+        let quality = mesh_quality(p, cmd)?;
         let wait = send::Wait::parse(str_(p, "wait")).ok_or_else(|| bad(cmd, "`wait` is block, return or no"))?;
         let name = send_name(p, cmd)?;
         let copy = copy_param(p, cmd)?;
@@ -7536,7 +7539,7 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
                 parts: Vec::new(),
                 separate,
                 format,
-                quality: Default::default(),
+                quality,
                 dest: send::Dest::Folder,
                 name,
                 copy,
@@ -9125,7 +9128,7 @@ Shape { geometry Box { size 2 2 2 } }",
 
         let together = read(&easyprint::export_bodies(&s, cmd, &all, Format::THREE_MF).unwrap().bytes);
         assert_eq!(together.len(), 2, "{together:?}");
-        let apart = read(&easyprint::export_bodies_as(&s, cmd, &all, Format::THREE_MF, true).unwrap().bytes);
+        let apart = read(&easyprint::export_bodies_as(&s, cmd, &all, Format::THREE_MF, true, solidcraft_io::MeshQuality::Standard).unwrap().bytes);
         assert_eq!(apart.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Loose", housing.as_str(), lid.as_str()]);
         // Each object is where its body is: the housing from 0 to 10, the lid from 14 to 16.
         assert!(near(apart[1].1, [0., 10.]) && near(apart[2].1, [14., 16.]), "{apart:?}");
@@ -9133,7 +9136,7 @@ Shape { geometry Box { size 2 2 2 } }",
         // A print face on the housing's +X side lays the housing alone: it stands 20 mm tall, and
         // the lid is written where it lies.
         s.execute("body.print_face", &json!({"body": housing, "point": [20, 10, 5]})).unwrap();
-        let sent = easyprint::export_bodies_as(&s, cmd, &all, Format::THREE_MF, true).unwrap();
+        let sent = easyprint::export_bodies_as(&s, cmd, &all, Format::THREE_MF, true, solidcraft_io::MeshQuality::Standard).unwrap();
         assert_eq!(sent.laid.bodies, std::slice::from_ref(&housing), "{:?}", sent.laid.warnings);
         let laid = read(&sent.bytes);
         assert!(near(laid[1].1, [0., 20.]) && near(laid[2].1, [14., 16.]), "{laid:?}");
