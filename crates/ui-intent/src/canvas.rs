@@ -16,4 +16,5 @@ pub enum CanvasKind {
     WeldFigure,
     SketchDimension,
     Chart,
+    ManipulationSet,
 }

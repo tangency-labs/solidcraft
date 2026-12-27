@@ -1,1 +1,0 @@
-offset: an edge's two crossings of a face it grazes share a vertex only within the plain vertex limit again, as 0.71.0 did, so ball trims and bars a hair past a face come out right (#39190, #39225)

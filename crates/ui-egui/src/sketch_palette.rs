@@ -375,13 +375,23 @@ fn frame_mode_row(ui: &mut egui::Ui, framing: bool) -> bool {
     section.unwrap_or(false)
 }
 
-/// The body while Canvas or Decal runs with no sketch open: only the frame mode, which then
-/// frames the placed image in a new sketch.
+/// "Use fixed plane" while the Canvas or Decal tool stands refused on a face that can't keep an
+/// attachment; whether it was clicked.
+fn fixed_plane_rows(ui: &mut egui::Ui) -> bool {
+    crate::dialogs::tool_body::desktop_fields(ui, |host| crate::dialogs::fixed_plane_offer(host, tr!("ui.image_use_fixed_plane_explained")))
+}
+
+/// The body while Canvas or Decal runs with no sketch open: the frame mode, which then frames the
+/// placed image in a new sketch, under the way out of a refused face.
 fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let framing = app.preferences.frame_images_in_sketch;
-    let clicked = crate::ui_kit::scope(ui, |ui| frame_mode_row(ui, framing));
+    let offered = crate::sketch_tools::fixed_plane_offered(app);
+    let (use_fixed, clicked) = crate::ui_kit::scope(ui, |ui| (offered && fixed_plane_rows(ui), frame_mode_row(ui, framing)));
     if clicked {
         app.preferences.frame_images_in_sketch = !framing;
+    }
+    if use_fixed {
+        crate::sketch_tools::place_on_fixed_plane(app);
     }
 }
 
@@ -696,8 +706,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
+    // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
+    // on the face's surface. A mode of the tool, kept for the next time it runs.
+    let surface_past_edge = crate::sketch_tools::surface_past_edge();
+    let mut surface_past_edge_clicked = false;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
+    let fixed_offered = image_tool && crate::sketch_tools::fixed_plane_offered(app);
+    let mut use_fixed = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
     // Preferences; kept for the next time the tool runs.
     let arc_snap = app.preferences.sketch_arc_tangent_snap;
@@ -826,6 +842,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.add_space(t.space_6);
         }
         if image_tool {
+            use_fixed = fixed_offered && fixed_plane_rows(ui);
             frame_image = frame_mode_row(ui, framing);
             ui.add_space(t.space_6);
         }
@@ -855,6 +872,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                surface_past_edge_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "project_surface_past_edge",
+                    tr!(app, "ui.project_surface_past_edge"),
+                    surface_past_edge,
+                    tr!(app, "ui.project_surface_past_edge_tip"),
+                );
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
@@ -1096,6 +1120,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if frame_image {
         app.preferences.frame_images_in_sketch = !framing;
     }
+    if use_fixed {
+        crate::sketch_tools::place_on_fixed_plane(app);
+    }
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
     }
@@ -1126,6 +1153,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(along_curves) = chosen_surface_along {
         crate::sketch_tools::set_surface_along_curves(along_curves);
+    }
+    if surface_past_edge_clicked {
+        crate::sketch_tools::set_surface_past_edge(!surface_past_edge);
     }
     if let Some(id) = start {
         app.start(id);
