@@ -200,6 +200,20 @@ pub fn run_on_across(at: [f64; 3], along: [f64; 3], dir: [f64; 3], far: f64) -> 
     k::run_on_across(vec(at), vec(along), vec(dir), far).map(arr)
 }
 
+/// The unit direction the run-on past a tangent `along` goes in across the sweep `dir`
+/// ([`k::way_across`]); `None` for a tangent along `dir`.
+#[must_use]
+pub fn way_across(along: [f64; 3], dir: [f64; 3]) -> Option<[f64; 3]> {
+    k::way_across(vec(along), vec(dir)).map(arr)
+}
+
+/// How far on from `at` along `way`, and how high along the sweep `dir`, `p` lies
+/// ([`k::on_and_up`]).
+#[must_use]
+pub fn on_and_up(at: [f64; 3], way: [f64; 3], dir: [f64; 3], p: [f64; 3]) -> [f64; 2] {
+    k::on_and_up(vec(at), vec(way), vec(dir), vec(p))
+}
+
 /// Whether a curve from `start` to `end` closes on itself ([`k::closes`]).
 #[must_use]
 pub fn closes(start: [f64; 3], end: [f64; 3]) -> bool {

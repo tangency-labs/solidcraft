@@ -240,6 +240,7 @@ pub(crate) fn swept_over(body: &Body, faces: &[usize], sheet: &[usize], segs: &[
 /// The kernel's, where an edge or a face of the sheet can't be read.
 pub(crate) fn run_on_to_gaps(body: &Body, faces: &[usize], sheet: &[usize], tool: &SplitTool, on: f64) -> Result<Option<SplitTool<'static>>> {
     use solidcore_ops::curve::{PlaneSection, plane_section};
+    use solidcore_ops::curve_sweep as cs;
     let SplitTool::Curves3d { wires } = tool else { return Ok(None) };
     let record = body.record();
     let inner = record.faces.iter().flat_map(|f| f.loops.iter().skip(1));
@@ -251,13 +252,13 @@ pub(crate) fn run_on_to_gaps(body: &Body, faces: &[usize], sheet: &[usize], tool
     for w in &mut wires {
         let segs = path_segs(w)?;
         let (Some(first), Some(last)) = (segs.first(), segs.last()) else { continue };
-        if solidcore_ops::curve_sweep::closes(a3(first.start()), a3(last.end())) {
+        if cs::closes(a3(first.start()), a3(last.end())) {
             continue;
         }
         let ends = [first.along(0.0).map(|(p, t)| (p, -t)), last.along(1.0)];
         let [low, high] = w.span.unwrap_or(ALL);
         for (end, room) in ends.into_iter().zip(&mut w.run_on) {
-            let Some((p, way)) = end.and_then(|(p, t)| Some((p, (t - w.along * t.dot(w.along)).normalized()?))) else { continue };
+            let Some((p, way)) = end.and_then(|(p, t)| Some((p, v3(cs::way_across(a3(t), a3(w.along))?)))) else { continue };
             // The run-on's plane: how far on from the end, and how high along the sweep.
             let plane = Plane { origin: p, x: way, y: w.along };
             let mut met: Vec<f64> = Vec::new();
@@ -270,7 +271,10 @@ pub(crate) fn run_on_to_gaps(body: &Body, faces: &[usize], sheet: &[usize], tool
                     }
                     PlaneSection::Meets { points, in_plane } => (points, in_plane.iter().flat_map(|part| part.ends).collect::<Vec<Vec3>>()),
                 };
-                let along = along.into_iter().map(|q| Vec2::new((q - p).dot(way), (q - p).dot(w.along)));
+                let along = along.into_iter().map(|q| {
+                    let [far, up] = cs::on_and_up(a3(p), a3(way), a3(w.along), a3(q));
+                    Vec2::new(far, up)
+                });
                 met.extend(points.into_iter().chain(along).filter(|q| q.x >= -on && q.y >= low - on && q.y <= high + on).map(|q| q.x));
             }
             met.sort_by(f64::total_cmp);

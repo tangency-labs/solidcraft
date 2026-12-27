@@ -501,6 +501,29 @@ pub fn run_on_across(at: Point3, along: Vec3, dir: Vec3, far: f64) -> Option<Poi
     run_on(at, t, far / across)
 }
 
+/// The unit direction an open curve's run-on goes in as seen along the sweep `dir`
+/// ([`run_on_across`]): the part of its tangent `along` square to `dir`. `None` where the curve has
+/// no run-on: a tangent along `dir` (the sine within 1e-9), a zero vector or numbers that are not
+/// finite.
+#[must_use]
+pub fn way_across(along: Vec3, dir: Vec3) -> Option<Vec3> {
+    let (t, dir) = (along.unitize().ok()?, dir.unitize().ok()?);
+    let across = t - dir * t.dot(dir);
+    if across.length() > 1e-9 {
+        across.unitize().ok()
+    } else {
+        None
+    }
+}
+
+/// Where `p` lies as seen from the end `at` of a curve: how far on along the unit direction `way`
+/// of its run-on ([`way_across`]), and how high along the unit sweep `dir`.
+#[must_use]
+pub fn on_and_up(at: Point3, way: Vec3, dir: Vec3, p: Point3) -> [f64; 2] {
+    let from = p - at;
+    [from.dot(way), from.dot(dir)]
+}
+
 /// Whether a curve from `start` to `end` closes on itself: its ends within a billionth of its
 /// size from the origin, as a sketch chain's.
 #[must_use]
@@ -644,6 +667,19 @@ mod tests {
         let two = sample(Vec3::new(20.0, 0.0, 3.0), &[Vec3::ZERO, edge]);
         let nearest = lies(&two, 1e-6).unwrap();
         assert_eq!((nearest.foot, nearest.off, nearest.over), (1, 3.0, true));
+    }
+
+    /// A tangent 3 across and 4 up a sweep along z runs on across it, along x. The point (7, 5, 6)
+    /// is then 6 on from the end (1, 2, 3) and 3 up, whatever it is to the side. A tangent along the
+    /// sweep has no run-on.
+    #[test]
+    fn a_run_on_is_told_across_the_sweep_and_up_it() {
+        let way = way_across(Vec3::new(3.0, 0.0, 4.0), Vec3::Z).unwrap();
+        assert!((way - Vec3::X).length() < 1e-15);
+        let (at, p) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(7.0, 5.0, 6.0));
+        assert_eq!(on_and_up(at, Vec3::X, Vec3::Z, p), [6.0, 3.0]);
+        assert_eq!(way_across(Vec3::Z * -2.0, Vec3::Z), None);
+        assert_eq!(way_across(Vec3::ZERO, Vec3::Z), None);
     }
 
     /// A curve on a tube of radius 10 swept through it meets it again 20 on: the sheet ends half
