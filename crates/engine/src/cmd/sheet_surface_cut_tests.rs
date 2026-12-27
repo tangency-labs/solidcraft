@@ -1140,6 +1140,60 @@ fn a_cut_out_through_the_end_of_a_roll_is_cut_from_it() {
     lost_from_the_roll(&mut s, PI / 2.0 - cad_geom::det::asin(0.25));
 }
 
+/// Three notches at the end of a 270 degree roll must not move its turn reference so far that
+/// a fourth at the start is read a whole turn off. The 90 degree neighbour already builds.
+/// R = 20, T = 2.5 gives the sector factor (R² - (R-T)²)/2 = 46.875 mm². The whole roll is
+/// angle * 46.875 * 60 mm³; each separate 5 mm wide notch takes π/6 * 46.875 * 5 mm³.
+/// At K = 0.5 the neutral radius is 18.75: unfolded, each radian per mm of width holds
+/// 18.75 * 2.5 = 46.875 mm³ too, so unfolding and refolding keep the same volume.
+#[test]
+fn cuts_at_one_end_of_a_long_roll_do_not_prevent_a_cut_at_the_other() {
+    for degrees in [270.0_f64, 90.0] {
+        let angle = degrees.to_radians();
+        let mut s = session();
+        rule(&mut s, "Test", 2.5, 0.5, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "sweep": degrees}));
+        let curve = arc["created"]["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": [curve], "distance": "60 mm", "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate"}));
+        let whole = angle * 46.875 * 60.0;
+        assert!((exact_volume(&s) - whole).abs() < 1e-6 * whole, "{degrees}: {} vs {whole}", exact_volume(&s));
+        let mut want = whole;
+        for (i, (z, middle)) in [(5.0, angle), (20.0, angle), (35.0, angle), (45.0, 0.0), (50.0, 0.0)].into_iter().enumerate() {
+            let name = format!("Notch{}", i + 1);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            // A triangle from the axis to radius 30 on rays 30 degrees either side of the
+            // end. Its outer chord stays at radius 30*cos(30°) > 20, beyond the metal.
+            // Only 30 of its 60 degrees meet the roll, with walls square through it.
+            let a = middle - PI / 6.0;
+            let b = middle + PI / 6.0;
+            let points = json!([[0, 0], [30.0 * a.det_cos(), 30.0 * a.det_sin()], [30.0 * b.det_cos(), 30.0 * b.det_sin()]]);
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": name, "operation": "cut", "distance": 5, "direction": "positive"}));
+            want -= PI / 6.0 * 46.875 * 5.0;
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{degrees}, notch {i}: {} vs {want}", exact_volume(&s));
+            if i >= 3 {
+                // Check the four-cut example first. The fifth cut extends the fourth's wall
+                // in the same plane: its chain must shed the run along the older notch's edge
+                // on the same turn before it is oriented and closed along the sheet's outline.
+                let (area, cutouts) = flat_outline(&mut s);
+                assert!(
+                    (area * 2.5 - want).abs() < 1e-6 * want && cutouts == 0,
+                    "{degrees}, notch {i}: {area} mm², {cutouts} cut-outs, want {} mm²",
+                    want / 2.5
+                );
+                run(&mut s, "sheet.unfold", json!({}));
+                assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{degrees}, notch {i}, unfolded: {} vs {want}", exact_volume(&s));
+                run(&mut s, "sheet.refold", json!({}));
+                assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{degrees}, notch {i}, refolded: {} vs {want}", exact_volume(&s));
+            }
+        }
+    }
+}
+
 /// A wall through the roll's axis may run out through the roll's side: a wedge from 30 degrees
 /// round to the end, from the side y = 0 to y = 20, drawn on XZ (its y is −z).
 #[test]

@@ -27,7 +27,7 @@
 //! single flat panel at a slant, on a cone, leaning on a roll, laid out flat, or at a slant to
 //! every flat panel, and walls whose shapes in the flat overlap.
 
-use cad_geom::cylinder::plane_square_through_wall;
+use cad_geom::cylinder::{outline_turn_middle, plane_square_through_wall, turn_middle};
 use cad_geom::det::DetMath;
 use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
@@ -1153,10 +1153,9 @@ pub(crate) fn shadow(
     Ok(regions)
 }
 
-/// The middle of a region's turn round a roll: the mean angle of its outline's points.
+/// The middle of a region's angular extent round a roll, including its curves' extrema.
 pub(crate) fn around(region: &Region2) -> f64 {
-    let ys: Vec<f64> = region.outer.segs.iter().map(|s| s.start().y).collect();
-    ys.iter().sum::<f64>() / ys.len().max(1) as f64
+    outline_turn_middle(region)
 }
 
 /// Those of `walls` that lie in the panel `region` of `slab`: every point of their edges within
@@ -1445,8 +1444,10 @@ fn cycle_to_segs(
     }
     if r.slab.angular() {
         let pts = || runs.iter().filter_map(|run| if let Run::Points(v) = run { Some(v) } else { None }).flatten();
-        let mean = pts().map(|p| p.y).sum::<f64>() / pts().count().max(1) as f64;
-        let shift = ((around - mean) / TAU).round() * TAU;
+        // Choose the turn from the whole extent, before runs along an old edge are removed.
+        // A long chain's many samples near one end must not pull its reference towards them.
+        let middle = turn_middle(pts().map(|p| p.y));
+        let shift = ((around - middle) / TAU).round() * TAU;
         for run in &mut runs {
             if let Run::Points(v) = run {
                 for p in v {
