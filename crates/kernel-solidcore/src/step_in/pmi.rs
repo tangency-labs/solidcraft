@@ -95,6 +95,21 @@ fn item_words(item: &PmiItem) -> String {
     }
 }
 
+/// How many mm one unit of the file's points came in as: the reading of the context the first
+/// representation holding a body has, whatever units the PMI or another context has.
+fn bodies_mm(ex: &Exchange) -> f64 {
+    let context = |e: &Entity| {
+        let rep = e.record("REPRESENTATION").unwrap_or(e.params());
+        let mut items = rep.get(1)?.as_list()?.iter().filter_map(|i| ex.get(i.as_ref_id()?));
+        items
+            .any(|i| i.records.iter().any(|r| r.name.contains("BREP") || r.name.contains("SURFACE_MODEL")))
+            .then(|| rep.get(2)?.as_ref_id())
+            .flatten()
+    };
+    let mut reps = ex.entities.values().filter(|e| e.records.iter().any(|r| r.name.ends_with("SHAPE_REPRESENTATION")));
+    reps.find_map(context).map_or(1.0, |id| solidcore_step::units::context(ex, id).units.len)
+}
+
 /// Where the file's faces, edges and vertices came in.
 struct Found<'a> {
     bodies: &'a [ImportedBody],
@@ -118,9 +133,7 @@ impl<'a> Found<'a> {
                 faces.entry(*origin).or_default().push((b, f));
             }
         }
-        // The points as the bodies were read, whatever unit a measure of the PMI has.
-        let space = ex.entities.iter().find(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT") && e.has("GLOBAL_UNIT_ASSIGNED_CONTEXT"));
-        let mm = space.map_or(1.0, |(id, _)| solidcore_step::units::context(ex, *id).units.len);
+        let mm = bodies_mm(ex);
         let mut edge_faces: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut curve_ends = BTreeMap::new();
         let mut vertex_edges: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -814,7 +827,10 @@ fn dimension(
                         .ok_or_else(|| "a limit is missing".to_owned())
                         .and_then(|l| measure(ex, l).map_err(|why| format!("a limit: {why}")))
                 };
-                let ((lower, ..), (upper, ..)) = (limit(0)?, limit(1)?);
+                let ((lower, _, low_angle), (upper, _, high_angle)) = (limit(0)?, limit(1)?);
+                if low_angle != angle || high_angle != angle {
+                    return Err("a limit is not in the unit its kind is measured in".into());
+                }
                 deviations = Some([upper, lower]);
             }
             "LIMITS_AND_FITS" => {
