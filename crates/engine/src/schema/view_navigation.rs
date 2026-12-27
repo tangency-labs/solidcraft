@@ -213,11 +213,11 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face, plane or profile of a finished sketch, centred
-/// on the point it was picked at (a plane: its origin; a profile: its centroid); asked again while
-/// already facing it, look from the other side. Keeps the camera's distance, projection and up
-/// axis. Needs one of these in the selection. Display only: the design isn't changed and nothing
-/// is added to undo.
+/// Look along a straight model edge or normal to a planar edge, planar face, plane or
+/// finished sketch curve or profile. Uses the first supported selection. Targets the
+/// pick on model geometry, the centre for circular edges and arcs, the origin for
+/// planes and the centroid for profiles. Repeat to flip sides. Keeps the camera's
+/// distance, projection and up axis without editing the design or adding undo history.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -448,9 +448,12 @@ pub struct NavigatorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<NavigatorStyle>,
     /// A body of the open design for the custom navigator to draw; the app keeps a snapshot of
-    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body over
-    /// 10,000 triangles, or whose thinnest width is under a fifth of its widest, is refused.
-    /// Default: unchanged.
+    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body of
+    /// up to 10,000 triangles is kept exactly. A body with more is thinned to fit when it can be
+    /// (outlines lose their collinear points and flat faces are triangulated again, then outlines
+    /// move by at most 0.025%, 0.05% and 0.1% of its longest side, the least that fits; every face
+    /// and its colour stays), and is refused when it cannot be. A body whose thinnest width is
+    /// under a fifth of its widest is refused. Default: unchanged.
     #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub body: Option<Option<String>>,

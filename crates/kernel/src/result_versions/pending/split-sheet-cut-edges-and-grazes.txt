@@ -1,0 +1,1 @@
+split: a trim or split of a sheet parts it along every cut edge, and where the cutter crosses an edge twice close together it takes the better of one vertex for both crossings and one for each (#39190)
