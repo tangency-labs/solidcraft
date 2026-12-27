@@ -89,7 +89,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::certificate::runs_along;
 use crate::primitive::primitive_creation::p3::bspline_with_nurb;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::extend::{Continuity, ExtendRefusal, SideExtension};
+use crate::surface::extend::{Continuity, ExtendRefusal, ExtendedSides, SideExtension};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -734,8 +734,11 @@ pub(super) fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Res
 
 /// `s` continued past each side of `sides` by `distance` as `how` says, by the kernel's one
 /// entry for it ([`Surface::extended_sides_apart`]: a side that closes or is a point left, a cone,
-/// sphere or torus continued by its own net); where it refuses naming a shorter distance every
-/// side reaches, continued that far (the grown trim is checked against it). An analytic source
+/// sphere or torus continued by its own net). Where it refuses naming a shorter distance every
+/// side reaches, the sides across u and those across v go each as far as they can by themselves: a
+/// half cylinder runs on along its rulings however little of its turn is left open round it. Only
+/// where one of them is not continued so are all of them by the distance named. (The grown trim is
+/// checked against what was made.) An analytic source
 /// (a plane, cone, sphere, torus, surface of revolution or extrusion, a ball patch, or an
 /// offset of one) is given back its analytic kind where it has one
 /// ([`Surface::copy_and_add_analytics`], as the extension past a whole side is). Any other (a
@@ -764,14 +767,89 @@ fn grown(
     how: Continuity,
     distance: f64,
 ) -> Result<Surface> {
-    let e = match s.extended_sides_apart(k, sides, how, distance) {
-        Ok(e) => e,
+    let shorter = match s.extended_sides_apart(k, sides, how, distance) {
+        Ok(e) => return kept_kind(k, s, e),
         Err(SolidError::ExtendRefused {
             distance: Some(reach),
             ..
-        }) if reach > 0.0 && reach < distance => s.extended_sides_apart(k, sides, how, reach)?,
+        }) if reach > 0.0 && reach < distance => reach,
         Err(e) => return Err(e),
     };
+    let (across_u, across_v): (Vec<BoxSide>, Vec<BoxSide>) =
+        sides.iter().copied().partition(|side| side.is_u());
+    if !across_u.is_empty() && !across_v.is_empty() {
+        // a blend's spine before its section, as [`Surface::extended_sides`] has it
+        let spine_v =
+            matches!(base_of(s).kind(), SurfaceKind::ProceduralBlend(b) if b.definition_map().2);
+        let turns = if spine_v {
+            [across_v, across_u]
+        } else {
+            [across_u, across_v]
+        };
+        if let Some(on) = native_failure(each_as_far(k, s, &turns, how, distance))? {
+            return Ok(on);
+        }
+    }
+    kept_kind(k, s, s.extended_sides_apart(k, sides, how, shorter)?)
+}
+
+/// `s` continued past the sides of each of `turns` in turn, by `distance` or, where those sides
+/// refuse it naming a shorter one, by that ([`grown`]). The sides of the later ones are found where
+/// they are on the surface as continued by then ([`side_on`]).
+fn each_as_far(
+    k: &Kernel,
+    s: &Surface,
+    turns: &[Vec<BoxSide>],
+    how: Continuity,
+    distance: f64,
+) -> Result<Surface> {
+    let mut on = s.clone();
+    for sides in turns {
+        let sides: Vec<BoxSide> = sides
+            .iter()
+            .map(|side| side_on(k, s, *side, &on))
+            .collect::<Result<_>>()?;
+        let e = match on.extended_sides_apart(k, &sides, how, distance) {
+            Err(SolidError::ExtendRefused {
+                distance: Some(reach),
+                ..
+            }) if reach > 0.0 && reach < distance => {
+                on.extended_sides_apart(k, &sides, how, reach)?
+            }
+            e => e?,
+        };
+        on = kept_kind(k, s, e)?;
+    }
+    Ok(on)
+}
+
+/// The side of `on`, `s` continued past other sides, that leads out where `side` of `s` does at its
+/// middle: a surface given back its analytic kind may run its parameters another way.
+fn side_on(k: &Kernel, s: &Surface, side: BoxSide, on: &Surface) -> Result<BoxSide> {
+    let out = |s: &Surface, uv: Point2, side: BoxSide| -> Result<Vec3> {
+        let (su, sv) = tangents(k, s, uv)?;
+        let across = if side.is_u() { su } else { sv };
+        let across = across
+            .unitize()
+            .map_err(|_| unsupported("a surface singular at the middle of a side"))?;
+        Ok(if side.is_high() { across } else { -across })
+    };
+    let uv = side.point(&s.natural_uv_domain_with_nurb(k)?, 0.5);
+    let want = out(s, uv, side)?;
+    let dom = on.natural_uv_domain_with_nurb(k)?;
+    let (uv, _) = foot(k, on, &dom, s.evaluate_point(k, uv)?)?;
+    let mut best = (side, f64::NEG_INFINITY);
+    for other in BoxSide::ALL {
+        let with = out(on, uv, other)?.dot(want);
+        if with > best.1 {
+            best = (other, with);
+        }
+    }
+    Ok(best.0)
+}
+
+/// The surface `e` made of `s` ([`grown`]): of its analytic kind where a side was extended.
+fn kept_kind(k: &Kernel, s: &Surface, e: ExtendedSides) -> Result<Surface> {
     if e.sides
         .iter()
         .any(|x| matches!(x, SideExtension::Extended(_) | SideExtension::UpToLimit(_)))
@@ -2671,6 +2749,7 @@ mod tests {
     use crate::nurbs::math::CPoint;
     use crate::primitive::api_curves::{create_arc, create_line_segment};
     use crate::surface::cone::Cone;
+    use crate::surface::surf_of_extrusion::SurfOfExtrusion;
     use crate::surface::surface::p2::SurfaceKind;
     use crate::topology::brep::side_extend::on_edge;
     use crate::topology::brep::trim_extend::turn::{room_to_a_turn, TurnRoom};
@@ -2756,6 +2835,39 @@ mod tests {
             "{:?}",
             flat.kind()
         );
+    }
+
+    /// The half circle of radius 10 extruded 20, continued 75 past every side, which its sides round
+    /// the axis cannot be together: it runs on 75 along its rulings all the same, both ways, and
+    /// round the axis at least the 7.85 that is a quarter of what is left open.
+    #[test]
+    fn a_wall_runs_on_along_its_rulings_whatever_is_left_round_it() {
+        let k = Kernel::default();
+        let arc = Curve::from(create_arc(Point3::ZERO, 10.0, 0.0, 180.0).unwrap());
+        let span = arc.natural_interval();
+        let domain = Extent2d::from_bounds(span.min(), 0.0, span.max(), 20.0);
+        let mut wall = SurfOfExtrusion::new(&k, arc, Point3::ZERO, Vec3::Z, domain, false).unwrap();
+        wall.make_nurb(&k).unwrap();
+        let wall = Surface::from(wall);
+        let refused = wall.extended_sides_apart(&k, &BoxSide::ALL, Continuity::Natural, 75.0);
+        assert!(
+            matches!(refused, Err(SolidError::ExtendRefused { distance: Some(d), .. }) if d < 75.0),
+            "{refused:?}"
+        );
+        let on = grown(&k, &wall, &BoxSide::ALL, Continuity::Natural, 75.0).unwrap();
+        let dom = on.natural_uv_domain_with_nurb(&k).unwrap();
+        for (turn, z) in [
+            (90.0, 94.9),
+            (90.0, -74.9),
+            (0.0, 94.9),
+            (-44.0, 10.0),
+            (224.0, 94.9),
+        ] {
+            let (sin, cos) = det::sin_cos(f64::to_radians(turn));
+            let p = Point3::new(10.0 * cos, 10.0 * sin, z);
+            let (_, gap) = foot(&k, &on, &dom, p).unwrap();
+            assert!(gap <= 1e-9, "{turn} {z}: {gap}");
+        }
     }
 
     /// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to

@@ -367,12 +367,11 @@ fn a_trimmed_curved_face_grows_its_trim_across_its_surface() {
 /// The issue's wall (#30989): cut at a slant, its top moved up 5 across the cylinder, in every
 /// continuity (the surface left only along its rulings, where it is itself): the area derived
 /// in closed form, the moved top carried on to the sides at z = 15 + 2.5 sqrt 5, one face.
-/// Moved 25, the top's ends (sloping at atan(1/2) unrolled) go round the axis
-/// 25 sin(atan(1/2)) = 11.2, past the half cylinder's continuation (a quarter of its open
-/// turn, 5 pi / 2 = 7.85): the offset leaves the surface, so the top goes up the rulings instead,
-/// 25 along each, whichever measure is asked, and the note says so with the kernel's reason and no
-/// distance (the fold past the top's radius of curvature, 20, is the kernel's own test on a whole
-/// cylinder). The strip added is 10 pi by 25.
+/// Moved 25, the top is past its radius of curvature, 20 at its middle (unrolled it is
+/// z = 15 - 5 sin(s / 10)): the offset folds, so the top goes up the rulings instead, 25 along
+/// each, whichever measure is asked, and the note says so with the kernel's reason and no distance.
+/// The surface runs on along its rulings for that, however little of its turn is left open round
+/// the axis. The strip added is 10 pi by 25.
 #[test]
 fn a_slanted_trim_of_a_cylinder_grows_up_it() {
     let (sheet, order) = half_wall(false, SLANTED_CUT);
@@ -402,7 +401,7 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
                 uniform_up_to: None,
                 why: Error::TooFar {
                     largest: None,
-                    why: ExtendRefusal::LeavesSurface,
+                    why: ExtendRefusal::Folds,
                 },
             }),
             "{measure:?}"
