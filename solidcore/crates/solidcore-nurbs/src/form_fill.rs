@@ -7,6 +7,7 @@
 //! [`basis::TensorBasis::apply`] and [`basis::TensorBasis::normal`] say how).
 
 pub mod basis;
+pub mod level;
 pub mod linkage;
 pub mod ring;
 
@@ -92,14 +93,6 @@ pub fn guide_regularization(
     UNCONSTRAINED.min(0.01 * tolerance / distance(min, max).max(tolerance))
 }
 
-/// What a linear condition of a fill comes to on given control points: the sum over its terms of
-/// each one's coefficient vector dotted with its point, `(coefficient, point)`.
-pub fn row_value(terms: impl Iterator<Item = ([f64; 3], [f64; 3])>) -> f64 {
-    terms.fold(0.0, |sum, ([a, b, c], [x, y, z])| {
-        sum + (a * x + b * y + c * z)
-    })
-}
-
 /// Cartesian net plus its separately retained positive weights.
 pub struct CoonsNet {
     /// U-varying-fastest Cartesian controls.
@@ -161,7 +154,14 @@ pub fn compatible_corner(a: [f64; 4], b: [f64; 4]) -> bool {
     let [ax, ay, az, aw] = a;
     let [bx, by, bz, bw] = b;
     distance([ax / aw, ay / aw, az / aw], [bx / bw, by / bw, bz / bw]) <= CORNER_JOIN_MM
-        && (aw - bw).abs() <= CORNER_WEIGHT_ULPS * aw.max(bw)
+        && weights_agree(aw, bw)
+}
+
+/// Whether two homogeneous corners' weights are one weight to rounding (within 256 ulps of the
+/// larger), as [`coons`] asks of its rows where they meet.
+#[must_use]
+pub fn weights_agree(a: f64, b: f64) -> bool {
+    (a - b).abs() <= CORNER_WEIGHT_ULPS * a.max(b)
 }
 
 /// Blend bottom, top, left, right rows running with their normalized parameters.
@@ -256,20 +256,4 @@ pub fn coons(degree: [usize; 2], knots: [&[f64]; 2], sides: [&[[f64; 4]]; 4]) ->
         weights,
         rational,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::row_value;
-
-    /// `(1, 2, 3)·(4, 5, 6) + (0, -1, 2)·(7, 8, 9) = 32 + 10`, and nothing for no terms.
-    #[test]
-    fn a_row_sums_its_terms_dots() {
-        let terms = [
-            ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]),
-            ([0.0, -1.0, 2.0], [7.0, 8.0, 9.0]),
-        ];
-        assert_eq!(row_value(terms.into_iter()), 42.0);
-        assert_eq!(row_value(std::iter::empty()), 0.0);
-    }
 }
