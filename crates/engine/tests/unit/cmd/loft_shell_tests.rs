@@ -162,18 +162,18 @@ fn a_slice_of_a_low_cone_shells_at_every_wall() {
 
 /// `loft-shell-wall-refused-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: the first
 /// loft above, its wall the parameter `wall`, built at 0.5 mm and then changed to 2 mm, which
-/// 0.70.0 refused. Opened, the part is shown as saved, unshelled; the rebuild says it came out
-/// differently, and Undo shows the wall.
+/// 0.70.0 refused. Opened, the part is shown with its wall, the note naming the step that builds
+/// now, and Undo shows it as saved, unshelled.
 #[test]
 fn a_wall_refused_by_0_70_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-wall-refused-0.70.0.sc");
     let mut s = crate::session();
     let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
     let volume = |s: &mut crate::Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
     let unshelled = volume(&mut s);
     assert!((unshelled - 2285.1128).abs() < 2e-4, "{unshelled}");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let walled = volume(&mut s);
     assert!((walled - 901.3672).abs() < 2e-4, "{walled}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
