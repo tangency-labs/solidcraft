@@ -7262,10 +7262,16 @@ pub(crate) fn fit_chain(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom
     fit_chain_with_arcs(raw, loose, out, ChainFit::Standard);
 }
 
+pub(crate) fn fit_spun_chain(raw: &[Vec2], tolerance: f64, out: &mut Vec<LinkGeom>) {
+    fit_chain_with_arcs(raw, Some(tolerance), out, ChainFit::Spun);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainFit {
     Standard,
     Close,
+    /// Keep a small section run between the shoulders of a much larger body.
+    Spun,
     /// Loose fit of a mesh body without shading normals.
     Scan,
 }
@@ -7283,6 +7289,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
         _ => return,
     };
     let exact = loose.is_none();
+    let loose = if mode == ChainFit::Spun { loose.map(|tol| tol.min(ext * 2e-3)) } else { loose };
     let tol = loose.unwrap_or(1e-6 * scale.max(ext)).max(1e-9);
     for q in raw {
         if !q.is_finite() {
