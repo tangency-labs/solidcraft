@@ -24,12 +24,14 @@
 //!   between them).
 //! - The face a strip leaves: along a chain, the one that carries on from the edge before it
 //!   ([`nearest_normal`]); its directions are made unit by [`unit_direction`].
+//! - Running on: whether two strips meet smoothly where their edges do ([`runs_on`]).
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use crate::eval::query::{halves, HALVING_UNDERFLOW};
 use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
+use crate::math::det;
 use crate::nurbs::math::{gamma, UNIT};
 use crate::prism::profile::{derivative, product};
 
@@ -370,6 +372,19 @@ pub fn nearest_normal(want: Vec3, normals: impl Iterator<Item = Option<Vec3>>) -
         .map(|(k, _)| k)
 }
 
+/// The largest angle between two edges' directions at their shared vertex, in radians, for the
+/// second to run on from the first ([`runs_on`]).
+pub const RUNS_ON_ANGLE: f64 = 1e-3;
+
+/// Whether one strip runs on smoothly from the strip before it: `tangents`, the unit directions of
+/// the two edges at their shared vertex, less than [`RUNS_ON_ANGLE`] apart, and `rulings`, the
+/// two strips' unit rulings there, no farther apart than `tol`.
+#[must_use]
+pub fn runs_on(tangents: [Vec3; 2], rulings: [Vec3; 2], tol: f64) -> bool {
+    let ([t0, t1], [r0, r1]) = (tangents, rulings);
+    t0.dot(t1) > det::cos(RUNS_ON_ANGLE) && (r0 - r1).length() <= tol
+}
+
 /// How many equal steps of the length asked for [`ruling_on_face`] reads a face at.
 pub const LOOK_STEPS: usize = 8;
 
@@ -448,8 +463,23 @@ pub fn ruling_on_face<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::det;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
+
+    #[test]
+    fn a_strip_runs_on_where_its_direction_and_its_ruling_do() {
+        let turned = |a: f64| Vec3::new(det::cos(a), det::sin(a), 0.0);
+        let (x, z) = (turned(0.0), Vec3::new(0.0, 0.0, 1.0));
+        let leaning = |by: f64| Vec3::new(by, 0.0, 1.0);
+        assert!(runs_on([x, x], [z, z], 1e-7));
+        // The directions: just less and just more than a thousandth of a radian apart.
+        assert!(runs_on([x, turned(0.9e-3)], [z, z], 1e-7));
+        assert!(!runs_on([x, turned(1.1e-3)], [z, z], 1e-7));
+        assert!(!runs_on([x, turned(std::f64::consts::PI)], [z, z], 1e-7));
+        // The rulings: just less and just more than the tolerance apart.
+        assert!(runs_on([x, x], [z, leaning(0.9e-7)], 1e-7));
+        assert!(!runs_on([x, x], [z, leaning(1.1e-7)], 1e-7));
+        assert!(!runs_on([x, x], [z, Vec3::new(f64::NAN, 0.0, 1.0)], 1e-7));
+    }
 
     #[test]
     fn the_ruling_angle_is_measured_from_the_normal() {

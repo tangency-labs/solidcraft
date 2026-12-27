@@ -26,7 +26,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
 use solidcore_ops::eval_surface::ExactSurface;
-use solidcore_ops::ruled_strip::{Look, ruling_copies_face};
+use solidcore_ops::ruled_strip::{Look, ruling_copies_face, runs_on};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
@@ -447,10 +447,7 @@ fn planned_beside(body: &Body, beside: Beside, r: &Ruled, handles: &[Option<Vec<
         .map(|k| {
             let next = (k + 1) % n;
             (closed || k + 1 < n)
-                && sampled
-                    .get(k)
-                    .zip(sampled.get(next))
-                    .is_some_and(|(a, b)| a.last.1.dot(b.first.1) > (1e-3f64).det_cos() && (a.last.3 - b.first.3).len() <= SAME_RULING)
+                && sampled.get(k).zip(sampled.get(next)).is_some_and(|(a, b)| runs_on([a.last.1, b.first.1], [a.last.3, b.first.3], SAME_RULING))
         })
         .collect();
     // Exact strips' far edges are their edges' images.

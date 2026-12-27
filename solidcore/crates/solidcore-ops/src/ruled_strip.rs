@@ -90,6 +90,13 @@ pub fn nearest_normal(want: Point, normals: impl Iterator<Item = Option<Point>>)
     kernel::nearest_normal(vec3(want), normals.map(|n| n.map(vec3)))
 }
 
+/// Whether a strip runs on smoothly from the one before it, by the unit directions of their edges
+/// and their unit rulings at the shared vertex ([`kernel::runs_on`]).
+#[must_use]
+pub fn runs_on(tangents: [Point; 2], rulings: [Point; 2], tol: f64) -> bool {
+    kernel::runs_on(tangents.map(vec3), rulings.map(vec3), tol)
+}
+
 /// Whether the ruling from `p` along the unit `along`, `length` long, lies on the face of
 /// `surface` that `on_face` says a point of it is on, wherever it is beside it
 /// ([`kernel::ruling_copies_face`]).
