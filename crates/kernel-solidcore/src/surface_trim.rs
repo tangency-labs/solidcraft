@@ -1426,6 +1426,32 @@ mod tests {
         assert_eq!(nearest_faces(&both, &[p], &[]).unwrap(), vec![near]);
     }
 
+    #[test]
+    fn a_keep_pick_on_a_refused_record_reports_the_reason() {
+        // The point is on the plate's top and 1 mm from the front wall. The wall's triangle
+        // samples can be nearer than any sample of the top if the kernel refuses the record.
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 1.0)).unwrap();
+        plate.ops.refuse(crate::body::OpsRefusal { why: "surface derive failed".into(), internal: false });
+        let pick = Vec3::new(50.0, 1.0, 1.0);
+        let result = nearest_faces(&plate, &[pick], &[]);
+        assert!(matches!(&result, Err(KernelError::Failed(why)) if why.contains("surface derive failed")), "{result:?}");
+    }
+
+    #[test]
+    fn an_unmeasurable_keep_pick_refuses_the_trim() {
+        let sheet = rect(&Plane::XY, 0.0, 0.0, 100.0, 100.0);
+        let cut = SplitTool::Plane(Plane::new(Vec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::Z).unwrap());
+        let near = Vec3::new(50.0, 2.0, 0.0);
+        let kept = trim_keep(&sheet, &cut, TrimKeep::Regions(&[near])).unwrap();
+        assert_eq!(kept.face_count(), 1);
+        assert!((area(&kept) - 9_900.0).abs() < 1e-6);
+
+        // Both coordinates are finite, but the diagonal distance to the sheet exceeds f64::MAX.
+        let far = Vec3::new(-f64::MAX, -f64::MAX, 0.0);
+        let error = trim_keep(&sheet, &cut, TrimKeep::Regions(&[near, far])).unwrap_err();
+        assert!(matches!(&error, KernelError::Failed(why) if why.contains("can't measure the distance")), "{error:?}");
+    }
+
     /// One pick on each of the 40 faces of a zigzag sheet, a tenth in from a fold, measures only the
     /// faces near it (all 40 for every pick would be 1600), and picks the face it lies on; a pick
     /// the kernel can't measure is `None` and leaves the others' answers.
