@@ -2240,7 +2240,8 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             };
         }
     }
-    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+    let whole = |wall: Body| with_every_face(body, thickness, symmetric, wall);
+    imp::thicken(body, thickness, symmetric).and_then(whole).or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
         // too is built face by face. Its answer isn't this refusal, so this one isn't final.
@@ -2248,8 +2249,72 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
-        flat_walls(body, thickness, symmetric).ok_or(refused)
+        match flat_walls(body, thickness, symmetric).map(whole) {
+            Some(Err(stopped @ KernelError::Stopped(_))) => Err(stopped),
+            Some(Ok(walls)) => Ok(walls),
+            Some(Err(_)) | None => Err(refused),
+        }
     })
+}
+
+/// How many points of each face [`with_every_face`] asks for, taken over the sheet, and how many
+/// of a sheet of many faces (each still gives one at least).
+const ASKED_A_FACE: usize = 8;
+const ASKED_A_SHEET: usize = 2048;
+
+/// `wall`, thickened from `sheet` by `thickness` (half each way where `symmetric`), or its refusal
+/// where part of the sheet is left out of it (#41938: a floor beside one with walls went missing
+/// from a valid solid). To one side the sheet is the wall's own skin, half each way it runs through
+/// the middle, so no point of it is ever outside a whole wall, however short a face or sharp a
+/// fold. Points spread over every face are asked, larger faces more of them, off its rim. One that
+/// reads as outside is no proof: on a curved wall the kernel can misread every point of a patch.
+/// So the wall's skins are looked for there too, and the part is missing only where they aren't on
+/// both sides of it ([`skins_at`]). A wall that can't be asked passes: nothing shows it is wrong.
+fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) -> Result<Body> {
+    match missing_part(sheet, thickness, symmetric, &wall) {
+        Ok(None) => Ok(wall),
+        Ok(Some(at)) => {
+            let mm = crate::blend::trimmed_mm;
+            Err(failed(format!(
+                "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
+                mm(at.x),
+                mm(at.y),
+                mm(at.z)
+            )))
+        }
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
+        Err(_) => Ok(wall),
+    }
+}
+
+/// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it.
+fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
+    let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
+    // (a spacing this small is coarsened to give the most points allowed)
+    let asked: Vec<(usize, Vec3)> =
+        sheet.area_samples(1e-3, most)?.points.into_iter().filter(|p| p.area > 0.0).map(|p| (p.face, v3(p.point))).collect();
+    let classes = wall.classify_points(&asked.iter().map(|&(_, at)| at).collect::<Vec<_>>())?;
+    let skin: Vec<usize> = (0..wall.face_count()).collect();
+    for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
+        // (no normal at a pole or an apex: the face's other points say)
+        let normal = match sheet.face_normal_at(face, at) {
+            Ok(Some(normal)) => normal,
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Ok(None) | Err(_) => continue,
+        };
+        let near = wall.closest_to_points(&skin, &skins_at(at, normal, thickness, symmetric))?;
+        if !near.iter().all(|near| near.is_some_and(|near| near.distance <= 0.1 * thickness.abs())) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the two skins of a sheet's wall are at its point `at`, where it faces `normal`: on the
+/// sheet and `thickness` from it, or half of that to either side of it.
+fn skins_at(at: Vec3, normal: Vec3, thickness: f64, symmetric: bool) -> [[f64; 3]; 2] {
+    let parts = if symmetric { [0.5, -0.5] } else { [0.0, 1.0] };
+    parts.map(|part| a3(at + normal * (part * thickness)))
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
@@ -3841,7 +3906,7 @@ pub fn loft_sheet_square_ends(
             "not supported yet: an end above g0 on a surface loft between closed sections in one plane: set both ends to g0".into(),
         ));
     }
-    let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default())?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default(), homogeneous_spacing)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let [a, b] = ends;
     let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
@@ -3918,8 +3983,8 @@ pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
 /// # Errors
 /// [`KernelError::TooLarge`] for a section of more than 4096 pieces, or more curves in all the
 /// sections and stations than the skin takes (`solidcore_ops::sweep::MAX_CURVES`);
-/// [`KernelError::DegenerateStrip`] for two curves of next sections on one straight line (a strip
-/// with no area), without rails; invalid input
+/// [`KernelError::DegenerateStrip`] for two curves of next open sections on one straight line (a
+/// strip with no area), without rails; invalid input for sections with such strips only, and
 /// for fewer than 2 or more than 50 sections, an empty one, open and closed sections together,
 /// or a closed one with no area; not supported yet ([`KernelError::Failed`]): closed sections
 /// with rails, and a closed 3D section with a curve square to its mean plane or a rational
@@ -4039,15 +4104,16 @@ fn sheet_matched(
 }
 
 /// The rows a sheet loft along one or two `rails` (or none) skins: the matched sections and the
-/// stations between them.
+/// stations between them. `homogeneous_spacing` as [`LoftShape::homogeneous_spacing`].
 fn sheet_rows(
     matched: &[crate::loft_rails::Section],
     all_closed: bool,
     reversed: bool,
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
+    homogeneous_spacing: bool,
 ) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
-    let lofted = crate::loft_rails::railed(matched, all_closed, reversed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(invalid(format!(
@@ -4071,7 +4137,7 @@ pub fn loft_sheet_end_frames(
     if rails.len() > 2 {
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
-    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit, shape.homogeneous_spacing)?;
     Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, shape.homogeneous_spacing)?, reversed))
 }
 
@@ -4092,11 +4158,8 @@ fn lofted_sheet(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, shape.homogeneous_spacing)?)?, &[]);
     }
-    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit, shape.homogeneous_spacing)?;
     let ring = all_closed && in_one_plane(&matched);
-    if ring {
-        refuse_no_area(&lofted)?;
-    }
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?;
     if ring {
@@ -4109,15 +4172,6 @@ fn lofted_sheet(
 fn in_one_plane(matched: &[crate::loft_rails::Section]) -> bool {
     let loops: Option<Vec<_>> = matched.iter().map(|s| Some((s.plane?, solidcore_record::Loop2 { segs: s.segs.clone() }))).collect();
     loops.is_some_and(|loops| crate::build::all_in_one_plane(&loops))
-}
-
-/// Refuses rows two curves of which, next to each other, lie on one straight line
-/// ([`KernelError::DegenerateStrip`]): the strip between them has no area.
-fn refuse_no_area(lofted: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<()> {
-    match imp::strip_without_area(lofted)? {
-        Some((section, curve, column)) => Err(KernelError::DegenerateStrip { section, curve, column }),
-        None => Ok(()),
-    }
 }
 
 /// The flat sheet between closed sections `matched` in one plane (#33031), facing the way the
@@ -4235,7 +4289,7 @@ fn lofted_sheet_space(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
     }
-    let mut lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit)?;
+    let mut lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
     let ring = all_closed && in_one_plane(&matched);
     let flat = ring && all_flat(sections)?;
     // Loops flat to FLAT_LOOP are taken as flat, as a solid loft takes them: their curves are moved
@@ -4253,11 +4307,13 @@ fn lofted_sheet_space(
         )));
     }
     // A strip whose two curves lie on one line (a section moved along its own straight piece) has
-    // no area: refused by its kind before skinning, which would fail on it without saying why.
-    // Without rails the rows are the sections; with them (stations between) the skin's own
-    // refusal stands, as it always did. The skin leaving such a strip out is #32998.
-    if rails.is_empty() {
-        refuse_no_area(&lofted)?;
+    // no area, and the skin leaves it out (#32998). Open sections without rails are refused by
+    // its kind instead: a caller blends those, and designs keep that blend (#32055).
+    if rails.is_empty()
+        && !all_closed
+        && let Some((section, curve, column)) = imp::strip_without_area(&lofted)?
+    {
+        return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed, homogeneous_spacing)?;
@@ -5511,16 +5567,13 @@ pub fn loft_sheet_space_connected(
             crate::loft_rails::Section { plane: None, curves, numbers, segs: Vec::new(), pieces }
         })
         .collect();
-    let lofted = crate::loft_rails::railed(&lofted_sections, false, false, &[], crate::RailFit::default())?;
+    let lofted = crate::loft_rails::railed(&lofted_sections, false, false, &[], crate::RailFit::default(), homogeneous_spacing)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
             "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
             solidcore_ops::sweep::MAX_CURVES
         )));
-    }
-    if let Some((section, curve, column)) = imp::strip_without_area(&lofted)? {
-        return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false, homogeneous_spacing)?;
     // A first section on a plane says which side the walls face, as without connectors
@@ -6535,7 +6588,8 @@ mod imp {
     /// from (curve k of section s as s n + k), when the kernel traced them. SMLib's own check
     /// accepts it. `leaves` say how it leaves its first row and arrives at its last (#16528; both
     /// at their default, the sheet without them); `reversed` says the rows run from the section
-    /// given last, so a refusal names the end as given.
+    /// given last, so a refusal names the end as given. A strip between curves on one straight
+    /// line has no area and is left out; sections with no other strip are refused, saying so.
     /// [`lofted`] with square `ends` (#20545; at least one), in the order of the rows:
     /// solidcore's skin with those ends (`solidcore_ops::sweep::loft_sheet_with_ends`), checked as
     /// [`lofted`] checks its sheet.
@@ -6578,10 +6632,29 @@ mod imp {
         homogeneous_spacing: bool,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let build = |homogeneous| lofted_spaced(sections, leaves, reversed, homogeneous);
-        if homogeneous_spacing || !spacing_matters(sections) {
-            return build(homogeneous_spacing);
+        let made = if homogeneous_spacing || !spacing_matters(sections) {
+            build(homogeneous_spacing)
+        } else {
+            crate::smlib_sweeps::first_sound(build, |_| Ok(true), |_| Ok(true))
+        };
+        match made {
+            Err(e) if !matches!(e, KernelError::Stopped(_)) && no_strip_with_area(sections)? => Err(invalid(
+                "the loft has no area: every curve of its sections lies on one straight line with the curve it runs to in the next section; move or turn a section off that line",
+            )),
+            made => made,
         }
-        crate::smlib_sweeps::first_sound(build, |_| Ok(true), |_| Ok(true))
+    }
+
+    /// Whether every strip of the sheet [`lofted`] skins through its rows `sections` has no area
+    /// ([`strip_without_area`]).
+    fn no_strip_with_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<bool> {
+        for k in 0..sections.first().map_or(0, Vec::len) {
+            let column: Vec<_> = sections.iter().map(|s| s.get(k).cloned().into_iter().collect()).collect();
+            if strip_without_area(&column)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`lofted`] with its rows spaced as `homogeneous_spacing` says.
@@ -9143,6 +9216,35 @@ mod tests {
         assert!(!t.is_surface() && rel(v, 38550.0) < 1e-9 && t.validity().is_empty(), "{v}");
     }
 
+    /// Two square floors of side s beside each other, the second with a wall of height h up from
+    /// each of its two edges square to their seam, thickened by t half each way (#41938: the first
+    /// floor was left out, s²t too little, without a word). Half each way the mitres cancel along both
+    /// creases: V = 2(s² + sh)t. A refusal that names the missing part is as true.
+    #[test]
+    fn thicken_two_floors_half_each_way_leaves_neither_out() {
+        for s in [30.0, 50.0, 400.0] {
+            let h = 0.4 * s;
+            let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+            let faces = [
+                open_rectangle(Vec3::ZERO, y, x, s, s),
+                open_rectangle(x * s, y, x, s, s),
+                open_rectangle(x * s, x, z, s, h),
+                open_rectangle(Vec3::new(s, s, 0.0), x, z, s, h),
+            ];
+            let sheet = stitch(&faces.iter().rev().collect::<Vec<_>>(), 1e-6).unwrap();
+            assert_eq!((sheet.face_count(), sheet.shell_count()), (4, 1), "side {s}");
+            for t in [0.01 * s, 0.04 * s] {
+                match thicken(&sheet, t, true) {
+                    Ok(wall) => {
+                        let (v, want) = (measure(&wall).unwrap().volume, 2.0 * (s * s + s * h) * t);
+                        assert!(rel(v, want) < 1e-9 && wall.validity().is_empty(), "side {s}, by {t}: {v}, not {want}");
+                    }
+                    Err(e) => assert!(e.to_string().contains("missing the part of the sheet"), "side {s}, by {t}: {e}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn thicken_a_cylinder_side_and_a_box_top() {
         let c = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
@@ -9374,6 +9476,57 @@ mod tests {
             assert!(rel(m.area, 150.0 * PI) < 1e-9 && m.volume.abs() < 1e-9, "{} {}", m.area, m.volume);
             let solid = stitch(&[&shell], 0.0).unwrap();
             assert!(!solid.is_surface() && rel(measure(&solid).unwrap().volume, 250.0 * PI) < 1e-9, "{}", measure(&solid).unwrap().volume);
+        }
+    }
+
+    /// #41872: two upright sheets joined along an edge, the taller one curved, thickened away from
+    /// the corner between them. Over the shorter one's top the taller wall's offset steps from the
+    /// corner to its own end, along an arc: a straight segment there is 0.0007 mm off it. The
+    /// volume is that of the two at the lower height, and the taller wall's strip above:
+    /// `t (r + t / 2) angle` in section. The issue works out 437.885 and 496.421 mm³ for the first
+    /// pair by hand.
+    #[test]
+    fn a_curved_sheet_taller_than_the_one_it_joins_thickens_away_from_the_corner() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        // a wall of `radius` that leaves the corner at the origin along `heading` and turns left
+        // over `angle`, or a straight one `length` long
+        let arc = |heading: f64, radius: f64, angle: f64, height: f64| {
+            let center = Vec2::new(-radius * heading.det_sin(), radius * heading.det_cos());
+            let seg = Seg2::Arc { center, radius, start: heading - FRAC_PI_2, sweep: angle };
+            extrude_sheet(&Plane::XY, &[vec![seg]], 0.0, height).unwrap()
+        };
+        let straight = |heading: f64, length: f64, height: f64| {
+            let end = Vec2::new(length * heading.det_cos(), length * heading.det_sin());
+            extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: end }]], 0.0, height).unwrap()
+        };
+        let volume = |a: &Body, b: &Body, t: f64| {
+            let made = thicken(&stitch_at_requested_tolerance(&[a, b], 0.0).unwrap(), t, false).unwrap();
+            assert!(!made.is_surface() && made.validity().is_empty(), "{:?}", made.validity());
+            measure(&made).unwrap().volume
+        };
+        // the arc of the issue: 53.130 degrees
+        let (heading, angle) = (24_f64.det_atan2(7.0) + FRAC_PI_2, 4_f64.det_atan2(3.0));
+        for t in [0.5, 1.0, 2.0] {
+            let strip = t * (25.0 + 0.5 * t) * angle;
+            let level = volume(&arc(heading, 25.0, angle, 20.0), &straight(-FRAC_PI_2, 20.0, 20.0), t);
+            for height in [20.1, 25.0, 60.0] {
+                let v = volume(&arc(heading, 25.0, angle, height), &straight(-FRAC_PI_2, 20.0, 20.0), t);
+                assert!((v - level - (height - 20.0) * strip).abs() < 1e-6 * v, "{t} {height}: {v}");
+            }
+            if t == 0.5 {
+                assert!((level - 437.885).abs() < 1e-3, "{level}");
+                assert!((level + 5.0 * strip - 496.421).abs() < 1e-3, "{level}");
+            }
+        }
+        // two arcs, the second bending the other way round the corner
+        for radius in [25.0, 100.0] {
+            let second = |height: f64| arc(PI, 40.0, 0.4, height);
+            let first = |height: f64| arc(0.5, radius, 0.3, height);
+            let t = 1.0;
+            let level = volume(&first(20.0), &second(20.0), t);
+            let v = volume(&first(25.0), &second(20.0), t);
+            let strips = [radius - 0.5 * t, radius + 0.5 * t].map(|r| level + 5.0 * t * r * 0.3);
+            assert!(strips.iter().any(|want| (v - want).abs() < 1e-6 * v), "{radius}: {v}, not one of {strips:?}");
         }
     }
 
