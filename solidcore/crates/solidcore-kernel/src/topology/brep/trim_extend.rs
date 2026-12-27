@@ -43,6 +43,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::api_curves::create_line_segment;
+use crate::surface::extend::ExtendRefusal;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
@@ -375,9 +376,10 @@ pub(super) fn first_crossing(
 /// - `Unsupported`: a surface that does not reach past its trims
 ///   ([`Surface::reaches_past_trims`]), a vertex loop, an edge curve
 ///   that cannot be offset, a neighbour that never meets the moved edge (it leaves the corner
-///   along the edge's own line, or at a reflex corner into the face), neighbours that cross
-///   before the distance, a moved edge that crosses the face's other edges or that the kernel's
-///   check refuses;
+///   along the edge's own line, or at a reflex corner into the face), a moved edge that crosses
+///   the face's other edges or that the kernel's check refuses;
+/// - `ExtendRefused` ([`ExtendRefusal::SidesMeet`], naming no distance): the neighbours of a
+///   straight edge meet before the distance, so a shorter one may build;
 /// - `NotConverged`: a spline edge whose offset is not within a tenth of the tolerance;
 /// - those of the curve, intersection and face constructors.
 pub fn extend_trim(
@@ -668,7 +670,11 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         if straight {
             let run = picked.direction(k, false)?;
             if (w1 - w0).dot(run) <= tol {
-                return Err(unsupported("the neighbours cross before the distance"));
+                return Err(SolidError::ExtendRefused {
+                    operation: OP,
+                    refusal: ExtendRefusal::SidesMeet,
+                    distance: None,
+                });
             }
         }
         if let Move::Through(p) = how {
@@ -1065,6 +1071,44 @@ mod tests {
         xs.sort_by(f64::total_cmp);
         assert!((xs[0] - (2.0 + 5.0 / 3.0)).abs() < 1e-9, "{xs:?}");
         assert!((xs[1] - 4.5).abs() < 1e-9, "{xs:?}");
+    }
+
+    /// The sides of the trapezoid (0, 0)-(12, 0)-(9, 6)-(3, 6) meet at (6, 12), 6 past its top. Moved
+    /// 5.9, the top is 0.1 long; moved 6 or more it is refused as too far, which a search for a
+    /// length takes as a reason to try a shorter one (#42124).
+    #[test]
+    fn a_distance_past_where_the_sides_meet_is_too_far() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [12.0, 0.0]),
+                line([12.0, 0.0], [9.0, 6.0]),
+                line([9.0, 6.0], [3.0, 6.0]),
+                line([3.0, 6.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [9.0, 6.0], [3.0, 6.0]);
+        let out = extend_trim(&mut k, &b, f, e, 5.9).expect("short of the point");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 12.0, 11.9]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        for distance in [6.0, 6.5, 60.0] {
+            let refused = extend_trim(&mut k, &b, f, e, distance).map(|_| ());
+            assert!(
+                matches!(
+                    refused,
+                    Err(SolidError::ExtendRefused {
+                        refusal: ExtendRefusal::SidesMeet,
+                        distance: None,
+                        ..
+                    })
+                ),
+                "{distance}: {refused:?}"
+            );
+        }
     }
 
     /// The arched sheet (a line and a half circle of radius 5 about (5, 5)): its arc moves to

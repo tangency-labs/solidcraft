@@ -224,7 +224,7 @@ fn side_edge(
 
 /// The kernel's refusal as the operation's: a weight vanishing, a pole, the apex or a full turn
 /// within the distance, or a length there not measurable to the kernel's stop, names the
-/// longest distance that works; a trimmed face's offset folding or leaving its surface, or its
+/// longest distance that works; a flat face's sides meeting, a trimmed face's offset folding or leaving its surface, or its
 /// grown trim running past the surface's continuation or across its outline, names none. Each
 /// keeps the kernel's reason ([`Error::TooFar`]'s `why`), so a caller searching for a length
 /// tells a distance too far by its kind. A distance the kernel cannot meet to its stop, naming

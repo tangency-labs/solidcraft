@@ -210,6 +210,10 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
     /// distance.
     PastContinuation,
+    /// The edges beside a flat face's straight edge, carried on, meet before the distance, so that
+    /// the moved edge has no length left ([`crate::topology::brep::trim_extend::extend_trim`]). A
+    /// shorter distance may build. Names no distance.
+    SidesMeet,
     /// A trimmed face's grown trim crosses the face's own outline
     /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
     /// distance.
