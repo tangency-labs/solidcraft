@@ -7184,19 +7184,53 @@ mod tests {
             assert_eq!(said.contains("the other side"), !symmetric, "{said}");
         }
 
-        run(&mut s, "surface.unstitch", json!({"body": "W3"}));
+        let made = thickened_one_by_one(&mut s, "W3", 5, 0.5);
+        assert!((made - 5115.625).abs() < 1e-6, "{made}");
+    }
+
+    /// The way out a refused Thicken names, followed: `body` is unstitched into `count` faces, each
+    /// thickened by `thickness`, half to each side, and the walls joined. The one solid's volume.
+    fn thickened_one_by_one(s: &mut Session, body: &str, count: usize, thickness: f64) -> f64 {
+        run(s, "surface.unstitch", json!({"body": body}));
         let faces: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.to_string()).collect();
-        assert_eq!(faces.len(), 5);
+        assert_eq!(faces.len(), count);
         let walls: Vec<String> = (0..faces.len()).map(|i| format!("Wall {i}")).collect();
         for (face, wall) in faces.iter().zip(&walls) {
-            run(&mut s, "surface.thicken", json!({"bodies": [face], "thickness": 0.5, "symmetric": true, "body_name": wall}));
+            run(s, "surface.thicken", json!({"bodies": [face], "thickness": thickness, "symmetric": true, "body_name": wall}));
         }
-        run(&mut s, "solid.combine", json!({"operation": "join", "target": walls[0], "tools": walls[1..]}));
+        run(s, "solid.combine", json!({"operation": "join", "target": walls[0], "tools": walls[1..]}));
         let state = s.world_state().unwrap();
         let solids: Vec<&str> = state.bodies.iter().filter(|b| !b.is_surface()).map(|b| b.name.as_ref()).collect();
         assert_eq!(solids, ["Wall 0"], "one piece");
-        let made = volume(&s, &walls[0]);
-        assert!((made - 5115.625).abs() < 1e-6, "{made}");
+        volume(s, &walls[0])
+    }
+
+    /// Two floors, a wall on their seam and a wall from that one along a side of each floor: whichever
+    /// two sheets are joined on the seam, the third is joined to them by its side's wall, so the
+    /// sheet comes back to the seam, which Thicken refuses by any thickness. The refusal says where
+    /// and names a way that builds: 1 mm walls of 2 x 2500 + 3 x 1000, less what two of them share,
+    /// 25 (the seam's wall and the floors), 2 x 12.5 (a side's wall and its floor) and 2 x 5 (the
+    /// seam's wall and a side's), with the 2 x 0.125 of three walls given back.
+    #[test]
+    fn thicken_refused_on_a_sheet_that_comes_back_to_a_seam_names_a_way_that_builds() {
+        let sheets: [FlatSheet; 5] = [
+            ("F1", [-50, 0, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("F2", [0, 0, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("W1", [0, 0, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+            ("W2", [0, 0, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+            ("W3", [-50, 50, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+        ];
+        let mut s = Session::default();
+        flat_sheets(&mut s, &sheets);
+        run(&mut s, "surface.stitch", json!({"bodies": ["F1", "F2", "W1", "W2", "W3"], "allow_open": true}));
+        for (thickness, symmetric) in [(1.0, false), (-1.0, false), (0.2, false), (1.0, true)] {
+            let said =
+                s.execute("surface.thicken", &json!({"bodies": ["F1"], "thickness": thickness, "symmetric": symmetric})).unwrap_err().to_string();
+            assert!(said.contains("comes back to the place where more than two sheets meet, at the edge through (0, 25, 0) mm: Unstitch the surface, thicken its faces one by one, half to each side (Symmetric), and join the walls with Combine"), "{said}");
+            assert!(!said.contains("the other side"), "{said}");
+        }
+        let made = thickened_one_by_one(&mut s, "F1", 5, 1.0);
+        assert!((made - 7940.25).abs() < 1e-6, "{made}");
     }
 
     /// #38412: `stitched-floors-one-over-0.71.0.sc`, the four sheets of the test above picked A, B,
