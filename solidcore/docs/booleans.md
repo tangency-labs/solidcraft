@@ -99,6 +99,18 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**Bodies whose solids touch.** A body can hold several solids with faces on one another (stacked
+boxes from a STEP file). Where the other operand crosses the plane two of them meet in, both have an
+edge in one place, and step 4 could pair a face of the one with the edge of the other: a refusal, an
+open body, or missing material, by the order the solids were listed in. Such a body is taken apart
+first, into as few bodies as greedy colouring finds with no two touching solids in one. The operation
+is done on each, and the results are put side by side; solids clear of the other operand are left as
+they are. A union joins only solids that meet a solid of the other operand
+(`solidcore-ops/src/boolean/touching.rs`). If a step is refused, or a solid is itself several joined
+at an edge, only the boolean of the bodies as they are is left. That one is done in any case, and
+its body is the one kept where it is closed, holds as much and passes the check once read back from
+its record, so later features and saved designs find the same faces and the same order of solids.
+
 **Operands that touch themselves.** Before step 1, each operand that touches itself along a line
 has the copies of that line glued into one edge of four faces, the form the merge handles
 (`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
@@ -459,9 +471,13 @@ the end of a curve that runs along them: a curve at an angle φ to the pair is p
 tol / sin φ. The end of a face pair's curve that crosses both edges at a clear angle is an event of
 its own (`crosses_edges_clear`): `Curve::crossing_reach` encloses a stretch about the end on which
 every tangent of the curve makes at least 10° with each edge, so a curve that bends to run along the
-pair near its end is not taken. A face that holds one edge of the pair and passes through the other
-edge's face plane along that curve (a twisted face above a cut whose edge lies on the body's edge) is
-then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
+pair near its end is not taken. Nor is an end within tol / sin 10° of a corner of either edge where
+the whole stretch of the curve is proved no longer than that (#38274): the curve then only cuts off
+the corner, the one point where the two faces meet. The length does not settle every corner, so
+a sweep of a solid whose union is refused runs it again with such ends read the other way
+(`kernel::CornerEnds`, `settling_corners`). A face that holds one edge of the pair and passes
+through the other edge's face plane along that curve (a twisted face above a cut whose edge lies on
+the body's edge) is then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
 surface intersection gave. Two such faces touch at that point, so with the faces a little apart
 within the tolerance their curve turns before the pair and has no end on it; the rule does not see
 that curve. Measured on the twisted-leg case of `solidcore-ops/tests/boolean.rs`: the cut moved back
@@ -573,6 +589,18 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 **A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
 
 **Two open edges tangent at a shared end.** Where a round runs out tangentially into a floor, the side face next to both is bounded by the round's end curve and by the floor's end line, tangent at their common end. They part with the square of the distance from it, so the curve/B-rep solve of a face-by-face merge can report them as one stretch (5 um long at a 0.5 mm radius) or as the end alone, depending on rounding. Taken as shared, the stretch splits both edges where they part, and the side face keeps it twice in its boundary: the merged shell then has edges with one face (a drafted L with a round ending at its inner corner was refused at walls of 2.499 and 2.5 mm and built at 2.501 mm). A stretch from an end of both edges to a point inside both is replaced by that end when the distance between the curves at its far end is the one their tangents and curvatures at the touch predict, at least half of it from the curvatures (`touches_not_stretches`, `boolean/topology_intersector/edge_touch.rs`). Edges that share a stretch have one curvature along it and are never taken for a touch. The point where the curve leaves the band of a face that edge bounds, which the solve can report beside the stretch or alone, is dropped as well.
+
+**The corner of a touching cut follows the refined curves.** Where a curve meets an edge and either is
+off its surfaces, the meeting is moved to a point of the surfaces, the curve that was off is made to
+pass through it, and the two curves are intersected again
+(`refine_large_gap`, `intersect/curve_class/p2.rs`). Where they cross, the new solution is that point.
+Where they only touch, as a level plane's cut and the rim of a bar whose top it touches, they run
+within the tolerance of each other, and the solution can lie farther along them (1.6e-4 mm on a bar of
+radius 5 mm). The curve was cut at the solution and the edge at the point, so the two shared the
+stretch between and the split was refused ("partially Coincident Edges"). When the two are apart by more
+than half the intersection tolerance, the solution's point is now the corner of both.
+`a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole` (`solidcore-ops`
+`split/tests.rs`) is the case.
 
 **Which of two glued vertices stays.** Two definitions of one proto vertex can leave two vertices
 within tolerance in each operand, and `glue_coincident_brep_vertices` (`proto_topology/p3.rs`) glues
@@ -1409,6 +1437,26 @@ What the port does today:
   them had no vertex to end on (a plate cut by notches whose entry arcs are tangent to its
   side). The touch is taken only along an end that the requested part of the wall holds and
   where its line meets the plane's own patch; else the crossing stays.
+  A plane along a cone's axis that comes within the contact tolerance of the cone's nearer
+  rim from inside, by `lens`, cuts the wall in a hyperbola that dips `lens / sin(a)` below
+  the rim and crosses the rim's plane, so the rim and a line edge of the plane's face, at
+  the lens's two ends; the curve lies within the tolerance of both edges all across the
+  lens, and each edge met it wherever the rounding put the solve: a hexagonal prism whose
+  flats lie 2.4e-10 inside a cone ring's rim of radius 8 had the line edge met at a
+  crossing and the rim 2e-5 further on, or both at the touch, as the revolve's axis origin
+  moved along the axis (#36333). Where the touch lies within the contact tolerance of a
+  side of the plane's domain (a line edge of the plane's face runs through it,
+  `touch_on_a_side`), the section is taken instead of the cone narrowed by `lens` at that rim and
+  not at the far one (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
+  at most `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
+  the plane at the rim, and its far end on the far rim itself. The branch is trimmed to the plane's domain whole, and a piece that
+  runs through the touch is split there, so each edge meets it at a piece's end. Where the
+  wall's sweep ends within the contact tolerance of the touch, the piece stays whole and
+  ends there; where the plane's patch lies beyond the side, so the branch only grazes it
+  from outside, the section is that one point, a touch (#33610). A plane face that runs on
+  past the rim keeps the exact section in one piece: a vertex there, at an exact tangency
+  with the face's own curve, is one the face narrows to (a chamfer between walls tangent to
+  a round shoulder).
   A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
   (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
   both ends of the wall's generator under the normal lie within the zone tolerance of the

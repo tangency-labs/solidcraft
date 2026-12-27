@@ -71,7 +71,6 @@ impl SurfaceSheet {
             .into_iter()
             .collect::<Option<BTreeSet<_>>>()
             .ok_or_else(|| DocError::Invalid("select a thickness edge at the free end of a straight flange gap".into()))?;
-        let sources = self.rip_origin_seeds();
         let mut grown = Vec::new();
         for (j, end) in selected {
             let sides = self
@@ -130,7 +129,6 @@ impl SurfaceSheet {
             }
             rip.curves = (vec![Seg2::Line { a: *a, b: *b }], vec![Seg2::Line { a: *c, b: *d }]);
         }
-        self.remember_rip_origins(&sources);
         Ok(grown)
     }
 
