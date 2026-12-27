@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use super::{base, class, geometry_key, seams, Cx};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result};
+use crate::geom::assert_array::AssertArray;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::solution_array::SolutionType;
@@ -80,6 +81,101 @@ fn surface_face(b: &Brep, cx: &Cx<'_>, f: FaceId) -> Result<Option<FaceId>> {
         .iter()
         .copied()
         .find(|&x| (cx.keys)(EntityRef::Face(x)) == owner))
+}
+
+/// Results of the read-only geometric face tests (27, 28, 32, 33, 34), computed directly on
+/// `&Brep` by [`face_shape_readonly`] in either serial or parallel mode.
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct FaceShapeReadonly {
+    ok27: bool,
+    ok28: bool,
+    ok32: bool,
+    ok33: bool,
+    ok34: bool,
+    spline_checked_clean: bool,
+}
+
+/// Evaluates the pure `&Brep` geometric tests of [`face_shape`] (tests 27, 28, 32, 33, 34).
+fn face_shape_readonly(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    domain: &Extent2d,
+    face_tol: f64,
+    need: bool,
+    need2: bool,
+) -> Result<FaceShapeReadonly> {
+    let ok27 = !need || {
+        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
+        !surface.is_degenerate_point(k, face_tol / 4.0, Some(domain))?
+    };
+    let ok28 = !need || {
+        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
+        !surface.is_degenerate_curve(k, EFF_ZERO_DEG, Some(domain), face_tol / 4.0)?
+    };
+    let ok32 = !need2 || seams::assert_test_face32(k, b, f)?;
+    let ok33 = !need2 || seams::assert_test_face33(k, b, f)?;
+    let ok34 = !need2 || assert_test_face34(k, b, f)?;
+    Ok(FaceShapeReadonly {
+        ok27,
+        ok28,
+        ok32,
+        ok33,
+        ok34,
+        spline_checked_clean: false,
+    })
+}
+
+/// Only offset surfaces need the owning face's solve context. For a B-spline
+/// the same full check can run on its evaluation copy beside the shape tests.
+/// Leave any warning, failure or error to the regular walk, in report order.
+fn spline_checked_clean(k: &Kernel, b: &Brep, f: FaceId, level: u8) -> bool {
+    let Some(surface) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return false;
+    }
+    let mut list = AssertArray::new();
+    let checked = surface.clone_for_evaluation().and_then(|copy| {
+        copy.assert_valid(k, Some(&mut list), level, geometry_key(20002, f.index()))
+    });
+    matches!(checked, Ok(true)) && list.is_empty()
+}
+
+/// Precomputes [`FaceShapeReadonly`] across dirty faces directly on `&Brep` via
+/// [`crate::beside::work_beside`] without cloning the body.
+pub(super) fn precompute_faces_readonly(
+    k: &mut Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    cx: &Cx<'_>,
+) -> Result<BTreeMap<FaceId, Result<FaceShapeReadonly>>> {
+    let (need, need2) = (cx.rep.need(0), cx.rep.need(2));
+    let level = cx.bases().then_some(cx.rep.level);
+    if !(need || need2) || faces.len() < 4 || crate::beside::declines(k) {
+        return Ok(BTreeMap::new());
+    }
+    let mut work: Vec<(FaceId, Extent2d, f64)> = Vec::new();
+    for &f in faces {
+        if crate::geom::check_memo::face_clean(k, f) {
+            continue;
+        }
+        let Ok(face_tol) = fp2::tolerance(b, f) else {
+            continue;
+        };
+        let Ok(domain) = fp2::uv_domain(b, f) else {
+            continue;
+        };
+        work.push((f, domain, face_tol));
+    }
+    super::precompute(k, &work, |wk, &(f, domain, face_tol)| {
+        let mut shape = face_shape_readonly(wk, b, f, &domain, face_tol, need, need2);
+        if let (Ok(result), Some(lv)) = (&mut shape, level) {
+            result.spline_checked_clean = spline_checked_clean(wk, b, f, lv);
+        }
+        (f, shape)
+    })
 }
 
 /// Not upstream (under `Kernel::memoize_curve_caches`): proves Face Test 12 (`v` classifies
@@ -154,9 +250,18 @@ fn planar_vertex_classifies_on_face(
 
 /// `SmFace::AssertValid(SM_NO_WALK)`.
 #[allow(clippy::too_many_lines)]
-pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> Result<bool> {
+pub(super) fn face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    f: FaceId,
+    pre: Option<Result<FaceShapeReadonly>>,
+) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
+    // (a precomputed failure is the walk's to meet: it runs the tests itself, on the face as it
+    // finds it, so what fails and what passes is what a walk on one thread decides)
+    let pre = pre.filter(Result::is_ok);
 
     // call the base class AssertValid
     if cx.bases() {
@@ -348,8 +453,9 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
         rtn &= faceuse(b, cx, fu)?;
     }
 
+    let spline_checked_clean = matches!(&pre, Some(Ok(shape)) if shape.spline_checked_clean);
     if geo {
-        rtn &= face_shape(k, b, cx, f, &domain, has_surface)?;
+        rtn &= face_shape(k, b, cx, f, &domain, has_surface, pre)?;
     }
     // 39: no Vertex may be shared by two Face Loops
     let ok = !need || assert_test_face39(b, f)?;
@@ -358,7 +464,12 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
     if geo || !crate::geom::check_memo::face_tolerances_clean(k, f) {
         rtn &= face_seams(k, b, cx, f)?;
     }
-    if geo && has_surface && cx.bases() {
+    if spline_checked_clean {
+        // A passing surface's final test clears the report array's last-add flag.
+        if let Some(list) = cx.rep.array.as_deref_mut() {
+            list.set_last_add(false);
+        }
+    } else if geo && has_surface && cx.bases() {
         let level = cx.rep.level;
         rtn &= seams::surface_assert_valid(
             k,
@@ -410,46 +521,42 @@ fn face_shape(
     f: FaceId,
     domain: &Extent2d,
     has_surface: bool,
+    pre: Option<Result<FaceShapeReadonly>>,
 ) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
     let need = cx.rep.need(0);
+    let need2 = cx.rep.need(2);
     let face_tol = fp2::tolerance(b, f)?;
     let domain = *domain;
 
-    // 27: Zero Area Face degenerates to a point location
-    let ok = !need || {
-        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
-        !surface.is_degenerate_point(k, face_tol / 4.0, Some(&domain))?
+    let ro = match pre {
+        Some(res) => res?,
+        None => face_shape_readonly(k, b, f, &domain, face_tol, need, need2)?,
     };
+
+    // 27: Zero Area Face degenerates to a point location
     rtn &= cx
         .rep
-        .this_value(b, C, this, 27, ok, face_tol / 4.0, || UNDEF_DOUBLE)?;
+        .this_value(b, C, this, 27, ro.ok27, face_tol / 4.0, || UNDEF_DOUBLE)?;
 
     // 28: Zero Area Face degenerates to a curve shape
-    let ok = !need || {
-        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
-        !surface.is_degenerate_curve(k, EFF_ZERO_DEG, Some(&domain), face_tol / 4.0)?
-    };
     rtn &= cx
         .rep
-        .this_value(b, C, this, 28, ok, face_tol / 4.0, || UNDEF_DOUBLE)?;
+        .this_value(b, C, this, 28, ro.ok28, face_tol / 4.0, || UNDEF_DOUBLE)?;
 
     // 32: Face has Coincident Vertices
-    let ok = !cx.rep.need(2) || seams::assert_test_face32(k, b, f)?;
-    rtn &= cx.rep.this_bool(b, C, this, 32, ok)?;
+    rtn &= cx.rep.this_bool(b, C, this, 32, ro.ok32)?;
     // 33: Face has Coincident Edges
-    let ok = !cx.rep.need(2) || seams::assert_test_face33(k, b, f)?;
-    rtn &= cx.rep.this_bool(b, C, this, 33, ok)?;
+    rtn &= cx.rep.this_bool(b, C, this, 33, ro.ok33)?;
     // 34: Face has Coincident Edges
-    let ok = !cx.rep.need(2) || assert_test_face34(k, b, f)?;
-    rtn &= cx.rep.this_bool(b, C, this, 34, ok)?;
+    rtn &= cx.rep.this_bool(b, C, this, 34, ro.ok34)?;
     // 37: Face InnerLoops must nest inside the OuterLoop and outside each other
     let ok = !need || seams::assert_test_face37(k, b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 37, ok)?;
     // 38: Face Loops must be disjoint in the Face UVSpace; a Face with no Surface has
     // no UVSpace to check - AssertTest 3 reports it
-    let ok = !cx.rep.need(2) || !has_surface || seams::assert_test_face38(k, b, f)?;
+    let ok = !need2 || !has_surface || seams::assert_test_face38(k, b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 38, ok)?;
     Ok(rtn)
 }
@@ -1075,7 +1182,7 @@ mod tests {
             face_surfaces: FaceSurfaceCache::default(),
         };
         for f in b.face_list().to_vec() {
-            face(k, b, &mut cx, f).unwrap();
+            face(k, b, &mut cx, f, None).unwrap();
         }
         reports
             .reports()
