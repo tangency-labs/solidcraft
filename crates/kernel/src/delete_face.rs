@@ -589,6 +589,17 @@ mod tests {
             .collect()
     }
 
+    /// The flat end of a chamfer that has to stay (scx PF9761) is named with its chamfer, by the numbers the user
+    /// sees, and what to do is said.
+    #[test]
+    fn a_flat_end_that_stays_is_named_with_its_chamfer() {
+        let b = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (face, by) = (b.face_id(1).unwrap(), b.face_id(4).unwrap());
+        let said = super::refused(&b, scx_local::DeleteUnsupported::BevelEndStays { face, by }.into()).to_string();
+        assert!(said.contains("face 2 is the flat end of the chamfer face 5, and the faces beside it don't reach over it"), "{said}");
+        assert!(said.contains("Pick the flat too, or take the chamfer off in the timeline"), "{said}");
+    }
+
     #[test]
     fn delete_split_rim_keeps_both_supports_and_records_their_sharp_meeting() {
         use crate::history::{Change, EdgeOrigin, FaceOrigin};

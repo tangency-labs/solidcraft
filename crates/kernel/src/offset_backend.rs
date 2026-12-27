@@ -147,7 +147,7 @@ fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (Stri
     match why {
         OffsetUnsupported::Blend { why: BlendWhy::StopsAt { at }, .. } => (
             format!(
-                "a round stops square at {}, a round of another radius, and the wall that grows from both is not built: give the two one radius, or offset before rounding",
+                "a round stops square at {}, a round of another radius, and the wall that grows from both is not built: give the two one radius, or make this edit before rounding",
                 face_named(b, *at)
             ),
             *at,
