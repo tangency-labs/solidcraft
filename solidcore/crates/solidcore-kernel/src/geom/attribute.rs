@@ -1390,6 +1390,11 @@ impl AttributeStore {
         self.lists.get(&obj).cloned().unwrap_or_default()
     }
 
+    /// Whether `obj`'s attribute list holds any attribute.
+    pub(crate) fn is_attributed(&self, obj: ObjectKey) -> bool {
+        self.lists.get(&obj).is_some_and(|list| !list.is_empty())
+    }
+
     /// Whether `h` is live and attached to `obj`'s attribute list.
     ///
     /// # Errors
