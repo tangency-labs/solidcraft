@@ -276,11 +276,14 @@ enum Note {
     SteppedThrough = 1 << 20,
     /// A point between two crossings could take the place of both ([`ContactReading::Between`]).
     Between = 1 << 21,
+    /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
+    /// the other's surface all over ([`ContactReadings::along_all_over`]).
+    AlongInPart = 1 << 22,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -303,6 +306,7 @@ impl Note {
         Self::KeptApart,
         Self::SteppedThrough,
         Self::Between,
+        Self::AlongInPart,
     ];
 }
 
@@ -404,6 +408,9 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
+    /// other's surface all over ([`Self::along_all_over`]).
+    all_over: bool,
     grazes: Grazes,
 }
 
@@ -930,6 +937,34 @@ impl ContactReadings {
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
         self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether a flat face and a cylinder's face that run together along a narrow strip coincide (not
+/// upstream, tangency-labs/solidcraft#41541), and whether some pair was in doubt.
+impl ContactReadings {
+    /// These readings with such a pair coincident only where one of the two faces lies within the
+    /// tolerance of the other's surface all over. They note into the same record.
+    #[must_use]
+    pub fn along_all_over(&self) -> Self {
+        Self {
+            all_over: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a pair, of which neither face lies along the other's surface all over,
+    /// coincides. Notes that it was in doubt.
+    pub(crate) fn coincides_in_part(&self) -> bool {
+        self.keep(Note::AlongInPart);
+        !self.all_over
+    }
+
+    /// Whether some such pair was in doubt, so an operation that failed with these may succeed
+    /// with [`Self::along_all_over`].
+    #[must_use]
+    pub fn along_in_part(&self) -> bool {
+        self.has(Note::AlongInPart)
     }
 }
 
@@ -4634,10 +4669,11 @@ mod tests {
                     readings.turned_a_pair(),
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
+                    readings.along_in_part(),
                 ],
             )
         };
-        let none = [false; 4];
+        let none = [false; 5];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4651,11 +4687,15 @@ mod tests {
             read(ContactReadings::note_between),
             (vec![ContactReading::Between], none)
         );
-        let taken: [Take; 4] = [
+        let taken: [Take; 5] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
             ContactReadings::note_split_at_tolerance,
+            |r| {
+                assert!(r.coincides_in_part());
+                assert!(!r.along_all_over().coincides_in_part());
+            },
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
