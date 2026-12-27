@@ -1498,6 +1498,51 @@ fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
     ));
 }
 
+/// On a flat sheet whose lines along one parameter are parallel and straight ([`flat_sheet`]) the
+/// curve that keeps its angle to them is the straight line, across a knot line of the other parameter
+/// of each multiplicity, plain and weighted, that parameter across u and across v, up and down.
+#[test]
+fn a_curve_at_a_constant_angle_crosses_a_knot_line_straight() {
+    let k = Kernel::default();
+    for times in 1..=3 {
+        for (weighted, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = flat_sheet(times, weighted, turned);
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+            for up in [1.0, -1.0] {
+                let on = |along: f64, other: f64| {
+                    if turned {
+                        Point2::new(other, along)
+                    } else {
+                        Point2::new(along, other)
+                    }
+                };
+                let from = shoot.derivs(on(0.1, 1.0 - 0.2 * up), (0.0, 0.0)).unwrap().p;
+                let w = Vec3::new(det::cos(0.3_f64), up * det::sin(0.3_f64), 0.0);
+                let across = if turned {
+                    SurfParamType::V
+                } else {
+                    SurfParamType::U
+                };
+                let g = at_constant_angle(&shoot, from, w, across, 0.6, 1e-7).unwrap();
+                let what = format!("{times} times, weighted {weighted}, turned {turned}, up {up}");
+                assert!(g.worst <= 1e-7, "{what}: {}", g.worst);
+                let points = along(&k, &g.curve);
+                for p in &points {
+                    let off = (*p - from).cross(w).length();
+                    assert!(off <= 1e-6, "{what}: {off:e} off at {p:?}");
+                }
+                let knot = shoot.derivs(on(0.6, 1.0), (0.0, 0.0)).unwrap().p;
+                let end = points[points.len() - 1];
+                assert!(
+                    (end.y - knot.y) * up > 1.0,
+                    "{what}: ends at {end:?}, short of {knot:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Directions the same or opposite have no short way round; a radius or tolerance that is not
 /// positive is refused.
 #[test]
