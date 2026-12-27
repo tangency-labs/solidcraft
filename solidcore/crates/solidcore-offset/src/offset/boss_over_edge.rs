@@ -22,7 +22,7 @@
 //!
 //! **Where it declines** (`None`: the refusal stands). A cap or the side meets anything but
 //! `A`, `B` and each other; the boss has a part in the opening; its hollow reaches one of the
-//! two offsets (the hollows join, or touch); another face is not shown to stay out of its
+//! two offsets (the hollows join, or touch), or is only a few tolerances wide or high; another face is not shown to stay out of its
 //! cylinder; or a step does not build.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
@@ -50,7 +50,8 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 /// How many of the body's tolerances the boss's hollow has to stay clear of the two offsets
-/// beside it, and has to be wide and high to be cut out at all.
+/// beside it, and has to be wide and high to be cut out. One narrower or lower than that, but
+/// more than one tolerance, is neither cut out nor left solid: the shell declines.
 const CLEAR: f64 = 10.0;
 
 /// A boss that stands over an edge (module docs).
@@ -92,13 +93,17 @@ impl Boss {
     }
 
     /// Its hollow for `wall`; the outer `None` where that reaches the offset of one of the
-    /// planes the boss stands on. Two caps nearer than two walls change places: no hollow is
+    /// planes the boss stands on, or is too thin to cut out ([`CLEAR`]). Two caps nearer than two walls change places: no hollow is
     /// left between them, but the body's own rises to the upper one where the side's offset
     /// reaches it, so what lies between them has to stay clear all the same.
     fn hollow(&self, wall: f64, tolerance: f64) -> Option<Hollow> {
         let clear = CLEAR * tolerance;
         let (radius, height) = (self.radius - wall, self.height - 2.0 * wall);
-        if radius <= clear {
+        let thin = |size: f64| size > tolerance && size <= clear;
+        if thin(radius) || thin(height) {
+            return None;
+        }
+        if radius <= tolerance {
             return Some(None);
         }
         let base = self.base + self.axis * wall;
@@ -106,7 +111,7 @@ impl Boss {
             .on
             .iter()
             .all(|&p| self.depth(p, base, radius, height) < wall - clear);
-        apart.then_some((height > clear).then_some((base, radius, height)))
+        apart.then_some((height > tolerance).then_some((base, radius, height)))
     }
 }
 
@@ -320,8 +325,8 @@ fn take_off(k: &mut Kernel, b: &Brep, boss: &Boss) -> Result<Option<(Brep, Brep)
 }
 
 /// The bosses of `b` that stand over an edge and have no part in the opening `open`, each with
-/// its hollow for `wall`, but those whose hollow runs into the body's: that is the offset's own
-/// to build.
+/// its hollow for `wall`. None at all where one has a hollow this does not build
+/// ([`Boss::hollow`]): the shell of what is left could leave that one solid.
 fn bosses(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Vec<(Boss, Hollow)>> {
     let mut all = Vec::new();
     for f in b.faces().ids() {
@@ -333,15 +338,14 @@ fn bosses(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Vec<(Boss,
     let mut probe = b.clone_standing_for_self()?;
     let mut stands = Vec::new();
     for boss in &all {
-        stands.push(match boss.hollow(wall, b.tolerance()) {
-            Some(hollow)
-                if clear_of(b, &boss.faces, open)?
-                    && stands_over_an_edge(k, b, &mut probe, boss, &all)? =>
-            {
-                Some(hollow)
-            }
-            _ => None,
-        });
+        if !clear_of(b, &boss.faces, open)? || !stands_over_an_edge(k, b, &mut probe, boss, &all)? {
+            stands.push(None);
+            continue;
+        }
+        let Some(hollow) = boss.hollow(wall, b.tolerance()) else {
+            return Ok(Vec::new());
+        };
+        stands.push(Some(hollow));
     }
     let pairs = all.into_iter().zip(stands);
     Ok(pairs.filter_map(|(boss, h)| Some((boss, h?))).collect())
@@ -371,7 +375,8 @@ fn left_solid(k: &Kernel, made: &Brep, found: &[(Boss, Hollow)]) -> Result<bool>
 ///
 /// # Errors
 ///
-/// A cancellation, or an unported step, of any call made.
+/// A cancellation of any call made. A step that fails any other way, an unported one too,
+/// declines: this only adds to a shell that was made or refused without it.
 pub(super) fn shell_hollowing_bosses(
     k: &mut Kernel,
     b: &Brep,
@@ -380,7 +385,7 @@ pub(super) fn shell_hollowing_bosses(
     made: Option<&Brep>,
 ) -> Result<Option<Brep>> {
     match hollowing(k, b, options, open, made) {
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
         ok => ok,
     }
