@@ -31,7 +31,7 @@ use crate::offset::thin_features::oriented_cylinder;
 use crate::primitive::api_primitives::{create_box, create_cylinder_on};
 use crate::topology::brep::{p1 as bp1, p2 as bp2, p5 as bp5};
 use crate::topology::edge;
-use crate::topology::face::p4 as face4;
+use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::loopuse::notify_ref;
 use crate::topology::{Brep, FaceId};
 
@@ -161,7 +161,14 @@ struct Cut {
 /// The bore must open on the selected face and the cylindrical side.
 /// A closed piece of the end is identified by its common edge with the
 /// bore, even when the drill is centred and its axis is reversed.
-fn cut(b: &Brep, rim: &Rim, hole: &Cylinder, opening: FaceId, wall: f64) -> Result<Option<Cut>> {
+fn cut(
+    k: &Kernel,
+    b: &mut Brep,
+    rim: &Rim,
+    hole: &Cylinder,
+    opening: FaceId,
+    wall: f64,
+) -> Result<Option<Cut>> {
     let n = rim.normal;
     let a = hole.axis;
     let cos = n.cross(a).length();
@@ -183,12 +190,6 @@ fn cut(b: &Brep, rim: &Rim, hole: &Cylinder, opening: FaceId, wall: f64) -> Resu
                     if cap.is_some_and(|c| c != other) {
                         return Ok(None);
                     }
-                    let Some(v) = edge::start_vertex(b, e)? else {
-                        return Ok(None);
-                    };
-                    if (b.vertex(v)?.point - q).dot(y) < 0.0 {
-                        y = -y;
-                    }
                     cap = Some(other);
                 } else if other != opening && !hole.faces.contains(&other) {
                     return Ok(None);
@@ -198,6 +199,23 @@ fn cut(b: &Brep, rim: &Rim, hole: &Cylinder, opening: FaceId, wall: f64) -> Resu
     }
     if !side {
         return Ok(None);
+    }
+    if let Some(face) = cap {
+        // At tangency the entire shared edge lies in the bore's middle
+        // plane. Orient the step once, from inside the piece that stays.
+        let inside =
+            face2::calculate_an_internal_point(k, b, face).map_err(|e| failure(e, face))?;
+        let (lo, hi) = projection(inside, centre, y);
+        let tol = b.tolerance().max(face2::tolerance(b, face)?);
+        if !lo.is_finite() || !hi.is_finite() || (lo <= tol && hi >= -tol) {
+            return Err(SolidError::offset(
+                OP,
+                OffsetFailure::LoopGapUncertified { face: Some(face) },
+            ));
+        }
+        if hi < -tol {
+            y = -y;
+        }
     }
     let radius = rim.side.radius - wall;
     let d = (centre - rim.top).dot(y);
@@ -468,7 +486,7 @@ pub(super) fn defer(
     let mut caps = BTreeSet::new();
     let mut cuts = Vec::new();
     for bore in &rim.bores {
-        let Some(c) = cut(b, &rim, bore, opening, wall)? else {
+        let Some(c) = cut(k, b, &rim, bore, opening, wall)? else {
             return Ok(None);
         };
         if let Some(f) = c.cap {

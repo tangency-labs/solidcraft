@@ -26787,6 +26787,32 @@ fn check_rim_shell(b: &Body, o: &Order, top: usize, want: f64) {
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
 
+/// At tangency the common edge lies on the drill's middle plane. Integrating
+/// the disc segments above with radii 20 and 18, bore radii 5 and 7 and the
+/// closed side of the cavity stopping at z = 28 gives the two volumes.
+#[test]
+fn shell_opens_the_picked_piece_when_the_cross_hole_touches_the_end() {
+    all_fixes();
+    let bar = turned_cylinder([0.0; 3], 20.0, 30.0);
+    let drill = lying_cylinder([-40.0, 3.0, 25.0], 5.0, 80.0, false);
+    let (record, _) = less(bar, drill).to_record().unwrap();
+    for (open, closed, want) in [(12.0, -6.0, 11_819.852_144), (-6.0, 12.0, 11_412.585_446)] {
+        // The record gives each pair of faces at the touch its own edge,
+        // as when the cut bar passes from one operation to the next.
+        let (b, o) = Body::from_record(&record, true).unwrap();
+        let top = through(&b, &o, [0.0, open, 30.0]);
+        check_rim_shell(&b, &o, top, want);
+        assert_eq!(
+            b.classify_point([0.0, open, 29.0]).unwrap(),
+            crate::PointClass::Outside
+        );
+        assert_eq!(
+            b.classify_point([0.0, closed, 29.0]).unwrap(),
+            crate::PointClass::Inside
+        );
+    }
+}
+
 /// The two cut strips are disjoint. Subtract the volume of the uncut cup
 /// from twice the shell with one strip cut (disc segments as above).
 #[test]

@@ -970,6 +970,21 @@ fn shell_keeps_the_wall_of_a_cross_hole_at_the_open_rim() {
     assert!((got - want).abs() < 0.01, "shell volume {got}, want {want}");
 }
 
+/// The bore touches the top along y = 3. Only the picked side opens.
+/// Volumes from the circular segments in the corresponding solidcore-ops test.
+#[test]
+fn shell_opens_the_picked_piece_when_the_cross_hole_touches_the_end() {
+    for (y, want) in [(12, 11_819.852_144), (-6, 11_412.585_446)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"base": [-40, 3, 25], "radius": 5, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+        run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, y, 30]]}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 0.01, "pick y = {y}: shell volume {got}, want {want}");
+    }
+}
+
 /// #37596: two blocks cut by turned slots, from its review. Both shells are right, and both were
 /// refused once a hollow lost inside a shell was looked for: a slot's grown side reaches several
 /// walls past the edge where it meets the next wall at a small angle, and the solid there was
