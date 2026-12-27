@@ -29,6 +29,7 @@ use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::{p1::insert_knots, p2::elevate_degree};
 
 const OP_FROM_MOVES: &str = "nurbs::offset_field::from_moves";
+const OP_PLUS: &str = "nurbs::offset_field::plus";
 const OP_APPLY: &str = "nurbs::offset_field::apply";
 const OP_MOVED_SIDES: &str = "nurbs::offset_field::moved_sides";
 
@@ -354,6 +355,26 @@ impl OffsetField {
             v_knots,
             vectors,
         })
+    }
+
+    /// The field with the points `moves` names (net index, weight) displaced by `by` more, each by
+    /// its weight of it: the part of an edit whose displacement is worked out again each time it is
+    /// applied, added to the part that is kept. A point named twice moves by both weights. Refused
+    /// for a point outside the field's net, or a weight or displacement that is not finite.
+    pub fn plus(&self, moves: &[((usize, usize), f64)], by: Vec3) -> Result<Self> {
+        let mut out = self.clone();
+        for &((i, j), weight) in moves {
+            let cell = out
+                .vectors
+                .get_mut(i)
+                .and_then(|row| row.get_mut(j))
+                .ok_or_else(|| invalid(OP_PLUS, "a moved point is outside the net"))?;
+            *cell += by * weight;
+            if !(cell.x.is_finite() && cell.y.is_finite() && cell.z.is_finite()) {
+                return Err(invalid(OP_PLUS, "a move is not finite"));
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the field moves nothing.

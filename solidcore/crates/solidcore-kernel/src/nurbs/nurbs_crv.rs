@@ -2412,49 +2412,114 @@ pub(crate) fn crv_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, 
 }
 
 /// The Euclidean control points of the piece of `cur` over `ivl` alone, each with the
-/// error bound of its coordinates: `cur` split at `ivl`'s ends (`crv_split`, skipped at an
-/// end of the natural domain), so the first and last points are the piece's end points
-/// and the piece lies in the convex hull of all of them. The bound is [`piece_slack`] of
-/// `cur`'s control points for the two splits (`p` convex-combination steps each), which
-/// also covers the division by the weight.
-///
-/// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
-/// [`crv_hull_points`], when a knot-span subtraction is not finite, or when a split
-/// fails.
+/// error bound of its coordinates ([`CrvPieces::hull_points`], for one piece): `None`,
+/// meaning no certified piece, when [`CrvPieces::new`] or that refuses.
 ///
 /// Not upstream.
 #[must_use]
 pub fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
-    let (p, n) = (cur.degree(), cur.n());
-    let knots = cur.knots();
-    nonempty_spans(knots, p, n)?;
-    let (lo, hi) = (ivl.min(), ivl.max());
-    let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
-    let inside = lo.is_finite()
-        && hi.is_finite()
-        && (last - first).is_finite()
-        && first <= lo
-        && lo <= hi
-        && hi <= last;
-    if !inside || !is_clamped(knots, p) {
-        return None;
+    CrvPieces::new(cur)?.hull_points(ivl)
+}
+
+/// A curve whose pieces are enclosed one after another ([`CrvPieces::hull_points`]): what
+/// every piece needs of the whole curve, its checks and its rounding bound, is found once,
+/// so a piece costs a search of the knots and the points near it, not a pass over the curve
+/// (#27212: a proof that bounds a thousand pieces of a traced curve of thousands of points).
+///
+/// Not upstream.
+#[derive(Clone, Copy)]
+pub(crate) struct CrvPieces<'c> {
+    cur: &'c Curve,
+    /// The natural domain.
+    first: f64,
+    last: f64,
+    /// The error bound of every piece's points: [`piece_slack`] of all of `cur`'s control
+    /// points for the two splits (`p` convex-combination steps each), which also covers the
+    /// division by the weight.
+    slack: f64,
+}
+
+impl<'c> CrvPieces<'c> {
+    /// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
+    /// [`crv_hull_points`], or when a knot-span subtraction is not finite.
+    pub(crate) fn new(cur: &'c Curve) -> Option<Self> {
+        let (p, n) = (cur.degree(), cur.n());
+        let knots = cur.knots();
+        nonempty_spans(knots, p, n)?;
+        let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
+        if !(last - first).is_finite() || !is_clamped(knots, p) {
+            return None;
+        }
+        let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
+        Some(Self {
+            cur,
+            first,
+            last,
+            slack,
+        })
     }
-    let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
-    let mut piece = cur.clone();
-    if lo > first {
-        piece = crv_split(&piece, lo).ok()?.1;
+
+    /// The Euclidean control points of the piece over `ivl` alone, each with the error bound
+    /// of its coordinates: the curve split at `ivl`'s ends (`crv_split`, skipped at an end of
+    /// the natural domain), so the first and last points are the piece's end points and the
+    /// piece lies in the convex hull of all of them. `None` when `ivl` is not inside the
+    /// natural domain or a split fails.
+    ///
+    /// Only the control points about `ivl` are split ([`Self::about`]): a split reads the
+    /// knots and points within the degree of its parameter and copies the others, so the
+    /// piece is the whole curve's to the last bit.
+    pub(crate) fn hull_points(&self, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let inside =
+            lo.is_finite() && hi.is_finite() && self.first <= lo && lo <= hi && hi <= self.last;
+        if !inside {
+            return None;
+        }
+        let mut piece = self.about(lo, hi)?;
+        if lo > self.first {
+            piece = crv_split(&piece, lo).ok()?.1;
+        }
+        if hi < self.last {
+            piece = crv_split(&piece, hi).ok()?.0;
+        }
+        if !is_clamped(piece.knots(), piece.degree()) {
+            return None;
+        }
+        piece
+            .cpts()
+            .iter()
+            .map(|&c| Some((hull_point(c)?, self.slack)))
+            .collect()
     }
-    if hi < last {
-        piece = crv_split(&piece, hi).ok()?.0;
+
+    /// The curve's control points `a..=b` with their knots `a..=b + p + 1`, which hold all
+    /// that splits at `lo` and `hi` (inside the natural domain, `lo <= hi`) read.
+    ///
+    /// With `U[j]` the first knot not below `lo`, the split there reads the control points
+    /// from `j - 1 - p` on (those of the span before `lo` and, with `lo` a knot, of the spans
+    /// up to it). With `U[e]` the first knot above `hi`, the split there reads them up to
+    /// `e - 1`. The part's own domain, `U[a + p] = U[j - 1] < lo` to `U[b + 1] = U[e] > hi`,
+    /// holds both parameters inside it, so each split finds the same span and multiplicity
+    /// as on the whole curve. At an end of the natural domain the part runs to that end of
+    /// the curve, where nothing is split.
+    fn about(&self, lo: f64, hi: f64) -> Option<Curve> {
+        let (p, n) = (self.cur.degree(), self.cur.n());
+        let knots = self.cur.knots();
+        let a = if lo > self.first {
+            let j = knots.partition_point(|&u| u < lo);
+            j.checked_sub(p.checked_add(1)?)?
+        } else {
+            0
+        };
+        let b = if hi < self.last {
+            knots.partition_point(|&u| u <= hi).checked_sub(1)?
+        } else {
+            n
+        };
+        let points = self.cur.cpts().get(a..=b)?.to_vec();
+        let knots = knots.get(a..=b.checked_add(p)?.checked_add(1)?)?.to_vec();
+        Curve::new(points, p, knots).ok()
     }
-    if !is_clamped(piece.knots(), piece.degree()) {
-        return None;
-    }
-    piece
-        .cpts()
-        .iter()
-        .map(|&c| Some((hull_point(c)?, slack)))
-        .collect()
 }
 
 /// Rounding allowance for pieces made by `levels` convex-combination steps from
@@ -2876,6 +2941,98 @@ pub fn is_clamped(knots: &[f64], p: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #27212: the hull points of a piece, read from the control points about it alone, are
+    /// those of the whole curve split at the piece's ends, to the last bit: at degrees 1 to 5,
+    /// rational and not, with knots repeated up to the degree and once past it, for pieces
+    /// between, at and across knots, at either end of the domain and over all of it. Pieces of
+    /// no length and pieces past the domain are refused by both.
+    #[test]
+    fn a_pieces_hull_is_the_whole_curves_split_at_its_ends() {
+        // the whole curve split at the piece's ends, wherever they lie
+        fn whole(cur: &Curve, lo: f64, hi: f64) -> Option<Vec<Vec3>> {
+            let (first, last) = cur.param_bounds();
+            if lo < first || hi > last {
+                return None;
+            }
+            let mut piece = cur.clone();
+            if lo > first {
+                piece = crv_split(&piece, lo).ok()?.1;
+            }
+            if hi < last {
+                piece = crv_split(&piece, hi).ok()?.0;
+            }
+            if !is_clamped(piece.knots(), piece.degree()) {
+                return None;
+            }
+            piece.cpts().iter().map(|&c| hull_point(c)).collect()
+        }
+        let (mut certain, mut refused) = (0, 0);
+        for p in 1..=5_usize {
+            for rational in [false, true] {
+                let mut knots = vec![0.0; p + 1];
+                for i in 1..=12_u32 {
+                    // multiplicities 1 to p + 1 in turn, uneven spans
+                    let m = 1 + (i as usize) % (p + 1);
+                    let u = f64::from(i) + 0.1 * f64::from(i * i % 7);
+                    knots.extend(std::iter::repeat_n(u, m));
+                }
+                knots.extend(vec![14.0; p + 1]);
+                let points = (0..knots.len() - p - 1)
+                    .map(|i| {
+                        let i = i as f64;
+                        let w = if rational { 1.0 + 0.3 * (i % 3.0) } else { NOW };
+                        CPoint::new(i * 1.7, (i * i) % 11.0 - 5.3, 0.3 * (i % 5.0), w)
+                    })
+                    .collect();
+                let cur = Curve::new(points, p, knots.clone()).unwrap();
+                let mut at = vec![-0.5, 14.5, 0.05, 13.99];
+                at.extend(knots.iter().copied());
+                at.extend(knots.windows(2).map(|w| 0.7 * w[0] + 0.3 * w[1]));
+                at.sort_by(f64::total_cmp);
+                at.dedup();
+                let pieces = CrvPieces::new(&cur).unwrap();
+                for (i, &lo) in at.iter().enumerate() {
+                    for &hi in &at[i..] {
+                        let want = whole(&cur, lo, hi);
+                        let got = pieces.hull_points(&Extent1d::from_min_max(lo, hi));
+                        let got = got.map(|g| g.into_iter().map(|(q, _)| q).collect::<Vec<_>>());
+                        assert_eq!(got, want, "degree {p}, [{lo}, {hi}]");
+                        if want.is_some() {
+                            certain += 1;
+                        } else {
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(certain > 2000 && refused > 200, "{certain}, {refused}");
+    }
+
+    /// #27212: a piece of a curve of many control points is read from those about it: a cubic
+    /// of 20000 points gives a piece inside one span its 4 points from a part of the curve of
+    /// at most 3 p + 2 points, wherever it lies.
+    #[test]
+    fn a_piece_reads_only_the_points_about_it() {
+        let (p, n) = (3_usize, 20_000_u32);
+        let mut knots = vec![0.0; p];
+        knots.extend((0..=n - 3).map(f64::from));
+        knots.extend(vec![f64::from(n - 3); p]);
+        let points = (0..n)
+            .map(|i| CPoint::new(f64::from(i), f64::from(i % 2), 0.0, NOW))
+            .collect();
+        let cur = Curve::new(points, p, knots).unwrap();
+        let pieces = CrvPieces::new(&cur).unwrap();
+        for lo in [0.25, 7.5, 9_999.5, f64::from(n - 4) + 0.25] {
+            let part = pieces.about(lo, lo + 0.25).unwrap();
+            assert!(part.cpts().len() <= 3 * p + 2, "{}", part.cpts().len());
+            let hull = pieces
+                .hull_points(&Extent1d::from_min_max(lo, lo + 0.25))
+                .unwrap();
+            assert_eq!(hull.len(), p + 1);
+        }
+    }
 
     /// Knots the constructors' fix-up would move are named, the first pair first: knots closer
     /// than the scaled zero that differ in their bits (merged), distinct knots closer than the

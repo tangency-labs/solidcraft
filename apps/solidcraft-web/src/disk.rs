@@ -15,6 +15,7 @@ pub const PREFIX: &str = "/disk/";
 pub const OPFS_PREFIX: &str = "/opfs/";
 /// Paths written here are handed to the user as downloads.
 pub const DOWNLOADS_PREFIX: &str = "/downloads/";
+pub const UPLOAD_PREFIX: &str = "/upload/";
 
 /// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
 /// `solidcraft_engine::io::DESIGN_EXT`.
@@ -237,6 +238,39 @@ pub fn apple_touch(user_agent: &str, touch_points: i32) -> bool {
     ["iPhone", "iPad", "iPod"].iter().any(|d| user_agent.contains(d)) || (user_agent.contains("Macintosh") && touch_points > 1)
 }
 
+/// How much of what only passes through the page (see [`passes_through`]) stays in its memory.
+pub const PASSING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether the engine's file at `path` was only on its way: an export already handed to the
+/// browser as a download, or a mesh or STEP file (and a glTF file's buffers) that an import has
+/// read into the design. Images, environments, point clouds and designs (one saved as a download
+/// too) are read again by the commands that name them, so they are not counted.
+pub fn passes_through(path: &str) -> bool {
+    (path.starts_with(DOWNLOADS_PREFIX) && !solidcraft_engine::io::is_design_path(path))
+        || (path.starts_with(UPLOAD_PREFIX)
+            && (solidcraft_engine::io::is_step_path(path)
+                || solidcraft_engine::io::is_mesh_path(path)
+                || std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("bin"))))
+}
+
+/// Which files that only pass through to let go of, oldest first, so that those left hold at most
+/// `limit` bytes. The newest stays whatever its size. `held` is (when it was last written, path,
+/// bytes) for each file the page holds, in any order.
+pub fn passing_to_drop(mut held: Vec<(u64, String, u64)>, limit: u64) -> Vec<String> {
+    held.sort_unstable();
+    let mut total = held.iter().map(|(_, _, bytes)| *bytes).fold(0, u64::saturating_add);
+    held.pop();
+    let mut dropped = Vec::new();
+    for (_, path, bytes) in held {
+        if total <= limit {
+            break;
+        }
+        total = total.saturating_sub(bytes);
+        dropped.push(path);
+    }
+    dropped
+}
+
 /// The largest file an upload for `extensions` reads: images go into a canvas, which has a size
 /// limit, so a bigger one is refused before it is read. `None`: the importer checks the file.
 pub fn upload_limit(extensions: &[&str]) -> Option<usize> {
@@ -276,9 +310,20 @@ pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
         return Some(format!("`{name}` is not a file name"));
     }
     if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
-        return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
+        return Some(own_name(name));
     }
     None
+}
+
+fn own_name(name: &str) -> String {
+    format!("`{name}` is a name SolidCraft keeps for its own files")
+}
+
+/// Why a command may not write `path`, if so: it is the recovered design or a kept copy in the
+/// browser's storage, and writing it would lose unsaved work (#35267).
+pub fn own_file_refusal(path: &str) -> Option<String> {
+    let name = path.strip_prefix(OPFS_PREFIX)?;
+    own_file(name).then(|| own_name(name))
 }
 
 /// The stored name of a design saved or brought in as `name`, one the browser's storage takes
@@ -784,6 +829,42 @@ mod web {
 mod tests {
     use super::*;
 
+    #[test]
+    fn files_that_only_pass_through_are_let_go_oldest_first() {
+        let drop = |files: &[(u64, &str, u64)]| passing_to_drop(files.iter().map(|(at, p, n)| (*at, p.to_string(), *n)).collect(), 100);
+        assert!(drop(&[]).is_empty());
+        assert!(drop(&[(1, "/upload/z.stl", 40)]).is_empty());
+        assert!(drop(&[(2, "/upload/a.stl", 40), (1, "/upload/z.stl", 40)]).is_empty());
+        // 120 bytes, all seen for the first time: the first one in goes, not the first by name.
+        assert_eq!(drop(&[(3, "/downloads/b.stl", 40), (2, "/upload/a.stl", 40), (1, "/upload/z.stl", 40)]), ["/upload/z.stl"]);
+        // One larger than the limit stays while it is the newest, and takes the others' place.
+        assert_eq!(
+            drop(&[(3, "/downloads/b.stl", 40), (2, "/upload/a.stl", 40), (4, "/upload/large.step", 500)]),
+            ["/upload/a.stl", "/downloads/b.stl"]
+        );
+        // Written again, a file is the newest: the one exported in between goes.
+        assert!(drop(&[(1, "/downloads/a.step", 10), (2, "/downloads/b.step", 20)]).is_empty());
+        assert_eq!(drop(&[(3, "/downloads/a.step", 90), (2, "/downloads/b.step", 20)]), ["/downloads/b.step"]);
+    }
+
+    #[test]
+    fn only_exports_and_imported_geometry_pass_through() {
+        for path in ["/downloads/part.step", "/upload/part.stl", "/upload/part.STEP", "/upload/scene.bin"] {
+            assert!(passes_through(path), "{path}");
+        }
+        for path in [
+            "/upload/part.sc",
+            "/downloads/part.sc",
+            "/upload/sky.hdr",
+            "/upload/photo.png",
+            "/opfs/part.sc",
+            "/disk/18f-2a/part.sc",
+            "/linked/part.stl",
+        ] {
+            assert!(!passes_through(path), "{path}");
+        }
+    }
+
     /// A renamed design is refused a name the browser's storage can't hold or the app keeps for
     /// its own files, so the rename can't lose it.
     #[test]
@@ -822,6 +903,26 @@ mod tests {
         }
         for own in ["recovery.sc", "recovery.json", "recovery.solidcraft", kept.as_str()] {
             assert!(design_save_route(&format!("{OPFS_PREFIX}{own}")).is_err(), "a design is never saved over {own}");
+        }
+    }
+
+    /// #35267: an export to `/opfs/recovery.sc` replaced the recovered design.
+    #[test]
+    fn a_command_does_not_write_the_files_the_app_keeps_for_itself() {
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["recovery.sc", "recovery.json", "recovery.solidcraft", &kept, &kept_meta] {
+            assert!(own_file_refusal(&format!("{OPFS_PREFIX}{name}")).is_some_and(|why| why.contains(name)), "`{name}` is refused");
+        }
+        // Only those names, and only in the browser's storage.
+        for path in [
+            "/opfs/plate.sc",
+            "/opfs/recovery design.sc",
+            "/opfs/keep-notes.sc",
+            "/downloads/recovery.sc",
+            "/upload/recovery.sc",
+            "/disk/18f-2a/recovery.sc",
+        ] {
+            assert_eq!(own_file_refusal(path), None, "{path}");
         }
     }
 
