@@ -6779,6 +6779,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         section_face_order,
         pattern_names_in_order,
         pattern_names_by_place,
+        names_by_pick,
         made_component,
         link_faces,
         link_threads,
@@ -6823,6 +6824,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *names_by_pick == b.names_by_pick
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
@@ -40375,7 +40377,17 @@ fn eval_feature_kind(
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
             let folds = kernel::noted_folds(tools.iter().map(|t| &t.body));
-            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1).map_err(|e| folding_tool_refusal(&f.kind, e, &folds))?;
+            // Each body it makes has the name slot of its pick (#42077).
+            let picked = crate::pick_slots::of_profiles(st, f, tools.len());
+            let (tools, name_slots) = match &picked {
+                Some(picked) => picked.sorted(tools),
+                None => (tools, Vec::new()),
+            };
+            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &name_slots, &[], 1)
+                .map_err(|e| folding_tool_refusal(&f.kind, e, &folds))?;
+            if let Some(picked) = picked.filter(|_| st.bodies.iter().any(|b| b.feature == f.id)) {
+                picked.note(f, st);
+            }
             unchanged(st, warning);
             Ok(())
         }

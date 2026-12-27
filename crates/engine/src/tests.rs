@@ -2823,6 +2823,7 @@ mod join_cylinder_sliver_saved;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
+mod bodies_by_pick_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;

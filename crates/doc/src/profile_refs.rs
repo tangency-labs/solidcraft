@@ -98,11 +98,13 @@ fn whole_profile_indices_lenient(
     profiles: &[WholeProfileBoundary],
     notes: &mut Vec<String>,
     gone: &mut Option<DocError>,
+    starts: &mut Vec<usize>,
 ) -> Result<Vec<usize>> {
     validate_whole(profiles)?;
     let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
     let mut indices = Vec::new();
     for identity in profiles {
+        starts.push(indices.len());
         let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(identity));
         if let Some((index, _)) = matches.next() {
             if matches.next().is_some() {
@@ -820,18 +822,42 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, notes: Option<&m
     // When evaluating, a curve loop whose curves are all gone is left out with a note; if every
     // loop of the selection is gone, the error for the first one stands.
     let mut gone = None;
-    let indices = selection_indices_in(ss, selection, notes, &mut gone)?;
+    let indices = selection_indices_in(ss, selection, notes, &mut gone, &mut Vec::new())?;
     if let (true, Some(error)) = (indices.is_empty(), gone) {
         return Err(error);
     }
     Ok(indices)
 }
 
+/// The sketch profiles each pick of `selection` takes when evaluated, pick by pick, a profile that
+/// several picks take under the first of them: none for a pick whose curves are all deleted. `None`
+/// for a selection that does not name its profiles one by one ([`ProfileSel::pick_count`]).
+pub(crate) fn profiles_by_pick(ss: &SolvedSketch, selection: &ProfileSel) -> Option<Result<Vec<Vec<usize>>>> {
+    let count = selection.pick_count()?;
+    let mut starts = Vec::with_capacity(count);
+    let indices = match selection_indices_in(ss, selection, Some(&mut Vec::new()), &mut None, &mut starts) {
+        Ok(indices) => indices,
+        Err(error) => return Some(Err(error)),
+    };
+    if starts.len() != count {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let ends = starts.iter().skip(1).copied().chain([indices.len()]);
+    let picks = starts.iter().zip(ends).map(|(&from, to)| {
+        let own = indices.get(from..to).unwrap_or_default();
+        own.iter().copied().filter(|index| seen.insert(*index)).collect()
+    });
+    Some(Ok(picks.collect()))
+}
+
+/// `starts` takes, for each profile picked by itself, how many indices the picks before it gave.
 fn selection_indices_in(
     ss: &SolvedSketch,
     selection: &ProfileSel,
     mut notes: Option<&mut Vec<String>>,
     gone: &mut Option<DocError>,
+    starts: &mut Vec<usize>,
 ) -> Result<Vec<usize>> {
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
@@ -854,6 +880,7 @@ fn selection_indices_in(
             let holes = if holes.len() == loops.len() { holes.as_slice() } else { &[] };
             let mut picked = None;
             for (k, curves) in loops.iter().enumerate() {
+                starts.push(indices.len());
                 if let Some(index) = projected_boundary(ss, curves) {
                     indices.push(index?);
                     continue;
@@ -1001,11 +1028,11 @@ fn selection_indices_in(
             associations.iter().map(|id| unique_profile(ss, &ss.sketch.offset_boundary(id)?)).collect::<Result<Vec<_>>>()?
         }
         ProfileSel::WholeBoundaries { profiles } => match notes.as_deref_mut() {
-            Some(notes) => whole_profile_indices_lenient(ss, profiles, notes, gone)?,
+            Some(notes) => whole_profile_indices_lenient(ss, profiles, notes, gone, starts)?,
             None => whole_profile_indices(ss, profiles)?,
         },
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
-        ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
+        ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes, starts)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
         ProfileSel::Mixed { picks } => {
             if picks.is_empty() || picks.len() > MAX_SELECTIONS {
@@ -1020,7 +1047,8 @@ fn selection_indices_in(
                 if pick.is_drawn_material() {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold the default pick (`drawn_material`)".into()));
                 }
-                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {
+                starts.push(indices.len());
+                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone, &mut Vec::new())? {
                     // Picks a change of the regions brought into one region name it once.
                     if !indices.contains(&index) {
                         indices.push(index);
@@ -1308,7 +1336,7 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
             Some(sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect::<Vec<_>>())
         })
         .collect::<Option<Vec<_>>>()?;
-    (sided_indices(ss, &loops, None).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
+    (sided_indices(ss, &loops, None, &mut Vec::new()).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
 }
 
 /// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
@@ -1485,7 +1513,7 @@ fn holes_stay_out(holes: &[&Vec<String>]) -> String {
 /// The one profile that lies on the same sides of the same curves as `sided`; none, or several,
 /// is no answer.
 fn sided_twin(ss: &SolvedSketch, sided: &[SidedCurve]) -> Option<usize> {
-    match sided_indices(ss, &[sided.to_vec()], None).ok()?.as_slice() {
+    match sided_indices(ss, &[sided.to_vec()], None, &mut Vec::new()).ok()?.as_slice() {
         [index] => Some(*index),
         _ => None,
     }
@@ -1600,7 +1628,7 @@ fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
 /// profile that shares the most of the saved curves on the same sides, at least half of them, and
 /// lies on the other side of none; of those, the one with the fewest curves the loop did not have.
 /// A tie is an error. Two loops that land in one profile take it once.
-fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
+fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>, starts: &mut Vec<usize>) -> Result<Vec<usize>> {
     use std::collections::BTreeMap;
     validate_sided_size(loops)?;
     if ss.profiles.len() > 10_000 {
@@ -1609,6 +1637,7 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
     let sides: Vec<Option<BTreeMap<String, CurveSide>>> = ss.profiles.iter().map(|profile| curve_sides(&ss.sketch, profile)).collect();
     let mut indices = Vec::with_capacity(loops.len());
     for stored in loops {
+        starts.push(indices.len());
         let want: BTreeMap<&str, CurveSide> = stored.iter().map(|sided| (sided.curve.as_str(), sided.side)).collect();
         if want.is_empty() || want.len() != stored.len() {
             return Err(DocError::Invalid("a sided profile lists no curve, or a curve twice".into()));

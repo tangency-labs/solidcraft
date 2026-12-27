@@ -1,0 +1,223 @@
+use super::*;
+
+/// The bodies' names with their area and where they start along x, in the order the model holds them.
+fn shown(s: &mut Session) -> Vec<(String, f64, f64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let round = |v: &Value| (v.as_f64().unwrap() * 1e3).round() / 1e3;
+    let bodies = m["bodies"].as_array().unwrap().iter();
+    bodies.map(|b| (b["name"].as_str().unwrap().to_string(), round(&b["area_mm2"]), round(&b["bbox"]["min"][0]))).collect()
+}
+
+/// The names of the bodies there are with where each starts along x.
+fn at(s: &mut Session) -> Vec<(String, f64)> {
+    shown(s).into_iter().map(|(name, _, x)| (name, x)).collect()
+}
+
+fn are(want: &[(&str, f64)]) -> Vec<(String, f64)> {
+    want.iter().map(|(name, x)| (name.to_string(), *x)).collect()
+}
+
+fn marked(s: &Session) -> Vec<&str> {
+    s.doc.features.iter().filter(|f| f.names_by_pick).map(|f| f.name.as_str()).collect()
+}
+
+fn failing(s: &Session) -> Vec<(String, String)> {
+    s.model.results.iter().filter_map(|r| Some((r.name.clone(), r.error.clone()?))).collect()
+}
+
+/// Three circles of radius 5 at x = 0, 20 and 40 in sketch `Layout`, the profile of each picked.
+fn three_circles(s: &mut Session) -> Value {
+    run(s, "sketch.create", json!({"name": "Layout", "plane": "XY"}));
+    for (id, x) in [("a", 0), ("b", 20), ("c", 40)] {
+        run(s, "sketch.circle.center", json!({"center": [x, 0], "radius": 5, "id": id, "sketch": "Layout"}));
+    }
+    run(s, "sketch.finish", json!({}));
+    json!([{"point": [0, 0]}, {"point": [20, 0]}, {"point": [40, 0]}])
+}
+
+/// `bodies-by-pick-0.74.0.sc`, saved by SolidCraft 0.74.0, holds
+/// - `PinPad`, three circles picked and the second deleted since, with a step that lifts `Pin (2)`,
+///   the third pin;
+/// - `PadPad`, three rectangles picked of which two touch, with a step that lifts `Pad (2)`;
+/// - `Tops`, three faces picked of which two are one face since, with a step that lifts `Top (2)`;
+/// - `PostPad`, three circles picked, with nothing missing.
+///
+/// #42077: the first three name their bodies as they did there, whatever is built again. Opening
+/// marks nothing. The first command marks the last one alone, and undo takes the mark back.
+#[test]
+fn a_design_with_a_body_missing_since_0_74_0_keeps_its_names() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    assert!(!s.is_dirty());
+    assert_eq!(marked(&s), Vec::<&str>::new());
+    let saved = shown(&mut s);
+    let names: Vec<&str> = saved.iter().map(|(name, ..)| name.as_str()).collect();
+    for name in ["Pin", "Pin (2)", "Pad", "Pad (2)", "Top", "Top (2)", "Post", "Post (2)", "Post (3)"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+    assert!(!names.iter().any(|n| ["Pin (3)", "Pad (3)", "Top (3)"].contains(n)), "{names:?}");
+
+    let file = s.doc.features.clone();
+    run(&mut s, "parameters.add", json!({"name": "spare", "expression": "1 mm"}));
+    assert_eq!(marked(&s), ["PostPad"]);
+    assert_eq!(shown(&mut s), saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(marked(&s), Vec::<&str>::new());
+    assert_eq!(s.doc.features, file, "undo leaves the design as its file has it");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(marked(&s), ["PostPad"]);
+
+    // Every feature built from nothing.
+    let mut afresh = solidcraft_doc::Model::new();
+    afresh.evaluate(&s.doc);
+    assert!(afresh.results.iter().all(|r| r.error.is_none()));
+    let built: Vec<String> = afresh.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(built, names);
+
+    // An edit of each leaves the names, and the later steps on the bodies they lifted.
+    for pad in ["PinPad", "PadPad"] {
+        run(&mut s, "timeline.edit", json!({"feature": pad, "set": {"distance": "9 mm"}}));
+    }
+    assert_eq!(marked(&s), ["PostPad"]);
+    assert_eq!(failing(&s), []);
+    let places: Vec<(String, f64)> = saved.iter().map(|(name, _, x)| (name.clone(), *x)).collect();
+    assert_eq!(at(&mut s), places);
+    let low = |s: &Session, name: &str| s.model.state().body(name).unwrap().body.exact_bounds().unwrap().min.z;
+    for (name, z) in [("Pin", 0.0), ("Pin (2)", 10.0), ("Pad", 0.0), ("Pad (2)", 10.0), ("Top", 10.0), ("Top (2)", 50.0)] {
+        assert!((low(&s, name) - z).abs() < 1e-6, "{name}: {}", low(&s, name));
+    }
+
+    // The one with nothing missing keeps its names from now on.
+    run(&mut s, "sketch.delete", json!({"sketch": "Posts", "entities": ["b"]}));
+    let posts: Vec<(String, f64)> = at(&mut s).into_iter().filter(|(name, _)| name.starts_with("Post")).collect();
+    assert_eq!(posts, are(&[("Post", -3.0), ("Post (3)", 44.0)]));
+}
+
+/// The design of #42077: three pins of one Extrude, the middle one removed, then its circle deleted.
+/// The pin at x = 40 stays `Pin (3)`, and the Remove says that it has nothing to remove.
+#[test]
+fn a_pin_whose_circle_is_deleted_leaves_the_others_their_names() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    assert_eq!(marked(&s), ["Pins"]);
+    run(&mut s, "solid.remove", json!({"bodies": ["Pin (2)"], "name": "Gone"}));
+    let before = are(&[("Pin", -5.0), ("Pin (3)", 35.0)]);
+    assert_eq!(at(&mut s), before);
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    assert_eq!(at(&mut s), before);
+    let errors = failing(&s);
+    assert!(matches!(errors.as_slice(), [(name, why)] if name == "Gone" && why.contains("Pin (2)")), "{errors:?}");
+    // The names stored are still those of the picks.
+    let stored = |s: &Session| s.doc.find_feature("Pins").unwrap().body_names.clone();
+    assert_eq!(stored(&s), ["Pin", "Pin (2)", "Pin (3)"]);
+    // A body renamed while another is missing takes the name in its own place.
+    run(&mut s, "body.rename", json!({"body": "Pin (3)", "name": "Last"}));
+    assert_eq!(stored(&s), ["Pin", "Pin (2)", "Last"]);
+    assert_eq!(at(&mut s), are(&[("Pin", -5.0), ("Last", 35.0)]));
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(at(&mut s), before);
+    assert_eq!(failing(&s), []);
+}
+
+/// The same for a Patch.
+#[test]
+fn a_fill_whose_circle_is_deleted_leaves_the_others_their_names() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(&mut s, "surface.patch", json!({"sketch": "Layout", "profiles": profiles, "body_name": "Fill", "name": "Fills"}));
+    assert_eq!(marked(&s), ["Fills"]);
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    assert_eq!(at(&mut s), are(&[("Fill", -5.0), ("Fill (3)", 35.0)]));
+}
+
+/// The same for an Extract Faces, where a parameter makes two of the faces one, and back.
+#[test]
+fn a_face_that_joins_another_leaves_the_later_ones_their_names() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "step", "expression": "2 mm"}));
+    for (x, height, name) in [(0, "10 mm", "Stair"), (10, "10 mm + step", "Middle"), (20, "20 mm", "Right")] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": height, "body_name": name}));
+    }
+    run(&mut s, "solid.combine", json!({"target": "Stair", "tools": ["Middle", "Right"], "operation": "join"}));
+    let faces = json!([[5, 5, 10], [15, 5, 12], [25, 5, 20]]);
+    run(&mut s, "surface.unstitch", json!({"body": "Stair", "faces": faces, "body_name": "Top", "name": "Tops"}));
+    assert_eq!(marked(&s), ["Tops"]);
+    let tops = |s: &mut Session| -> Vec<(String, f64)> { at(s).into_iter().filter(|(name, _)| name.starts_with("Top")).collect() };
+    let three = are(&[("Top", 0.0), ("Top (2)", 10.0), ("Top (3)", 20.0)]);
+    assert_eq!(tops(&mut s), three);
+    run(&mut s, "parameters.change", json!({"name": "step", "expression": "0 mm"}));
+    assert_eq!(tops(&mut s), are(&[("Top", 0.0), ("Top (3)", 20.0)]));
+    run(&mut s, "parameters.change", json!({"name": "step", "expression": "2 mm"}));
+    assert_eq!(tops(&mut s), three);
+}
+
+/// Three rectangles along x, from 3 to `3 + wide`, from 10 to 20 and from 40 to 50, each picked: with
+/// `wide` at 7 mm the first two touch and are one body.
+fn three_pads(wide: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": wide}));
+    run(&mut s, "sketch.create", json!({"name": "Layout", "plane": "XY"}));
+    for (from, to) in [(3, 8), (10, 20), (40, 50)] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [from, 3], "p1": [to, 13]}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "3"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "vertical", "value": "3"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "wide"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = json!([{"point": [5, 5]}, {"point": [15, 5]}, {"point": [45, 5]}]);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 5, "operation": "new", "body_name": "Pad", "name": "Pads"}),
+    );
+    s
+}
+
+/// A pick that comes to touch another leaves the third body its name, and has its own again when the
+/// two part.
+#[test]
+fn a_pad_that_grows_into_another_leaves_the_third_its_name() {
+    let mut s = three_pads("5 mm");
+    assert_eq!(marked(&s), ["Pads"]);
+    let apart = are(&[("Pad", 3.0), ("Pad (2)", 10.0), ("Pad (3)", 40.0)]);
+    assert_eq!(at(&mut s), apart);
+    run(&mut s, "parameters.change", json!({"name": "wide", "expression": "7 mm"}));
+    assert_eq!(at(&mut s), are(&[("Pad", 3.0), ("Pad (3)", 40.0)]));
+    run(&mut s, "parameters.change", json!({"name": "wide", "expression": "5 mm"}));
+    assert_eq!(at(&mut s), apart);
+}
+
+/// Picks that touch from the start are one body, and the bodies are counted as before.
+#[test]
+fn pads_that_touch_from_the_start_are_counted() {
+    let mut s = three_pads("7 mm");
+    assert_eq!(marked(&s), Vec::<&str>::new());
+    assert_eq!(at(&mut s), are(&[("Pad", 3.0), ("Pad (2)", 40.0)]));
+}
+
+/// With one pin missing, an edit that takes its lost pick off the list leaves the others their names.
+#[test]
+fn taking_the_lost_pick_off_the_list_leaves_the_others_their_names() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    let two = are(&[("Pin", -5.0), ("Pin (3)", 35.0)]);
+    assert_eq!(at(&mut s), two);
+    run(&mut s, "timeline.edit", json!({"feature": "Pins", "set": {"profiles": [{"point": [0, 0]}, {"point": [40, 0]}]}}));
+    assert_eq!(at(&mut s), two);
+    assert_eq!(marked(&s), ["Pins"]);
+}

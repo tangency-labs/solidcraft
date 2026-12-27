@@ -5343,6 +5343,40 @@ impl Session {
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
+    /// Mark each Extrude, Patch and Extract Faces whose picks make a body each, so that its bodies keep
+    /// the names just pinned when one drops out (`Feature::names_by_pick`, #42077). Part of a command
+    /// that can be undone, never of opening a design. One with a body already missing, or picks that
+    /// merged, is left as it is: its later features go by the names it has.
+    fn name_bodies_by_pick(&mut self) {
+        if self.model.is_stale() {
+            return;
+        }
+        let marked: Vec<u64> = self
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.picks_several_bodies())
+            .filter(|f| {
+                let made = self.made_bodies.get(&f.id).map_or(0, |(_, made, _)| made.len());
+                self.model.result(f.id).is_some_and(|r| r.error.is_none() && solidcraft_doc::each_pick_makes_a_body(&r.state, f, made))
+            })
+            .map(|f| f.id)
+            .collect();
+        if marked.is_empty() {
+            return;
+        }
+        let keep = self.model.pinned_prefix(&self.doc, &marked);
+        let doc = self.doc_mut();
+        for id in marked {
+            if let Some(f) = doc.feature_mut(id) {
+                f.names_by_pick = true;
+            }
+        }
+        // By pick or counted, the bodies have the same names: no result changes, so none is evaluated.
+        self.model.refingerprint_shared(&self.doc, keep);
+        self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
     /// Note in the design which bodies each Move with Copy of picked features copied, as its evaluation
     /// found them ([`solidcraft_doc::Document::copied_bodies`], #41327): the same list its copies take their
     /// colours by. One that is not built, or whose copies don't pair up with the list, has none.
@@ -5628,10 +5662,10 @@ impl Session {
             // same-named body or component is deleted or suppressed.
             // An Endplate Connector keeps its names by end, past the ends it skipped, a Joint Plate by
             // joint, plate and packer, and a Mirror of
-            // bodies by body, past the bodies it left out.
+            // bodies by body, past the bodies it left out. So does a feature that names its bodies by pick.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
                 || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
-                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
+                || ((matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) || f.names_by_pick) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
                     continue;
@@ -7097,6 +7131,10 @@ impl Session {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
                         }
                         self.pin_body_names();
+                        // Undo takes the mark back with the command that set it.
+                        if spec.undoable && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            self.name_bodies_by_pick();
+                        }
                         self.pin_dropped_link_names();
                         self.settle_cap_names();
                     }

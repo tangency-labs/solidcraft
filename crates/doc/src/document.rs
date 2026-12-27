@@ -405,6 +405,29 @@ pub(crate) fn numbered_id(id: &str) -> Option<(&str, u64)> {
 }
 
 impl ProfileSel {
+    /// How many profiles this names one by one, a curve loop or a boundary each; `None` for a rule
+    /// over the whole sketch, and for picks by index or point, whose list changes with the sketch.
+    pub(crate) fn pick_count(&self) -> Option<usize> {
+        match self {
+            Self::Curves { loops, .. } => Some(loops.len()),
+            Self::SidedCurves { loops } => Some(loops.len()),
+            Self::WholeBoundaries { profiles } => Some(profiles.len()),
+            Self::Mixed { picks } => Some(picks.len()),
+            _ => None,
+        }
+    }
+
+    /// Whether this names the profiles `first` names, in the same places, and perhaps more after them.
+    pub(crate) fn starts_with(&self, first: &Self) -> bool {
+        match (self, first) {
+            (Self::Curves { loops, .. }, Self::Curves { loops: first, .. }) => loops.starts_with(first),
+            (Self::SidedCurves { loops }, Self::SidedCurves { loops: first }) => loops.starts_with(first),
+            (Self::WholeBoundaries { profiles }, Self::WholeBoundaries { profiles: first }) => profiles.starts_with(first),
+            (Self::Mixed { picks }, Self::Mixed { picks: first }) => picks.starts_with(first),
+            _ => self == first,
+        }
+    }
+
     /// Whether this is the default pick, with or without its twice-covered regions.
     pub fn is_drawn_material(&self) -> bool {
         matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
@@ -7748,6 +7771,13 @@ pub struct Feature {
     /// one after another too, see `eval::joined_name_places`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_by_place: bool,
+    /// Each body of this Extrude, Patch or Extract Faces has the name slot of the pick it comes from,
+    /// and a pick that makes no body leaves its slot empty (`pick_slots`, #42077), so the later
+    /// bodies keep their names. The session sets it once every pick makes a body of its own: named by
+    /// pick or counted, the bodies then have the same names. Without it (saved before then, or a pick
+    /// that makes no body of its own since the start) the bodies are counted as they come out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names_by_pick: bool,
     /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
     /// design: the top of the component tree it built. Deleting the feature removes that tree
     /// ([`Document::remove_component_tree`]) while the feature is still in it; once moved into
@@ -7904,12 +7934,14 @@ impl Feature {
     /// its slots empty, so the later ends keep their names. A Joint Plate keeps fixed slots per
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
     /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
+    /// With `names_by_pick`, a pick that makes no body does.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
             FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. } | FeatureKind::Mirror { combine: false, .. } => {
                 left_out.iter().map(|s| *s as u64).collect()
             }
+            _ if self.names_by_pick => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -7941,7 +7973,7 @@ impl Feature {
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
         let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. })
-            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+            || ((matches!(self.kind, FeatureKind::Mirror { .. }) || self.names_by_pick) && !left_out.is_empty());
         let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
@@ -11227,6 +11259,7 @@ impl Document {
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
+            names_by_pick: false,
             made_component: None,
             link_faces: Default::default(),
             link_threads: Vec::new(),
