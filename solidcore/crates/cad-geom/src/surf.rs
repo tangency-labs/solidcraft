@@ -105,6 +105,10 @@ fn sign(out: bool) -> f64 {
     if out { 1.0 } else { -1.0 }
 }
 
+/// The half angle, in radians, up to which a cone is a cylinder: over a metre its radius changes
+/// by less than rounding does.
+const NO_SLOPE: f64 = 1e-12;
+
 impl Surf {
     /// The plane through `origin` spanned by `u` and `v`, its outward normal `u × v` when `out`.
     /// `None` when `u` and `v` are parallel.
@@ -154,9 +158,14 @@ impl Surf {
     }
 
     /// The cone about `frame`'s z axis with `radius_at_origin` in the frame's xy plane, opening
-    /// at `half_angle` (negative: narrowing along z). `None` for a frame with parallel axes.
+    /// at `half_angle` (negative: narrowing along z). Where it does not open it is the cylinder
+    /// of that radius, as a kernel may hold one: it has no apex. `None` for a frame with parallel
+    /// axes.
     #[must_use]
     pub fn cone(frame: Axes, radius_at_origin: f64, half_angle: f64, out: bool) -> Option<Surf> {
+        if half_angle.abs() <= NO_SLOPE {
+            return Surf::cylinder(frame, radius_at_origin, out);
+        }
         let (o, z) = axis(frame)?;
         let apex = o + z * (-radius_at_origin / det::tan(half_angle));
         let a = if half_angle > 0.0 { z } else { -z };
@@ -276,6 +285,19 @@ mod tests {
     use super::*;
 
     const XY: Axes = [[1.0, 2.0, 3.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+    #[test]
+    fn a_cone_that_does_not_open_is_a_cylinder() {
+        for half in [0.0, -0.0, 1e-13] {
+            let made = Surf::cone(XY, 1.5, half, true).unwrap();
+            assert!(
+                made.same(&Surf::cylinder(XY, 1.5, true).unwrap(), 1e-9),
+                "{half}: {made:?}"
+            );
+        }
+        let opens = Surf::cone(XY, 1.5, 1e-6, true);
+        assert!(matches!(opens, Some(Surf::Cone { .. })));
+    }
 
     #[test]
     fn a_point_is_off_a_cylinder_face_by_its_radius_gap_and_its_overrun() {

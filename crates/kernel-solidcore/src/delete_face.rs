@@ -6440,23 +6440,35 @@ mod tests {
     }
 
     /// A chamfer taken off strip by strip, its two round ends first and the flat strip between them
-    /// last, leaves the rounds whole up to the edge, with no patch of their own surface on them.
+    /// last, leaves the rounds whole up to the edge, with no patch of their own surface on them. So
+    /// it does where the rounds are held as cones that do not open, as a heal can leave them.
     #[test]
     fn a_chamfer_taken_off_strip_by_strip_leaves_no_patch_on_the_rounds() {
+        use solidcore_record::brep::Surface;
         let (_, chamfered) = chamfered_plate_with_a_slot();
-        let mut body = chamfered.clone();
-        let m = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
-        for on in [Vec3::new(52.0 + m, 8.0 - m, 9.5), Vec3::new(52.0 + m, 32.0 + m, 9.5), Vec3::new(59.5, 20.0, 9.5)] {
-            let (gap, pick) = body.nearest_face(on).unwrap();
-            assert!(gap < 1e-3, "{gap}");
-            body = super::delete_faces_grown(&body, &[pick]).unwrap_or_else(|e| panic!("{on:?}: {e}")).body;
-            sound(&body);
-        }
-        let rec = crate::brep_record(&body).unwrap();
-        assert!((0..rec.faces.len()).all(|f| super::surf_of(&rec, f).is_some()), "a free-form patch is left");
         let together = delete_faces(&chamfered, &chamfer_strips(&chamfered, |p| p.x > 51.99)).unwrap();
-        let (v, w) = (body.volume_at(1e-8).unwrap(), together.volume_at(1e-8).unwrap());
-        assert!((v - w).abs() < 1e-3, "{v} vs {w}");
+        let mut record = crate::brep_record(&chamfered).unwrap();
+        for face in &mut record.faces {
+            if let Surface::Cylinder { frame, radius } = face.surface.clone() {
+                face.surface = Surface::Cone { frame, radius_at_origin: radius, half_angle: 0.0 };
+            }
+        }
+        let as_cones = crate::Body::from_record(record).unwrap();
+        let held = crate::brep_record(&as_cones).unwrap();
+        assert!(held.faces.iter().any(|f| matches!(f.surface, Surface::Cone { half_angle: 0.0, .. })), "read back as cylinders");
+        let m = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
+        for mut body in [chamfered, as_cones] {
+            for on in [Vec3::new(52.0 + m, 8.0 - m, 9.5), Vec3::new(52.0 + m, 32.0 + m, 9.5), Vec3::new(59.5, 20.0, 9.5)] {
+                let (gap, pick) = body.nearest_face(on).unwrap();
+                assert!(gap < 1e-3, "{gap}");
+                body = super::delete_faces_grown(&body, &[pick]).unwrap_or_else(|e| panic!("{on:?}: {e}")).body;
+                sound(&body);
+            }
+            let rec = crate::brep_record(&body).unwrap();
+            assert!((0..rec.faces.len()).all(|f| super::surf_of(&rec, f).is_some()), "a free-form patch is left");
+            let (v, w) = (body.volume_at(1e-8).unwrap(), together.volume_at(1e-8).unwrap());
+            assert!((v - w).abs() < 1e-3, "{v} vs {w}");
+        }
     }
 
     /// A flat strip of a chamfer whose curved neighbour is gone already, picked alone beside a strip

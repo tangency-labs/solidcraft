@@ -125,41 +125,52 @@ pub(super) fn heal_strip(body: &Body, rec: &Brep, d: usize) -> Result<Option<Bod
         _ => None,
     };
     let Some(beside) = outline.iter().map(across).collect::<Option<Vec<_>>>() else { return Ok(None) };
-    if beside.iter().map(|b| b.0).collect::<BTreeSet<_>>().len() != beside.len() {
-        return Ok(None);
-    }
+    let Some(beside) = in_runs(&outline, &beside) else { return Ok(None) };
     // The flat faces beside it in turn as the one it was cut from.
-    for (at, &(top, side)) in beside.iter().enumerate() {
-        if !matches!(side, Side::Plane(..)) {
+    for (at, (top, side, on_it)) in beside.iter().enumerate() {
+        let (top, side) = (*top, *side);
+        if !matches!(side, Side::Plane(..)) || on_it.len() != 1 {
             continue;
         }
         let asm = Assembly::keeping_vertex_loops(rec)?;
-        let n = outline.len();
+        let n = beside.len();
         // The walls in order round the strip, from the end of its edge on the top.
-        let walls: Vec<(&AUse, Side)> = (1..n).filter_map(|i| Some((outline.get((at + i) % n)?, beside.get((at + i) % n)?.1))).collect();
+        let walls: Vec<Wall> = (1..n)
+            .filter_map(|i| {
+                let (_, side, uses) = beside.get((at + i) % n)?;
+                Some(Wall { side: *side, uses, ends: [asm.ends(uses.first()?)?.0, asm.ends(uses.last()?)?.1] })
+            })
+            .collect();
         let Some(Corners { moved, ended, ends }) = corners(&asm, &walls, side, d, rec, tol) else { continue };
         let on_top = |asm: &Assembly, v: u32| ends.get(&v).map_or_else(|| position(asm, &moved, v), |end| Ok(*end));
-        let along = |edges: &mut Edges, (u, wall): &(&AUse, Side)| -> Result<Option<AUse>> {
-            let (a, b) = edges.asm.ends(u).ok_or_else(|| fail("edge"))?;
+        let along = |edges: &mut Edges, wall: &Wall| -> Result<Option<AUse>> {
+            let [a, b] = wall.ends;
             let (from, to) = (on_top(edges.asm, a)?, on_top(edges.asm, b)?);
-            let mid = edges.asm.edges.get(u.edge as usize).and_then(|e| {
+            let mid = wall.uses.first().and_then(|u| edges.asm.edges.get(u.edge as usize)).and_then(|e| {
                 let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
                 curve.point(0.5 * (e.interval[0] + e.interval[1]))
             });
-            meeting(edges.shared, edges.asm, (side, *wall), from, to, mid, tol)
+            meeting(edges.shared, edges.asm, (side, wall.side), from, to, mid, tol)
         };
-        let healed = without(body, rec, asm, d, &moved, |edges, face, edge, [(va, from), (vb, to)]| {
+        let healed = without(body, rec, asm, d, &moved, |edges, face, edge, [(_, from), (_, to)]| {
             if face == top {
                 // The strip ran its outline one way and the top runs the shared edge the other, so
                 // the top takes the walls' new edges as the strip ran them. A strip that stays has
                 // its edge on the top already.
-                return walls.iter().filter(|(u, _)| !ended.contains(&u.edge)).map(|w| along(edges, w)).collect();
+                return walls.iter().filter(|w| !w.uses.iter().any(|u| ended.contains(&u.edge))).map(|w| along(edges, w)).collect();
             }
             if ended.contains(&edge) {
                 return edges.shared.line(edges.asm, from, to).map(|u| Some(vec![u]));
             }
-            let Some(wall) = walls.iter().find(|(u, _)| u.edge == edge) else { return Ok(None) };
+            let Some(wall) = walls.iter().find(|w| w.uses.iter().any(|u| u.edge == edge)) else { return Ok(None) };
+            if wall.uses.first().is_none_or(|u| u.edge != edge) {
+                // one new edge takes the place of the whole run
+                return Ok(Some(Vec::new()));
+            }
             let Some(u) = along(edges, wall)? else { return Ok(None) };
+            // (the wall runs its edges the other way round)
+            let [vb, va] = wall.ends;
+            let (from, to) = (position(edges.asm, &moved, va)?, position(edges.asm, &moved, vb)?);
             let mut made = Vec::with_capacity(3);
             if let Some(end) = ends.get(&va) {
                 made.push(edges.shared.line(edges.asm, from, *end)?);
@@ -180,6 +191,32 @@ pub(super) fn heal_strip(body: &Body, rec: &Brep, d: usize) -> Result<Option<Bod
     Ok(None)
 }
 
+/// A face beside a strip: the strip's uses of its edges on that face, in a row, and the corners
+/// they start and end at.
+struct Wall<'a> {
+    side: Side,
+    uses: &'a [AUse],
+    ends: [u32; 2],
+}
+
+/// The faces beside a strip in order round its `outline`, `beside` naming the one across each
+/// edge, with the strip's uses on it: a heal can leave a border in several edges, one after the
+/// other. `None` where a face is beside the strip at two places.
+fn in_runs(outline: &[AUse], beside: &[(usize, Side)]) -> Option<Vec<(usize, Side, Vec<AUse>)>> {
+    let n = outline.len();
+    let before = |i: usize| beside.get((i + n - 1) % n).map(|b| b.0);
+    let start = (0..n).find(|&i| before(i) != beside.get(i).map(|b| b.0))?;
+    let mut runs: Vec<(usize, Side, Vec<AUse>)> = Vec::with_capacity(n);
+    for i in (0..n).map(|k| (start + k) % n) {
+        let (&(face, side), u) = (beside.get(i)?, outline.get(i)?);
+        match runs.last_mut() {
+            Some((last, _, uses)) if *last == face => uses.push(u.clone()),
+            _ => runs.push((face, side, vec![u.clone()])),
+        }
+    }
+    (runs.iter().map(|r| r.0).collect::<BTreeSet<_>>().len() == runs.len()).then_some(runs)
+}
+
 /// What the corners round a strip do when it goes.
 struct Corners {
     /// Where the vertices that move go.
@@ -194,7 +231,7 @@ struct Corners {
 /// runs from it between its two walls. Where there is none, the first or last wall is a strip that
 /// stays: it and the wall beside it meet in a new edge from the corner to the top, and its edge on
 /// the top runs on, or back, to there. `None` where a corner does neither.
-fn corners(asm: &Assembly, walls: &[(&AUse, Side)], top: Side, d: usize, rec: &Brep, tol: f64) -> Option<Corners> {
+fn corners(asm: &Assembly, walls: &[Wall], top: Side, d: usize, rec: &Brep, tol: f64) -> Option<Corners> {
     // The one straight edge from `v` that is not of `d`, by the point at its other end.
     let kept = |v: u32| -> Option<Vec3> {
         let mut at_v = rec.edges.iter().enumerate().filter(|(_, e)| e.vertices.contains(&v) && !faces_of(e).contains(&d));
@@ -211,16 +248,18 @@ fn corners(asm: &Assembly, walls: &[(&AUse, Side)], top: Side, d: usize, rec: &B
     let mut found = Corners { moved: HashMap::new(), ended: BTreeSet::new(), ends: HashMap::new() };
     let last = walls.len().checked_sub(2)?;
     for (i, pair) in walls.windows(2).enumerate() {
-        let [(u, one), (w, other)] = pair else { return None };
-        let v = asm.ends(u)?.1;
+        let [u, w] = pair else { return None };
+        let (one, other) = (&u.side, &w.side);
+        let v = u.ends[1];
         let at = asm.point(v)?;
         if let Some(x) = kept(v).and_then(|far| reach(at, far, [top, *one, *other])) {
             found.moved.insert(v, x);
             continue;
         }
         // The strip that stays, its corner on the top, and the wall it ends on.
-        let staying = [(i == 0, *u, asm.ends(u)?.0, *one, *other), (i == last, *w, asm.ends(w)?.1, *other, *one)];
-        let (edge, t, x) = staying.into_iter().filter(|s| s.0).find_map(|(_, edge, t, strip, wall)| {
+        let staying = [(i == 0, u, u.ends[0], *one, *other), (i == last, w, w.ends[1], *other, *one)];
+        let (edge, t, x) = staying.into_iter().filter(|s| s.0).find_map(|(_, staying, t, strip, wall)| {
+            let [edge] = staying.uses else { return None };
             if ![strip, wall].iter().all(|s| matches!(s, Side::Plane(..)) && s.holds(at, tol)) {
                 return None;
             }
@@ -231,4 +270,25 @@ fn corners(asm: &Assembly, walls: &[(&AUse, Side)], top: Side, d: usize, rec: &B
         found.ends.insert(v, x);
     }
     Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A border in several edges is one run, also where the outline starts in the middle of it. A
+    /// face beside the strip at two places is refused.
+    #[test]
+    fn the_edges_on_one_face_beside_a_strip_are_one_run() {
+        let outline: Vec<AUse> = (0..5).map(|edge| AUse { edge, forward: true, given: None }).collect();
+        let side = Side::Plane(Vec3::Z, 0.0);
+        let runs = |faces: [usize; 5]| {
+            let beside = faces.map(|f| (f, side));
+            in_runs(&outline, &beside)
+                .map(|runs| runs.into_iter().map(|(f, _, uses)| (f, uses.iter().map(|u| u.edge).collect::<Vec<_>>())).collect::<Vec<_>>())
+        };
+        assert_eq!(runs([7, 7, 4, 5, 6]), Some(vec![(7, vec![0, 1]), (4, vec![2]), (5, vec![3]), (6, vec![4])]));
+        assert_eq!(runs([7, 4, 5, 6, 7]), Some(vec![(4, vec![1]), (5, vec![2]), (6, vec![3]), (7, vec![4, 0])]));
+        assert_eq!(runs([7, 4, 7, 5, 6]), None);
+    }
 }
