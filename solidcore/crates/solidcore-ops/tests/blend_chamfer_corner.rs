@@ -13,7 +13,7 @@ use solidcore::math::det;
 
 mod common;
 
-use common::{all_fixes, built, edge_at};
+use common::{all_fixes, built, edge_at, kernel_copy};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
@@ -3790,4 +3790,98 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
             "{chamfer_corner:?} at {d}: changed"
         );
     }
+}
+
+/// SolidCraft #41706's wedge: the block 30 x 10 x 10 less what lies above the plane at 45 degrees
+/// through its top at x = 20, with a
+/// chamfer 0.6 wide along the slope's front edge. The chamfer's flat ends at (20, 0.6, 10) on the
+/// top and at (20 + 0.6 sqrt 2, 0, 10) on the front.
+fn chamfered_wedge() -> Body {
+    let at = [[10.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]];
+    let corner = |i: usize| [at[i % 4][0], 0.0, at[i % 4][1]];
+    let outline: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corner(i),
+            end: corner(i + 1),
+        })
+        .collect();
+    let draft = DraftCorner::default();
+    let b = extrude(&outline, [0.0, 1.0, 0.0], 10.0, 0.0, draft, true).unwrap();
+    let slope = edge_at(&b, [15.0, 0.0, 5.0]);
+    blend(&b, Blend::Chamfer, &[slope], &[0.6], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// What a blend of size `d >= 0.6` along the top's front edge takes off [`chamfered_wedge`], where
+/// it is `h(y)` deep at `y` from the front: `x` runs from the wedge's side at `y` and the depth
+/// `w` below the top to 30. That side is the slope `x = 20 - w`, and in front of y = 0.6 the
+/// chamfer's flat, `sqrt 2 (0.6 - y)` further on. So it takes `10 A + M - sqrt 2 N`, with `A` the
+/// blend's section, `M` the moment of the section about the top, and `N` the integral of
+/// `(0.6 - y) h(y)` from 0 to 0.6.
+fn taken_off_the_wedge(kind: Blend, d: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_4, SQRT_2};
+    // from the section's far end, `u = d - y`, the chamfer's flat ends at `p`
+    let p = d - 0.6;
+    let (section, moment, beside) = if kind == Blend::Chamfer {
+        // h = u
+        let beside = (d * d * d - p * p * p) / 3.0 - p * (d * d - p * p) / 2.0;
+        (d * d / 2.0, d * d * d / 6.0, beside)
+    } else {
+        // h = d - sqrt(d^2 - u^2)
+        let q = det::sqrt(d * d - p * p);
+        let under_arc = (d * d * det::acos(p / d) - p * q) / 2.0;
+        (
+            d * d * (1.0 - FRAC_PI_4),
+            d * d * d * (5.0 / 6.0 - FRAC_PI_4),
+            d * 0.6 * 0.6 / 2.0 - (q * q * q / 3.0 - p * under_arc),
+        )
+    };
+    10.0 * section + moment - SQRT_2 * beside
+}
+
+/// Blends the top's front edge of `b`, [`chamfered_wedge`] or a copy of it, by each of `past` more
+/// than 0.6 and checks what it takes off.
+fn blended_past_the_flat(b: impl Fn() -> Body, kind: Blend, past: &[f64]) {
+    for &past in past {
+        let b = b();
+        let (before, d) = (b.volume(1e-12).unwrap(), 0.6 + past);
+        let edge = edge_at(&b, [25.0, 0.0, 10.0]);
+        blend(&b, kind, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {past:e} past the flat: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {past:e}: {report}");
+        let taken = before - b.volume(1e-12).unwrap();
+        let want = taken_off_the_wedge(kind, d);
+        assert!(
+            (taken - want).abs() < 1e-6,
+            "{kind:?} {past:e} past the flat takes {taken}, not {want}"
+        );
+        // the flat's end on the top and the blend's are two vertices, `past` apart
+        assert_eq!(b.counts().unwrap(), [8, 18, 12], "{kind:?} {past:e}");
+    }
+}
+
+/// SolidCraft #41706: a round or chamfer 0.00002 to 0.008 mm wider than the chamfer's flat it runs
+/// past is built as smaller and larger ones are, the piece of the top's outline past the flat's
+/// corner an edge of its own.
+#[test]
+fn a_blend_a_few_micrometres_past_a_chamfer_s_corner_builds() {
+    all_fixes();
+    let past = [2e-5, 3e-5, 4e-5, 5e-5, 6e-5, 7e-5, 1e-4, 3e-4, 8e-3];
+    blended_past_the_flat(chamfered_wedge, Blend::Round, &past);
+    blended_past_the_flat(chamfered_wedge, Blend::Chamfer, &past);
+}
+
+/// The same on a body known to 0.0005 only, as a STEP file can state it: the band of sizes that
+/// was refused is as much wider.
+#[test]
+fn a_blend_a_little_past_a_chamfer_s_corner_builds_on_a_body_known_coarsely() {
+    all_fixes();
+    let coarse = || {
+        let (_, mut b) = kernel_copy(&chamfered_wedge());
+        b.set_tolerance(5e-4);
+        built(|_| Ok(b))
+    };
+    let past = [6e-4, 1e-3, 2e-3, 3e-3, 5e-3, 1e-2];
+    blended_past_the_flat(coarse, Blend::Round, &past);
 }

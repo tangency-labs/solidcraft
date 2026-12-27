@@ -145,6 +145,7 @@ mod round_into_wall;
 mod sized_cut;
 mod taken_whole;
 mod wall_carried_down;
+mod worked_finer;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -2185,6 +2186,46 @@ fn seam_crossing(e: &Error) -> bool {
 /// the pass is stitched, and a refusal's entities named by their places in `names` (the body
 /// as [`pass`] was given it), or with none, in the session's body.
 fn pass_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turned: &[TurnedSeam],
+    names: Option<Names<'_>>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    use worked_finer::{loosest_vertex, told_apart, WorkedFiner};
+    const LEFT_OUT: Error =
+        Error::Unsupported("a blend that leaves out a short piece of a face's outline");
+    // a contact line that passes a corner by little more than the body's tolerance (#41706)
+    match tolerance_try() {
+        // the blend is refused already: its passes run again in the next try
+        ToleranceTry::First(ShortPiece::LeftOut) => {
+            return Ok(Err(Refused::Error(LEFT_OUT)));
+        }
+        ToleranceTry::First(_) if told_apart(k, b, p.edges, p.section)?.is_some() => {
+            note_short_piece(ShortPiece::Met);
+            let before = loosest_vertex(k, b)?;
+            let made = pass_at_its_tolerance(k, b, p, stopped, turned, names)?;
+            if made.is_ok() && loosest_vertex(k, b)? > before.max(b.tolerance()) {
+                note_short_piece(ShortPiece::LeftOut);
+                return Ok(Err(Refused::Error(LEFT_OUT)));
+            }
+            return Ok(made);
+        }
+        ToleranceTry::Finer => {
+            if let Some(finer) = WorkedFiner::on(k, b, p.edges, p.section)? {
+                let made = pass_at_its_tolerance(k, b, p, stopped, turned, names);
+                finer.put_back(b, matches!(made, Ok(Ok(_))))?;
+                return made;
+            }
+        }
+        _ => {}
+    }
+    pass_at_its_tolerance(k, b, p, stopped, turned, names)
+}
+
+/// [`pass_on`] with the tolerances that `b` has.
+fn pass_at_its_tolerance(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -5369,12 +5410,31 @@ enum ToleranceTry {
     /// None yet: outside the blend.
     Outside,
     /// The first, at the tolerance worked out from the edges.
-    First,
-    /// The second, at [`LOOSER`] times it.
+    First(ShortPiece),
+    /// The second after a [`ShortPiece`], at the tolerance that tells the piece from none.
+    Finer,
+    /// The first once more, where the finer try does not build either: a pass that leaves a
+    /// short piece out stands.
+    AsItIs,
+    /// The last, at [`LOOSER`] times the first's.
     Looser,
 }
 
-/// How much looser the second try of [`or_at_a_looser_tolerance`] is: the factor the first
+/// Whether a contact line of the blend's passes so far runs past a corner by a piece too short for
+/// their tolerance (`worked_finer.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortPiece {
+    /// None does.
+    None,
+    /// One does.
+    Met,
+    /// One does, and a pass built without it, which refuses the blend for the next try: the
+    /// piece's two ends are one vertex, further off the edges that meet there than the body's
+    /// tolerance, and the outline of the face can run across itself.
+    LeftOut,
+}
+
+/// How much looser the last try of [`or_at_a_looser_tolerance`] is: the factor the first
 /// already has over how accurately the edges are known (`TOL_FACTOR`), once more. The edges and
 /// vertices it leaves stay some 16 times the body's tolerance, far inside the check's bound on
 /// them (1000 times).
@@ -5388,10 +5448,15 @@ thread_local! {
 fn tolerance_try() -> ToleranceTry {
     TOLERANCE_TRY
         .try_with(std::cell::Cell::get)
-        .unwrap_or(ToleranceTry::First)
+        .unwrap_or(ToleranceTry::First(ShortPiece::None))
 }
 
-/// Whether this thread is in a blend's second try, which builds as the releases up to 0.70.0 did:
+/// Notes `found` in the first try a pass is in.
+fn note_short_piece(found: ShortPiece) {
+    let _ = TOLERANCE_TRY.try_with(|c| c.set(ToleranceTry::First(found)));
+}
+
+/// Whether this thread is in a blend's looser try, which builds as the releases up to 0.70.0 did:
 /// trims that miss each other at a vertex meet at its UV point, whatever that raises
 /// (tangency-labs/solidcraft#38397). Some blends the first try refuses build only so: a pocket 80 m
 /// long, where the rounds of a corner miss each other by more than the tolerance.
@@ -5436,27 +5501,55 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     or_refused_at_the_wall(|| tight_then_looser(&run))
 }
 
-/// The two tries of [`or_at_a_looser_tolerance`].
+/// The tries of [`or_at_a_looser_tolerance`], and between them, where a contact line of the first
+/// runs past a corner by a piece too short for its tolerance ([`ShortPiece`]) and it is refused or
+/// leaves the piece out, one at the tolerance that tells the piece from none (`worked_finer.rs`,
+/// tangency-labs/solidcraft#41706). Where that does not build, what the first makes stands, the
+/// piece left out.
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside {
         return run();
     }
-    let refused = match in_tolerance_try(ToleranceTry::First, &run) {
-        Err(e) if apart_at_a_corner(&e) => e,
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let (first, state) = in_tolerance_try(ToleranceTry::First(ShortPiece::None), || {
+        (run(), tolerance_try())
+    });
+    let mut refused = match first {
+        Err(e) if !stops(&e) => e,
         other => return other,
     };
-    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    match in_tolerance_try(ToleranceTry::Looser, || {
-        crate::attempts::run("ops.blend.looser_tolerance", &run)
-    }) {
-        Ok(made) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Err(refused)
+    let left_out = state == ToleranceTry::First(ShortPiece::LeftOut);
+    let met = left_out || state == ToleranceTry::First(ShortPiece::Met);
+    for (try_, name) in [
+        (ToleranceTry::Finer, "ops.blend.finer_tolerance"),
+        (ToleranceTry::AsItIs, "ops.blend.as_it_is"),
+        (ToleranceTry::Looser, "ops.blend.looser_tolerance"),
+    ] {
+        let asked = match try_ {
+            ToleranceTry::Finer => met,
+            ToleranceTry::AsItIs => left_out,
+            _ => apart_at_a_corner(&refused),
+        };
+        if !asked {
+            continue;
+        }
+        let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+        match in_tolerance_try(try_, || crate::attempts::run(name, &run)) {
+            // what the first try refuses with, once it is run as it is
+            Err(e) if try_ == ToleranceTry::AsItIs && !stops(&e) => refused = e,
+            Err(e) if !stops(&e) => {
+                crate::session::note_back(note);
+                crate::session::failure_back(failed);
+            }
+            other => return other,
         }
     }
+    Err(refused)
 }
 
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
