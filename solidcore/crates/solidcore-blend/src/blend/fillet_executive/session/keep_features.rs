@@ -102,7 +102,7 @@
 //!   (`Standing`). A tube that runs into the other wall cuts the round by its outside alone; where
 //!   the round goes on over its top those edges end in the open and part nothing, so the round is
 //!   refused, or made without the tube for a caller that joins it back
-//!   (`with_tubes_left_to_caller`).
+//!   (`FilletSession::set_tubes_left_to_caller`).
 //! - **A blind hole in a boss under a concave round (solidcraft#38840).** Where the caller asks for
 //!   every feature, a hole in a boss's top goes on up through a round that covers it, as a tube's
 //!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
@@ -2024,7 +2024,8 @@ impl FilletSession<'_> {
         // not the fork's: a tube that runs into the other wall, cut by its outside alone, can stand
         // under a round that goes on over its top. Its creases end there, at the rim of the top,
         // and part nothing. A caller that opens the bores itself has the round without the tube.
-        if super::tubes_left_to_caller() && features.iter().all(|f| f.fills || f.creases.is_empty())
+        if self.objects.tubes_left_to_caller
+            && features.iter().all(|f| f.fills || f.creases.is_empty())
         {
             let mut open = false;
             for feature in features.iter().filter(|f| f.fills && !f.continued) {

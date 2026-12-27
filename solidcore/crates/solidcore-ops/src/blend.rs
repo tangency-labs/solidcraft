@@ -2215,6 +2215,8 @@ fn pass_on(
         // read as the corners are made: every side rolls over, only on a blend's second try
         // (#20018, [`with_joint_sides`])
         s.set_roll_over_at_joints(p.trim.at_joints == JointSides::RolledOver);
+        // read as the features in the bands are kept: the caller joins a tube back (#39741)
+        s.set_tubes_left_to_caller(band_features::bores_unread());
         // read as the blends are prepared
         if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
