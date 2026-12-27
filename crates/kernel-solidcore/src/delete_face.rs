@@ -891,7 +891,9 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
 /// [`delete_faces_grown`]'s larger selections included, so none that heals without them changes:
 /// the outline of a flat face made anew ([`heal_rebounding`]), the openings closed on the faces
 /// they lie in ([`heal_openings`]), and a chamfer all the way round
-/// ([`heal_ring_of_chamfers`]). `None` where none heals; a stop is passed on.
+/// ([`heal_ring_of_chamfers`]). `None` where none heals; a stop is passed on, and so is
+/// the refusal of a pick whose gap would close over a hole ([`clear_of_the_rest`], #39189), which the
+/// two last ways check too.
 fn heal_last(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 3] = [heal_rebounding, heal_openings, heal_ring_of_chamfers];
     if stopped() {
@@ -902,7 +904,7 @@ fn heal_last(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         match guard("delete face", || way(body, faces)) {
             Ok(None) => {}
             Ok(Some(healed)) => return Ok(Some(healed.inherit_split_lines(&[body]))),
-            Err(e) if stopped() => return Err(e),
+            Err(e) if stopped() || ends_in_the_gap(&e) => return Err(e),
             Err(e) => log::debug!("delete_faces: a last way to heal failed: {e}"),
         }
     }
@@ -928,7 +930,7 @@ fn heal_openings(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let rec = crate::native::shared_brep_record(body)?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
     let Some(neighbours) = neighbours_of(&rec, &del) else { return Ok(None) };
-    heal_from_extensions(body, &del, &neighbours, Closing::Openings)
+    heal_from_extensions(body, &del, &neighbours, Closing::Openings)?.map(|healed| clear_of_the_rest(body, healed)).transpose()
 }
 
 /// A chamfer all the way round a shoulder, a boss or a hole, beside a cylindrical wall (#41754).
@@ -962,7 +964,7 @@ fn heal_ring_of_chamfers(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         return Ok(None);
     }
     match heal_extending(body, &rec, &del, Closing::Ring)? {
-        Some(healed) => without_slits(body, healed),
+        Some(healed) => without_slits(body, clear_of_the_rest(body, healed)?),
         None => Ok(None),
     }
 }
