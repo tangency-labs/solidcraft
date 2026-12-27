@@ -2513,6 +2513,165 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
     }
 }
 
+/// A case of the test below: its name, the pin upright at the origin, where its foot goes and which
+/// way it leans, the blend, the step's height and the blend's size, what the blend does at the step's
+/// foot, and how many solids the part is.
+type LeaningPin<'a> = (
+    &'a str,
+    &'a dyn Fn() -> Body,
+    [[f64; 3]; 2],
+    Blend,
+    [f64; 2],
+    EdgeOverflow,
+    usize,
+);
+
+/// What stands on a low step within the band and leans is carried on along its own lean: the part is
+/// the step blended first with the whole pin joined after. It stood on a post square to the step's top
+/// (tangency-labs/solidcraft#41690). The first pin goes in through the step's side wall and out of its
+/// top, clear of the round: it is a solid of its own, whole.
+#[test]
+fn what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean() {
+    all_fixes();
+    let step = |h: f64| {
+        prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 10.0 + h),
+                (0.0, 10.0 + h),
+            ],
+            20.0,
+        )
+    };
+    let round_pin = |r: f64, h: f64| make_cylinder([0.0; 3], r, h).unwrap();
+    let square_pin = |a: f64, h: f64| make_box([-a, -a, 0.0], [2.0 * a, 2.0 * a, h]).unwrap();
+    let (keep, past) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
+    let (round, chamfer) = (Blend::Round, Blend::Chamfer);
+    // the middle of its corners lies in its notch
+    let u_pin = |a: f64, h: f64| {
+        let b = a / 3.0;
+        let ring = [
+            (-a, -a),
+            (a, -a),
+            (a, a),
+            (b, a),
+            (b, -b),
+            (-b, -b),
+            (-b, a),
+            (-a, a),
+        ];
+        prism(&ring, h)
+    };
+    let cases: [LeaningPin; 8] = [
+        (
+            "through the wall and the top",
+            &|| round_pin(0.114, 7.8),
+            [[10.35, 11.0, 6.5], [-0.96, 0.2, 0.17]],
+            round,
+            [1.25, 1.8],
+            keep,
+            2,
+        ),
+        (
+            "round pin, away from the edge",
+            &|| round_pin(0.2, 8.0),
+            [[10.0, 8.0, 9.0], [-0.3, 1.0, 0.1]],
+            round,
+            [1.0, 2.0],
+            keep,
+            1,
+        ),
+        (
+            "round pin, over the edge",
+            &|| round_pin(0.2, 8.0),
+            [[7.0, 8.0, 9.0], [0.6, 1.0, -0.2]],
+            round,
+            [1.0, 2.0],
+            past,
+            1,
+        ),
+        (
+            "square pin",
+            &|| square_pin(0.2, 8.0),
+            [[9.5, 8.0, 9.0], [-0.2, 1.0, 0.3]],
+            round,
+            [1.0, 2.0],
+            past,
+            1,
+        ),
+        (
+            "tube",
+            &|| {
+                with_tool(
+                    round_pin(0.3, 8.0),
+                    round_pin(0.15, 8.0),
+                    BooleanOp::Subtract,
+                )
+            },
+            [[10.0, 8.0, 9.0], [-0.3, 1.0, 0.1]],
+            round,
+            [1.0, 2.0],
+            past,
+            1,
+        ),
+        (
+            "U-shaped pin",
+            &|| u_pin(0.3, 8.0),
+            [[9.5, 8.0, 9.0], [-0.2, 1.0, 0.3]],
+            round,
+            [1.0, 2.0],
+            past,
+            1,
+        ),
+        (
+            "U-shaped pin, chamfer",
+            &|| u_pin(0.3, 8.0),
+            [[10.0, 8.0, 9.0], [-0.3, 1.0, 0.1]],
+            chamfer,
+            [1.0, 2.0],
+            keep,
+            1,
+        ),
+        (
+            "round pin, chamfer",
+            &|| round_pin(0.2, 8.0),
+            [[10.0, 8.0, 9.0], [-0.3, 1.0, 0.1]],
+            chamfer,
+            [1.0, 2.0],
+            keep,
+            1,
+        ),
+    ];
+    for (label, pin, [at, axis], kind, [h, size], overflow, solids) in cases {
+        let blended = |b: Body| {
+            let e = edge_at(&b, [10.0, 10.0 + h, 19.0]);
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, options)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            b
+        };
+        let way = Vec3::new(axis[0], axis[1], axis[2]);
+        let (_, way) = way.length_and_unit().unwrap();
+        let pin = || placed(pin(), at, [way.x, way.y, way.z]);
+        let got = blended(with_tool(step(h), pin(), BooleanOp::Union));
+        let want = with_tool(blended(step(h)), pin(), BooleanOp::Union);
+        assert_eq!(got.solid_count().unwrap(), solids, "{label}");
+        let [got, want] = [got, want].map(|b| b.volume(1e-12).unwrap());
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{label}: {got}, not {want}"
+        );
+    }
+}
+
 /// The block x in [-30, 30], y in [-10, 10], z in [0, 20] with a groove along z in its top: the
 /// floor y = 0 from x = -1 to 1, both sides rising at 45 degrees to y = 10.
 fn vee_groove() -> Body {
