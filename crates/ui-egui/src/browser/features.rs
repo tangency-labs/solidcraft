@@ -2927,7 +2927,7 @@ mod tests {
         let mut ids = Vec::new();
         for (i, name) in ["First", "Second", "Third"].into_iter().enumerate() {
             let size = 5 + i as u64;
-            let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":name})).unwrap();
+            let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":format!("Body {name}")})).unwrap();
             ids.push(r["feature"].as_u64().unwrap());
         }
         h.app.preferences.browser_hide_features_folder = false;

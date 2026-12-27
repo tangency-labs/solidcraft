@@ -1252,6 +1252,10 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
     items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
+    // The timeline folders, as in the History's feature menu (#7221).
+    if exists {
+        items.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
+    }
     if is_construction {
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
@@ -1275,10 +1279,6 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
         items.extend(crate::timeline::kept_items(&app.session, id));
-    }
-    // The timeline folders, as in the History's feature menu (#7221).
-    if exists {
-        items.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
     }
     items
 }

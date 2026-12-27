@@ -315,13 +315,7 @@ pub(crate) fn start(app: &mut SolveApp, id: &str, opener: Option<egui::Rect>) {
 
 /// A new folder of `features` and the folders `groups` in `parent`, folded, with its name to type
 /// at `at` (New Folder in a menu, [`menu_items`]).
-pub(crate) fn group(
-    app: &mut SolveApp,
-    features: &[u64],
-    groups: &[ObjectId],
-    parent: Option<ObjectId>,
-    at: egui::Pos2,
-) -> Option<ObjectId> {
+pub(crate) fn group(app: &mut SolveApp, features: &[u64], groups: &[ObjectId], parent: Option<ObjectId>, at: egui::Pos2) -> Option<ObjectId> {
     let made = app.run("timeline.group", moving(features, groups, "parent", parent)).ok()?;
     let folder = made.get("group").and_then(ObjectId::from_json)?;
     set_open(app, folder, false);
@@ -411,17 +405,17 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
         Item::action("rename", "Rename", "rename"),
     ];
     items.extend(crate::timeline::edit_holes_item(app, folder.id));
-    let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
-    ungroup.tip = Some("Keep its features and folders in the history".into());
-    items.push(ungroup);
-    // On a picked folder they act on everything picked with it, as in the other layouts.
+    // On a picked folder the folder entries act on everything picked with it, as in the other layouts.
     let picked = &app.tree.picked_timeline_groups;
     items.extend(if picked.contains(&folder.id) {
         menu_items(app, &crate::timeline::selected_feature_ids(app), picked)
     } else {
         menu_items(app, &[], &[folder.id])
     });
+    let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
+    ungroup.tip = Some("Keep its features and folders in the history".into());
     items.extend([
+        ungroup,
         Item::sep(),
         Item::action("select", "Select Features", "select"),
         Item::action("roll", "Roll History Marker Here", "rollback"),
@@ -545,7 +539,8 @@ mod tests {
         assert!(to.enabled);
         crate::context_menu::run_item(&mut h.app, &to.children[0], egui::Pos2::ZERO);
         h.settle();
-        let holds = |h: &crate::scenario::Harness, folder| h.app.session.doc.timeline_groups.iter().find(|g| g.id == folder).unwrap().features.clone();
+        let holds =
+            |h: &crate::scenario::Harness, folder| h.app.session.doc.timeline_groups.iter().find(|g| g.id == folder).unwrap().features.clone();
         assert_eq!(holds(&h, outer), [a, e]);
 
         let items = super::menu_items(&h.app, &[e], &[]);

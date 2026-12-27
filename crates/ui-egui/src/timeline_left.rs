@@ -1312,7 +1312,10 @@ fn feature_row_body(
         // folders picked with the features; the remaining feature actions reuse the same
         // definitions as the bottom History and Browser.
         menu.retain(|item| {
-            !matches!(item.id.as_str(), "ui.groupFeatures" | "ui.moveToFolder" | "timeline.move_to_group" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions")
+            !matches!(
+                item.id.as_str(),
+                "ui.groupFeatures" | "ui.moveToFolder" | "timeline.move_to_group" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions"
+            )
         });
         for item in &mut menu {
             if item.id == "timeline.suppress" && item.params.as_ref().is_some_and(|p| p.get("feature").is_some()) {
