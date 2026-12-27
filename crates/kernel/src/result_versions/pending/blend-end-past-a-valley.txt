@@ -1,0 +1,1 @@
+blend: a round or chamfer whose end face meets another in a valley under it ends on both faces, where it stopped at the first one's plane and left the material between them (#39951)
