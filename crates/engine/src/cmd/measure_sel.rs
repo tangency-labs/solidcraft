@@ -1026,6 +1026,61 @@ fn path_to_item(
     found.map_err(|e| e.to_string())
 }
 
+/// Whether a piece of `path` is a conic other than a parabola (weights that differ). A parabola is
+/// a degree 2 spline.
+fn has_conic(path: &[PathSeg]) -> bool {
+    path.iter().any(|piece| match piece {
+        PathSeg::Curve { seg: cad_values::Seg2::Conic { w, .. }, .. } => *w != 1.0,
+        PathSeg::Bezier(b) => b.ctrl().iter().zip(b.ctrl().iter().skip(1)).any(|(p, q)| p.w != q.w),
+        _ => false,
+    })
+}
+
+/// Whether item `x` is curved where another item can come nearest it, and whether a conic is among
+/// its curves. A flat face counts with its edges: its nearest point can lie on a curved one.
+fn curved_and_conic(st: &solidcraft_doc::ModelState, x: &Item) -> (bool, bool) {
+    use solidcraft_kernel::{EdgeCurveKind, FaceSurface};
+    let edges_of = |b: &solidcraft_doc::ModelBody, edges: &[usize]| {
+        let kinds: Vec<_> = edges.iter().map(|&e| (e, b.body.edge_curve_kind(e))).collect();
+        let curved = kinds.iter().any(|(_, kind)| !matches!(kind, EdgeCurveKind::Line | EdgeCurveKind::Polyline));
+        let conic = kinds.iter().any(|(e, kind)| {
+            matches!(kind, EdgeCurveKind::Spline) && solidcraft_kernel::edge_path(&b.body, *e).map_or(true, |path| has_conic(&path))
+        });
+        (curved, conic)
+    };
+    let faces_of = |b: &solidcraft_doc::ModelBody, faces: &[usize], edges: &[usize]| {
+        let flat = faces.iter().all(|&f| matches!(face_surface_of(b, f), Some(FaceSurface::Plane { .. })));
+        let (curved, conic) = edges_of(b, edges);
+        (curved || !flat, conic)
+    };
+    match &x.exact {
+        Some(Exact::Path(path)) => (!path.iter().all(|piece| matches!(piece, PathSeg::Line { .. })), has_conic(path)),
+        Some(Exact::Edges { body, edges }) => st.body(body).map_or((true, true), |b| edges_of(b, edges)),
+        Some(Exact::Faces { body, faces }) => st.body(body).map_or((true, true), |b| {
+            let topology = b.body.topology();
+            let edges: Vec<usize> = (0..topology.edge_count()).filter(|&e| topology.edge_faces(e).iter().any(|f| faces.contains(f))).collect();
+            faces_of(b, faces, &edges)
+        }),
+        Some(Exact::Body { body }) => st.body(body).map_or((true, true), |b| {
+            let (faces, edges): (Vec<usize>, Vec<usize>) = ((0..b.body.face_count()).collect(), (0..b.body.edge_count()).collect());
+            faces_of(b, &faces, &edges)
+        }),
+        Some(Exact::Arc { .. } | Exact::Ellipse(_)) => (true, false),
+        _ => (matches!(x.shape, Shape::Round { .. }), false),
+    }
+}
+
+/// Whether `a` and `b` are a sketch spline or conic and another item, both curved, with a conic in
+/// the pair: the kernel's search between two such curves can stop at a distance that is too large
+/// (#42337).
+fn conic_against_curved(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> bool {
+    if ![a, b].iter().any(|x| matches!(x.exact, Some(Exact::Path(_)))) {
+        return false;
+    }
+    let ((curved_a, conic_a), (curved_b, conic_b)) = (curved_and_conic(st, a), curved_and_conic(st, b));
+    curved_a && curved_b && (conic_a || conic_b)
+}
+
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
 /// vertices against one another, bounded sketch lines and axes against trimmed body faces, edges and
 /// whole bodies, points against whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
@@ -1375,7 +1430,14 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // retain their marked approximate result.
         let has_path = [a, b].iter().any(|x| matches!(x.exact, Some(Exact::Path(_))));
         match exact_closest(&world, a, b) {
-            Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
+            Ok(Some(e)) => {
+                out.set_closest(e.distance, e.from, e.to);
+                if conic_against_curved(&world, a, b) {
+                    out.closest_exact = Some(false);
+                    out.closest_note =
+                        Some("approximate: the search between a conic and another curved item can stop before the closest points".into());
+                }
+            }
             // A spline or a conic against an item with no exact form here (a square profile, a mesh body).
             Ok(None) if has_path && out.distance_mm.is_some() => {
                 out.closest_exact = Some(false);
