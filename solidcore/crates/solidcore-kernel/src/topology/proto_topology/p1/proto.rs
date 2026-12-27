@@ -5542,6 +5542,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok((false, false));
         }
 
+        // Not upstream (#39719): on one proto vertex, a scrap of a curve and a ring that starts
+        // and ends beside it are two edges. The midpoint drop above asks only whether the
+        // definition's midpoint is on the incoming curve, which holds for every scrap at the
+        // ring's ends: the ring was listed as a second definition of the scrap's edge,
+        // reparametrised onto its interval, and went where the scrap went.
+        if start == end
+            && self.midpoint_leaves_definition(k, geometry, d, start, tgt_curve, tgt_domain, tol)?
+        {
+            return Ok((false, false));
+        }
+
         // when ED->SrcTopos are the same as the TgtInterval->MidPt->Objects
         let identical =
             mid_pc1.object() == Some(d.src_topo1) && mid_pc2.object() == Some(d.src_topo2);
@@ -5585,6 +5596,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok((true, identical))
+    }
+
+    /// Not upstream (#39719): whether the midpoint of `tgt_curve` over `tgt_domain` is proved
+    /// farther than `tol` from every point of the definition `d`, whose edge starts and ends at
+    /// the proto vertex `pv`: farther from `pv`'s position than the definition's certified hull
+    /// reaches, by more than `tol`. `false` for a curve without a hull and for a midpoint that
+    /// cannot be evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a missing curve or a deleted proto vertex.
+    fn midpoint_leaves_definition(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        d: &EdgeDefinition<O>,
+        pv: Option<ProtoVertexId>,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        tol: f64,
+    ) -> Result<bool> {
+        let centre = self.pv(pv)?.position();
+        let curve = curve_of(geometry, d.xsect_curve_3d)?;
+        let Some(hull) = curve.piece_hull_points(&d.xsect_interval) else {
+            return Ok(false);
+        };
+        // (each hull point's error is per coordinate: twice it covers the distance's)
+        let reach = hull.iter().fold(0.0, |far, (p, err)| {
+            max2(far, p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err)
+        });
+        let mid = eval_point_or_no(k, curve_of(geometry, tgt_curve)?, tgt_domain.mid())?;
+        Ok(mid.is_some_and(|m| m.distance(centre) > reach + tol))
     }
 
     /// Not upstream (#18475): whether the midpoint of the definition `d`'s interval lies
