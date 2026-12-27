@@ -34001,7 +34001,7 @@ fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
 /// the size held at a height is that of the wedge between the walls' normals at the ball's two feet,
 /// and the wall twists, so its normal there leans out of the level plane by about 0.015 d. The ball's
 /// equations solved for apart from the kernel give `short` d^3 less: 1.6103e-4 at height 1, 1.4260e-4
-/// at 10 and 1.1578e-4 at 19, to 4e-9 for these sizes.
+/// at 10 and 1.1578e-4 at 19, to 1e-8 for these sizes.
 #[test]
 fn a_chamfer_wider_than_the_earlier_chamfer_it_ends_on_keeps_its_width() {
     all_fixes();
