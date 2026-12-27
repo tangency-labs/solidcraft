@@ -1192,7 +1192,7 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:today")}})).unwrap();
     h.frames(3);
     assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(&h.app), "Today picks today from another month");
-    assert_eq!(h.app.session.undo.len(), undo + 3);;
+    assert_eq!(h.app.session.undo.len(), undo + 3);
     assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:today")).is_none(), "and closes the calendar");
 }
 
