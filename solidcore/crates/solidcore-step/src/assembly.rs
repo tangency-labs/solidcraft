@@ -1287,7 +1287,8 @@ impl<'t> Assembly<'t> {
     /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
     /// gap it does not enclose or one whose cover would pass [`MAX_TOLERANCE`] or
     /// [`EDGE_GROWTH_RATIO`] times the body's tolerance) the gap is measured at
-    /// [`EDGE_GAP_SAMPLES`] intervals, and one past the zone is raised with
+    /// [`EDGE_GAP_SAMPLES`] intervals and the middle of each of a spline's knot spans
+    /// ([`gap_samples`]), and one past the zone is raised with
     /// [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's surface is (solidcore#3388: a
     /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
     /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
@@ -1339,8 +1340,7 @@ impl<'t> Assembly<'t> {
                     None => {
                         let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
                         let mut gap = 0.0f64;
-                        for k in 0..=EDGE_GAP_SAMPLES {
-                            let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
+                        for t in gap_samples(curve, [t0, t1], true) {
                             // A point a pcurve or surface lacks is the record check's to name.
                             let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
                             if let Some(s) = on.point(q) {
@@ -3526,13 +3526,15 @@ fn pcurve_span(c: &Curve2, d: usize) -> Option<[f64; 2]> {
     (out[0] <= out[1]).then_some(out)
 }
 
-/// On a plane also a spline's knot spans' middles, where its closed-form pcurve is checked:
-/// crowded knots can lie off it only between the even samples, and a plane has no bounded
-/// domain for the kernel's trims to fall back on (#11652).
-fn gap_samples(curve: &BCurve, [t0, t1]: [f64; 2], on_plane: bool) -> Vec<f64> {
+/// The even samples over an edge's interval, and with `spans` also the middles of a spline's
+/// knot spans: crowded knots can lie off a face only between the even samples. Asked for on a
+/// plane, where the closed-form pcurve is checked and there is no bounded domain for the
+/// kernel's trims to fall back on (#11652), and where an edge's gap from its pcurve raises its
+/// tolerance, which the mesher holds every node to.
+fn gap_samples(curve: &BCurve, [t0, t1]: [f64; 2], spans: bool) -> Vec<f64> {
     let mut ts: Vec<f64> =
         (0..=EDGE_GAP_SAMPLES).map(|k| if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) }).collect();
-    if let (true, BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. }) = (on_plane, curve) {
+    if let (true, BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. }) = (spans, curve) {
         let mut cut = vec![t0];
         cut.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
         cut.push(t1);

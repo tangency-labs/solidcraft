@@ -217,6 +217,70 @@ fn a_spline_edge_off_its_plane_between_the_even_samples_keeps_its_face() {
     assert!(spline.tolerance >= 0.667 * lift, "the tolerance {} covers the 0.667 µm the edge lies off its plane", spline.tolerance);
 }
 
+/// A spline face's cubic edge lies off it only between the 16 even gap samples, in knot spans
+/// crowded at its start: the edge's tolerance covers that too, as the mesher holds every node of
+/// the edge to it.
+#[test]
+fn a_spline_edge_off_its_spline_face_between_the_even_samples_is_covered() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.01, 0.02, 0.03, 0.04, 1.0, 1.0, 1.0, 1.0];
+    let lift = 0.05;
+    let (from, to) = (corner(4), corner(5));
+    let points: Vec<[f64; 3]> = (0..8)
+        .map(|j| {
+            let s = knots[j + 1..j + 4].iter().sum::<f64>() / 3.0;
+            let mut p: [f64; 3] = std::array::from_fn(|d| from[d] + s * (to[d] - from[d]));
+            p[2] += if j == 2 { lift } else { 0.0 };
+            p
+        })
+        .collect();
+    let mut asm = Assembly::new(1e-6, None);
+    let mut vertices = Vec::new();
+    for c in 0..8 {
+        vertices.push(asm.add_vertex(corner(c)).unwrap());
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut faces = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in FACES.into_iter().enumerate() {
+        let (mut uses, mut pcurves) = (Vec::new(), Vec::new());
+        for k in 0..4 {
+            let (i, j) = (corners[k], corners[(k + 1) % 4]);
+            let key = (i.min(j), i.max(j));
+            let e = match edges.get(&key) {
+                Some(e) => *e,
+                None => {
+                    let curve = if key == (4, 5) {
+                        spline_curve(3, knots.clone(), &points, None).unwrap()
+                    } else {
+                        BCurve::Line { start: corner(key.0), end: corner(key.1) }
+                    };
+                    let (e, _) = asm.add_edge(key.0 as u64 * 8 + key.1 as u64, curve, [0.0, 1.0], [vertices[key.0], vertices[key.1]]).unwrap();
+                    edges.insert(key, e);
+                    e
+                }
+            };
+            uses.push((e, i == key.0));
+            // The top's corners 4, 5, 6, 7 are (0, 0), (1, 0), (0, 1), (1, 1) of its patch.
+            let uv = |c: usize| [(c & 1) as f64, ((c >> 1) & 1) as f64];
+            pcurves.push(Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(key.0), uv(key.1)] }));
+        }
+        let face = if f == 1 {
+            let surface = BSurface::Spline {
+                u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![vec![corner(4), corner(6)], vec![corner(5), corner(7)]],
+            };
+            asm.add_face_with_pcurves(f as u64, surface, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).unwrap()
+        } else {
+            asm.add_face(f as u64, BSurface::Plane { origin: corner(corners[0]), u_axis, v_axis }, vec![Bound::Edges(uses)], Some(0), true).unwrap()
+        };
+        faces.push((face, true));
+    }
+    let solid = asm.finish(0, "box".into(), vec![faces], Kind::Solid).unwrap();
+    let edge = solid.brep.edges.iter().find(|e| matches!(e.curve, BCurve::Spline { .. })).unwrap();
+    // The curve rises to more than half its control point's lift.
+    assert!(edge.tolerance >= 0.5 * lift, "the tolerance {} covers the edge's rise off its face", edge.tolerance);
+}
+
 /// A solid's shell still closed when faces are left out bounds a region of its own: the
 /// material inside it where it is the outer shell, a cavity where it is a void, and a cavity
 /// still where it is a void left first because every face of the outer shell was left out.
