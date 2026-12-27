@@ -299,10 +299,11 @@ fn blend_as_net(k: &Kernel, base: &Surface) -> Result<Option<Surface>> {
 /// parameters; an extension meets its distance at the middle of each side, and a margin is
 /// needed at every station of it (#2908), so where the rows narrow along a side it is
 /// asked again, scaled by the shortest length across (Ruled: the lengths at a station grow
-/// together). Round the axis of a surface that turns about one it holds `runs` too
-/// ([`extended_to_hold`]). An offset of a procedural blend keeps its own definition where it reaches
+/// together). An offset of a procedural blend keeps its own definition where it reaches
 /// `margin`, falling back to its B-spline net continued ruled when the definition cannot
-/// reach the margin (#40033). A margin of 0 is `base` itself.
+/// reach the margin (#40033). Round the axis of a surface that turns about one it holds `runs`
+/// too ([`extended_to_hold`]; a blend and its net have none, [`turns::Turning::of`]). A margin
+/// of 0 is `base` itself.
 ///
 /// # Errors
 ///
