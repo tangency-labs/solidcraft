@@ -21176,6 +21176,20 @@ fn off_the_ends(mb: &ModelBody, edge: usize, p: Vec3) -> Vec3 {
 /// The edges a tapered fillet tapered (a point on each, with its taper).
 type Tapered = Vec<(Vec3, kernel::Taper)>;
 
+/// What `say` makes of a kernel's refusal `e`, with the failure code `e` has: the code is found by
+/// the error's words ([`kernel::failure::code_for`]), so an error given more to say loses it, and
+/// `say` may run blends of its own that fail.
+fn keeping_code(e: DocError, say: impl FnOnce(DocError) -> DocError) -> DocError {
+    let code = match &e {
+        DocError::Kernel(error) => kernel::failure::code_for(error),
+        _ => return say(e),
+    };
+    match say(e) {
+        DocError::Kernel(error) => DocError::Kernel(kernel::failure::with_code(error, code)),
+        e => e,
+    }
+}
+
 /// A blend's refusal when the feature blended the picked edges' tangent chains too (tangent
 /// propagation, the default), saying so and how to blend the picked edges alone.
 fn with_propagation_hint(e: DocError) -> DocError {
@@ -42192,10 +42206,12 @@ fn eval_feature_kind(
                 let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
                 let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
                 let (nb, used, tapered) = blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
-                    let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
-                    let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
-                    let e = with_moved_picks_hint(e, &here);
-                    if propagated { with_propagation_hint(e) } else { e }
+                    keeping_code(e, |e| {
+                        let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
+                        let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
+                        let e = with_moved_picks_hint(e, &here);
+                        if propagated { with_propagation_hint(e) } else { e }
+                    })
                 })?;
                 let mut group_notes = Vec::new();
                 if let Some(n) = note {

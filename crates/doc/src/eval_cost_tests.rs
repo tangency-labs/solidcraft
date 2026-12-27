@@ -8505,6 +8505,57 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
+/// With "Certify geometry" off, a fillet of a rim and of the foot of a wall that touches it, refused
+/// at the foot, is not run again certified: the certified run refuses it too, after far longer
+/// (#41317). A disc with a post on it whose side stands a millionth of a millimetre past the disc's:
+/// the round of the rim is built, the foot's is refused. The refusal is told by its failure code,
+/// which the words added to the error for the tangent chain blended with the picks must not lose.
+#[test]
+fn a_foot_refused_after_the_rim_it_touches_is_refused_once_with_certify_geometry_off() {
+    kernel::rigor::following_designs(|| {
+        let mut doc = Document::new("post on a disc");
+        let cylinder = |base: Vec3, radius: &str, height: &str, operation: Operation| FeatureKind::Cylinder {
+            base: point_expr(base),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: radius.into(),
+            height: height.into(),
+            operation,
+            references: Vec::new(),
+        };
+        doc.add_feature(cylinder(Vec3::ZERO, "13.427", "12.168", Operation::NewBody), None).unwrap();
+        doc.add_feature(cylinder(Vec3::new(0.0, 8.333_001, 11.168), "5.094", "7.566", Operation::Join), None).unwrap();
+        let picks = [
+            Vec3::new(-6.186_586_882, -11.916_814_665, 12.168),
+            Vec3::new(6.186_586_870, 11.916_814_671, 12.168),
+            Vec3::new(-5.094, 8.333_001, 12.168),
+        ];
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: picks.into_iter().map(Position).collect(),
+            radius: "1.5".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::KeepEdges,
+            saved_radii: Vec::new(),
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        let mut model = Model::new();
+        let work = counted(|| model.evaluate(&doc));
+        let refused = model.result(fillet).unwrap();
+        let error = refused.error.clone().unwrap_or_default();
+        assert!(error.contains("tangent propagation blended"), "{error}");
+        let code = refused.error_code.as_ref();
+        assert!(code.is_some_and(kernel::failure::foot_refused_after_rims), "{code:?}: {error}");
+        assert_eq!(work.blends, 1, "no certified run of the refused foot: {work:?}");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with
