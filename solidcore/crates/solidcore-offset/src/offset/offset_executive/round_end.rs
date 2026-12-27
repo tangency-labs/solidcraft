@@ -609,18 +609,19 @@ mod tests {
         };
         let solid = block(&mut k, 20.0);
         let drill = round(&mut k, 3.0);
-        let groove = boolean_difference(&mut k, solid, drill).unwrap();
+        let mut groove = boolean_difference(&mut k, solid, drill).unwrap();
         let solid = block(&mut k, 0.0);
         let rod = create_cone(&mut k, Point3::new(-3.0, 4.0, 0.0), 5.0, 5.0, 10.0).unwrap();
-        let bulge = boolean_union(&mut k, solid, rod).unwrap();
+        let mut bulge = boolean_union(&mut k, solid, rod).unwrap();
 
-        let y_of = |k: &Kernel, b: &Brep, d: f64| corner_at_origin(k, b, d).map(|p| (p.x + d, p.y));
+        let y_of =
+            |k: &Kernel, b: &mut Brep, d: f64| corner_at_origin(k, b, d).map(|p| (p.x + d, p.y));
         for d in [0.5_f64, 2.1, 3.34, 3.9] {
             let want = [
                 4.0 - ((5.0 + d) * (5.0 + d) - (3.0 + d) * (3.0 + d)).sqrt(),
                 4.0 - ((5.0 - d) * (5.0 - d) - (3.0 - d) * (3.0 - d)).sqrt(),
             ];
-            for (b, want) in [&groove, &bulge].into_iter().zip(want) {
+            for (b, want) in [&mut groove, &mut bulge].into_iter().zip(want) {
                 let (off, y) = y_of(&k, b, d).unwrap();
                 assert!(
                     off.abs() < 1e-6 && (y - want).abs() < 1e-6,
@@ -630,7 +631,7 @@ mod tests {
         }
         // past 4 the bulge's inset is too small to reach the wall's
         for d in [4.1, 4.9] {
-            assert_eq!(y_of(&k, &bulge, d), None, "{d}");
+            assert_eq!(y_of(&k, &mut bulge, d), None, "{d}");
         }
 
         // the section y = x / 2 - x^3 / 40 below x = 0, cut into a block
@@ -651,9 +652,9 @@ mod tests {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let cutter = create_linear_sweep(&mut k, &outline, z, 12.0, true).unwrap();
         let solid = block(&mut k, 20.0);
-        let bent = boolean_difference(&mut k, solid, cutter).unwrap();
+        let mut bent = boolean_difference(&mut k, solid, cutter).unwrap();
         for d in [0.5_f64, 1.5, 3.0] {
-            let (off, y) = y_of(&k, &bent, d).unwrap();
+            let (off, y) = y_of(&k, &mut bent, d).unwrap();
             assert!(off.abs() < 1e-6, "{d}: {off} off the wall's inset");
             let nearest = (0..=100_000)
                 .map(|i| -10.0 * f64::from(i) / 100_000.0)
@@ -667,8 +668,7 @@ mod tests {
     }
 
     /// The corner of the insets by `wall` at the middle of the edge of `b` that stands on the origin.
-    fn corner_at_origin(k: &Kernel, b: &Brep, wall: f64) -> Option<Point3> {
-        let mut b = b.clone();
+    fn corner_at_origin(k: &Kernel, b: &mut Brep, wall: f64) -> Option<Point3> {
         let stands = |b: &Brep, e: EdgeId| {
             let (from, to) = edge::start_end_vertices(b, e).unwrap();
             [from, to].into_iter().flatten().all(|v| {
@@ -676,19 +676,19 @@ mod tests {
                 p.x.abs() < 1e-6 && p.y.abs() < 1e-6
             })
         };
-        let e = *b.edge_list().iter().find(|&&e| stands(&b, e)).unwrap();
-        let f = edge::faces(&b, e, None).unwrap()[0];
-        let outside = face::outer_faceuse(&b, f).unwrap().unwrap();
+        let e = *b.edge_list().iter().find(|&&e| stands(b, e)).unwrap();
+        let f = edge::faces(b, e, None).unwrap()[0];
+        let outside = face::outer_faceuse(b, f).unwrap().unwrap();
         let loops = b.faceuse(outside).unwrap().loopuses.clone();
         let u = {
             let mut uses = loops
                 .iter()
-                .flat_map(|&lu| eu::loopuse_edgeuses(&b, lu).unwrap());
-            uses.find(|&u| eu::edge(&b, u).unwrap() == Some(e)).unwrap()
+                .flat_map(|&lu| eu::loopuse_edgeuses(b, lu).unwrap());
+            uses.find(|&u| eu::edge(b, u).unwrap() == Some(e)).unwrap()
         };
-        let across = eu::radial(&b, u).unwrap();
-        let t = edge::interval(&b, e).unwrap().mid();
-        let found = corner(k, &mut b, e, [Some(u), across], t, wall).unwrap();
+        let across = eu::radial(b, u).unwrap();
+        let t = edge::interval(b, e).unwrap().mid();
+        let found = corner(k, b, e, [Some(u), across], t, wall).unwrap();
         found.map(|(at, [_, by])| at + by)
     }
 }
