@@ -287,6 +287,15 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePart {
+    /// The point of the side's new stretch farthest from that sheet.
+    pub at: Vec3,
+    /// How far it is from it, the shortest way (mm).
+    pub gap: f64,
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {
@@ -732,6 +741,18 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
