@@ -583,7 +583,9 @@ pub(crate) fn glue_self_touching_edges(
 /// merge (`glue_self_touching_edges`). For a caller that parts a solid with
 /// [`BooleanOperation::Slice`], which leaves such copies apart: the two sides of the line then
 /// hang together by them, and stay one solid where nothing else joins them. Returns the number
-/// of edges glued away; a gluing that fails leaves `b` as given and returns 0.
+/// of edges glued away. When copies that do not share their end vertices cannot all be glued,
+/// that step is undone and only the copies that share them are glued, which can still change `b`
+/// and count; when that fails too, `b` is left as given and 0 is returned.
 ///
 /// # Errors
 ///
