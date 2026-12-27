@@ -4775,6 +4775,49 @@ fn a_cone_carried_on_twice_stays_on_its_cone() {
     }
 }
 
+/// A wall that is only nearly round is no cone to [`ConeForm`], however near: a cylinder's net with one
+/// end 1e-8 wider in one direction (an ellipse there), or one of its points 1e-8 off.
+#[test]
+fn a_nearly_round_wall_is_read_as_no_cone() {
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as Net;
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    let mut cylinder = Cone::create_canonical(&kk, &pl, 5.0, 5.0, 6.0, false, false).unwrap();
+    cylinder
+        .adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+        .unwrap();
+    let once = Surface::from(cylinder)
+        .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+        .unwrap()
+        .surface;
+    let SurfaceKind::BSpline(form) = once.kind() else {
+        panic!("not a B-spline: {:?}", once.kind());
+    };
+    let net = form.gw_nurb().unwrap();
+    let changed = |change: &dyn Fn(usize, &mut CPoint)| {
+        let mut points = net.cpts();
+        for (i, row) in points.iter_mut().enumerate() {
+            for c in row {
+                change(i, c);
+            }
+        }
+        let (p, q) = net.degrees();
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        Surface::from(BSplineSurface::from_gw_nurb(
+            &Net::new(points, p, q, u, v).unwrap(),
+        ))
+    };
+    let read = |s: &Surface| ConeForm::read(&kk, s).unwrap().is_some();
+    assert!(read(&changed(&|_, _| {})));
+    assert!(!read(&changed(&|_, c| c.x += 2e-9 * (c.x - c.w))));
+    assert!(!read(&changed(&|i, c| {
+        if i == 2 {
+            c.y += 1e-8 * c.w;
+        }
+    })));
+}
+
 /// [`Surface::distance_is_uniform`] on every kind and side (#32916).
 #[test]
 fn distance_is_uniform_on_every_kind_and_side() {
