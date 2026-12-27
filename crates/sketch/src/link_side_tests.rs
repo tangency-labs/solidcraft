@@ -710,3 +710,103 @@ fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grow
         }
     }
 }
+
+/// A short upright line held 100 from a box's projected left edge, its row's middle on the box's
+/// middle axis (#42192's sketch): the right edge moved far in one step brought it back on the left
+/// edge's other side, end for end, which left the edge's point on the same side along the line.
+#[test]
+fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_moves_far() {
+    for (length, from, half, y, size, far) in
+        [(700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), (520.0, 75.0, 55.0, 30.0, 1.5, 980.0), (860.0, 120.0, 80.0, 45.0, 2.0, 1600.0)]
+    {
+        let v = Vec2::new;
+        let right_edge = |x: f64| vec![LinkGeom::Line(v(x, -half), v(x, half))];
+        let back_edge = |x: f64| vec![LinkGeom::Line(v(x, half), v(0.0, half))];
+        let mut sk = Sketch::new();
+        let mut line = |a: Vec2, b: Vec2| sk.add_line(a, b, None, None, None).unwrap();
+        let mid = line(v(0.0, 0.0), v(length, 0.0));
+        let axis = line(v(length / 2.0, 0.0), v(length / 2.0, half));
+        let left = line(v(from, y - size / 2.0), v(from, y + size / 2.0));
+        let right = line(v(length - from, y - size / 2.0), v(length - from, y + size / 2.0));
+        let down = line(v(from, y), v(from, -y));
+        let row = line(v(from, y), v(length - from, y));
+        let mut edge = |name: &str, geom: &[LinkGeom]| {
+            let id = sk.add_link(LinkKind::Project, LinkSource::SketchCurve { sketch: 1, curve: name.into() }, geom).unwrap();
+            let curve = sk.link_curves(&id)[0];
+            (id, curve)
+        };
+        let (_, l1) = edge("left", &[LinkGeom::Line(v(0.0, half), v(0.0, -half))]);
+        let (right_link, l2) = edge("right", &right_edge(length));
+        let (back_link, l3) = edge("back", &back_edge(length));
+        let p = sk.add_point(v(from, y), None).unwrap();
+        let m = sk.add_point(v(length / 2.0, y), None).unwrap();
+        let ends = |sk: &Sketch, l: usize| sk.curves[l].kind.ends().unwrap();
+        let (mid_start, mid_end) = ends(&sk, mid);
+        let (axis_start, axis_end) = ends(&sk, axis);
+        let (edge_point, _) = ends(&sk, l1);
+        let (down_start, _) = ends(&sk, down);
+        let (_, row_end) = ends(&sk, row);
+        for kind in [
+            ConstraintKind::Coincident { p: 0, q: mid_start },
+            ConstraintKind::Midpoint { p, l: left },
+            ConstraintKind::Vertical { l: left },
+            ConstraintKind::Midpoint { p: mid_end, l: l2 },
+            ConstraintKind::Midpoint { p: axis_start, l: mid },
+            ConstraintKind::Midpoint { p: axis_end, l: l3 },
+            ConstraintKind::Coincident { p, q: down_start },
+            ConstraintKind::Midpoint { p: row_end, l: right },
+            ConstraintKind::Midpoint { p: m, l: row },
+            ConstraintKind::PointOnCurve { p: m, c: axis },
+            ConstraintKind::Length { l: left, value: size },
+            ConstraintKind::PointLineDistance { p: edge_point, l: left, value: from },
+            ConstraintKind::PointLineDistance { p, l: mid, value: y },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        assert!(solve(&mut sk).ok());
+        for to in [far, length, far, length] {
+            sk = follow(&sk, |sk| {
+                assert!(!sk.update_link(&right_link, &right_edge(to)).unwrap());
+                assert!(!sk.update_link(&back_link, &back_edge(to)).unwrap());
+            });
+            let (a, b) = ends(&sk, left);
+            let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+            assert!(a.dist(v(from, y - size / 2.0)) < 1e-6 && b.dist(v(from, y + size / 2.0)) < 1e-6, "{length} at {to}: {a:?} {b:?}");
+        }
+    }
+}
+
+/// A level line from one linked point to straight below another, and a point held 5 above it: where
+/// the points cross over, the line has to come back end for end, and the point stays above it.
+#[test]
+fn a_point_above_a_level_line_stays_there_when_its_links_turn_the_line() {
+    let v = Vec2::new;
+    let point = |at: Vec2| vec![LinkGeom::Point(at)];
+    let mut sk = Sketch::new();
+    let mut link =
+        |name: &str, at: Vec2| sk.add_link(LinkKind::Project, LinkSource::SketchPoint { sketch: 1, point: name.into() }, &point(at)).unwrap();
+    let (start, end) = (link("start", v(0.0, 0.0)), link("end", v(40.0, 20.0)));
+    let (a0, b0) = (sk.link_points(&start)[0], sk.link_points(&end)[0]);
+    let l = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
+    let (a, b) = sk.curves[l].kind.ends().unwrap();
+    let p = sk.add_point(v(10.0, 5.0), None).unwrap();
+    for kind in [
+        ConstraintKind::Coincident { p: a, q: a0 },
+        ConstraintKind::Horizontal { l },
+        ConstraintKind::VerticalPoints { p: b0, q: b },
+        ConstraintKind::DistanceX { p: a0, q: p, value: 10.0 },
+        ConstraintKind::PointLineDistance { p, l, value: 5.0 },
+    ] {
+        sk.add_constraint(kind, None).unwrap();
+    }
+    assert!(solve(&mut sk).ok());
+    for x in [25.0, -30.0, -400.0] {
+        let sk = follow(&sk, |sk| assert!(!sk.update_link(&end, &point(v(x, 20.0))).unwrap()));
+        assert!(
+            sk.points[b].pos.dist(v(x, 0.0)) < 1e-6 && sk.points[p].pos.dist(v(10.0, 5.0)) < 1e-6,
+            "{x}: {:?} {:?}",
+            sk.points[b].pos,
+            sk.points[p].pos
+        );
+    }
+}

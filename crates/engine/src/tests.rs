@@ -2926,6 +2926,7 @@ mod solid_sweep_saved;
 mod sphere_lens;
 mod spindle_torus_flag_saved;
 mod spiral_join;
+mod sketch_line_beside_a_projected_edge;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;

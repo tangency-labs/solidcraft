@@ -4393,7 +4393,7 @@ impl ValueEdit {
 
 /// The orientations the driving constraints of `sub` leave open: triangles of distances and
 /// line lengths (coincident points count as one, the corners of a triangle of lines), and the
-/// sides of unsigned offsets. Each with the constraints that set it; capped.
+/// sides of unsigned offsets (along an axis from a line held level or upright). Each with the constraints that set it; capped.
 fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> {
     use std::collections::{BTreeMap, BTreeSet};
     let free = |p: usize| s.lay.pvar.get(p).copied().flatten().is_some();
@@ -4469,6 +4469,24 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 }
             }
             _ => {}
+        }
+    }
+    // Which side of a line a point is on is read along the line, so a line that comes back end for
+    // end on the point's other side seems to have kept it. A line held level or upright has a way
+    // along it of its own: there the side is above or below it, left or right of it.
+    let held: BTreeMap<usize, bool> = sub
+        .iter()
+        .filter_map(|(b, _)| match b {
+            Block::User(_, ConstraintKind::Horizontal { l }) => Some((*l, true)),
+            Block::User(_, ConstraintKind::Vertical { l }) => Some((*l, false)),
+            _ => None,
+        })
+        .collect();
+    for (o, _) in &mut out {
+        if let Orient::OfLine(p, l, size) = *o
+            && let Some((&level, (a, _))) = held.get(&l).zip(line(l))
+        {
+            *o = if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) };
         }
     }
     // A distance between two points on one line leaves which way along it open: the other
