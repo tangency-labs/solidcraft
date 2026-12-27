@@ -9740,7 +9740,7 @@ fn a_ball_notched_beside_its_poles_is_cut() {
         assert_eq!(state.bodies.len(), 1, "{case}");
         let body = &state.bodies[0].body;
         assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
-        assert_eq!(body.record().faces.len(), 3, "{case}");
+        assert_eq!(body.face_count(), 3, "{case}");
         let r3 = r * r * r;
         let want = std::f64::consts::PI * (4.0 / 3.0 * r3 - (2.0 / 3.0 * r3 - r * r * g + g * g * g / 3.0) / 2.0);
         let got = volume(&s, "A");
