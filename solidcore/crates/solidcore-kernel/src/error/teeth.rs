@@ -1078,6 +1078,8 @@ impl TeethFailure {
 }
 
 impl core::fmt::Display for TeethFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::OutOfRange {
@@ -1123,6 +1125,8 @@ impl crate::SolidError {
     /// `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn teeth(operation: &'static str, failure: TeethFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }

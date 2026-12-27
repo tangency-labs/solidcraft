@@ -1025,15 +1025,6 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         self.add_sorted_solution(solution, key, true)
     }
 
-    /// Option vector `i` (`m_cpOptVectors[i]`, read without a `NULL` check).
-    fn opt(&self, i: usize) -> Result<Vec3> {
-        self.base
-            .opt_vectors
-            .get(i)
-            .copied()
-            .ok_or(SolidError::invalid_input(OP_LOCAL, "missing option vector"))
-    }
-
     /// `SmCPGlobalSolver::LocalSolve` on the point node `branch[0]` and curve leaf
     /// `branch[1]` (always returns `rbNeedsMoreSubdivision` false): the span interval
     /// is limited to the solver's (span ends at a closed curve's seam take the seam
@@ -1083,7 +1074,6 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         }
         let curve_tree = self.base.tree(1)?;
         let bez_span = *curve_tree.curve_span(curve_node)?;
-        let mut bez_ivl = *bez_span.interval();
         let test_pnt = point_node.bbox.min();
         let curve = self
             .curve
@@ -1092,775 +1082,698 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         let op = self.base.operation;
         let requested = self.base.solution_requested;
         let tol_3d = self.base.tolerance_3d;
+        let cull_tol = self.base.cull_tolerance();
+        let best_sq = self.base.best_answer_so_far_sq;
+        let at_distance_sq = self.base.at_distance_sq;
         let opt_vectors = self.base.opt_vectors.clone();
         let interval = self.interval;
-
-        // Do interval tests
-        let mut conts = bez_span.aux.conts;
-
-        // no work - disjoint leafNode and problem intervals
-        if bez_ivl.are_disjoint(&interval, 0.0) {
-            return Ok(needs_more_subdivision);
+        let hits = cp_local_solve_inner(
+            k,
+            curve,
+            *bez_span.interval(),
+            bez_span.aux.conts,
+            bez_span.aux.max_turning_angle_deg,
+            bez_span.pseudo_box(),
+            test_pnt,
+            op,
+            requested,
+            tol_3d,
+            cull_tol,
+            best_sq,
+            at_distance_sq,
+            &opt_vectors,
+            interval,
+            branch,
+        )?;
+        for (raw, by_value) in hits {
+            let mut sol: Solution<O> = raw.map_objects(|_| None);
+            sol.objects[0] = curve_obj;
+            self.add_solution(&sol, by_value)?;
         }
+        Ok(needs_more_subdivision)
+    }
+}
 
-        // when BezierInterval extends beyond TotalProblemInterval - mark this range
-        // ends as discontinuous
-        // (not upstream, #2656, WR-757) The next span is skipped below when what is left of it in the
-        // interval is a zero length (`are_same`), so an interval ending that close to a span's end
-        // ends there: with the exact test alone, an end a rounding past a knot leaves this span
-        // thinking the answer lies in a next span that never looks, and a point whose foot is at
-        // the end has no solution at all.
-        let at_interval_start =
-            bez_ivl.min() <= interval.min() || are_same(bez_ivl.min(), interval.min());
-        let at_interval_end =
-            bez_ivl.max() >= interval.max() || are_same(bez_ivl.max(), interval.max());
-        if at_interval_start {
-            conts[0] = ContinuityType::Discontinuous;
-        }
-        if at_interval_end {
-            conts[1] = ContinuityType::Discontinuous;
-        }
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn cp_local_solve_inner(
+    k: &Kernel,
+    curve: &Curve,
+    mut bez_ivl: Extent1d,
+    mut conts: [ContinuityType; 2],
+    max_turn: f64,
+    pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    test_pnt: Point3,
+    op: SolverOperation,
+    requested: SolutionRequested,
+    tol_3d: f64,
+    cull_tol: f64,
+    best_answer_so_far_sq: f64,
+    at_distance_sq: f64,
+    opt_vectors: &[Vec3],
+    interval: Extent1d,
+    branch: &Branch,
+) -> Result<Vec<(Solution<crate::surface::surface::p4::NoObject>, bool)>> {
+    let opt = |i: usize| -> Result<Vec3> {
+        opt_vectors
+            .get(i)
+            .copied()
+            .ok_or(SolidError::invalid_input(OP_LOCAL, "missing option vector"))
+    };
+    let mut out: Vec<(Solution<crate::surface::surface::p4::NoObject>, bool)> = Vec::new();
 
-        // trim sBezIvl to m_crInterval
-        if !bez_ivl.is_contained_by(&interval, EFF_ZERO) {
-            bez_ivl = bez_ivl.intersect(&interval)?;
-            // no work - zero length trimmed interval
-            if are_same(bez_ivl.max(), bez_ivl.min()) {
-                return Ok(needs_more_subdivision);
-            }
-        }
+    if bez_ivl.are_disjoint(&interval, 0.0) {
+        return Ok(out);
+    }
 
-        // adjust continuity for boundary endSpans on closed curves
-        let parent_ivl = curve.natural_interval();
-        if (is_zero(bez_ivl.min() - parent_ivl.min()) || is_zero(bez_ivl.max() - parent_ivl.max()))
-            && (is_zero(interval.min() - parent_ivl.min())
-                && is_zero(interval.max() - parent_ivl.max()))
-            && {
-                let closed = curve.is_closed(k, &parent_ivl, 0.0);
-                charge_query_work(k, Some(0), OP_LOCAL)?;
-                closed?
-            }
-        {
-            // get pCurve1's end continuity. A continuity that cannot be evaluated is no
-            // evidence of one: the ends stay discontinuous, upstream's initial value
-            // (the fork's `SER` here fails every closed curve that cannot give three
-            // derivatives, a conic or a tangent field, so nothing could be dropped onto
-            // one; [`SolidError::Unported`] and cancellation still propagate)
-            let continuity = evaluate_continuity(
-                k,
-                curve,
-                parent_ivl.min(),
-                false,
-                curve,
-                parent_ivl.max(),
-                true,
-                CONTINUITY_ANGLE,
-            );
+    let at_interval_start =
+        bez_ivl.min() <= interval.min() || are_same(bez_ivl.min(), interval.min());
+    let at_interval_end =
+        bez_ivl.max() >= interval.max() || are_same(bez_ivl.max(), interval.max());
+    if at_interval_start {
+        conts[0] = ContinuityType::Discontinuous;
+    }
+    if at_interval_end {
+        conts[1] = ContinuityType::Discontinuous;
+    }
+
+    if !bez_ivl.is_contained_by(&interval, EFF_ZERO) {
+        bez_ivl = bez_ivl.intersect(&interval)?;
+        if are_same(bez_ivl.max(), bez_ivl.min()) {
+            return Ok(out);
+        }
+    }
+
+    let parent_ivl = curve.natural_interval();
+    if (is_zero(bez_ivl.min() - parent_ivl.min()) || is_zero(bez_ivl.max() - parent_ivl.max()))
+        && (is_zero(interval.min() - parent_ivl.min())
+            && is_zero(interval.max() - parent_ivl.max()))
+        && {
+            let closed = curve.is_closed(k, &parent_ivl, 0.0);
             charge_query_work(k, Some(0), OP_LOCAL)?;
-            let continuity =
-                ignored(continuity)?.map_or(ContinuityType::Discontinuous, |c| c.continuity);
-            // set span endContinuities as appropriate
-            if is_zero(bez_ivl.min() - parent_ivl.min()) {
-                conts[0] = continuity;
-            }
-            if is_zero(bez_ivl.max() - parent_ivl.max()) {
-                conts[1] = continuity;
-            }
+            closed?
         }
+    {
+        let continuity = evaluate_continuity(
+            k,
+            curve,
+            parent_ivl.min(),
+            false,
+            curve,
+            parent_ivl.max(),
+            true,
+            CONTINUITY_ANGLE,
+        );
+        charge_query_work(k, Some(0), OP_LOCAL)?;
+        let continuity =
+            ignored(continuity)?.map_or(ContinuityType::Discontinuous, |c| c.continuity);
+        if is_zero(bez_ivl.min() - parent_ivl.min()) {
+            conts[0] = continuity;
+        }
+        if is_zero(bez_ivl.max() - parent_ivl.max()) {
+            conts[1] = continuity;
+        }
+    }
 
-        // cull no hope minimization and SingleSolution normal situations
+    if op == SolverOperation::Minimize
+        || (op == SolverOperation::Normalize && requested == SolutionRequested::Single)
+    {
+        let mut dist = pseudo_box.distance_to_point(test_pnt);
+        dist -= cull_tol;
+        if dist < 0.0 {
+            dist = 0.0;
+        }
+        if dist * dist > best_answer_so_far_sq {
+            return Ok(out);
+        }
+    }
+
+    if op == SolverOperation::Intersect {
+        let dist = pseudo_box.distance_to_point(test_pnt);
+        if dist > tol_3d {
+            return Ok(out);
+        }
+    }
+
+    let do_line_test = max_turn < 90.0
+        && (op == SolverOperation::Normalize
+            || ((op == SolverOperation::Minimize || op == SolverOperation::Maximize)
+                && ((conts[0] as i32) > (ContinuityType::C0 as i32)
+                    && (conts[1] as i32) > (ContinuityType::C0 as i32))));
+
+    charge_query_work(k, Some(6 * 8 + 24 + 64), OP_LOCAL)?;
+    let mut guesses: Vec<f64> = Vec::with_capacity(6);
+
+    let mut start_pt: [Vec3; 2] = first_n(&curve.evaluate(k, bez_ivl.min(), 1, true, true)?);
+    let end_pt: [Vec3; 2] = first_n(&curve.evaluate(k, bez_ivl.max(), 1, true, true)?);
+
+    let vec = end_pt[0] - start_pt[0];
+    start_pt[1] = -start_pt[1];
+
+    let by_value_degenerate = op == SolverOperation::Minimize
+        || op == SolverOperation::Maximize
+        || (op == SolverOperation::Normalize && requested == SolutionRequested::Single);
+
+    if vec.length_squared() < EFF_ZERO_SQ {
         if op == SolverOperation::Minimize
+            || op == SolverOperation::Maximize
+            || op == SolverOperation::Intersect
             || (op == SolverOperation::Normalize && requested == SolutionRequested::Single)
         {
-            // quit when point/pseudoBox distance is greater than tolerance to current
-            // best answer
-            let mut dist = bez_span.pseudo_box().distance_to_point(test_pnt);
-            // (not upstream) a single best minimum culls with at most the margin within which a
-            // solution merges into the best ([`GlobalSolver::cull_tolerance`])
-            dist -= self.base.cull_tolerance();
-            if dist < 0.0 {
-                dist = 0.0;
+            let dist = end_pt[0].distance(test_pnt);
+            if op == SolverOperation::Intersect && dist > tol_3d {
+                return Ok(out);
             }
-            if dist * dist > self.base.best_answer_so_far_sq {
-                return Ok(needs_more_subdivision);
-            }
-        }
-
-        // cull no hope intersection cases
-        if op == SolverOperation::Intersect {
-            let dist = bez_span.pseudo_box().distance_to_point(test_pnt);
-            if dist > tol_3d {
-                return Ok(needs_more_subdivision);
-            }
-        }
-
-        let max_turn = bez_span.aux.max_turning_angle_deg;
-        let do_line_test = max_turn < 90.0
-            && (op == SolverOperation::Normalize
-                || ((op == SolverOperation::Minimize || op == SolverOperation::Maximize)
-                    && ((conts[0] as i32) > (ContinuityType::C0 as i32)
-                        && (conts[1] as i32) > (ContinuityType::C0 as i32))));
-
-        // locals
-        charge_query_work(k, Some(6 * 8 + 24 + 64), OP_LOCAL)?;
-        let mut guesses: Vec<f64> = Vec::with_capacity(6);
-
-        // get BezierCurve EndPoints and the vector between them (statuses ignored
-        // upstream; passed on as the fork)
-        let mut start_pt: [Vec3; 2] = first_n(&curve.evaluate(k, bez_ivl.min(), 1, true, true)?);
-        let end_pt: [Vec3; 2] = first_n(&curve.evaluate(k, bez_ivl.max(), 1, true, true)?);
-
-        let vec = end_pt[0] - start_pt[0];
-
-        // negate sStartPt tangent so that both end Point tangent vectors point outside
-        start_pt[1] = -start_pt[1];
-
-        let by_value_degenerate = op == SolverOperation::Minimize
-            || op == SolverOperation::Maximize
-            || (op == SolverOperation::Normalize && requested == SolutionRequested::Single);
-
-        // when bezierCurve segment is degenerate (zeroLength)
-        if vec.length_squared() < EFF_ZERO_SQ {
-            // when looking for min/max/intersect solutions
-            if op == SolverOperation::Minimize
-                || op == SolverOperation::Maximize
-                || op == SolverOperation::Intersect
-                || (op == SolverOperation::Normalize && requested == SolutionRequested::Single)
-            {
-                // get point/point distance
-                let dist = end_pt[0].distance(test_pnt);
-
-                // cull out of tolerance intersect cases
-                if op == SolverOperation::Intersect && dist > tol_3d {
-                    return Ok(needs_more_subdivision);
-                }
-
-                // save this as a solution
-                charge_query_work(k, Some(512), OP_LOCAL)?;
-                let mut solution: Solution<O> = Solution::new();
-                solution.solution_type = SolutionType::SingleValue;
-                solution.nodes[0] = branch[0];
-                solution.nodes[1] = branch[1];
-                solution.num_variables = 1;
-                solution.start.solution_value = dist;
-                solution.start.parameters[0] = bez_ivl.min();
-                solution.num_objects = 1;
-                solution.objects[0] = curve_obj;
-
-                // add solution to sSolution array in proper order
-                self.add_solution(&solution, by_value_degenerate)?;
-            }
-
-            return Ok(needs_more_subdivision);
-        }
-
-        // (not upstream, #13658, WR-775) An end of the solver's interval where the projected
-        // distance is not stationary is no root of the property search below, and the loop gives
-        // up on the span when its first guess finds no root, before its own end point branch.
-        // A point whose nearest (farthest) projected point is that end then had no solution
-        // at all. The end is a solution when the projected distance grows (shrinks) from it
-        // into the interval; an end where it is stationary is left to the search.
-        if op == SolverOperation::ProjectedMinimize || op == SolverOperation::ProjectedMaximize {
-            let normal = self.opt(0)?;
-            // (at the interval's end, continuity side, parameter, is the start)
-            let ends = [
-                (at_interval_start, 0, bez_ivl.min(), true),
-                (at_interval_end, 1, bez_ivl.max(), false),
-            ];
-            for (at_bound, side, parameter, is_start) in ends {
-                let open = conts
-                    .get(side)
-                    .is_some_and(|c| (*c as i32) < (ContinuityType::G1 as i32));
-                if !(at_bound && open) {
-                    continue;
-                }
-                // the tangent on the interval's side of the end: at a knot where the curve
-                // turns, the other side's tangent says nothing about the interval. At a knot
-                // the evaluation's flag picks the span that starts there (`true`) or the one
-                // that ends there (`false`).
-                let (end, tangent) = match curve.evaluate(k, parameter, 1, is_start, true) {
-                    Ok(v) => match v.as_slice() {
-                        [point, tangent, ..] => (*point, *tangent),
-                        _ => continue,
-                    },
-                    Err(e)
-                        if e.is_unported_or_cancelled()
-                            || k.context
-                                .proof_work()
-                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
-                    {
-                        return Err(e)
-                    }
-                    Err(_) => continue,
-                };
-                let outward = if is_start { -tangent } else { tangent };
-                if !end_is_projected_extremum(end, outward, test_pnt, normal, op) {
-                    continue;
-                }
-                let value =
-                    match proj_dist(k, curve, parameter, test_pnt, normal, true, Vec3::ZERO, op) {
-                        Ok(d) => d,
-                        Err(e)
-                            if e.is_unported_or_cancelled()
-                                || k.context
-                                    .proof_work()
-                                    .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
-                        {
-                            return Err(e)
-                        }
-                        Err(_) => continue,
-                    };
-                let mut at_end: Solution<O> = Solution::new();
-                at_end.solution_type = SolutionType::SingleValue;
-                at_end.nodes[0] = branch[0];
-                at_end.nodes[1] = branch[1];
-                at_end.num_variables = 1;
-                at_end.start.solution_value = value;
-                at_end.start.parameters[0] = parameter;
-                at_end.num_objects = 1;
-                at_end.objects[0] = curve_obj;
-                self.add_solution(&at_end, true)?;
-            }
-        }
-
-        // arrive here when bezier segment is not zeroLength
-        // get closest point on endPoint lineSegment to testPoint
-        let (ang_deg_from_perp, t) =
-            segment_point_angle_deg_to_perp(start_pt[0], end_pt[0], test_pnt);
-
-        // when doing the line test
-        if do_line_test
-            && ang_deg_from_perp * 0.99 - EFF_ZERO > max_turn
-            && !test_pnt.closer_than(tol_3d, start_pt[0])
-            && !test_pnt.closer_than(tol_3d, end_pt[0])
-        {
-            return Ok(needs_more_subdivision); // no Normal point possible on this segment
-        }
-
-        // for all cases but SM_SO_AT_DISTANCE
-        if op == SolverOperation::AtDistance {
-            // add end and mid Point locations as guesses
-            guesses.push(bez_ivl.evaluate(0.5));
-            guesses.push(bez_ivl.evaluate(0.0));
-            guesses.push(bez_ivl.evaluate(1.0));
-        } else {
-            // add closest linePoint to guess array and unique end and mid point positions
-            guesses.push(bez_ivl.evaluate(t));
-            if !is_zero_to_tol(t - 0.5, EFF_ZERO_SQRT) {
-                guesses.push(bez_ivl.evaluate(0.5));
-            }
-            if !is_zero_to_tol(t - 0.0, EFF_ZERO_SQRT) {
-                guesses.push(bez_ivl.evaluate(0.0));
-            }
-            if !is_zero_to_tol(t - 1.0, EFF_ZERO_SQRT) {
-                guesses.push(bez_ivl.evaluate(1.0));
-            }
-        }
-
-        // use minimization to find point/curve intersection points
-        let local_op = if op == SolverOperation::Intersect {
-            SolverOperation::Minimize
-        } else {
-            op
-        };
-
-        // init solution search locals
-        if let Some(work) = k.context.proof_work() {
-            if guesses.len() > 4 {
-                work.disable();
-                return Err(work.stopped(OP_LOCAL));
-            }
-        }
-        // Six fixed solution slots, one scratch solution and bounded guess work.
-        charge_query_work(k, Some(7 * 512 + 24 + 32), OP_LOCAL)?;
-        let mut solution: Solution<O> = Solution::new();
-        let mut coin_solutions: Vec<Solution<O>> = Vec::with_capacity(6);
-        let mut found_solution: bool;
-        let mut last_found_solution = false;
-        let mut solution_value = BIG_DOUBLE;
-        let mut last_deviation = 0.0;
-        let mut last_parameter = 0.0;
-
-        // when intersecting - only try the 1st guess
-        let num_guesses = if op == SolverOperation::Intersect {
-            1
-        } else {
-            guesses.len()
-        };
-
-        let by_value_main = matches!(
-            op,
-            SolverOperation::Minimize
-                | SolverOperation::Maximize
-                | SolverOperation::Rayfire
-                | SolverOperation::SignedDirectedMinimize
-                | SolverOperation::Signed3dDirectedMinimize
-                | SolverOperation::DirectedMinimize
-                | SolverOperation::DirectedMaximize
-                | SolverOperation::ProjectedMinimize
-                | SolverOperation::ProjectedMaximize
-                | SolverOperation::ProjectedTangentThroughPoint
-        ) || (op == SolverOperation::Normalize
-            && requested == SolutionRequested::Single);
-
-        let opt_slice: Option<&[Vec3]> = if opt_vectors.is_empty() {
-            None
-        } else {
-            Some(&opt_vectors)
-        };
-
-        // for every guess point
-        for i in 0..num_guesses {
-            // Fixed leaf iteration/solution-copy work; native evaluations and
-            // sorted Single insertion are debited at their actual own calls.
-            charge_query_work(k, Some(2 * 512), OP_LOCAL)?;
-            let guess = guesses.get(i).copied().unwrap_or(0.0);
-
-            // for projected, directed, and signed pivot cases
-            if matches!(
-                op,
-                SolverOperation::SignedDirectedMinimize
-                    | SolverOperation::DirectedMinimize
-                    | SolverOperation::DirectedMaximize
-                    | SolverOperation::ProjectedMinimize
-                    | SolverOperation::ProjectedMaximize
-                    | SolverOperation::SignedPivotMinimize
-                    | SolverOperation::ProjectedTangentThroughPoint
-            ) {
-                // locals for LocalPropertyAnalysis call
-                let mut curve_prop = CurvePropertyType::PerpendicularToVector;
-                let mut vectors = [Vec3::UNDEF; 2];
-                let mut direction = Vec3::ZERO;
-                let mut property_value = 0.0;
-
-                match op {
-                    SolverOperation::DirectedMinimize
-                    | SolverOperation::DirectedMaximize
-                    | SolverOperation::SignedDirectedMinimize => {
-                        curve_prop = CurvePropertyType::PlaneIntersection;
-                        vectors[0] = self.opt(1)?.cross(self.opt(0)?);
-                        vectors[0] = vectors[0].unitize()?;
-                        direction = self.opt(1)?;
-                        property_value = -vectors[0].dot(test_pnt);
-                    }
-                    SolverOperation::SignedPivotMinimize => {
-                        curve_prop = CurvePropertyType::CylinderIntersection;
-                        vectors[0] = self.opt(1)?; // Pivot
-                        vectors[1] = self.opt(0)?; // Normal of projection plane
-                        direction = self.opt(2)?; // 'Side' of Pivot pt
-                        let v = vectors[1].cross(test_pnt - vectors[0]).cross(vectors[1]);
-                        property_value = v.length(); // Radius of an infinite cylinder
-                    }
-                    SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize => {
-                        curve_prop = if op == SolverOperation::ProjectedMaximize {
-                            CurvePropertyType::ProjectedPointMaximize
-                        } else {
-                            CurvePropertyType::ProjectedPointMinimize
-                        };
-                        vectors[0] = test_pnt;
-                        vectors[1] = self.opt(0)?;
-                    }
-                    SolverOperation::ProjectedTangentThroughPoint => {
-                        curve_prop = CurvePropertyType::ProjectedTangentThroughPoint;
-                        vectors[0] = test_pnt;
-                        vectors[1] = self.opt(0)?;
-                    }
-                    _ => {}
-                }
-
-                // execute NewtonRaphson serarch to find curve param value
-                // that sets requested CurveProperty to zero
-                match local_property_analysis(
-                    k,
-                    curve,
-                    &bez_ivl,
-                    curve_prop,
-                    guess,
-                    Some(property_value),
-                    &vectors,
-                    &mut solution,
-                ) {
-                    Ok(f) => found_solution = f,
-                    Err(e)
-                        if e.is_unported_or_cancelled()
-                            || k.context
-                                .proof_work()
-                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
-                    {
-                        return Err(e)
-                    }
-                    Err(_) => continue, // If error try another guess
-                }
-
-                // when no solution are found
-                // see if endPoints should be solutions for projected_min/max cases
-                if !found_solution
-                    && (op == SolverOperation::ProjectedMinimize
-                        || op == SolverOperation::ProjectedMaximize)
-                {
-                    if i + 2 == num_guesses && (conts[0] as i32) < (ContinuityType::G1 as i32) {
-                        // save the start point
-                        solution.start.parameters[0] = bez_ivl.evaluate(0.0);
-                    } else if i + 1 == num_guesses
-                        && (conts[1] as i32) < (ContinuityType::G1 as i32)
-                    {
-                        // save the end point
-                        solution.start.parameters[0] = bez_ivl.evaluate(1.0);
-                    } else {
-                        continue;
-                    }
-                }
-
-                if op == SolverOperation::SignedPivotMinimize {
-                    // set SolutionValue = CCW angle from sTestPnt to sSolPt
-                    let sol_pt = curve.evaluate_point(k, solution.start.parameters[0])?;
-                    solution.start.solution_value =
-                        proj_signed_angle(test_pnt, sol_pt, vectors[0], vectors[1], direction)?;
-                } else if op == SolverOperation::ProjectedTangentThroughPoint {
-                    // Ok: The return function value is not the distance between the points.
-                } else {
-                    // set SolutionValue = appropriate signed testPoint/CurvePoint distance
-                    solution.start.solution_value = match proj_dist(
-                        k,
-                        curve,
-                        solution.start.parameters[0],
-                        test_pnt,
-                        self.opt(0)?,
-                        true,
-                        direction,
-                        op,
-                    ) {
-                        Ok(d) => d,
-                        Err(e)
-                            if e.is_unported_or_cancelled()
-                                || k.context
-                                    .proof_work()
-                                    .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
-                        {
-                            return Err(e)
-                        }
-                        Err(e) => status_value(&e),
-                    };
-                }
-            } else {
-                // else try SmCurve::LocalPointSolve for current guess
-                let opts = PointSolveOptions {
-                    distance_tolerance: Some(tol_3d),
-                    target_distance: Some(self.base.at_distance_sq),
-                    vectors: opt_slice,
-                };
-                // (not upstream, #17735) an intersection's minimisation is held to the gap
-                let intersecting = op == SolverOperation::Intersect;
-                match curve.local_point_solve_held::<O>(
-                    k,
-                    &bez_ivl,
-                    local_op,
-                    test_pnt,
-                    &opts,
-                    guess,
-                    intersecting,
-                ) {
-                    Ok((f, s)) => {
-                        found_solution = f;
-                        merge_point_solution(&mut solution, f, &s, local_op);
-                    }
-                    Err(e)
-                        if e.is_unported_or_cancelled()
-                            || k.context
-                                .proof_work()
-                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
-                    {
-                        return Err(e)
-                    }
-                    Err(_) => continue, // If have an error move on to next guess
-                }
-            }
-
-            // quit on 1st guesses that fail (except for SM_SO_NORMALIZE)
-            if i == 0 && !found_solution {
-                if op == SolverOperation::Normalize {
-                    continue;
-                }
-                return Ok(needs_more_subdivision);
-            }
-
-            // skip same answers from different guesses
-            if last_found_solution
-                && found_solution
-                && is_zero(last_deviation - solution.start.solution_value)
-                && is_zero(last_parameter - solution.start.parameters[0])
-            {
-                continue;
-            }
-
-            // remember last unique solution
-            if found_solution {
-                last_found_solution = true;
-                last_deviation = solution.start.solution_value;
-                last_parameter = solution.start.parameters[0];
-            }
-
-            // set outputs
-            if i == 0 {
-                solution_value = solution.start.solution_value;
-            }
-
-            // quit for out-of-tolerance intersection solutions
-            if op == SolverOperation::Intersect && solution.start.solution_value > tol_3d {
-                return Ok(needs_more_subdivision);
-            }
-
-            // move on to next guess points for nonZero RayFires
-            if op == SolverOperation::Rayfire {
-                let scaled_zero = EFF_ZERO * (1.0 + test_pnt.max_dimension());
-                if solution.start.solution_value < -scaled_zero {
-                    continue;
-                }
-            }
-
-            // now Cull Boundary Pt Solutions when real solution will be in next segment
-            let mut bndry: Option<(Point3, Vec3)> = None;
-            if is_zero(solution.start.parameters[0] - bez_ivl.min())
-                && (conts[0] as i32) >= (ContinuityType::G1 as i32)
-            {
-                bndry = Some((start_pt[0], start_pt[1])); // been negated: points outside
-            }
-            if is_zero(solution.start.parameters[0] - bez_ivl.max())
-                && (conts[1] as i32) >= (ContinuityType::G1 as i32)
-            {
-                bndry = Some((end_pt[0], end_pt[1])); // points outside interval
-            }
-
-            // when solution is a tolerant boundary solution to a non SM_SO_NORMALIZE problem
-            if let Some((bndry_pt, bndry_vec)) = bndry {
-                if local_op != SolverOperation::Normalize
-                    && !is_zero_to_tol(solution.start.solution_value, EFF_ZERO * 100.0)
-                {
-                    // skip tolerant answers for problems that should solve exactly
-                    if local_op == SolverOperation::AtDistance {
-                        continue;
-                    }
-
-                    // Solution/BoundaryPt vector
-                    let sol_vec = test_pnt - bndry_pt;
-                    let mut ang_from_perp_rad = 0.0;
-                    let mut outside_dir = false;
-
-                    if matches!(
-                        local_op,
-                        SolverOperation::Minimize
-                            | SolverOperation::Maximize
-                            | SolverOperation::Intersect
-                            | SolverOperation::Rayfire
-                    ) {
-                        // (status ignored upstream, 0 on failure; the fork passes it on,
-                        // tangency-labs/smlib 8311f8e). A boundary without tangent (a
-                        // degenerate end) has no outside direction: `outside_dir` below is
-                        // false and the answer is kept whatever the angle, so the angle
-                        // stays 0 rather than failing the drop.
-                        if sol_vec.length_squared() > EFF_ZERO_SQ
-                            && bndry_vec.length_squared() > EFF_ZERO_SQ
-                        {
-                            ang_from_perp_rad = bndry_vec.angle_between(sol_vec)?;
-                        }
-                        ang_from_perp_rad = (ang_from_perp_rad - PI / 2.0).abs();
-                        let dot = bndry_vec.dot(sol_vec);
-                        outside_dir = dot > 0.0; // TRUE = sSolVec points outside interval
-                    } else if local_op == SolverOperation::Signed3dDirectedMinimize {
-                        // (a zero gap has no direction; `outside_dir` stays false and the
-                        // answer is kept, as upstream's ignored status leaves it)
-                        let along = self.opt(0)?;
-                        if sol_vec.length_squared() > EFF_ZERO_SQ
-                            && along.length_squared() > EFF_ZERO_SQ
-                        {
-                            ang_from_perp_rad = along.angle_between(sol_vec)?;
-                        }
-                    } else if matches!(
-                        local_op,
-                        SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize
-                    ) {
-                        // (not upstream, #13677, WR-779) The projected searches accept a point as a
-                        // root when their equation is below `EFF_ZERO_SQRT`, so every span
-                        // that ends close to a root reported its own end as one more
-                        // answer. At an end the curve passes through smoothly, the answer
-                        // belongs to the span the projected distance improves into: the next
-                        // span finds the root itself.
-                        let normal = self.opt(0)?;
-                        let offset = normal.cross(sol_vec).cross(normal);
-                        let outward = normal.cross(bndry_vec).cross(normal);
-                        let scale = offset.length() * outward.length();
-                        if scale.is_finite() && scale > 0.0 {
-                            // the cosine between the outward tangent and the direction to
-                            // the point: positive when the distance falls past the end
-                            let cosine = offset.dot(outward) / scale;
-                            let improves_outside = if local_op == SolverOperation::ProjectedMaximize
-                            {
-                                cosine < -EFF_ZERO
-                            } else {
-                                cosine > EFF_ZERO
-                            };
-                            if improves_outside {
-                                continue;
-                            }
-                        }
-                    }
-
-                    // skip solutions with tolerant angles that will get better in the
-                    // next interval
-                    if !is_zero_to_tol(ang_from_perp_rad, EFF_ZERO_RAD) && outside_dir {
-                        continue;
-                    }
-                }
-            }
-
-            // (not upstream, #13677, WR-779) A search reports the point it stopped at, and a nearest
-            // point search can stop at a farthest point (and the reverse). With a wide
-            // tolerance, All then kept a minimum among the maxima. A point where the
-            // distance bends the wrong way is no answer. The exception is an end of the
-            // span where the curve stops or turns a corner, with the distance still
-            // changing there: that is an extremum because the curve ends, whatever the
-            // bend.
-            if found_solution
-                && matches!(
-                    op,
-                    SolverOperation::Minimize
-                        | SolverOperation::Maximize
-                        | SolverOperation::ProjectedMinimize
-                        | SolverOperation::ProjectedMaximize
-                )
-            {
-                let t = solution.start.parameters[0];
-                let at_start = is_zero(t - bez_ivl.min());
-                let at_end = is_zero(t - bez_ivl.max());
-                let open = |side: usize| {
-                    conts
-                        .get(side)
-                        .is_some_and(|c| (*c as i32) < (ContinuityType::G1 as i32))
-                };
-                let at_open_end = (at_start && open(0)) || (at_end && open(1));
-                let projected = matches!(
-                    op,
-                    SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize
-                );
-                let normal = if projected { Some(self.opt(0)?) } else { None };
-                let maximize = matches!(
-                    op,
-                    SolverOperation::Maximize | SolverOperation::ProjectedMaximize
-                );
-                // (at a knot: the derivatives of the span this leaf is part of)
-                match distance_bend(k, curve, t, !at_end, test_pnt, normal) {
-                    Ok(Some(bend)) => {
-                        let wrong_way = bend.second.is_some_and(|second| {
-                            if maximize {
-                                second > EFF_ZERO_SQRT
-                            } else {
-                                second < -EFF_ZERO_SQRT
-                            }
-                        });
-                        let stationary = bend.slope.abs() <= EFF_ZERO_RAD;
-                        if wrong_way && (stationary || !at_open_end) {
-                            continue;
-                        }
-                    }
-                    Err(e)
-                        if e.is_unported_or_cancelled()
-                            || k.context
-                                .proof_work()
-                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
-                    {
-                        return Err(e)
-                    }
-                    // nothing to measure, or a curve without second derivatives: no verdict
-                    Ok(None) | Err(_) => {}
-                }
-            }
-
-            // If we get an answer back which is the same as the guess point
-            // then we might have an interval which matches not just a single point
-            if is_zero(solution.start.parameters[0] - guess)
-                && is_zero(solution.start.solution_value - solution_value)
-            {
-                coin_solutions.push(solution);
-                continue;
-            }
-
-            if !found_solution {
-                continue;
-            }
-
-            // save the solution
+            charge_query_work(k, Some(512), OP_LOCAL)?;
+            let mut solution: Solution<crate::surface::surface::p4::NoObject> = Solution::new();
+            solution.solution_type = SolutionType::SingleValue;
             solution.nodes[0] = branch[0];
             solution.nodes[1] = branch[1];
             solution.num_variables = 1;
+            solution.start.solution_value = dist;
+            solution.start.parameters[0] = bez_ivl.min();
             solution.num_objects = 1;
-            solution.objects[0] = curve_obj;
-
-            // add solution to sorted sSolution array
-            self.add_solution(&solution, by_value_main)?;
+            out.push((solution, by_value_degenerate));
         }
+        return Ok(out);
+    }
 
+    if op == SolverOperation::ProjectedMinimize || op == SolverOperation::ProjectedMaximize {
+        let normal = opt(0)?;
+        let ends = [
+            (at_interval_start, 0, bez_ivl.min(), true),
+            (at_interval_end, 1, bez_ivl.max(), false),
+        ];
+        for (at_bound, side, parameter, is_start) in ends {
+            let open = conts
+                .get(side)
+                .is_some_and(|c| (*c as i32) < (ContinuityType::G1 as i32));
+            if !(at_bound && open) {
+                continue;
+            }
+            let (end, tangent) = match curve.evaluate(k, parameter, 1, is_start, true) {
+                Ok(v) => match v.as_slice() {
+                    [point, tangent, ..] => (*point, *tangent),
+                    _ => continue,
+                },
+                Err(e)
+                    if e.is_unported_or_cancelled()
+                        || k.context
+                            .proof_work()
+                            .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                {
+                    return Err(e)
+                }
+                Err(_) => continue,
+            };
+            let outward = if is_start { -tangent } else { tangent };
+            if !end_is_projected_extremum(end, outward, test_pnt, normal, op) {
+                continue;
+            }
+            let value = match proj_dist(k, curve, parameter, test_pnt, normal, true, Vec3::ZERO, op)
+            {
+                Ok(d) => d,
+                Err(e)
+                    if e.is_unported_or_cancelled()
+                        || k.context
+                            .proof_work()
+                            .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                {
+                    return Err(e)
+                }
+                Err(_) => continue,
+            };
+            let mut at_end: Solution<crate::surface::surface::p4::NoObject> = Solution::new();
+            at_end.solution_type = SolutionType::SingleValue;
+            at_end.nodes[0] = branch[0];
+            at_end.nodes[1] = branch[1];
+            at_end.num_variables = 1;
+            at_end.start.solution_value = value;
+            at_end.start.parameters[0] = parameter;
+            at_end.num_objects = 1;
+            out.push((at_end, true));
+        }
+    }
+
+    let (ang_deg_from_perp, t) = segment_point_angle_deg_to_perp(start_pt[0], end_pt[0], test_pnt);
+
+    if do_line_test
+        && ang_deg_from_perp * 0.99 - EFF_ZERO > max_turn
+        && !test_pnt.closer_than(tol_3d, start_pt[0])
+        && !test_pnt.closer_than(tol_3d, end_pt[0])
+    {
+        return Ok(out);
+    }
+
+    if op == SolverOperation::AtDistance {
+        guesses.push(bez_ivl.evaluate(0.5));
+        guesses.push(bez_ivl.evaluate(0.0));
+        guesses.push(bez_ivl.evaluate(1.0));
+    } else {
+        guesses.push(bez_ivl.evaluate(t));
+        if !is_zero_to_tol(t - 0.5, EFF_ZERO_SQRT) {
+            guesses.push(bez_ivl.evaluate(0.5));
+        }
+        if !is_zero_to_tol(t - 0.0, EFF_ZERO_SQRT) {
+            guesses.push(bez_ivl.evaluate(0.0));
+        }
+        if !is_zero_to_tol(t - 1.0, EFF_ZERO_SQRT) {
+            guesses.push(bez_ivl.evaluate(1.0));
+        }
+    }
+
+    let local_op = if op == SolverOperation::Intersect {
+        SolverOperation::Minimize
+    } else {
+        op
+    };
+
+    if let Some(work) = k.context.proof_work() {
+        if guesses.len() > 4 {
+            work.disable();
+            return Err(work.stopped(OP_LOCAL));
+        }
+    }
+    charge_query_work(k, Some(7 * 512 + 24 + 32), OP_LOCAL)?;
+    let mut solution: Solution<crate::surface::surface::p4::NoObject> = Solution::new();
+    let mut coin_solutions: Vec<Solution<crate::surface::surface::p4::NoObject>> =
+        Vec::with_capacity(6);
+    let mut found_solution: bool;
+    let mut last_found_solution = false;
+    let mut solution_value = BIG_DOUBLE;
+    let mut last_deviation = 0.0;
+    let mut last_parameter = 0.0;
+
+    let num_guesses = if op == SolverOperation::Intersect {
+        1
+    } else {
+        guesses.len()
+    };
+
+    let by_value_main = matches!(
+        op,
+        SolverOperation::Minimize
+            | SolverOperation::Maximize
+            | SolverOperation::Rayfire
+            | SolverOperation::SignedDirectedMinimize
+            | SolverOperation::Signed3dDirectedMinimize
+            | SolverOperation::DirectedMinimize
+            | SolverOperation::DirectedMaximize
+            | SolverOperation::ProjectedMinimize
+            | SolverOperation::ProjectedMaximize
+            | SolverOperation::ProjectedTangentThroughPoint
+    ) || (op == SolverOperation::Normalize
+        && requested == SolutionRequested::Single);
+
+    let opt_slice: Option<&[Vec3]> = if opt_vectors.is_empty() {
+        None
+    } else {
+        Some(opt_vectors)
+    };
+
+    for i in 0..num_guesses {
         charge_query_work(k, Some(2 * 512), OP_LOCAL)?;
-        let by_value_coin = matches!(
+        let guess = guesses.get(i).copied().unwrap_or(0.0);
+
+        if matches!(
             op,
-            SolverOperation::Minimize
-                | SolverOperation::Maximize
-                | SolverOperation::SignedDirectedMinimize
-                | SolverOperation::Signed3dDirectedMinimize
+            SolverOperation::SignedDirectedMinimize
                 | SolverOperation::DirectedMinimize
                 | SolverOperation::DirectedMaximize
                 | SolverOperation::ProjectedMinimize
                 | SolverOperation::ProjectedMaximize
-        ) || (op == SolverOperation::Normalize
-            && requested == SolutionRequested::Single);
+                | SolverOperation::SignedPivotMinimize
+                | SolverOperation::ProjectedTangentThroughPoint
+        ) {
+            let mut curve_prop = CurvePropertyType::PerpendicularToVector;
+            let mut vectors = [Vec3::UNDEF; 2];
+            let mut direction = Vec3::ZERO;
+            let mut property_value = 0.0;
 
-        // If there is less than 3 which are coincident then just put them on to the list.
-        // If there are 3 then assume that it is a coincident segment.
-        if coin_solutions.len() < 3 {
-            for coin in &mut coin_solutions {
-                coin.solution_type = SolutionType::SingleValue;
-                coin.nodes[0] = branch[0];
-                coin.nodes[1] = branch[1];
-                coin.num_variables = 1;
-                coin.num_objects = 1;
-                coin.objects[0] = curve_obj;
+            match op {
+                SolverOperation::DirectedMinimize
+                | SolverOperation::DirectedMaximize
+                | SolverOperation::SignedDirectedMinimize => {
+                    curve_prop = CurvePropertyType::PlaneIntersection;
+                    vectors[0] = opt(1)?.cross(opt(0)?);
+                    vectors[0] = vectors[0].unitize()?;
+                    direction = opt(1)?;
+                    property_value = -vectors[0].dot(test_pnt);
+                }
+                SolverOperation::SignedPivotMinimize => {
+                    curve_prop = CurvePropertyType::CylinderIntersection;
+                    vectors[0] = opt(1)?;
+                    vectors[1] = opt(0)?;
+                    direction = opt(2)?;
+                    let v = vectors[1].cross(test_pnt - vectors[0]).cross(vectors[1]);
+                    property_value = v.length();
+                }
+                SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize => {
+                    curve_prop = if op == SolverOperation::ProjectedMaximize {
+                        CurvePropertyType::ProjectedPointMaximize
+                    } else {
+                        CurvePropertyType::ProjectedPointMinimize
+                    };
+                    vectors[0] = test_pnt;
+                    vectors[1] = opt(0)?;
+                }
+                SolverOperation::ProjectedTangentThroughPoint => {
+                    curve_prop = CurvePropertyType::ProjectedTangentThroughPoint;
+                    vectors[0] = test_pnt;
+                    vectors[1] = opt(0)?;
+                }
+                _ => {}
             }
-            for coin in &coin_solutions {
-                self.add_solution(coin, by_value_coin)?;
+
+            match local_property_analysis(
+                k,
+                curve,
+                &bez_ivl,
+                curve_prop,
+                guess,
+                Some(property_value),
+                &vectors,
+                &mut solution,
+            ) {
+                Ok(f) => found_solution = f,
+                Err(e)
+                    if e.is_unported_or_cancelled()
+                        || k.context
+                            .proof_work()
+                            .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                {
+                    return Err(e)
+                }
+                Err(_) => continue,
+            }
+
+            if !found_solution
+                && (op == SolverOperation::ProjectedMinimize
+                    || op == SolverOperation::ProjectedMaximize)
+            {
+                if i + 2 == num_guesses && (conts[0] as i32) < (ContinuityType::G1 as i32) {
+                    solution.start.parameters[0] = bez_ivl.evaluate(0.0);
+                } else if i + 1 == num_guesses && (conts[1] as i32) < (ContinuityType::G1 as i32) {
+                    solution.start.parameters[0] = bez_ivl.evaluate(1.0);
+                } else {
+                    continue;
+                }
+            }
+
+            if op == SolverOperation::SignedPivotMinimize {
+                let sol_pt = curve.evaluate_point(k, solution.start.parameters[0])?;
+                solution.start.solution_value =
+                    proj_signed_angle(test_pnt, sol_pt, vectors[0], vectors[1], direction)?;
+            } else if op == SolverOperation::ProjectedTangentThroughPoint {
+            } else {
+                solution.start.solution_value = match proj_dist(
+                    k,
+                    curve,
+                    solution.start.parameters[0],
+                    test_pnt,
+                    opt(0)?,
+                    true,
+                    direction,
+                    op,
+                ) {
+                    Ok(d) => d,
+                    Err(e)
+                        if e.is_unported_or_cancelled()
+                            || k.context
+                                .proof_work()
+                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                    {
+                        return Err(e)
+                    }
+                    Err(e) => status_value(&e),
+                };
             }
         } else {
-            // Coincident segment found
-            let mut num_done = 0;
-            let mut done_first = false;
-            let mut done_last = false;
-            let mut ivl_solution: Solution<O> = Solution::new();
-            ivl_solution.solution_type = SolutionType::RangeOfValues;
-
-            for coin in &coin_solutions {
-                if is_zero(coin.start.parameters[0] - bez_ivl.min()) {
-                    num_done += 1;
-                    done_first = true;
-                    ivl_solution.start = coin.start;
+            let opts = PointSolveOptions {
+                distance_tolerance: Some(tol_3d),
+                target_distance: Some(at_distance_sq),
+                vectors: opt_slice,
+            };
+            let intersecting = op == SolverOperation::Intersect;
+            match curve.local_point_solve_held::<crate::surface::surface::p4::NoObject>(
+                k,
+                &bez_ivl,
+                local_op,
+                test_pnt,
+                &opts,
+                guess,
+                intersecting,
+            ) {
+                Ok((f, s)) => {
+                    found_solution = f;
+                    merge_point_solution(&mut solution, f, &s, local_op);
                 }
-                if is_zero(coin.start.parameters[0] - bez_ivl.max()) {
-                    num_done += 1;
-                    done_last = true;
-                    ivl_solution.end = coin.start;
+                Err(e)
+                    if e.is_unported_or_cancelled()
+                        || k.context
+                            .proof_work()
+                            .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                {
+                    return Err(e)
                 }
-            }
-
-            if num_done == 2 && done_first && done_last {
-                ivl_solution.nodes[0] = branch[0];
-                ivl_solution.nodes[1] = branch[1];
-                ivl_solution.num_variables = 1;
-                ivl_solution.solution_type = SolutionType::RangeOfValues;
-                ivl_solution.num_objects = 1;
-                ivl_solution.objects[0] = curve_obj;
-                self.add_solution(&ivl_solution, by_value_coin)?;
+                Err(_) => continue,
             }
         }
 
-        Ok(needs_more_subdivision)
+        if i == 0 && !found_solution {
+            if op == SolverOperation::Normalize {
+                continue;
+            }
+            return Ok(out);
+        }
+
+        if last_found_solution
+            && found_solution
+            && is_zero(last_deviation - solution.start.solution_value)
+            && is_zero(last_parameter - solution.start.parameters[0])
+        {
+            continue;
+        }
+
+        if found_solution {
+            last_found_solution = true;
+            last_deviation = solution.start.solution_value;
+            last_parameter = solution.start.parameters[0];
+        }
+
+        if i == 0 {
+            solution_value = solution.start.solution_value;
+        }
+
+        if op == SolverOperation::Intersect && solution.start.solution_value > tol_3d {
+            return Ok(out);
+        }
+
+        if op == SolverOperation::Rayfire {
+            let scaled_zero = EFF_ZERO * (1.0 + test_pnt.max_dimension());
+            if solution.start.solution_value < -scaled_zero {
+                continue;
+            }
+        }
+
+        let mut bndry: Option<(Point3, Vec3)> = None;
+        if is_zero(solution.start.parameters[0] - bez_ivl.min())
+            && (conts[0] as i32) >= (ContinuityType::G1 as i32)
+        {
+            bndry = Some((start_pt[0], start_pt[1]));
+        }
+        if is_zero(solution.start.parameters[0] - bez_ivl.max())
+            && (conts[1] as i32) >= (ContinuityType::G1 as i32)
+        {
+            bndry = Some((end_pt[0], end_pt[1]));
+        }
+
+        if let Some((bndry_pt, bndry_vec)) = bndry {
+            if local_op != SolverOperation::Normalize
+                && !is_zero_to_tol(solution.start.solution_value, EFF_ZERO * 100.0)
+            {
+                if local_op == SolverOperation::AtDistance {
+                    continue;
+                }
+
+                let sol_vec = test_pnt - bndry_pt;
+                let mut ang_from_perp_rad = 0.0;
+                let mut outside_dir = false;
+
+                if matches!(
+                    local_op,
+                    SolverOperation::Minimize
+                        | SolverOperation::Maximize
+                        | SolverOperation::Intersect
+                        | SolverOperation::Rayfire
+                ) {
+                    if sol_vec.length_squared() > EFF_ZERO_SQ
+                        && bndry_vec.length_squared() > EFF_ZERO_SQ
+                    {
+                        ang_from_perp_rad = bndry_vec.angle_between(sol_vec)?;
+                    }
+                    ang_from_perp_rad = (ang_from_perp_rad - PI / 2.0).abs();
+                    let dot = bndry_vec.dot(sol_vec);
+                    outside_dir = dot > 0.0;
+                } else if local_op == SolverOperation::Signed3dDirectedMinimize {
+                    let along = opt(0)?;
+                    if sol_vec.length_squared() > EFF_ZERO_SQ
+                        && along.length_squared() > EFF_ZERO_SQ
+                    {
+                        ang_from_perp_rad = along.angle_between(sol_vec)?;
+                    }
+                } else if matches!(
+                    local_op,
+                    SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize
+                ) {
+                    let normal = opt(0)?;
+                    let offset = normal.cross(sol_vec).cross(normal);
+                    let outward = normal.cross(bndry_vec).cross(normal);
+                    let scale = offset.length() * outward.length();
+                    if scale.is_finite() && scale > 0.0 {
+                        let cosine = offset.dot(outward) / scale;
+                        let improves_outside = if local_op == SolverOperation::ProjectedMaximize {
+                            cosine < -EFF_ZERO
+                        } else {
+                            cosine > EFF_ZERO
+                        };
+                        if improves_outside {
+                            continue;
+                        }
+                    }
+                }
+
+                if !is_zero_to_tol(ang_from_perp_rad, EFF_ZERO_RAD) && outside_dir {
+                    continue;
+                }
+            }
+        }
+
+        if found_solution
+            && matches!(
+                op,
+                SolverOperation::Minimize
+                    | SolverOperation::Maximize
+                    | SolverOperation::ProjectedMinimize
+                    | SolverOperation::ProjectedMaximize
+            )
+        {
+            let t = solution.start.parameters[0];
+            let at_start = is_zero(t - bez_ivl.min());
+            let at_end = is_zero(t - bez_ivl.max());
+            let open = |side: usize| {
+                conts
+                    .get(side)
+                    .is_some_and(|c| (*c as i32) < (ContinuityType::G1 as i32))
+            };
+            let at_open_end = (at_start && open(0)) || (at_end && open(1));
+            let projected = matches!(
+                op,
+                SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize
+            );
+            let normal = if projected { Some(opt(0)?) } else { None };
+            let maximize = matches!(
+                op,
+                SolverOperation::Maximize | SolverOperation::ProjectedMaximize
+            );
+            match distance_bend(k, curve, t, !at_end, test_pnt, normal) {
+                Ok(Some(bend)) => {
+                    let wrong_way = bend.second.is_some_and(|second| {
+                        if maximize {
+                            second > EFF_ZERO_SQRT
+                        } else {
+                            second < -EFF_ZERO_SQRT
+                        }
+                    });
+                    let stationary = bend.slope.abs() <= EFF_ZERO_RAD;
+                    if wrong_way && (stationary || !at_open_end) {
+                        continue;
+                    }
+                }
+                Err(e)
+                    if e.is_unported_or_cancelled()
+                        || k.context
+                            .proof_work()
+                            .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {}
+            }
+        }
+
+        if is_zero(solution.start.parameters[0] - guess)
+            && is_zero(solution.start.solution_value - solution_value)
+        {
+            coin_solutions.push(solution);
+            continue;
+        }
+
+        if !found_solution {
+            continue;
+        }
+
+        solution.nodes[0] = branch[0];
+        solution.nodes[1] = branch[1];
+        solution.num_variables = 1;
+        solution.num_objects = 1;
+        out.push((solution, by_value_main));
     }
+
+    charge_query_work(k, Some(2 * 512), OP_LOCAL)?;
+    let by_value_coin = matches!(
+        op,
+        SolverOperation::Minimize
+            | SolverOperation::Maximize
+            | SolverOperation::SignedDirectedMinimize
+            | SolverOperation::Signed3dDirectedMinimize
+            | SolverOperation::DirectedMinimize
+            | SolverOperation::DirectedMaximize
+            | SolverOperation::ProjectedMinimize
+            | SolverOperation::ProjectedMaximize
+    ) || (op == SolverOperation::Normalize
+        && requested == SolutionRequested::Single);
+
+    if coin_solutions.len() < 3 {
+        for mut coin in coin_solutions {
+            coin.solution_type = SolutionType::SingleValue;
+            coin.nodes[0] = branch[0];
+            coin.nodes[1] = branch[1];
+            coin.num_variables = 1;
+            coin.num_objects = 1;
+            out.push((coin, by_value_coin));
+        }
+    } else {
+        let mut num_done = 0;
+        let mut done_first = false;
+        let mut done_last = false;
+        let mut ivl_solution: Solution<crate::surface::surface::p4::NoObject> = Solution::new();
+        ivl_solution.solution_type = SolutionType::RangeOfValues;
+
+        for coin in &coin_solutions {
+            if is_zero(coin.start.parameters[0] - bez_ivl.min()) {
+                num_done += 1;
+                done_first = true;
+                ivl_solution.start = coin.start;
+            }
+            if is_zero(coin.start.parameters[0] - bez_ivl.max()) {
+                num_done += 1;
+                done_last = true;
+                ivl_solution.end = coin.start;
+            }
+        }
+
+        if num_done == 2 && done_first && done_last {
+            ivl_solution.nodes[0] = branch[0];
+            ivl_solution.nodes[1] = branch[1];
+            ivl_solution.num_variables = 1;
+            ivl_solution.solution_type = SolutionType::RangeOfValues;
+            ivl_solution.num_objects = 1;
+            out.push((ivl_solution, by_value_coin));
+        }
+    }
+
+    Ok(out)
 }
 
 // ---- GlobalPointSolve -----------------------------------------------------------------
@@ -1991,9 +1904,26 @@ impl Curve {
                 )?
                 .without_objects());
         }
-        self.global_point_solve_cached(
-            k, interval, op, test_point, dist_tol, requested, opts, &mut None,
-        )
+        let orig = [opts.handle, opts.analytic_handle];
+        let erased = OperandObject::erase_handles(orig);
+        let wrapped = |e: OperandObject| -> Result<f64> {
+            match (opts.zone_tol_3d, e.restore(&orig)) {
+                (Some(z), Some(o)) => z.get(o),
+                _ => Ok(crate::geom::tol::ZONE_TOL_3D),
+            }
+        };
+        let inner = GlobalPointSolveOptions {
+            target_distance: opts.target_distance,
+            opt_vectors: opts.opt_vectors,
+            handle: erased[0],
+            analytic_handle: erased[1],
+            zone_tol_3d: opts.zone_tol_3d.map(|_| ObjectZoneTol(&wrapped)),
+        };
+        Ok(self
+            .global_point_solve_cached(
+                k, interval, op, test_point, dist_tol, requested, &inner, &mut None,
+            )?
+            .map_objects(|e| e.restore(&orig)))
     }
 
     /// [`Curve::global_point_solve`] for a caller that names no handles, keeping the

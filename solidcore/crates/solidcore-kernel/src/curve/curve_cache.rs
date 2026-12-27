@@ -219,9 +219,9 @@ fn query_nurb_partition(k: &Kernel, n: &Nurb, splitting: bool) -> Result<()> {
     )
 }
 
-fn query_output_space<O: Copy + PartialEq>(
+fn query_output_space(
     k: &Kernel,
-    cache: &mut CurveCache<O>,
+    cache: &mut CurveCacheCore,
     span_capacity: &mut usize,
     leaves: &mut Vec<Nurb>,
     leaf_capacity: &mut usize,
@@ -375,18 +375,14 @@ impl Default for CurveCacheOptions {
     }
 }
 
-/// The Bezier decomposition of a curve (`SmCurveCache`). `O` is the caller's
-/// object handle type of the decomposition [`Tree`].
+/// Handle-free curve cache state so tessellation and tree construction compile once
+/// rather than once per caller handle type `O`.
 #[derive(Debug, Clone)]
-pub struct CurveCache<O> {
+struct CurveCacheCore {
     /// `m_crCurve` (a copy, see the module deviations).
     curve: Curve,
-    /// The curve's handle, reported as the tree's owner object.
-    curve_handle: Option<O>,
     /// `m_sInterval`: the interval covered by the tree.
     interval: Extent1d,
-    /// `m_pTree`.
-    tree: Option<Tree<O>>,
     /// `m_pContinuities`: continuity at every knot of the curve (full trees only).
     continuities: Vec<ContinuityType>,
     /// `m_bTriedToCreateAnalytical`.
@@ -403,6 +399,17 @@ pub struct CurveCache<O> {
     /// edge whose shape the curve defines (see the module deviations). `None` for a
     /// curve that defines no edge's shape.
     owner_zone_tol_3d: Option<f64>,
+}
+
+/// The Bezier decomposition of a curve (`SmCurveCache`). `O` is the caller's
+/// object handle type of the decomposition [`Tree`].
+#[derive(Debug, Clone)]
+pub struct CurveCache<O> {
+    core: CurveCacheCore,
+    /// The curve's handle, reported as the tree's owner object.
+    curve_handle: Option<O>,
+    /// `m_pTree`.
+    tree: Option<Tree<O>>,
 }
 
 /// Outputs of [`compute_constants`] (`sm_ComputeConstants`). When a tolerance is
@@ -431,17 +438,19 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     #[must_use]
     pub fn new(curve: Curve, interval: Extent1d, opts: CurveCacheOptions) -> Self {
         Self {
-            curve,
+            core: CurveCacheCore {
+                curve,
+                interval,
+                continuities: Vec::new(),
+                tried_analytic: false,
+                analytic: None,
+                spans: Vec::new(),
+                parents: Vec::new(),
+                opts,
+                owner_zone_tol_3d: None,
+            },
             curve_handle: None,
-            interval,
             tree: None,
-            continuities: Vec::new(),
-            tried_analytic: false,
-            analytic: None,
-            spans: Vec::new(),
-            parents: Vec::new(),
-            opts,
-            owner_zone_tol_3d: None,
         }
     }
 
@@ -453,22 +462,11 @@ impl<O: Copy + PartialEq> CurveCache<O> {
             Some(t) => Some(t.retag_curve_tree(handle)?),
             None => None,
         };
-        let analytic = match &self.analytic {
-            Some(a) => Some(a.clone_detached().ok()?),
-            None => None,
-        };
+        let core = self.core.clone_detached()?;
         Some(CurveCache {
-            curve: self.curve.clone_detached().ok()?,
+            core,
             curve_handle: handle,
-            interval: self.interval,
             tree,
-            continuities: self.continuities.clone(),
-            tried_analytic: self.tried_analytic,
-            analytic,
-            spans: self.spans.clone(),
-            parents: self.parents.clone(),
-            opts: self.opts,
-            owner_zone_tol_3d: self.owner_zone_tol_3d,
         })
     }
 
@@ -483,7 +481,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// B-rep): the tessellation's approximation tolerance is half of it. `None` (the
     /// default) for a curve that defines no edge's shape.
     pub fn set_owner_zone_tol_3d(&mut self, zone_tol_3d: Option<f64>) {
-        self.owner_zone_tol_3d = zone_tol_3d;
+        self.core.owner_zone_tol_3d = zone_tol_3d;
     }
 
     /// `SmCurveCache_TYPE` (`GetType`).
@@ -507,19 +505,19 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// The cached curve (`GetCurve`).
     #[must_use]
     pub const fn curve(&self) -> &Curve {
-        &self.curve
+        &self.core.curve
     }
 
     /// The interval covered by the decomposition (`m_sInterval`).
     #[must_use]
     pub const fn interval(&self) -> &Extent1d {
-        &self.interval
+        &self.core.interval
     }
 
     /// The tessellation controls.
     #[must_use]
     pub const fn options(&self) -> &CurveCacheOptions {
-        &self.opts
+        &self.core.opts
     }
 
     /// The decomposition tree, once built (`GetTree`).
@@ -532,15 +530,15 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// tessellations (`GetContinuitiesArray`).
     #[must_use]
     pub fn continuities(&self) -> &[ContinuityType] {
-        &self.continuities
+        &self.core.continuities
     }
 
     /// The leaf spans in curve order (`m_sBezMgr`).
     #[must_use]
     pub fn spans(&self) -> &[BezierSpan] {
         match &self.tree {
-            Some(t) if self.spans.is_empty() => t.curve_spans(),
-            _ => &self.spans,
+            Some(t) if self.core.spans.is_empty() => t.curve_spans(),
+            _ => &self.core.spans,
         }
     }
 
@@ -548,8 +546,8 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     #[must_use]
     pub fn parents(&self) -> &[BezierAux1d] {
         match &self.tree {
-            Some(t) if self.parents.is_empty() => t.curve_parents(),
-            _ => &self.parents,
+            Some(t) if self.core.parents.is_empty() => t.curve_parents(),
+            _ => &self.core.parents,
         }
     }
 
@@ -589,6 +587,119 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     ///
     /// [`SolidError::Unported`] from the analytic conversion.
     pub fn analytic_curve(&mut self, k: &Kernel) -> Result<Option<&Curve>> {
+        self.core.analytic_curve(k)
+    }
+
+    /// Appends the next leaf span made from `bez` and its properties, returning the
+    /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
+    /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
+    pub fn output_segment(
+        &mut self,
+        bez: &Nurb,
+        copy: bool,
+        max_length: f64,
+        max_chord_height_squared: f64,
+        max_turning_angle_deg: f64,
+        left_continuity: ContinuityType,
+        right_continuity: ContinuityType,
+    ) -> Nurb {
+        self.core.output_segment(
+            bez,
+            copy,
+            max_length,
+            max_chord_height_squared,
+            max_turning_angle_deg,
+            left_continuity,
+            right_continuity,
+        )
+    }
+
+    /// Splits the curve into leaf spans that pass the tessellation tests and builds
+    /// the decomposition tree over them (`Tessellate`). Call once, right after
+    /// [`CurveCache::new`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when neither the chord height nor the angle tolerance is set
+    /// (`SM_ERR_INVALID_INPUT`) and past [`MAX_TESS_SPLITS`] split halves; `SM_ERR`
+    /// for a B-spline without NURB, a curve without spans, failing NLib splits and
+    /// trims or an empty decomposition; those of the control polygon, continuity and
+    /// evaluation queries;
+    /// [`SolidError::Unported`] for unported callees.
+    pub fn tessellate(&mut self, k: &Kernel) -> Result<()> {
+        match self.core.tessellate_unit(k) {
+            Ok(tree) => {
+                let retagged = tree
+                    .retag_curve_tree(self.curve_handle)
+                    .ok_or_else(|| invalid(OP_TREE, "curve tree retag failed"))?;
+                self.tree = Some(retagged);
+                Ok(())
+            }
+            Err((keep_empty, err)) => {
+                if keep_empty {
+                    self.tree = Some(Tree::new(Some(TreeOwner::CurveCache)));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Builds the decomposition tree over the leaf spans (`BuildTree`): one leaf
+    /// node per span, then parents over pairs of nodes, generation by generation;
+    /// with aux data the parents get their children's propagated properties and,
+    /// unless making a full tree, parents passing every test lose their children.
+    /// `leaf_beziers` are the spans' Beziers in span order.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without spans (the empty tree is kept);
+    /// `InvalidInput` for fewer Beziers than spans; [`SolidError::Unported`] from
+    /// the box and evaluation callees.
+    pub fn build_tree(&mut self, k: &Kernel, leaf_beziers: &[Nurb]) -> Result<()> {
+        match self.core.build_tree_unit(k, leaf_beziers) {
+            Ok(tree) => {
+                let retagged = tree
+                    .retag_curve_tree(self.curve_handle)
+                    .ok_or_else(|| invalid(OP_TREE, "curve tree retag failed"))?;
+                self.tree = Some(retagged);
+                Ok(())
+            }
+            Err((keep_empty, err)) => {
+                if keep_empty {
+                    self.tree = Some(Tree::new(Some(TreeOwner::CurveCache)));
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl CurveCacheCore {
+    fn clone_detached(&self) -> Option<Self> {
+        let analytic = match &self.analytic {
+            Some(a) => Some(a.clone_detached().ok()?),
+            None => None,
+        };
+        Some(Self {
+            curve: self.curve.clone_detached().ok()?,
+            interval: self.interval,
+            continuities: self.continuities.clone(),
+            tried_analytic: self.tried_analytic,
+            analytic,
+            spans: self.spans.clone(),
+            parents: self.parents.clone(),
+            opts: self.opts,
+            owner_zone_tol_3d: self.owner_zone_tol_3d,
+        })
+    }
+
+    fn span(&self, index: usize) -> Result<&BezierSpan> {
+        self.spans
+            .get(index)
+            .ok_or_else(|| invalid(OP_SPAN, "span index out of range"))
+    }
+
+    fn analytic_curve(&mut self, k: &Kernel) -> Result<Option<&Curve>> {
         if self.curve.is_analytic() {
             return Ok(Some(&self.curve));
         }
@@ -608,10 +719,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
             .ok_or_else(|| invalid(OP_TESS, "continuity index out of range"))
     }
 
-    /// Appends the next leaf span made from `bez` and its properties, returning the
-    /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
-    /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
-    pub fn output_segment(
+    fn output_segment(
         &mut self,
         bez: &Nurb,
         copy: bool,
@@ -653,116 +761,72 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         }
     }
 
-    /// Splits the curve into leaf spans that pass the tessellation tests and builds
-    /// the decomposition tree over them (`Tessellate`). Call once, right after
-    /// [`CurveCache::new`].
-    ///
-    /// # Errors
-    ///
-    /// `InvalidInput` when neither the chord height nor the angle tolerance is set
-    /// (`SM_ERR_INVALID_INPUT`) and past [`MAX_TESS_SPLITS`] split halves; `SM_ERR`
-    /// for a B-spline without NURB, a curve without spans, failing NLib splits and
-    /// trims or an empty decomposition; those of the control polygon, continuity and
-    /// evaluation queries;
-    /// [`SolidError::Unported`] for unported callees.
-    pub fn tessellate(&mut self, k: &Kernel) -> Result<()> {
-        if let Some(work) = k.context.proof_work() {
-            // The finite proof requests a full native decomposition. No sampled
-            // approximation or simplified parent-polygon path is metered here.
-            if !self.opts.make_full_tree {
-                work.disable();
-                return Err(work.stopped(OP_TESS));
-            }
-            if !work.charge(Some(512)) {
-                return Err(work.stopped(OP_TESS));
-            }
-        }
-        let mut span_capacity = 0usize;
-        let mut leaf_capacity = 0usize;
-        // check state: need at least one stored tessellation parameter
-        if is_zero(self.opts.chord_height_tolerance) && is_zero(self.opts.angle_tol_deg) {
-            return Err(invalid(OP_TESS, "no chord height or angle tolerance"));
-        }
-
-        // local tessellation params
-        let ch_tol_sq = self.opts.chord_height_tolerance * self.opts.chord_height_tolerance;
-        let angle_tol_deg = self.opts.angle_tol_deg;
-
-        let mut approx_tol = curve_approx_tol_3d(k, &self.curve, self.owner_zone_tol_3d)?;
-        if approx_tol < EFF_ZERO {
-            approx_tol = context_approx_tol_3d(k, Some(&k.context), SmallTopoType::NormalSize);
-        }
-
-        // force curve to have a NURB representation
-        let owner = self.curve.owner();
-        let is_bspline = match self.curve.kind_mut() {
-            CurveKind::BSpline(b) => {
-                if b.gw_nurb().is_none() {
-                    b.make_nurb()?;
+    fn tessellate_unit(
+        &mut self,
+        k: &Kernel,
+    ) -> core::result::Result<Tree<()>, (bool, SolidError)> {
+        let mut run = || -> Result<Vec<Nurb>> {
+            if let Some(work) = k.context.proof_work() {
+                // The finite proof requests a full native decomposition. No sampled
+                // approximation or simplified parent-polygon path is metered here.
+                if !self.opts.make_full_tree {
+                    work.disable();
+                    return Err(work.stopped(OP_TESS));
                 }
-                true
-            }
-            CurveKind::Hyperbola(h) => {
-                if h.base().gw_nurb().is_none() {
-                    h.make_nurb(owner)?;
+                if !work.charge(Some(512)) {
+                    return Err(work.stopped(OP_TESS));
                 }
-                true
             }
-            CurveKind::Ellipse(e) => {
-                if e.base().gw_nurb().is_none() {
-                    // m_crCurve's GetEdge(): the edge whose tolerance the builder gave
-                    e.make_nurb_owned_with_edge_tol(k, owner, self.owner_zone_tol_3d)?;
-                }
-                true
+            let mut span_capacity = 0usize;
+            let mut leaf_capacity = 0usize;
+            // check state: need at least one stored tessellation parameter
+            if is_zero(self.opts.chord_height_tolerance) && is_zero(self.opts.angle_tol_deg) {
+                return Err(invalid(OP_TESS, "no chord height or angle tolerance"));
             }
-            CurveKind::Parabola(p) => {
-                if p.base().gw_nurb().is_none() {
-                    p.make_nurb(owner)?;
-                }
-                true
-            }
-            CurveKind::Line(l) => {
-                if l.base().gw_nurb().is_none() {
-                    l.make_nurb_owned(owner)?;
-                }
-                true
-            }
-            CurveKind::Hermite(_)
-            | CurveKind::Conic(_)
-            | CurveKind::Projected(_)
-            | CurveKind::Iso(_)
-            | CurveKind::Offset(_)
-            | CurveKind::CrvInVolume(_)
-            | CurveKind::CrvOnSurf(_)
-            | CurveKind::TangentField(_)
-            | CurveKind::Composite(_) => false,
-        };
 
-        // ordered leaf Beziers each passing the tessellation tests
-        let mut leaf_beziers: Vec<Nurb> = Vec::new();
+            // local tessellation params
+            let ch_tol_sq = self.opts.chord_height_tolerance * self.opts.chord_height_tolerance;
+            let angle_tol_deg = self.opts.angle_tol_deg;
 
-        // When not simplifying the decomposition-tree
-        if self.opts.make_full_tree {
-            let (_, conts) = self.curve.calculate_continuities(k, CONTINUITY_ANGLE)?;
-            if k.context.proof_work().is_some() {
-                query_charge(
-                    k,
-                    u64::try_from(conts.len())
-                        .ok()
-                        .and_then(|n| n.checked_mul(9)?.checked_add(24)),
-                )?;
+            let mut approx_tol = curve_approx_tol_3d(k, &self.curve, self.owner_zone_tol_3d)?;
+            if approx_tol < EFF_ZERO {
+                approx_tol = context_approx_tol_3d(k, Some(&k.context), SmallTopoType::NormalSize);
             }
-            self.continuities.extend(conts);
-        }
 
-        // 1. build a Bezier span for each unique-knot span
-        let beziers = {
-            let nurb = match self.curve.kind() {
-                CurveKind::BSpline(b) => b.gw_nurb(),
-                CurveKind::Hyperbola(h) => h.base().gw_nurb(),
-                CurveKind::Ellipse(e) => e.base().gw_nurb(),
-                CurveKind::Parabola(p) => p.base().gw_nurb(),
-                CurveKind::Line(l) => l.base().gw_nurb(),
+            // force curve to have a NURB representation
+            let owner = self.curve.owner();
+            let is_bspline = match self.curve.kind_mut() {
+                CurveKind::BSpline(b) => {
+                    if b.gw_nurb().is_none() {
+                        b.make_nurb()?;
+                    }
+                    true
+                }
+                CurveKind::Hyperbola(h) => {
+                    if h.base().gw_nurb().is_none() {
+                        h.make_nurb(owner)?;
+                    }
+                    true
+                }
+                CurveKind::Ellipse(e) => {
+                    if e.base().gw_nurb().is_none() {
+                        // m_crCurve's GetEdge(): the edge whose tolerance the builder gave
+                        e.make_nurb_owned_with_edge_tol(k, owner, self.owner_zone_tol_3d)?;
+                    }
+                    true
+                }
+                CurveKind::Parabola(p) => {
+                    if p.base().gw_nurb().is_none() {
+                        p.make_nurb(owner)?;
+                    }
+                    true
+                }
+                CurveKind::Line(l) => {
+                    if l.base().gw_nurb().is_none() {
+                        l.make_nurb_owned(owner)?;
+                    }
+                    true
+                }
                 CurveKind::Hermite(_)
                 | CurveKind::Conic(_)
                 | CurveKind::Projected(_)
@@ -771,159 +835,93 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                 | CurveKind::CrvInVolume(_)
                 | CurveKind::CrvOnSurf(_)
                 | CurveKind::TangentField(_)
-                | CurveKind::Composite(_) => None,
+                | CurveKind::Composite(_) => false,
             };
-            create_bezier_segment_block(k, nurb, &self.curve)?
-        };
 
-        // max step size
-        let max_step = self.max_step();
+            // ordered leaf Beziers each passing the tessellation tests
+            let mut leaf_beziers: Vec<Nurb> = Vec::new();
 
-        let dim = self.curve.dim();
-        let num_beziers = beziers.len();
-
-        // split halves examined (bounded: see MAX_TESS_SPLITS)
-        let mut splits: u64 = 0;
-        // 2. for every unique curve parameter span
-        for (i, seg) in beziers.iter().enumerate() {
-            k.check_cancelled(OP_TESS)?;
-            query_charge(k, Some(128))?;
-            let mut bez = seg.clone();
-            let mut span_ivl = Extent1d::from_min_max(
-                bez.knots().first().copied().unwrap_or(0.0),
-                bez.knots().get(bez.m()).copied().unwrap_or(0.0),
-            );
-
-            // skip intervals outside the tessellation range
-            if self.interval.are_disjoint(&span_ivl, 0.0) {
-                continue;
+            // When not simplifying the decomposition-tree
+            if self.opts.make_full_tree {
+                let (_, conts) = self.curve.calculate_continuities(k, CONTINUITY_ANGLE)?;
+                if k.context.proof_work().is_some() {
+                    query_charge(
+                        k,
+                        u64::try_from(conts.len())
+                            .ok()
+                            .and_then(|n| n.checked_mul(9)?.checked_add(24)),
+                    )?;
+                }
+                self.continuities.extend(conts);
             }
 
-            // build new bezier span trimmed to the tessellation interval when needed
-            if !span_ivl.is_contained_by(&self.interval, EFF_ZERO) {
-                span_ivl = self.interval.intersect(&span_ivl)?;
+            // 1. build a Bezier span for each unique-knot span
+            let beziers = {
+                let nurb = match self.curve.kind() {
+                    CurveKind::BSpline(b) => b.gw_nurb(),
+                    CurveKind::Hyperbola(h) => h.base().gw_nurb(),
+                    CurveKind::Ellipse(e) => e.base().gw_nurb(),
+                    CurveKind::Parabola(p) => p.base().gw_nurb(),
+                    CurveKind::Line(l) => l.base().gw_nurb(),
+                    CurveKind::Hermite(_)
+                    | CurveKind::Conic(_)
+                    | CurveKind::Projected(_)
+                    | CurveKind::Iso(_)
+                    | CurveKind::Offset(_)
+                    | CurveKind::CrvInVolume(_)
+                    | CurveKind::CrvOnSurf(_)
+                    | CurveKind::TangentField(_)
+                    | CurveKind::Composite(_) => None,
+                };
+                create_bezier_segment_block(k, nurb, &self.curve)?
+            };
 
-                // skip intervals too small to process
-                let scaled_tol = EFF_ZERO * (1.0 + span_ivl.max().abs() + span_ivl.min().abs());
-                if span_ivl.max() - span_ivl.min() < scaled_tol {
+            // max step size
+            let max_step = self.max_step();
+
+            let dim = self.curve.dim();
+            let num_beziers = beziers.len();
+
+            // split halves examined (bounded: see MAX_TESS_SPLITS)
+            let mut splits: u64 = 0;
+            // 2. for every unique curve parameter span
+            for (i, seg) in beziers.iter().enumerate() {
+                k.check_cancelled(OP_TESS)?;
+                query_charge(k, Some(128))?;
+                let mut bez = seg.clone();
+                let mut span_ivl = Extent1d::from_min_max(
+                    bez.knots().first().copied().unwrap_or(0.0),
+                    bez.knots().get(bez.m()).copied().unwrap_or(0.0),
+                );
+
+                // skip intervals outside the tessellation range
+                if self.interval.are_disjoint(&span_ivl, 0.0) {
                     continue;
                 }
 
-                query_nurb_partition(k, &bez, false)?;
-                bez = crv_trim(&bez, span_ivl.min(), span_ivl.max())
-                    .map_err(SolidError::nurbs_routine(OP_TESS))?;
-            }
+                // build new bezier span trimmed to the tessellation interval when needed
+                if !span_ivl.is_contained_by(&self.interval, EFF_ZERO) {
+                    span_ivl = self.interval.intersect(&span_ivl)?;
 
-            // control-polygon properties while checking all tolerances
-            query_nurb_copy(k, &bez)?;
-            let tmp = Curve::from(BSplineCurve::from_nurb(bez.clone(), dim, true));
-            let c = compute_constants(
-                k,
-                &tmp,
-                &self.curve,
-                span_ivl,
-                ch_tol_sq,
-                angle_tol_deg,
-                self.opts.off_axis_tolerance,
-                self.opts.max_3d_distance,
-                approx_tol,
-                is_bspline, // B-spline spans are exact pieces of the curve
-            )?;
+                    // skip intervals too small to process
+                    let scaled_tol = EFF_ZERO * (1.0 + span_ivl.max().abs() + span_ivl.min().abs());
+                    if span_ivl.max() - span_ivl.min() < scaled_tol {
+                        continue;
+                    }
 
-            // skip short spans - unless its the last span and no other spans have
-            // yet to be output
-            if c.null_curve && (!self.spans.is_empty() || i + 1 < num_beziers) {
-                continue;
-            }
-
-            let mut pass1 = self.passes(
-                &c,
-                &span_ivl,
-                ch_tol_sq,
-                angle_tol_deg,
-                max_step,
-                approx_tol,
-            );
-
-            // don't split - small bezier spans when asked, NULL curves
-            if (self.opts.min_parametric_ratio != 0.0
-                && span_ivl.length() / 2.0
-                    < self.interval.length() * self.opts.min_parametric_ratio)
-                || c.null_curve
-            {
-                pass1 = true;
-            }
-
-            if pass1 {
-                let (left, right) = if self.opts.make_full_tree {
-                    (self.continuity(i)?, self.continuity(i + 1)?)
-                } else {
-                    (ContinuityType::C1C2, ContinuityType::C1C2)
-                };
-                query_output_space(
-                    k,
-                    self,
-                    &mut span_capacity,
-                    &mut leaf_beziers,
-                    &mut leaf_capacity,
-                    &bez,
-                    false,
-                )?;
-                let leaf = self.output_segment(
-                    &bez,
-                    false,
-                    c.max_length,
-                    c.max_chord_height_squared,
-                    c.max_turning_angle_deg,
-                    left,
-                    right,
-                );
-                leaf_beziers.push(leaf);
-                continue;
-            }
-
-            // split pBez into two equal halves: the stack holds [max, min]
-            let mut stack: Vec<Nurb> = Vec::new();
-            let mut stack_capacity = 0usize;
-            crate::curve::curve::p2::proof_vec_capacity(
-                k.context.proof_work(),
-                &mut stack,
-                &mut stack_capacity,
-                2,
-                120,
-                OP_TESS,
-            )?;
-            query_nurb_partition(k, &bez, true)?;
-            let (bez_min, bez_max) = if is_bspline {
-                crv_split(&bez, span_ivl.mid()).map_err(SolidError::nurbs_routine(OP_TESS))?
-            } else {
-                split_segment(k, &bez, &self.curve)?
-            };
-            stack.push(bez_max);
-            stack.push(bez_min);
-
-            let mut first_in_seg = true;
-            while let Some(top) = stack.pop() {
-                query_charge(k, Some(128))?;
-                splits += 1;
-                if (splits & 15) == 1 {
-                    k.check_cancelled(OP_TESS)?;
+                    query_nurb_partition(k, &bez, false)?;
+                    bez = crv_trim(&bez, span_ivl.min(), span_ivl.max())
+                        .map_err(SolidError::nurbs_routine(OP_TESS))?;
                 }
-                if splits > MAX_TESS_SPLITS {
-                    return Err(invalid(
-                        OP_TESS,
-                        "tessellation needs more than MAX_TESS_SPLITS splits",
-                    ));
-                }
-                query_nurb_copy(k, &top)?;
-                let bsp = Curve::from(BSplineCurve::from_nurb(top.clone(), dim, true));
-                let ivl = bsp.natural_interval();
 
+                // control-polygon properties while checking all tolerances
+                query_nurb_copy(k, &bez)?;
+                let tmp = Curve::from(BSplineCurve::from_nurb(bez.clone(), dim, true));
                 let c = compute_constants(
                     k,
-                    &bsp,
+                    &tmp,
                     &self.curve,
-                    ivl,
+                    span_ivl,
                     ch_tol_sq,
                     angle_tol_deg,
                     self.opts.off_axis_tolerance,
@@ -932,37 +930,35 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                     is_bspline, // B-spline spans are exact pieces of the curve
                 )?;
 
-                // skip very small curves
-                if c.null_curve {
+                // skip short spans - unless its the last span and no other spans have
+                // yet to be output
+                if c.null_curve && (!self.spans.is_empty() || i + 1 < num_beziers) {
                     continue;
                 }
 
-                let mut pass2 =
-                    self.passes(&c, &ivl, ch_tol_sq, angle_tol_deg, max_step, approx_tol);
+                let mut pass1 = self.passes(
+                    &c,
+                    &span_ivl,
+                    ch_tol_sq,
+                    angle_tol_deg,
+                    max_step,
+                    approx_tol,
+                );
 
-                // don't split bezier spans below minimum size when asked
-                if self.opts.min_parametric_ratio != 0.0
-                    && ivl.length() / 2.0 < self.interval.length() * self.opts.min_parametric_ratio
+                // don't split - small bezier spans when asked, NULL curves
+                if (self.opts.min_parametric_ratio != 0.0
+                    && span_ivl.length() / 2.0
+                        < self.interval.length() * self.opts.min_parametric_ratio)
+                    || c.null_curve
                 {
-                    pass2 = true;
+                    pass1 = true;
                 }
 
-                // don't split bezier spans below zero size
-                if ivl.length() < EFF_ZERO_SQRT {
-                    pass2 = true;
-                }
-
-                if pass2 {
-                    let left = if self.opts.make_full_tree && first_in_seg {
-                        first_in_seg = false;
-                        self.continuity(i)?
+                if pass1 {
+                    let (left, right) = if self.opts.make_full_tree {
+                        (self.continuity(i)?, self.continuity(i + 1)?)
                     } else {
-                        ContinuityType::C1C2
-                    };
-                    let right = if self.opts.make_full_tree && stack.is_empty() {
-                        self.continuity(i + 1)?
-                    } else {
-                        ContinuityType::C1C2
+                        (ContinuityType::C1C2, ContinuityType::C1C2)
                     };
                     query_output_space(
                         k,
@@ -970,12 +966,12 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                         &mut span_capacity,
                         &mut leaf_beziers,
                         &mut leaf_capacity,
-                        &top,
-                        true,
+                        &bez,
+                        false,
                     )?;
                     let leaf = self.output_segment(
-                        &top,
-                        true,
+                        &bez,
+                        false,
                         c.max_length,
                         c.max_chord_height_squared,
                         c.max_turning_angle_deg,
@@ -986,8 +982,9 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                     continue;
                 }
 
-                // split the current span in half, children onto the stack
-                query_nurb_partition(k, &top, true)?;
+                // split pBez into two equal halves: the stack holds [max, min]
+                let mut stack: Vec<Nurb> = Vec::new();
+                let mut stack_capacity = 0usize;
                 crate::curve::curve::p2::proof_vec_capacity(
                     k.context.proof_work(),
                     &mut stack,
@@ -996,25 +993,138 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                     120,
                     OP_TESS,
                 )?;
+                query_nurb_partition(k, &bez, true)?;
                 let (bez_min, bez_max) = if is_bspline {
-                    crv_split(&top, ivl.mid()).map_err(SolidError::nurbs_routine(OP_TESS))?
+                    crv_split(&bez, span_ivl.mid()).map_err(SolidError::nurbs_routine(OP_TESS))?
                 } else {
-                    split_segment(k, &top, &self.curve)?
+                    split_segment(k, &bez, &self.curve)?
                 };
                 stack.push(bez_max);
                 stack.push(bez_min);
+
+                let mut first_in_seg = true;
+                while let Some(top) = stack.pop() {
+                    query_charge(k, Some(128))?;
+                    splits += 1;
+                    if (splits & 15) == 1 {
+                        k.check_cancelled(OP_TESS)?;
+                    }
+                    if splits > MAX_TESS_SPLITS {
+                        return Err(invalid(
+                            OP_TESS,
+                            "tessellation needs more than MAX_TESS_SPLITS splits",
+                        ));
+                    }
+                    query_nurb_copy(k, &top)?;
+                    let bsp = Curve::from(BSplineCurve::from_nurb(top.clone(), dim, true));
+                    let ivl = bsp.natural_interval();
+
+                    let c = compute_constants(
+                        k,
+                        &bsp,
+                        &self.curve,
+                        ivl,
+                        ch_tol_sq,
+                        angle_tol_deg,
+                        self.opts.off_axis_tolerance,
+                        self.opts.max_3d_distance,
+                        approx_tol,
+                        is_bspline, // B-spline spans are exact pieces of the curve
+                    )?;
+
+                    // skip very small curves
+                    if c.null_curve {
+                        continue;
+                    }
+
+                    let mut pass2 =
+                        self.passes(&c, &ivl, ch_tol_sq, angle_tol_deg, max_step, approx_tol);
+
+                    // don't split bezier spans below minimum size when asked
+                    if self.opts.min_parametric_ratio != 0.0
+                        && ivl.length() / 2.0
+                            < self.interval.length() * self.opts.min_parametric_ratio
+                    {
+                        pass2 = true;
+                    }
+
+                    // don't split bezier spans below zero size
+                    if ivl.length() < EFF_ZERO_SQRT {
+                        pass2 = true;
+                    }
+
+                    if pass2 {
+                        let left = if self.opts.make_full_tree && first_in_seg {
+                            first_in_seg = false;
+                            self.continuity(i)?
+                        } else {
+                            ContinuityType::C1C2
+                        };
+                        let right = if self.opts.make_full_tree && stack.is_empty() {
+                            self.continuity(i + 1)?
+                        } else {
+                            ContinuityType::C1C2
+                        };
+                        query_output_space(
+                            k,
+                            self,
+                            &mut span_capacity,
+                            &mut leaf_beziers,
+                            &mut leaf_capacity,
+                            &top,
+                            true,
+                        )?;
+                        let leaf = self.output_segment(
+                            &top,
+                            true,
+                            c.max_length,
+                            c.max_chord_height_squared,
+                            c.max_turning_angle_deg,
+                            left,
+                            right,
+                        );
+                        leaf_beziers.push(leaf);
+                        continue;
+                    }
+
+                    // split the current span in half, children onto the stack
+                    query_nurb_partition(k, &top, true)?;
+                    crate::curve::curve::p2::proof_vec_capacity(
+                        k.context.proof_work(),
+                        &mut stack,
+                        &mut stack_capacity,
+                        2,
+                        120,
+                        OP_TESS,
+                    )?;
+                    let (bez_min, bez_max) = if is_bspline {
+                        crv_split(&top, ivl.mid()).map_err(SolidError::nurbs_routine(OP_TESS))?
+                    } else {
+                        split_segment(k, &top, &self.curve)?
+                    };
+                    stack.push(bez_max);
+                    stack.push(bez_min);
+                }
             }
-        }
+            Ok(leaf_beziers)
+        };
+        let leaf_beziers = run().map_err(|e| (false, e))?;
+        let is_bspline = matches!(
+            self.curve.kind(),
+            CurveKind::BSpline(_)
+                | CurveKind::Hyperbola(_)
+                | CurveKind::Ellipse(_)
+                | CurveKind::Parabola(_)
+                | CurveKind::Line(_)
+        );
 
         // combine the ordered leaf spans into a binary tree
-        self.build_tree(k, &leaf_beziers)?;
+        let mut tree = self.build_tree_unit(k, &leaf_beziers)?;
         // (not upstream, #27545) the boxes of spans cut from the curve's own NURB hold the
         // curve; those of the cubic Hermite fits of the other kinds hold the fit, which is
         // only sampled against the curve (and not at all on a span too short to split)
-        if let Some(tree) = self.tree.as_mut() {
-            tree.set_boxes_hold_pieces(is_bspline);
-        }
-        Ok(())
+        tree.set_boxes_hold_pieces(is_bspline);
+        Ok(tree)
     }
 
     /// The largest leaf interval: the cache interval split into
@@ -1056,18 +1166,11 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         .ok_or_else(|| invalid(OP_TREE, "span data index out of range"))
     }
 
-    /// Builds the decomposition tree over the leaf spans (`BuildTree`): one leaf
-    /// node per span, then parents over pairs of nodes, generation by generation;
-    /// with aux data the parents get their children's propagated properties and,
-    /// unless making a full tree, parents passing every test lose their children.
-    /// `leaf_beziers` are the spans' Beziers in span order.
-    ///
-    /// # Errors
-    ///
-    /// `SM_ERR` without spans (the empty tree is kept);
-    /// `InvalidInput` for fewer Beziers than spans; [`SolidError::Unported`] from
-    /// the box and evaluation callees.
-    pub fn build_tree(&mut self, k: &Kernel, leaf_beziers: &[Nurb]) -> Result<()> {
+    fn build_tree_unit(
+        &mut self,
+        k: &Kernel,
+        leaf_beziers: &[Nurb],
+    ) -> core::result::Result<Tree<()>, (bool, SolidError)> {
         if k.context.proof_work().is_some() && !self.spans.is_empty() {
             query_charge(
                 k,
@@ -1088,194 +1191,201 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                         .checked_add(l.checked_mul(121)?)?
                         .checked_add(nodes.checked_mul(512)?)
                 })(),
-            )?;
+            )
+            .map_err(|e| (false, e))?;
         }
-        let mut tree: Tree<O> = Tree::new(Some(TreeOwner::CurveCache));
+        let mut tree: Tree<()> = Tree::new(Some(TreeOwner::CurveCache));
         let dim = self.curve.dim();
 
         let span_count = self.spans.len();
         if span_count == 0 {
-            self.tree = Some(tree);
-            return Err(SolidError::curve(OP_TREE, CurveFailure::NoSpans));
+            return Err((true, SolidError::curve(OP_TREE, CurveFailure::NoSpans)));
         }
 
-        // decomposition control parameters
-        let ch_tol_sq = self.opts.chord_height_tolerance * self.opts.chord_height_tolerance;
-        let angle_tol_deg = self.opts.angle_tol_deg;
+        let build = || -> Result<Tree<()>> {
+            // decomposition control parameters
+            let ch_tol_sq = self.opts.chord_height_tolerance * self.opts.chord_height_tolerance;
+            let angle_tol_deg = self.opts.angle_tol_deg;
 
-        // the maximum allowable step size
-        let max_step = self.max_step();
+            // the maximum allowable step size
+            let max_step = self.max_step();
 
-        // leaf generation: one node per span
-        let mut curr: Vec<NodeId> = Vec::with_capacity(span_count);
-        for i in 0..span_count {
-            let bez = leaf_beziers
-                .get(i)
-                .ok_or_else(|| invalid(OP_TREE, "fewer leaf Beziers than spans"))?;
-            query_nurb_copy(k, bez)?;
-            let bsp = BSplineCurve::from_nurb(bez.clone(), dim, true);
-            if let Some(work) = k.context.proof_work() {
-                let cost = (|| {
-                    let q = u64::try_from(bez.cpts().len()).ok()?;
-                    // No-Kernel bbox leaf: three sampled D1 checks, two point
-                    // calls, bounded triangle search, polygon and refined slots.
-                    bsp.proof_native_work(1, false)?
-                        .checked_mul(3)?
-                        .checked_add(bsp.proof_native_point_work(work)?)?
-                        .checked_add(bsp.proof_native_point_work(work)?)?
-                        .checked_add(q.checked_mul(2)?)?
-                        .checked_add(35 + 192 + 512)
-                })();
-                if !work.charge(cost) {
-                    return Err(work.stopped(OP_TREE));
+            // leaf generation: one node per span
+            let mut curr: Vec<NodeId> = Vec::new();
+            for i in 0..span_count {
+                let bez = leaf_beziers
+                    .get(i)
+                    .ok_or_else(|| invalid(OP_TREE, "fewer leaf Beziers than spans"))?;
+                query_nurb_copy(k, bez)?;
+                let bsp = BSplineCurve::from_nurb(bez.clone(), dim, true);
+                if let Some(work) = k.context.proof_work() {
+                    let cost = (|| {
+                        let q = u64::try_from(bez.cpts().len()).ok()?;
+                        // No-Kernel bbox leaf: three sampled D1 checks, two point
+                        // calls, bounded triangle search, polygon and refined slots.
+                        bsp.proof_native_work(1, false)?
+                            .checked_mul(3)?
+                            .checked_add(bsp.proof_native_point_work(work)?)?
+                            .checked_add(bsp.proof_native_point_work(work)?)?
+                            .checked_add(q.checked_mul(2)?)?
+                            .checked_add(35 + 192 + 512)
+                    })();
+                    if !work.charge(cost) {
+                        return Err(work.stopped(OP_TREE));
+                    }
                 }
-            }
-            let req = BoundingBoxRequest {
-                normal: true,
-                pseudo: true,
-                polar: false,
-            };
-            // (status ignored upstream: a failure leaves the zero-filled box; the span's
-            // own pseudo box goes in, keeping its basis when none can be set)
-            let initial = self
-                .spans
-                .get(i)
-                .map_or_else(PseudoBox::zero_filled, |s| s.pseudo_box);
-            let boxes =
-                ignored(bsp.calculate_bounding_box_onto(&bsp.natural_interval(), req, initial))?;
-            let (bbox, pseudo) = boxes.map_or((None, None), |b| (b.normal, b.pseudo));
-            if let (Some(p), Some(span)) = (pseudo, self.spans.get_mut(i)) {
-                span.pseudo_box = p;
-            }
-            let id = tree.add_node(TreeNode {
-                parent: None,
-                child1: None,
-                child2: None,
-                bbox: bbox.unwrap_or_else(|| Extent3d::from_bounds(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
-                aux_type: AuxDataType::BezierCurve,
-                data: NodeData::Curve(CurveSpanRef::Span(i)),
-                geom_type: NodeGeomType::Default,
-            });
-            curr.push(id);
-        }
-
-        // pre-allocate the parent data when used
-        if self.opts.compute_aux_tree_data {
-            self.parents = vec![BezierAux1d::default(); span_count];
-        }
-
-        // build parents generation by generation
-        let mut aux_index = 0usize;
-        while curr.len() > 1 {
-            let mut next: Vec<NodeId> = Vec::with_capacity(curr.len() / 2 + 1);
-
-            let mut j = 0usize;
-            while j + 1 < curr.len() {
-                let (Some(&c1), Some(&c2)) = (curr.get(j), curr.get(j + 1)) else {
-                    break;
+                let req = BoundingBoxRequest {
+                    normal: true,
+                    pseudo: true,
+                    polar: false,
                 };
-                let bbox = tree.node(c1)?.bbox.union(&tree.node(c2)?.bbox);
+                // (status ignored upstream: a failure leaves the zero-filled box; the span's
+                // own pseudo box goes in, keeping its basis when none can be set)
+                let initial = self
+                    .spans
+                    .get(i)
+                    .map_or_else(PseudoBox::zero_filled, |s| s.pseudo_box);
+                let boxes = ignored(bsp.calculate_bounding_box_onto(
+                    &bsp.natural_interval(),
+                    req,
+                    initial,
+                ))?;
+                let (bbox, pseudo) = boxes.map_or((None, None), |b| (b.normal, b.pseudo));
+                if let (Some(p), Some(span)) = (pseudo, self.spans.get_mut(i)) {
+                    span.pseudo_box = p;
+                }
                 let id = tree.add_node(TreeNode {
                     parent: None,
-                    child1: Some(c1),
-                    child2: Some(c2),
-                    bbox,
-                    aux_type: AuxDataType::None,
-                    data: NodeData::None,
-                    geom_type: NodeGeomType::None,
+                    child1: None,
+                    child2: None,
+                    bbox: bbox
+                        .unwrap_or_else(|| Extent3d::from_bounds(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+                    aux_type: AuxDataType::BezierCurve,
+                    data: NodeData::Curve(CurveSpanRef::Span(i)),
+                    geom_type: NodeGeomType::Default,
                 });
-                tree.node_mut(c1)?.parent = Some(id);
-                tree.node_mut(c2)?.parent = Some(id);
-                next.push(id);
+                curr.push(id);
+            }
 
-                // When asked, build up parent node auxiliary data
-                if self.opts.compute_aux_tree_data {
-                    let parent_index = aux_index;
-                    aux_index += 1;
-                    {
-                        let node = tree.node_mut(id)?;
-                        node.aux_type = AuxDataType::CurveData;
-                        node.data = NodeData::Curve(CurveSpanRef::Parent(parent_index));
-                    }
-                    let left_ref = curve_ref(&tree, c1)?;
-                    let right_ref = curve_ref(&tree, c2)?;
-                    let left = self.aux_of(left_ref)?;
-                    let right = self.aux_of(right_ref)?;
-                    let mut parent = self
-                        .parents
-                        .get(parent_index)
-                        .copied()
-                        .ok_or_else(|| invalid(OP_TREE, "parent index out of range"))?;
+            // pre-allocate the parent data when used
+            if self.opts.compute_aux_tree_data {
+                self.parents = vec![BezierAux1d::default(); span_count];
+            }
 
-                    // (status ignored upstream)
-                    ignored(self.compute_parent_data(
-                        k,
-                        &mut parent,
-                        &left,
-                        &right,
-                        leaf_beziers,
-                        self.opts.make_full_tree,
-                    ))?;
-                    if let Some(slot) = self.parents.get_mut(parent_index) {
-                        *slot = parent;
-                    }
+            // build parents generation by generation
+            let mut aux_index = 0usize;
+            while curr.len() > 1 {
+                let mut next: Vec<NodeId> = Vec::new();
 
-                    // when the parent passes every test, it becomes a leaf
-                    if !self.opts.make_full_tree {
-                        let ivl = parent.interval;
-                        let o = &self.opts;
-                        let mut pass = !((parent.max_turning_angle_deg > 90.0)
-                            || (o.chord_height_tolerance != 0.0
-                                && parent.max_chord_height_squared > ch_tol_sq)
-                            || (o.angle_tol_deg != 0.0
-                                && parent.max_turning_angle_deg > angle_tol_deg)
-                            || (o.max_3d_distance != 0.0 && parent.max_length > o.max_3d_distance)
-                            || (ivl.length() > max_step));
+                let mut j = 0usize;
+                while j + 1 < curr.len() {
+                    let (Some(&c1), Some(&c2)) = (curr.get(j), curr.get(j + 1)) else {
+                        break;
+                    };
+                    let bbox = tree.node(c1)?.bbox.union(&tree.node(c2)?.bbox);
+                    let id = tree.add_node(TreeNode {
+                        parent: None,
+                        child1: Some(c1),
+                        child2: Some(c2),
+                        bbox,
+                        aux_type: AuxDataType::None,
+                        data: NodeData::None,
+                        geom_type: NodeGeomType::None,
+                    });
+                    tree.node_mut(c1)?.parent = Some(id);
+                    tree.node_mut(c2)?.parent = Some(id);
+                    next.push(id);
 
-                        // Limit subdivision by the minimum parametric ratio
-                        if o.min_parametric_ratio != 0.0
-                            && ivl.length() < self.interval.length() * o.min_parametric_ratio
+                    // When asked, build up parent node auxiliary data
+                    if self.opts.compute_aux_tree_data {
+                        let parent_index = aux_index;
+                        aux_index += 1;
                         {
-                            pass = true;
+                            let node = tree.node_mut(id)?;
+                            node.aux_type = AuxDataType::CurveData;
+                            node.data = NodeData::Curve(CurveSpanRef::Parent(parent_index));
+                        }
+                        let left_ref = curve_ref(&tree, c1)?;
+                        let right_ref = curve_ref(&tree, c2)?;
+                        let left = self.aux_of(left_ref)?;
+                        let right = self.aux_of(right_ref)?;
+                        let mut parent = self
+                            .parents
+                            .get(parent_index)
+                            .copied()
+                            .ok_or_else(|| invalid(OP_TREE, "parent index out of range"))?;
+
+                        // (status ignored upstream)
+                        ignored(self.compute_parent_data(
+                            k,
+                            &mut parent,
+                            &left,
+                            &right,
+                            leaf_beziers,
+                            self.opts.make_full_tree,
+                        ))?;
+                        if let Some(slot) = self.parents.get_mut(parent_index) {
+                            *slot = parent;
                         }
 
-                        if pass {
-                            let node = tree.node_mut(id)?;
-                            node.child1 = None;
-                            node.child2 = None;
+                        // when the parent passes every test, it becomes a leaf
+                        if !self.opts.make_full_tree {
+                            let ivl = parent.interval;
+                            let o = &self.opts;
+                            let mut pass = !((parent.max_turning_angle_deg > 90.0)
+                                || (o.chord_height_tolerance != 0.0
+                                    && parent.max_chord_height_squared > ch_tol_sq)
+                                || (o.angle_tol_deg != 0.0
+                                    && parent.max_turning_angle_deg > angle_tol_deg)
+                                || (o.max_3d_distance != 0.0
+                                    && parent.max_length > o.max_3d_distance)
+                                || (ivl.length() > max_step));
+
+                            // Limit subdivision by the minimum parametric ratio
+                            if o.min_parametric_ratio != 0.0
+                                && ivl.length() < self.interval.length() * o.min_parametric_ratio
+                            {
+                                pass = true;
+                            }
+
+                            if pass {
+                                let node = tree.node_mut(id)?;
+                                node.child1 = None;
+                                node.child2 = None;
+                            }
                         }
                     }
+                    j += 2;
                 }
-                j += 2;
+
+                // pick up any left over node
+                if curr.len() % 2 == 1 {
+                    if let Some(&last) = curr.last() {
+                        next.push(last);
+                    }
+                }
+                curr = next;
             }
 
-            // pick up any left over node
-            if curr.len() % 2 == 1 {
-                if let Some(&last) = curr.last() {
-                    next.push(last);
-                }
+            // store the root node
+            tree.set_top_node(curr.first().copied());
+
+            // the end points GetEnds evaluates, for the tree's readers
+            for s in &mut self.spans {
+                let (a, b, _) = s.aux.ends_on(k, &self.curve)?;
+                s.aux.ends = [a, b];
             }
-            curr = next;
-        }
+            for p in &mut self.parents {
+                let (a, b, _) = p.ends_on(k, &self.curve)?;
+                p.ends = [a, b];
+            }
 
-        // store the root node
-        tree.set_top_node(curr.first().copied());
-
-        // the end points GetEnds evaluates, for the tree's readers
-        for s in &mut self.spans {
-            let (a, b, _) = s.aux.ends_on(k, &self.curve)?;
-            s.aux.ends = [a, b];
-        }
-        for p in &mut self.parents {
-            let (a, b, _) = p.ends_on(k, &self.curve)?;
-            p.ends = [a, b];
-        }
-
-        let spans = core::mem::take(&mut self.spans);
-        let parents = core::mem::take(&mut self.parents);
-        tree.set_curve_data(spans, parents, self.curve_handle);
-        self.tree = Some(tree);
-        Ok(())
+            let spans = core::mem::take(&mut self.spans);
+            let parents = core::mem::take(&mut self.parents);
+            tree.set_curve_data(spans, parents, None);
+            Ok(tree)
+        };
+        build().map_err(|e| (false, e))
     }
 
     /// Sets a parent's data from its children (`sm_ComputeParentData`): every
@@ -1350,7 +1460,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
 }
 
 /// The curve data a node points at.
-fn curve_ref<O: Copy + PartialEq>(tree: &Tree<O>, id: NodeId) -> Result<CurveSpanRef> {
+fn curve_ref(tree: &Tree<()>, id: NodeId) -> Result<CurveSpanRef> {
     match tree.node(id)?.data {
         NodeData::Curve(r) => Ok(r),
         NodeData::None | NodeData::ObjectList(_) | NodeData::Surface(_) => {

@@ -1412,3 +1412,200 @@ mod tests {
         assert_eq!(copies.surfaces.len(), b.faces().slot_count());
     }
 }
+
+/// Encodes a B-rep [`CacheObject`] into an [`OperandObject::Keyed`] handle so free-curve
+/// face solves share the single [`OperandObject`] solver monomorphizations.
+pub(crate) fn cache_object_to_operand(
+    c: CacheObject,
+) -> crate::geom::solution_array::OperandObject {
+    use crate::geom::solution_array::OperandObject;
+    use crate::intersect::point_class::ClassObjectKind;
+    match c {
+        CacheObject::Brep => OperandObject::keyed(1u64 << 56, ClassObjectKind::Other, None),
+        CacheObject::Edge(id) => OperandObject::keyed(
+            (2u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Edge,
+            None,
+        ),
+        CacheObject::Face(id) => OperandObject::keyed(
+            (3u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Face,
+            None,
+        ),
+        CacheObject::Vertex(id) => OperandObject::keyed(
+            (4u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Vertex,
+            None,
+        ),
+        CacheObject::Curve(id) => OperandObject::keyed(
+            (5u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Curve,
+            None,
+        ),
+        CacheObject::Surface(id) => OperandObject::keyed(
+            (6u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Surface,
+            None,
+        ),
+        CacheObject::PolyVertex(id) => OperandObject::keyed(
+            (7u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Other,
+            None,
+        ),
+        CacheObject::PolyEdge(id) => OperandObject::keyed(
+            (8u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Other,
+            None,
+        ),
+        CacheObject::PolyFace(id) => OperandObject::keyed(
+            (9u64 << 56) | u64::from(id.index()),
+            ClassObjectKind::Other,
+            None,
+        ),
+        CacheObject::Other(r) => {
+            let mixed = (r.key.0 & 0x00ff_ffff_ffff_ffff)
+                ^ ((r.type_code as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    & 0x00ff_ffff_ffff_ffff);
+            OperandObject::keyed((10u64 << 56) | mixed, ClassObjectKind::Other, None)
+        }
+    }
+}
+
+fn operand_to_cache_object(o: crate::geom::solution_array::OperandObject) -> Result<CacheObject> {
+    use crate::geom::solution_array::OperandObject;
+    let OperandObject::Keyed { key, .. } = o else {
+        return Err(SolidError::invalid_input(OP, "expected B-rep handle"));
+    };
+    let tag = key >> 56;
+    let idx = (key & 0xffff_ffff) as u32;
+    match tag {
+        1 => Ok(CacheObject::Brep),
+        2 => Ok(CacheObject::Edge(crate::topology::EdgeId::from_index(idx))),
+        3 => Ok(CacheObject::Face(FaceId::from_index(idx))),
+        4 => Ok(CacheObject::Vertex(crate::topology::VertexId::from_index(
+            idx,
+        ))),
+        5 => Ok(CacheObject::Curve(crate::topology::EdgeId::from_index(idx))),
+        6 => Ok(CacheObject::Surface(FaceId::from_index(idx))),
+        7 => Ok(CacheObject::PolyVertex(
+            crate::query::poly::PolyVertexId::from_index(idx),
+        )),
+        8 => Ok(CacheObject::PolyEdge(
+            crate::query::poly::PolyEdgeId::from_index(idx),
+        )),
+        9 => Ok(CacheObject::PolyFace(
+            crate::query::poly::PolyFaceId::from_index(idx),
+        )),
+        _ => Err(SolidError::invalid_input(OP, "expected B-rep handle")),
+    }
+}
+
+impl CurveFaceServices<'_, '_> {
+    /// Encodes a B-rep [`CacheObject`] into an [`OperandObject::Keyed`] handle so free-curve
+    /// face solves share the single [`OperandObject`] solver monomorphizations.
+    pub(crate) fn operand(c: CacheObject) -> crate::geom::solution_array::OperandObject {
+        cache_object_to_operand(c)
+    }
+}
+
+impl SurfaceSolveContext<crate::geom::solution_array::OperandObject> for CurveFaceServices<'_, '_> {
+    fn build_surface_cache(
+        &mut self,
+        k: &Kernel,
+        surface: &Surface,
+        handle: Option<crate::geom::solution_array::OperandObject>,
+    ) -> Result<SurfaceCache<crate::geom::solution_array::OperandObject>> {
+        match handle.map(operand_to_cache_object).transpose()? {
+            Some(CacheObject::Surface(face)) => self
+                .0
+                .cache_mapped(k, face, |c| Ok(cache_object_to_operand(c))),
+            None => crate::surface::surface::p2::surface_cache(k, surface, None),
+            Some(_) => Err(SolidError::invalid_input(OP, "expected surface handle")),
+        }
+    }
+
+    fn surface_cache_without_get_tree(
+        &mut self,
+        k: &Kernel,
+        surface: &Surface,
+        handle: Option<crate::geom::solution_array::OperandObject>,
+    ) -> Result<SurfaceCacheState<crate::geom::solution_array::OperandObject>> {
+        match handle.map(operand_to_cache_object).transpose()? {
+            Some(CacheObject::Surface(face)) => {
+                self.0.cache_state_mapped(k, face, cache_object_to_operand)
+            }
+            None => crate::surface::surface::p2::surface_cache(k, surface, None)?.state(),
+            Some(_) => Err(SolidError::invalid_input(OP, "expected surface handle")),
+        }
+    }
+
+    fn face_queries(&self) -> Option<&dyn FaceQueries<crate::geom::solution_array::OperandObject>> {
+        Some(self)
+    }
+
+    fn line_operand_interval(
+        &self,
+        curve: crate::geom::solution_array::OperandObject,
+    ) -> Option<Extent1d> {
+        match curve {
+            crate::geom::solution_array::OperandObject::CurveTag(0, interval)
+                if interval.is_bounded() =>
+            {
+                Some(interval)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl FaceQueries<crate::geom::solution_array::OperandObject> for CurveFaceServices<'_, '_> {
+    fn face_zone_tol_3d(&self, face: crate::geom::solution_array::OperandObject) -> Result<f64> {
+        self.0.face_zone_tol_3d(operand_to_cache_object(face)?)
+    }
+
+    fn face_has_loopuses(&self, face: crate::geom::solution_array::OperandObject) -> Result<bool> {
+        self.0.face_has_loopuses(operand_to_cache_object(face)?)
+    }
+
+    fn face_point_classify(
+        &self,
+        k: &Kernel,
+        face: crate::geom::solution_array::OperandObject,
+        uv: Point2,
+        tolerance: f64,
+    ) -> Result<(i32, Option<crate::geom::solution_array::OperandObject>)> {
+        let (class, object) =
+            self.0
+                .face_point_classify(k, operand_to_cache_object(face)?, uv, tolerance)?;
+        Ok((class, object.map(cache_object_to_operand)))
+    }
+
+    fn face_point_classify_fast_drop(
+        &self,
+        k: &Kernel,
+        face: crate::geom::solution_array::OperandObject,
+        uv: Point2,
+        tolerance: f64,
+    ) -> Result<(i32, Option<crate::geom::solution_array::OperandObject>)> {
+        let (class, object) = self.0.face_point_classify_fast_drop(
+            k,
+            operand_to_cache_object(face)?,
+            uv,
+            tolerance,
+        )?;
+        Ok((class, object.map(cache_object_to_operand)))
+    }
+
+    fn curve_edge_tolerance(
+        &self,
+        curve: crate::geom::solution_array::OperandObject,
+    ) -> Option<Result<f64>> {
+        match curve {
+            crate::geom::solution_array::OperandObject::CurveTag(0, _) => None,
+            other => match operand_to_cache_object(other) {
+                Ok(c) => self.0.curve_edge_tolerance(c),
+                Err(_) => None,
+            },
+        }
+    }
+}

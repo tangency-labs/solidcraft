@@ -1163,7 +1163,16 @@ impl Surface {
         domain: &Extent2d,
         opts: &DropPointOptions,
     ) -> Result<DropPoint<O>> {
-        self.drop_point_from(k, pt_to_drop, domain, opts, None, None)
+        let raw = self.drop_point_from::<crate::geom::solution_array::OperandObject>(
+            k, pt_to_drop, domain, opts, None, None,
+        )?;
+        Ok(DropPoint {
+            success: raw.success,
+            result_uv: raw.result_uv,
+            gap: raw.gap,
+            is_multivalued: raw.is_multivalued,
+            solutions: raw.solutions.without_objects(),
+        })
     }
 
     /// `DropPoint` with lazy cache preparation on the surface's owning face.
@@ -2122,7 +2131,7 @@ impl Surface {
 ///
 /// Those of `sm_LoadGuesses`, the iso curve solves and the boundary tests;
 /// [`SolidError::Unported`] from the local point solve.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's list
+#[allow(clippy::too_many_arguments)]
 pub fn sp_local_solve<O: SolutionObject>(
     k: &Kernel,
     surface: &Surface,
@@ -2135,6 +2144,35 @@ pub fn sp_local_solve<O: SolutionObject>(
     solve_for_surface: bool,
     process_boundary_curves: bool,
 ) -> Result<SolutionArray<O>> {
+    Ok(sp_local_solve_inner(
+        k,
+        surface,
+        uv_domain,
+        u_conts,
+        v_conts,
+        point,
+        tolerance,
+        op,
+        solve_for_surface,
+        process_boundary_curves,
+    )?
+    .without_objects())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's list
+pub(super) fn sp_local_solve_inner(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    u_conts: [ContinuityType; 2],
+    v_conts: [ContinuityType; 2],
+    point: Point3,
+    tolerance: f64,
+    op: SolverOperation,
+    solve_for_surface: bool,
+    process_boundary_curves: bool,
+) -> Result<SolutionArray<crate::geom::solution_array::OperandObject>> {
+    type NoObj = crate::geom::solution_array::OperandObject;
     if !matches!(
         op,
         SolverOperation::Minimize
@@ -2149,7 +2187,7 @@ pub fn sp_local_solve<O: SolutionObject>(
     }
 
     // init output
-    let mut solutions = SolutionArray::<O>::new();
+    let mut solutions = SolutionArray::<NoObj>::new();
 
     // when asked to find Surface/Point solutions
     if solve_for_surface {
@@ -2158,7 +2196,9 @@ pub fn sp_local_solve<O: SolutionObject>(
 
         // for every guess point (there is one)
         // Find NewtonRaphson solution for closest surf point to crPoint
-        if let Some(r) = ignored(surface.local_point_solve::<O>(k, uv_domain, op, point, guess))? {
+        if let Some(r) =
+            ignored(surface.local_point_solve::<NoObj>(k, uv_domain, op, point, guess))?
+        {
             let mut found = r.found;
             let mut solution = r.solution;
 
@@ -2250,7 +2290,7 @@ pub fn sp_local_solve<O: SolutionObject>(
                 // for NonDegenerate Boundary Curves
                 if !iso.is_degenerate(k, EFF_ZERO, None)? {
                     // look for a Curve/Point solution
-                    let (mut found, mut solution) = iso.local_point_solve::<O>(
+                    let (mut found, mut solution) = iso.local_point_solve::<NoObj>(
                         k,
                         &ivl,
                         op,
@@ -2310,7 +2350,7 @@ fn surface_evaluate_normal_section(
 /// # Errors
 ///
 /// Those of the evaluations and of unitizing the surface normal.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's list
+#[allow(clippy::too_many_arguments)]
 pub fn filter_solution<O: SolutionObject>(
     k: &Kernel,
     surface: &Surface,
@@ -2322,13 +2362,38 @@ pub fn filter_solution<O: SolutionObject>(
     t_conts: [ContinuityType; 2],
     solution: &Solution<O>,
 ) -> Result<bool> {
+    filter_solution_end(
+        k,
+        surface,
+        uv_domain,
+        curve,
+        interval,
+        u_conts,
+        v_conts,
+        t_conts,
+        &solution.start,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's list
+fn filter_solution_end(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    u_conts: [ContinuityType; 2],
+    v_conts: [ContinuityType; 2],
+    t_conts: [ContinuityType; 2],
+    start: &crate::geom::solution_array::SolutionEnd,
+) -> Result<bool> {
     // keep answers good to Zero
-    if solution.start.solution_value < EFF_ZERO {
+    if start.solution_value < EFF_ZERO {
         return Ok(true);
     }
 
     // get solution CurvePoint and a random NearMid SurfacePoint
-    let curve_pv = curve.evaluate(k, solution.start.param(0)?, 1, true, true)?;
+    let curve_pv = curve.evaluate(k, start.param(0)?, 1, true, true)?;
     let curve_point = *curve_pv
         .first()
         .ok_or(SolidError::invalid_input(OP_FILTER, "curve evaluation"))?;
@@ -2342,14 +2407,14 @@ pub fn filter_solution<O: SolutionObject>(
         10.0 * EFF_ZERO * (1.0 + max2(curve_point.max_dimension(), random_point.max_dimension()));
 
     // keep answers good to scaledZero
-    if solution.start.solution_value < scaled_zero {
+    if start.solution_value < scaled_zero {
         return Ok(true);
     }
 
     // arrive here when we have an inexact answer (only found at interval discontinuities)
 
     // get solution SurfacePoint: sUV, sSurfacePoint, sDU, sDV, and sNorm
-    let uv = Point2::new(solution.start.param(1)?, solution.start.param(2)?);
+    let uv = Point2::new(start.param(1)?, start.param(2)?);
     let (surface_point, du, dv) = evaluate_1st_derivatives(k, surface, uv, Side::Left, Side::Left)?;
     let mut norm = du.cross(dv);
     if norm.length_squared() < EFF_ZERO_SQ {
@@ -2361,8 +2426,8 @@ pub fn filter_solution<O: SolutionObject>(
     let diff = curve_point - surface_point;
 
     // see if solution lies on curve end-point boundaries
-    let c0_curve_min = are_same(interval.min(), solution.start.param(0)?);
-    let c0_curve_max = are_same(interval.max(), solution.start.param(0)?);
+    let c0_curve_min = are_same(interval.min(), start.param(0)?);
+    let c0_curve_max = are_same(interval.max(), start.param(0)?);
 
     // Keep Solutions whose gaps are within 5 degrees of parallel to the SurfaceNormal and
     // within 5 degrees of perpendicular to the CurveTangent: a tangent closest point
@@ -2378,7 +2443,7 @@ pub fn filter_solution<O: SolutionObject>(
 
             // compute the curve's position, tangent, curvature, and normal values (status
             // ignored upstream; passed on as the fork does)
-            let frenet = curve_evaluate_geometric(k, curve, solution.start.param(0)?, 2, true)?;
+            let frenet = curve_evaluate_geometric(k, curve, start.param(0)?, 2, true)?;
             let curv_vec = frenet.get(2).copied().unwrap_or(Vec3::UNDEF);
 
             // look for lines
@@ -2429,10 +2494,10 @@ pub fn filter_solution<O: SolutionObject>(
     // has come within tolerance distance of a boundary.
 
     // see if solution lies on surface curve-boundaries
-    let c0_surf_u_min = are_same(uv_domain.min().x, solution.start.param(1)?);
-    let c0_surf_u_max = are_same(uv_domain.max().x, solution.start.param(1)?);
-    let c0_surf_v_min = are_same(uv_domain.min().y, solution.start.param(2)?);
-    let c0_surf_v_max = are_same(uv_domain.max().y, solution.start.param(2)?);
+    let c0_surf_u_min = are_same(uv_domain.min().x, start.param(1)?);
+    let c0_surf_u_max = are_same(uv_domain.max().x, start.param(1)?);
+    let c0_surf_v_min = are_same(uv_domain.min().y, start.param(2)?);
+    let c0_surf_v_max = are_same(uv_domain.max().y, start.param(2)?);
 
     // see which way the gap vector points relative to the curve and surface tangents
     let curve_dot_diff = curve_tangent.dot(diff);
@@ -2507,22 +2572,21 @@ pub fn filter_solution<O: SolutionObject>(
 /// # Errors
 ///
 /// The kernel's cancellation and the drop's solve.
-fn curve_leaves_surface_between<O: SolutionObject>(
+fn curve_leaves_surface_between(
     k: &Kernel,
-    base: &GlobalSolver<'_, O>,
+    tol: f64,
     surface: &Surface,
     curve: &Curve,
-    sol1: &Solution<O>,
-    sol2: &Solution<O>,
+    sol1: &crate::geom::solution_array::SolutionEnd,
+    sol2: &crate::geom::solution_array::SolutionEnd,
     uv_at: usize,
 ) -> Result<bool> {
-    let tol = base.tolerance_3d;
     let Some(t_at) = uv_at.checked_sub(1) else {
         return Ok(false);
     };
-    let (t1, t2) = (sol1.start.param(t_at)?, sol2.start.param(t_at)?);
-    let uv1 = Point2::new(sol1.start.param(uv_at)?, sol1.start.param(uv_at + 1)?);
-    let uv2 = Point2::new(sol2.start.param(uv_at)?, sol2.start.param(uv_at + 1)?);
+    let (t1, t2) = (sol1.param(t_at)?, sol2.param(t_at)?);
+    let uv1 = Point2::new(sol1.param(uv_at)?, sol1.param(uv_at + 1)?);
+    let uv2 = Point2::new(sol2.param(uv_at)?, sol2.param(uv_at + 1)?);
     let (Some(pt1), Some(pt2)) = (
         ignored(surface.evaluate_point(k, uv1))?,
         ignored(surface.evaluate_point(k, uv2))?,
@@ -2543,7 +2607,12 @@ fn curve_leaves_surface_between<O: SolutionObject>(
             guess_uv: Some(uv1 + (uv2 - uv1) * f),
             ..DropPointOptions::default()
         };
-        let Some(drop) = ignored(surface.drop_point::<O>(k, on_curve, &domain, &opts))? else {
+        let Some(drop) = ignored(
+            surface.drop_point::<crate::geom::solution_array::OperandObject>(
+                k, on_curve, &domain, &opts,
+            ),
+        )?
+        else {
             return Ok(false);
         };
         if !(drop.success && drop.gap.is_finite()) {
@@ -2585,7 +2654,15 @@ fn surface_identical_solutions<O: SolutionObject>(
             && sol2.solution_type == SolutionType::SingleValue
         {
             if let (Some(surf), Some(curve)) = (surface, curve) {
-                if curve_leaves_surface_between(k, base, surf, curve, sol1, sol2, uv_at)? {
+                if curve_leaves_surface_between(
+                    k,
+                    base.tolerance_3d,
+                    surf,
+                    curve,
+                    &sol1.start,
+                    &sol2.start,
+                    uv_at,
+                )? {
                     return Ok((SolutionPairType::DiffParameters, None));
                 }
             }
@@ -2878,7 +2955,16 @@ mod tests {
         let (on, off) = (line(0.0), line(1e-3));
         let (a, b) = (csi_single(0.25, 0.0, 0.0), csi_single(0.75, 1.0, 0.0));
         let leaves = |curve: &Curve, s1: &Solution<Obj>, s2: &Solution<Obj>, uv_at: usize| {
-            curve_leaves_surface_between(&k, &base, &plane, curve, s1, s2, uv_at).unwrap()
+            curve_leaves_surface_between(
+                &k,
+                base.tolerance_3d,
+                &plane,
+                curve,
+                &s1.start,
+                &s2.start,
+                uv_at,
+            )
+            .unwrap()
         };
         assert!(!leaves(&on, &a, &b, 1));
         assert!(leaves(&off, &a, &b, 1));

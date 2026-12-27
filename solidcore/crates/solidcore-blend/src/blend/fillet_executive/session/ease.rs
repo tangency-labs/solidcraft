@@ -34,7 +34,7 @@
 
 use super::{live_solver_ops, SessionObjects};
 use crate::blend::blend_setback::{ease_surface_of, interval_in, uv_at, EaseRamp};
-use crate::blend::fillet_geom::p1::{FilletGeomId, FilletVertexType, SurfaceHandle};
+use crate::blend::fillet_geom::p1::{cliff_surface_handle, FilletGeomId, FilletVertexType};
 use crate::blend::fillet_section::section::{GnFaces, GnSectionFsg};
 use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
 use crate::curve::curve::{Curve, CurveKind};
@@ -304,7 +304,7 @@ impl SessionObjects<'_> {
                 let closest = |surf: &Surface, domain: &Extent2d| -> Result<Point2> {
                     let solutions = surf.global_point_solve(
                         k,
-                        Some(SurfaceHandle(surf)),
+                        Some(cliff_surface_handle(surf)),
                         domain,
                         SolverOperation::Minimize,
                         plane_orig,

@@ -853,13 +853,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     ///
     /// [`SolidError::InvalidInput`] for an index past the optional vectors.
     pub fn opt_vector(&self, index: usize) -> Result<Vec3> {
-        self.opt_vectors
-            .get(index)
-            .copied()
-            .ok_or(SolidError::InvalidInput {
-                operation: "geom::global_solver::GlobalSolver::opt_vector",
-                reason: "optional solver vector index out of range",
-            })
+        opt_vec(&self.opt_vectors, index)
     }
 
     /// Sets the operation (`SetSolverOperation`); the category is not updated.
@@ -1075,6 +1069,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     /// [`MAX_SOLVER_TREES`] trees or a missing optional vector;
     /// [`SolidError::Unported`] for a surface-projected intersection that needs
     /// the curve-on-surface owner.
+    #[inline(never)]
     pub fn branch_may_contain_answers(&self, branch: &Branch) -> Result<bool> {
         // No natural optimization for single tree operations.
         // You'll have to do this by subclassing.
@@ -1113,93 +1108,30 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
                 Ok(true) // possible answers in this branch
             }
 
-            SolverOperation::Maximize => {
-                let b0 = self.bbox(branch, 0)?;
-                let b1 = self.bbox(branch, 1)?;
-                let max_dist_sq = b0.max_distance_squared(&b1);
-                if max_dist_sq < self.best_answer_so_far_sq
-                    && sqrt(max_dist_sq) + tol < sqrt(self.best_answer_so_far_sq)
-                {
-                    return Ok(false); // no answers in this branch
-                }
-                Ok(true) // possible answers in this branch
-            }
-
-            SolverOperation::AtDistance => {
-                let b0 = self.bbox(branch, 0)?;
-                let b1 = self.bbox(branch, 1)?;
-                let max_dist_sq = b0.max_distance_squared(&b1);
-                if max_dist_sq < self.at_distance_sq
-                    && sqrt(max_dist_sq) - tol < sqrt(self.at_distance_sq)
-                {
-                    return Ok(false); // no answers in this branch
-                }
-                let min_dist_sq = b0.min_distance_squared(&b1);
-                if min_dist_sq > self.at_distance_sq
-                    && sqrt(min_dist_sq) + tol > sqrt(self.at_distance_sq)
-                {
-                    return Ok(false); // no answers in this branch
-                }
-                Ok(true) // may be answers
-            }
-
-            SolverOperation::ProjectedMinimize
+            SolverOperation::Maximize
+            | SolverOperation::AtDistance
+            | SolverOperation::ProjectedMinimize
             | SolverOperation::ProjectedMaximize
             | SolverOperation::ProjectedIntersect
             | SolverOperation::RotatedProjectedIntersect
-            | SolverOperation::PerspectiveIntersect => self.projected_may_contain_answers(branch),
-
-            // If we are doing a directed minimization we can use the bounding
-            // box information to eliminate additional comparisons
-            SolverOperation::DirectedMinimize
+            | SolverOperation::PerspectiveIntersect
+            | SolverOperation::DirectedMinimize
             | SolverOperation::SignedDirectedMinimize
-            | SolverOperation::DirectedMaximize => self.directed_may_contain_answers(branch),
-
-            SolverOperation::SignedPivotMinimize => {
-                // First, find projected distance from pivot pt to each center of bounding spheres.
-                // If the difference of those two distances is greater than the sum of
-                // the two radii, we can determine that no solutions will come from these two nodes.
-                let s1 = self.bbox(branch, 0)?.sphere_bound();
-                let s2 = self.bbox(branch, 1)?.sphere_bound();
-                let v0 = self.opt_vector(0)?;
-                let v1 = self.opt_vector(1)?;
-                let vec1 = v0.cross(s1.center - v1).cross(v0);
-                let vec2 = v0.cross(s2.center - v1).cross(v0);
-                let sum_radius = s1.radius + s2.radius;
-                if (vec1.length() - vec2.length()).abs() - tol > sum_radius {
-                    return Ok(false); // These two nodes can not solve this pivot minimization
-                }
-                Ok(true) // possible answers in this branch
-            }
-
-            // Doing a ray firing - minimization of intersections along a vector.
-            SolverOperation::Rayfire => self.rayfire_may_contain_answers(branch),
-
-            SolverOperation::Signed3dDirectedMinimize => {
-                let s1 = self.bbox(branch, 0)?.sphere_bound();
-                let s2 = self.bbox(branch, 1)?.sphere_bound();
-                let line_pnt = s1.center;
-                let line_vec = self.opt_vector(0)?;
-                let param = line_closest_point(line_pnt, line_vec, s2.center);
-                let cl_pnt = line_pnt + param * line_vec;
-                let dist = cl_pnt.distance(s2.center);
-                let sum_radius = s1.radius + s2.radius;
-                // If two spheres don't intersect as projected along the vector
-                // return FALSE.
-                if dist > sum_radius + tol {
-                    return Ok(false); // No answers in this branch
-                }
-
-                let vec = cl_pnt - s1.center;
-                let mut dist_to = vec.length();
-                if vec.dot(line_vec) < 0.0 {
-                    dist_to = -dist_to;
-                }
-                let min_dist = dist_to - s1.radius - s2.radius - tol;
-                if min_dist * min_dist.abs() > self.best_answer_so_far_sq {
-                    return Ok(false); // No answers in this branch
-                }
-                Ok(true) // possible answers in this branch
+            | SolverOperation::DirectedMaximize
+            | SolverOperation::SignedPivotMinimize
+            | SolverOperation::Rayfire
+            | SolverOperation::Signed3dDirectedMinimize => {
+                let b0 = self.bbox(branch, 0)?;
+                let b1 = self.bbox(branch, 1)?;
+                branch_may_contain_answers_2boxes(
+                    self.operation,
+                    tol,
+                    self.best_answer_so_far_sq,
+                    self.at_distance_sq,
+                    &self.opt_vectors,
+                    b0,
+                    b1,
+                )
             }
 
             SolverOperation::SurfaceProjectedIntersect => {
@@ -1222,218 +1154,6 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         }
     }
 
-    /// The projected-sphere tests of `BranchMayContainAnswers` for the
-    /// projected, rotated and perspective operations.
-    fn projected_may_contain_answers(&self, branch: &Branch) -> Result<bool> {
-        let tol = self.tolerance_3d;
-
-        // get Sphere bounds for the branch bboxes
-        let s1 = self.bbox(branch, 0)?.sphere_bound();
-        let s2 = self.bbox(branch, 1)?.sphere_bound();
-        let (sph1_center, sph2_center) = (s1.center, s2.center);
-        let mut sph1_radius = s1.radius;
-        let mut sph2_radius = s2.radius;
-
-        if matches!(
-            self.operation,
-            SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize
-        ) {
-            // The objective is |N x V x N| = (N . N) |P(V)|, whereas
-            // point_project_to_plane computes the unscaled orthogonal P(V).
-            // Its linear map sends a sphere of radius r inside radius r*(N.N).
-            // Compare bounds and incumbents in the same objective units.
-            let normal = self.opt_vector(0)?;
-            let scale = normal.dot(normal);
-            if scale <= 0.0 || !scale.is_finite() {
-                return Ok(true);
-            }
-            let projected = point_project_to_plane(sph2_center, sph1_center, normal);
-            let center_distance = sph1_center.distance(projected) * scale;
-            let first_radius = sph1_radius * scale + tol;
-            let second_radius = sph2_radius * scale;
-            let bound = if self.operation == SolverOperation::ProjectedMinimize {
-                center_distance - first_radius - second_radius
-            } else {
-                center_distance + first_radius + second_radius
-            };
-            if !bound.is_finite() {
-                return Ok(true);
-            }
-            let excluded = if self.operation == SolverOperation::ProjectedMinimize {
-                bound > 0.0 && bound * bound > self.best_answer_so_far_sq
-            } else {
-                bound * bound < self.best_answer_so_far_sq
-            };
-            return Ok(!excluded);
-        }
-
-        // Factor 3D tolerance by adding it to just one sphere radii.
-        sph1_radius += tol;
-
-        // project SphereCenters to common plane circles that can be quickly checked no intersections
-        let proj_pnt1;
-        let proj_pnt2;
-        if self.operation == SolverOperation::RotatedProjectedIntersect {
-            // m_cpOptVectors[1] = unitRotAxis, m_cpOptVectors[2] = unitXAxis
-            let v0 = self.opt_vector(0)?;
-            let v1 = self.opt_vector(1)?;
-            let v2 = self.opt_vector(2)?;
-
-            // rotate project Sph1 and Sph2 CenterPts to same plane
-            proj_pnt1 = sph1_center.rotate_project_point_to_plane(v0, v1, v2);
-            proj_pnt2 = sph2_center.rotate_project_point_to_plane(v0, v1, v2);
-        } else if self.operation == SolverOperation::PerspectiveIntersect {
-            // m_cpOptVectors[0] = point on view plane
-            // m_cpOptVectors[1] = unit normal to view plane
-            // m_cpOptVectors[2] = eye point
-            let v0 = self.opt_vector(0)?;
-            let v1 = self.opt_vector(1)?;
-            let v2 = self.opt_vector(2)?;
-
-            // perspective project Sph1 and Sph2 CenterPts to same plane
-            proj_pnt1 = sph1_center.perspective_project_point_to_plane(v0, v1, v2);
-            proj_pnt2 = sph2_center.perspective_project_point_to_plane(v0, v1, v2);
-
-            // spheres project to ellipses - find max radius of sphere projections
-            let eye_vec1 = sph1_center - v2;
-            let mut dir1 = eye_vec1.cross(v1).unitize_or_z(); // vec perp to eyevec and view norm
-            let mut dir2 = dir1.cross(eye_vec1).unitize_or_z(); // vec perp to eyevec in view normal plane
-            sph1_radius -= tol;
-            let new_rad1_max_sq =
-                max_projected_radius_sq(sph1_center, [dir1, dir2], sph1_radius, [v0, v1, v2]);
-
-            let eye_vec2 = sph2_center - v2;
-            dir1 = eye_vec2.cross(v1).unitize_or_z(); // vec perp to eyevec and view norm
-            dir2 = dir1.cross(eye_vec2).unitize_or_z(); // vec perp to eyevec in view normal plane
-
-            let new_rad2_max_sq =
-                max_projected_radius_sq(sph2_center, [dir1, dir2], sph2_radius, [v0, v1, v2]);
-
-            // arrive here when sProjPnt1 and sProjPnt2 are the projected centers of the spheres and
-            //   dNewRad1Max and dNewRad2Max are the maximum radii of the sphere projections onto the viewing plane
-            sph1_radius = sqrt(new_rad1_max_sq) + tol;
-            sph2_radius = sqrt(new_rad2_max_sq);
-        } else {
-            // project Sph2 CenterPt to same plane as Sph1 CenterPt
-            proj_pnt2 = point_project_to_plane(sph2_center, sph1_center, self.opt_vector(0)?);
-            proj_pnt1 = sph1_center;
-        }
-
-        // for each operation - see if spheres are properly positioned to exclude a possible solution
-        match self.operation {
-            SolverOperation::ProjectedIntersect
-            | SolverOperation::RotatedProjectedIntersect
-            | SolverOperation::PerspectiveIntersect => {
-                let min_proj_dist = proj_pnt1.distance(proj_pnt2) - sph1_radius - sph2_radius;
-                if min_proj_dist > 0.0 {
-                    return Ok(false); // No answers in this branch
-                }
-            }
-            _ => {}
-        }
-
-        // If we were unable to eliminate using above sphere tests then
-        // we just skip out here with a TRUE.
-        Ok(true) // possible answers in this branch
-    }
-
-    /// The directed (signed) minimise / maximise tests of
-    /// `BranchMayContainAnswers`.
-    fn directed_may_contain_answers(&self, branch: &Branch) -> Result<bool> {
-        // This optimization can be done by creating a plane through the
-        // center of one bounding box whose normal is perpendicular to the
-        // direction vector and seeing if the distance to the
-        // center of the other bounding box is greater than the sum of
-        // the two radii.
-        let v0 = self.opt_vector(0)?;
-        let v1 = self.opt_vector(1)?;
-        let plane_norm = v1.cross(v0);
-        let s1 = self.bbox(branch, 0)?.sphere_bound();
-        let s2 = self.bbox(branch, 1)?.sphere_bound();
-        let (sph1_cent, sph1_radius) = (s1.center, s1.radius);
-        let (sph2_cent, sph2_radius) = (s2.center, s2.radius);
-
-        let mut proj_pnt = point_project_to_plane(sph2_cent, sph1_cent, plane_norm);
-        let sum_radius = sph1_radius + sph2_radius;
-        if proj_pnt.distance_squared(sph2_cent) > sum_radius * sum_radius + EFF_ZERO_SQRT {
-            return Ok(false); // These two nodes can not solve this directed minimization
-        }
-
-        // Now take projected point and project it again up to projection plane
-        // as defined going through sSph1Center
-        proj_pnt = point_project_to_plane(proj_pnt, sph1_cent, v0);
-
-        if self.operation == SolverOperation::SignedDirectedMinimize {
-            let vec = proj_pnt - sph1_cent;
-            let mut dist = vec.length();
-            if vec.dot(v1) < 0.0 {
-                dist = -dist;
-            }
-            let min_proj_dist = dist - sph1_radius - sph2_radius;
-            if min_proj_dist * min_proj_dist.abs() > self.best_answer_so_far_sq {
-                return Ok(false); // No answers in this branch
-            }
-        }
-
-        if self.operation == SolverOperation::DirectedMinimize {
-            let min_proj_dist = proj_pnt.distance(sph1_cent) - sph1_radius - sph2_radius;
-            if min_proj_dist > 0.0 && min_proj_dist * min_proj_dist > self.best_answer_so_far_sq {
-                return Ok(false); // No answers in this branch
-            }
-        }
-
-        if self.operation == SolverOperation::DirectedMaximize {
-            let max_proj_dist = proj_pnt.distance(sph1_cent) + sph1_radius + sph2_radius;
-            if max_proj_dist * max_proj_dist < self.best_answer_so_far_sq {
-                return Ok(false); // No answers in this branch
-            }
-        }
-
-        Ok(true) // possible answers in this branch
-    }
-
-    /// The ray tests of `BranchMayContainAnswers` for
-    /// [`SolverOperation::Rayfire`].
-    fn rayfire_may_contain_answers(&self, branch: &Branch) -> Result<bool> {
-        let tol = self.tolerance_3d;
-        let line_pnt = self.bbox(branch, 0)?.min();
-        let line_vec = self.opt_vector(0)?;
-        let bbox1 = self.bbox(branch, 1)?;
-        let s1 = bbox1.sphere_bound();
-        let (sph1_cent, sph1_radius) = (s1.center, s1.radius);
-        let param = line_closest_point(line_pnt, line_vec, sph1_cent);
-        let cl_pnt = line_pnt + param * line_vec;
-        let dist = cl_pnt.distance(sph1_cent);
-        // See if sphere does not intersect the infinite line
-        if dist > sph1_radius + tol {
-            return Ok(false); // No answers in this branch
-        }
-        // See if we are on wrong side of ray start point
-        if param + sph1_radius < 0.0 {
-            return Ok(false); // No answers in this branch
-        }
-
-        // See if we are further out on the ray than the best answer so far.
-        let min_possible_ray_distance = param - sph1_radius - tol;
-        if min_possible_ray_distance > 0.0
-            && min_possible_ray_distance * min_possible_ray_distance > self.best_answer_so_far_sq
-        {
-            return Ok(false); // No answers in this branch
-        }
-        // Do some additional tests to see if the ray does not intersect with the
-        // box of the object.
-        let leng = 2.0 * (param.abs() + sph1_radius);
-        let end_pnt = line_pnt + leng * line_vec;
-        let start_pnt = line_pnt - leng * line_vec;
-        let mut ray_box = Extent3d::from_point(start_pnt);
-        ray_box.add_point(end_pnt);
-        ray_box.expand_absolute(tol);
-        if ray_box.are_disjoint(&bbox1, 0.0) {
-            return Ok(false); // No answers in this branch
-        }
-        Ok(true) // possible answers in this branch
-    }
-
     /// The box and offset-box tests of `BranchMayContainAnswers` for
     /// [`SolverOperation::SurfaceProjectedIntersect`].
     ///
@@ -1449,6 +1169,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     /// does not resolve, or span data that is not curve data; the errors of the
     /// curve-on-surface evaluations upstream would leave its first sample
     /// undefined with; [`SolidError::Unported`] from those evaluations.
+    #[inline(never)]
     pub fn surface_projected_may_contain_answers(
         &self,
         branch: &Branch,
@@ -1495,10 +1216,6 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
             return Ok(false);
         };
 
-        // Get the vector from the surface box to the 3d curve box.
-        // We'll use that to decide which surface normal (+/-) to use.
-        let diff_vec = bbox1.mid() - bbox2.mid();
-
         let tree2 = self.tree(1)?;
         let node = tree2.node(node2)?;
         if matches!(node.data, NodeData::None) {
@@ -1506,47 +1223,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         }
         let ivl2 = *tree2.curve_aux(node)?.interval();
 
-        let mut off_box = Extent3d::new();
-        // Upstream's out-parameters keep their previous value when an
-        // evaluation fails (its status is ignored).
-        let mut srf_pt: Option<Point3> = None;
-        let mut norm: Option<Vec3> = None;
-
-        let num_samples: u32 = 10;
-        let d_num_samples = f64::from(num_samples);
-        for ii in 0..=num_samples {
-            let frac = f64::from(ii) / d_num_samples;
-            let t = ivl2.evaluate(frac);
-            match cos.evaluate_point(k, t) {
-                Ok(p) => srf_pt = Some(p),
-                Err(e) if e.is_unported_or_cancelled() || srf_pt.is_none() => return Err(e),
-                Err(_) => {}
-            }
-            match cos.evaluate_surface_normal(k, t, false) {
-                Ok(eval) => norm = Some(eval.normal),
-                Err(e) if e.is_unported_or_cancelled() || norm.is_none() => return Err(e),
-                Err(_) => {}
-            }
-            let (Some(pt), Some(n)) = (srf_pt, norm.as_mut()) else {
-                return Err(null_node(OP));
-            };
-            if n.dot(diff_vec) < 0.0 {
-                *n *= -1.0;
-            }
-            let n = *n;
-
-            off_box.add_point(pt + min_dist * n);
-            off_box.add_point(pt + max_dist * n);
-        }
-
-        // Expand offset box to account for sampling.
-        off_box.expand_absolute(2.0 * tol);
-
-        if off_box.are_disjoint(&bbox1, 0.0) {
-            return Ok(false);
-        }
-
-        Ok(true) // possible answers in this branch
+        surface_projected_sample_box(k, cos, &bbox1, &bbox2, tol, min_dist, max_dist, ivl2)
     }
 
     /// `SmGlobalSolver::AreReadyForLocalSolve`: true when every node of
@@ -1609,6 +1286,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     /// [`GeomFailure`](crate::error::geom::GeomFailure) (`SM_ERR`) when no node can be subdivided;
     /// [`SolidError::InvalidInput`] for a null tree or node of `branch`, a missing optional vector or a
     /// two-tree ordering applied to a third tree.
+    #[inline(never)]
     pub fn find_best_subdivision_node(&self, branch: &Branch) -> Result<(usize, bool)> {
         const OP: &str = "geom::global_solver::GlobalSolver::find_best_subdivision_node";
         self.check_num_trees(OP)?;
@@ -1623,43 +1301,23 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         };
 
         if self.operation == SolverOperation::Rayfire {
-            // not upstream (SCX catalogue 147): the halves of the node being split, `best`'s.
-            // Upstream read tree 1's children whichever tree it split; solidcore's callers
-            // put the ray's start, a one-leaf tree, as tree 0, so `best` is always 1 there.
             let sub1 = self.child(branch, best, false)?.bbox;
             let sub2 = self.child(branch, best, true)?.bbox;
-
-            // Use mid point of box to determine which one is best choice
-            let p_mid1 = sub1.evaluate(0.5, 0.5, 0.5);
-            let p_mid2 = sub2.evaluate(0.5, 0.5, 0.5);
-
-            let line_pnt = self.bbox(branch, 0)?.min();
-            let line_vec = self.opt_vector(0)?;
-
-            let param1 = line_closest_point(line_pnt, line_vec, p_mid1);
-            let param2 = line_closest_point(line_pnt, line_vec, p_mid2);
-
-            // Swap nodes in child branches when the second is nearer
-            return Ok((best, param2 < param1));
+            let b0 = self.bbox(branch, 0)?;
+            return Ok((
+                best,
+                should_swap_children(self.operation, &self.opt_vectors, sub1, sub2, b0)?,
+            ));
         }
 
         if self.operation == SolverOperation::Signed3dDirectedMinimize {
             let other = self.bbox(branch, other_index(best)?)?;
             let sub1 = self.child(branch, best, false)?.bbox;
             let sub2 = self.child(branch, best, true)?.bbox;
-
-            // Use mid point of box to determine which one is best choice
-            let p_mid1 = sub1.evaluate(0.5, 0.5, 0.5);
-            let p_mid2 = sub2.evaluate(0.5, 0.5, 0.5);
-
-            let line_pnt = other.evaluate(0.5, 0.5, 0.5);
-            let line_vec = self.opt_vector(0)?;
-
-            let param1 = line_closest_point(line_pnt, line_vec, p_mid1);
-            let param2 = line_closest_point(line_pnt, line_vec, p_mid2);
-
-            // Swap nodes in child branches when the second is nearer
-            return Ok((best, param2 < param1));
+            return Ok((
+                best,
+                should_swap_children(self.operation, &self.opt_vectors, sub1, sub2, other)?,
+            ));
         }
 
         if self.num_trees == 1 {
@@ -1678,20 +1336,10 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
             let other = self.bbox(branch, other_index(best)?)?;
             let sub1 = self.child(branch, best, false)?.bbox;
             let sub2 = self.child(branch, best, true)?.bbox;
-
-            // Use mid point of box to determine which one is best choice
-            let p_mid1 = sub1.evaluate(0.5, 0.5, 0.5);
-            let p_mid2 = sub2.evaluate(0.5, 0.5, 0.5);
-            let p_other = other.evaluate(0.5, 0.5, 0.5);
-            let v1 = p_mid1 - p_other;
-            let v2 = p_mid2 - p_other;
-            // Swap nodes in child branches when the second is the better choice
-            let swap = if minimize {
-                v2.length_squared() < v1.length_squared()
-            } else {
-                v2.length_squared() > v1.length_squared()
-            };
-            return Ok((best, swap));
+            return Ok((
+                best,
+                should_swap_children(self.operation, &self.opt_vectors, sub1, sub2, other)?,
+            ));
         }
 
         Ok((best, false))
@@ -1744,6 +1392,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     /// # Errors
     ///
     /// As [`GlobalSolver::identical_solutions`].
+    #[inline(never)]
     pub fn identical_solutions_in(
         &self,
         sol1: &Solution<O>,
@@ -1816,6 +1465,575 @@ impl<O: SolutionObject> Default for GlobalSolver<'_, O> {
     }
 }
 
+/// Non-generic optional-vector lookup shared by outlined box tests.
+fn opt_vec(opt_vectors: &[Vec3], index: usize) -> Result<Vec3> {
+    opt_vectors
+        .get(index)
+        .copied()
+        .ok_or(SolidError::InvalidInput {
+            operation: "geom::global_solver::GlobalSolver::opt_vector",
+            reason: "optional solver vector index out of range",
+        })
+}
+
+/// Non-generic two-box culling for operations beyond `Intersect` and `Minimize`.
+#[inline(never)]
+fn branch_may_contain_answers_2boxes(
+    operation: SolverOperation,
+    tol: f64,
+    best_answer_so_far_sq: f64,
+    at_distance_sq: f64,
+    opt_vectors: &[Vec3],
+    b0: Extent3d,
+    b1: Extent3d,
+) -> Result<bool> {
+    match operation {
+        SolverOperation::Maximize => {
+            let max_dist_sq = b0.max_distance_squared(&b1);
+            if max_dist_sq < best_answer_so_far_sq
+                && sqrt(max_dist_sq) + tol < sqrt(best_answer_so_far_sq)
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        SolverOperation::AtDistance => {
+            let max_dist_sq = b0.max_distance_squared(&b1);
+            if max_dist_sq < at_distance_sq && sqrt(max_dist_sq) - tol < sqrt(at_distance_sq) {
+                return Ok(false);
+            }
+            let min_dist_sq = b0.min_distance_squared(&b1);
+            if min_dist_sq > at_distance_sq && sqrt(min_dist_sq) + tol > sqrt(at_distance_sq) {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        SolverOperation::ProjectedMinimize
+        | SolverOperation::ProjectedMaximize
+        | SolverOperation::ProjectedIntersect
+        | SolverOperation::RotatedProjectedIntersect
+        | SolverOperation::PerspectiveIntersect => projected_may_contain_answers_boxes(
+            operation,
+            tol,
+            best_answer_so_far_sq,
+            opt_vectors,
+            b0,
+            b1,
+        ),
+        SolverOperation::DirectedMinimize
+        | SolverOperation::SignedDirectedMinimize
+        | SolverOperation::DirectedMaximize => directed_may_contain_answers_boxes(
+            operation,
+            best_answer_so_far_sq,
+            opt_vectors,
+            b0,
+            b1,
+        ),
+        SolverOperation::SignedPivotMinimize => {
+            let s1 = b0.sphere_bound();
+            let s2 = b1.sphere_bound();
+            let v0 = opt_vec(opt_vectors, 0)?;
+            let v1 = opt_vec(opt_vectors, 1)?;
+            let vec1 = v0.cross(s1.center - v1).cross(v0);
+            let vec2 = v0.cross(s2.center - v1).cross(v0);
+            let sum_radius = s1.radius + s2.radius;
+            if (vec1.length() - vec2.length()).abs() - tol > sum_radius {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        SolverOperation::Rayfire => {
+            rayfire_may_contain_answers_boxes(tol, best_answer_so_far_sq, opt_vectors, b0, b1)
+        }
+        SolverOperation::Signed3dDirectedMinimize => {
+            let s1 = b0.sphere_bound();
+            let s2 = b1.sphere_bound();
+            let line_pnt = s1.center;
+            let line_vec = opt_vec(opt_vectors, 0)?;
+            let param = line_closest_point(line_pnt, line_vec, s2.center);
+            let cl_pnt = line_pnt + param * line_vec;
+            let dist = cl_pnt.distance(s2.center);
+            let sum_radius = s1.radius + s2.radius;
+            if dist > sum_radius + tol {
+                return Ok(false);
+            }
+            let vec = cl_pnt - s1.center;
+            let mut dist_to = vec.length();
+            if vec.dot(line_vec) < 0.0 {
+                dist_to = -dist_to;
+            }
+            let min_dist = dist_to - s1.radius - s2.radius - tol;
+            if min_dist * min_dist.abs() > best_answer_so_far_sq {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn projected_may_contain_answers_boxes(
+    operation: SolverOperation,
+    tol: f64,
+    best_answer_so_far_sq: f64,
+    opt_vectors: &[Vec3],
+    b0: Extent3d,
+    b1: Extent3d,
+) -> Result<bool> {
+    let s1 = b0.sphere_bound();
+    let s2 = b1.sphere_bound();
+    let (sph1_center, sph2_center) = (s1.center, s2.center);
+    let mut sph1_radius = s1.radius;
+    let mut sph2_radius = s2.radius;
+
+    if matches!(
+        operation,
+        SolverOperation::ProjectedMinimize | SolverOperation::ProjectedMaximize
+    ) {
+        let normal = opt_vec(opt_vectors, 0)?;
+        let scale = normal.dot(normal);
+        if scale <= 0.0 || !scale.is_finite() {
+            return Ok(true);
+        }
+        let projected = point_project_to_plane(sph2_center, sph1_center, normal);
+        let center_distance = sph1_center.distance(projected) * scale;
+        let first_radius = sph1_radius * scale + tol;
+        let second_radius = sph2_radius * scale;
+        let bound = if operation == SolverOperation::ProjectedMinimize {
+            center_distance - first_radius - second_radius
+        } else {
+            center_distance + first_radius + second_radius
+        };
+        if !bound.is_finite() {
+            return Ok(true);
+        }
+        let excluded = if operation == SolverOperation::ProjectedMinimize {
+            bound > 0.0 && bound * bound > best_answer_so_far_sq
+        } else {
+            bound * bound < best_answer_so_far_sq
+        };
+        return Ok(!excluded);
+    }
+
+    sph1_radius += tol;
+
+    let proj_pnt1;
+    let proj_pnt2;
+    if operation == SolverOperation::RotatedProjectedIntersect {
+        let v0 = opt_vec(opt_vectors, 0)?;
+        let v1 = opt_vec(opt_vectors, 1)?;
+        let v2 = opt_vec(opt_vectors, 2)?;
+        proj_pnt1 = sph1_center.rotate_project_point_to_plane(v0, v1, v2);
+        proj_pnt2 = sph2_center.rotate_project_point_to_plane(v0, v1, v2);
+    } else if operation == SolverOperation::PerspectiveIntersect {
+        let v0 = opt_vec(opt_vectors, 0)?;
+        let v1 = opt_vec(opt_vectors, 1)?;
+        let v2 = opt_vec(opt_vectors, 2)?;
+        proj_pnt1 = sph1_center.perspective_project_point_to_plane(v0, v1, v2);
+        proj_pnt2 = sph2_center.perspective_project_point_to_plane(v0, v1, v2);
+
+        let eye_vec1 = sph1_center - v2;
+        let mut dir1 = eye_vec1.cross(v1).unitize_or_z();
+        let mut dir2 = dir1.cross(eye_vec1).unitize_or_z();
+        sph1_radius -= tol;
+        let new_rad1_max_sq =
+            max_projected_radius_sq(sph1_center, [dir1, dir2], sph1_radius, [v0, v1, v2]);
+
+        let eye_vec2 = sph2_center - v2;
+        dir1 = eye_vec2.cross(v1).unitize_or_z();
+        dir2 = dir1.cross(eye_vec2).unitize_or_z();
+        let new_rad2_max_sq =
+            max_projected_radius_sq(sph2_center, [dir1, dir2], sph2_radius, [v0, v1, v2]);
+
+        sph1_radius = sqrt(new_rad1_max_sq) + tol;
+        sph2_radius = sqrt(new_rad2_max_sq);
+    } else {
+        proj_pnt2 = point_project_to_plane(sph2_center, sph1_center, opt_vec(opt_vectors, 0)?);
+        proj_pnt1 = sph1_center;
+    }
+
+    match operation {
+        SolverOperation::ProjectedIntersect
+        | SolverOperation::RotatedProjectedIntersect
+        | SolverOperation::PerspectiveIntersect => {
+            let min_proj_dist = proj_pnt1.distance(proj_pnt2) - sph1_radius - sph2_radius;
+            if min_proj_dist > 0.0 {
+                return Ok(false);
+            }
+        }
+        _ => {}
+    }
+
+    Ok(true)
+}
+
+fn directed_may_contain_answers_boxes(
+    operation: SolverOperation,
+    best_answer_so_far_sq: f64,
+    opt_vectors: &[Vec3],
+    b0: Extent3d,
+    b1: Extent3d,
+) -> Result<bool> {
+    let v0 = opt_vec(opt_vectors, 0)?;
+    let v1 = opt_vec(opt_vectors, 1)?;
+    let plane_norm = v1.cross(v0);
+    let s1 = b0.sphere_bound();
+    let s2 = b1.sphere_bound();
+    let (sph1_cent, sph1_radius) = (s1.center, s1.radius);
+    let (sph2_cent, sph2_radius) = (s2.center, s2.radius);
+
+    let mut proj_pnt = point_project_to_plane(sph2_cent, sph1_cent, plane_norm);
+    let sum_radius = sph1_radius + sph2_radius;
+    if proj_pnt.distance_squared(sph2_cent) > sum_radius * sum_radius + EFF_ZERO_SQRT {
+        return Ok(false);
+    }
+
+    proj_pnt = point_project_to_plane(proj_pnt, sph1_cent, v0);
+
+    if operation == SolverOperation::SignedDirectedMinimize {
+        let vec = proj_pnt - sph1_cent;
+        let mut dist = vec.length();
+        if vec.dot(v1) < 0.0 {
+            dist = -dist;
+        }
+        let min_proj_dist = dist - sph1_radius - sph2_radius;
+        if min_proj_dist * min_proj_dist.abs() > best_answer_so_far_sq {
+            return Ok(false);
+        }
+    }
+
+    if operation == SolverOperation::DirectedMinimize {
+        let min_proj_dist = proj_pnt.distance(sph1_cent) - sph1_radius - sph2_radius;
+        if min_proj_dist > 0.0 && min_proj_dist * min_proj_dist > best_answer_so_far_sq {
+            return Ok(false);
+        }
+    }
+
+    if operation == SolverOperation::DirectedMaximize {
+        let max_proj_dist = proj_pnt.distance(sph1_cent) + sph1_radius + sph2_radius;
+        if max_proj_dist * max_proj_dist < best_answer_so_far_sq {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+fn rayfire_may_contain_answers_boxes(
+    tol: f64,
+    best_answer_so_far_sq: f64,
+    opt_vectors: &[Vec3],
+    b0: Extent3d,
+    bbox1: Extent3d,
+) -> Result<bool> {
+    let line_pnt = b0.min();
+    let line_vec = opt_vec(opt_vectors, 0)?;
+    let s1 = bbox1.sphere_bound();
+    let (sph1_cent, sph1_radius) = (s1.center, s1.radius);
+    let param = line_closest_point(line_pnt, line_vec, sph1_cent);
+    let cl_pnt = line_pnt + param * line_vec;
+    let dist = cl_pnt.distance(sph1_cent);
+    if dist > sph1_radius + tol {
+        return Ok(false);
+    }
+    if param + sph1_radius < 0.0 {
+        return Ok(false);
+    }
+    let min_possible_ray_distance = param - sph1_radius - tol;
+    if min_possible_ray_distance > 0.0
+        && min_possible_ray_distance * min_possible_ray_distance > best_answer_so_far_sq
+    {
+        return Ok(false);
+    }
+    let leng = 2.0 * (param.abs() + sph1_radius);
+    let end_pnt = line_pnt + leng * line_vec;
+    let start_pnt = line_pnt - leng * line_vec;
+    let mut ray_box = Extent3d::from_point(start_pnt);
+    ray_box.add_point(end_pnt);
+    ray_box.expand_absolute(tol);
+    if ray_box.are_disjoint(&bbox1, 0.0) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn surface_projected_sample_box(
+    k: &Kernel,
+    cos: &CrvOnSurf,
+    bbox1: &Extent3d,
+    bbox2: &Extent3d,
+    tol: f64,
+    min_dist: f64,
+    max_dist: f64,
+    ivl2: crate::geom::extent1d::Extent1d,
+) -> Result<bool> {
+    const OP: &str = "geom::global_solver::GlobalSolver::branch_may_contain_answers";
+    let diff_vec = bbox1.mid() - bbox2.mid();
+    let mut off_box = Extent3d::new();
+    let mut srf_pt: Option<Point3> = None;
+    let mut norm: Option<Vec3> = None;
+
+    let num_samples: u32 = 10;
+    let d_num_samples = f64::from(num_samples);
+    for ii in 0..=num_samples {
+        let frac = f64::from(ii) / d_num_samples;
+        let t = ivl2.evaluate(frac);
+        match cos.evaluate_point(k, t) {
+            Ok(p) => srf_pt = Some(p),
+            Err(e) if e.is_unported_or_cancelled() || srf_pt.is_none() => return Err(e),
+            Err(_) => {}
+        }
+        match cos.evaluate_surface_normal(k, t, false) {
+            Ok(eval) => norm = Some(eval.normal),
+            Err(e) if e.is_unported_or_cancelled() || norm.is_none() => return Err(e),
+            Err(_) => {}
+        }
+        let (Some(pt), Some(n)) = (srf_pt, norm.as_mut()) else {
+            return Err(null_node(OP));
+        };
+        if n.dot(diff_vec) < 0.0 {
+            *n *= -1.0;
+        }
+        let n = *n;
+
+        off_box.add_point(pt + min_dist * n);
+        off_box.add_point(pt + max_dist * n);
+    }
+
+    off_box.expand_absolute(2.0 * tol);
+
+    if off_box.are_disjoint(bbox1, 0.0) {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+#[inline(never)]
+fn should_swap_children(
+    operation: SolverOperation,
+    opt_vectors: &[Vec3],
+    sub1: Extent3d,
+    sub2: Extent3d,
+    other: Extent3d,
+) -> Result<bool> {
+    let p_mid1 = sub1.evaluate(0.5, 0.5, 0.5);
+    let p_mid2 = sub2.evaluate(0.5, 0.5, 0.5);
+    if operation == SolverOperation::Rayfire {
+        let line_pnt = other.min();
+        let line_vec = opt_vec(opt_vectors, 0)?;
+        let param1 = line_closest_point(line_pnt, line_vec, p_mid1);
+        let param2 = line_closest_point(line_pnt, line_vec, p_mid2);
+        return Ok(param2 < param1);
+    }
+    if operation == SolverOperation::Signed3dDirectedMinimize {
+        let line_pnt = other.evaluate(0.5, 0.5, 0.5);
+        let line_vec = opt_vec(opt_vectors, 0)?;
+        let param1 = line_closest_point(line_pnt, line_vec, p_mid1);
+        let param2 = line_closest_point(line_pnt, line_vec, p_mid2);
+        return Ok(param2 < param1);
+    }
+    let p_other = other.evaluate(0.5, 0.5, 0.5);
+    let v1 = p_mid1 - p_other;
+    let v2 = p_mid2 - p_other;
+    let minimize = matches!(
+        operation,
+        SolverOperation::Minimize
+            | SolverOperation::DirectedMinimize
+            | SolverOperation::SignedDirectedMinimize
+            | SolverOperation::ProjectedMinimize
+    );
+    Ok(if minimize {
+        v2.length_squared() < v1.length_squared()
+    } else {
+        v2.length_squared() > v1.length_squared()
+    })
+}
+
+fn classify_operation(operation: SolverOperation) -> (bool, OperationCategory) {
+    let projected = matches!(
+        operation,
+        SolverOperation::SignedDirectedMinimize
+            | SolverOperation::DirectedMinimize
+            | SolverOperation::ProjectedMinimize
+            | SolverOperation::SignedAngleMinimize
+            | SolverOperation::DirectedMaximize
+            | SolverOperation::ProjectedMaximize
+            | SolverOperation::SignedPivotMinimize
+            | SolverOperation::Signed3dDirectedMaximize
+    );
+    let category = match operation {
+        SolverOperation::DirectedMinimize
+        | SolverOperation::ProjectedMinimize
+        | SolverOperation::Minimize
+        | SolverOperation::AngleMinimize
+        | SolverOperation::Rayfire => OperationCategory::Minimize,
+
+        SolverOperation::DirectedMaximize
+        | SolverOperation::ProjectedMaximize
+        | SolverOperation::Maximize => OperationCategory::Maximize,
+
+        SolverOperation::SignedDirectedMinimize
+        | SolverOperation::SignedAngleMinimize
+        | SolverOperation::SignedPivotMinimize
+        | SolverOperation::Signed3dDirectedMinimize
+        | SolverOperation::Signed3dDirectedMaximize => OperationCategory::Signed,
+
+        _ => OperationCategory::Other,
+    };
+    (projected, category)
+}
+
+/// Updates `best_answer_so_far_sq` when `sol_value` improves it, returning `false` when the
+/// solution is culled as farther than `tol` from the best answer.
+#[inline(never)]
+fn check_best_answer(
+    category: OperationCategory,
+    op: SolverOperation,
+    tol: f64,
+    sol_value: f64,
+    best_answer_so_far_sq: &mut f64,
+) -> bool {
+    let this_sol_sq = sol_value * sol_value;
+    let mut better_than_best = false;
+    let mut far_from_best = false;
+    let best_so_far = sqrt(best_answer_so_far_sq.abs());
+
+    if category == OperationCategory::Signed {
+        let sgn = if sol_value >= 0.0 { 1.0 } else { -1.0 };
+        better_than_best = (sgn * this_sol_sq) < *best_answer_so_far_sq;
+        let sign = if *best_answer_so_far_sq < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let best_ans_with_tol = sign * best_so_far + tol;
+        far_from_best = sol_value > best_ans_with_tol;
+    }
+
+    if better_than_best {
+        *best_answer_so_far_sq = this_sol_sq;
+    } else if far_from_best {
+        return false;
+    }
+
+    match op {
+        SolverOperation::Minimize
+        | SolverOperation::DirectedMinimize
+        | SolverOperation::ProjectedMinimize
+        | SolverOperation::Rayfire => {
+            better_than_best = this_sol_sq < *best_answer_so_far_sq;
+            let best_ans_with_tol = best_so_far + tol;
+            far_from_best = sol_value > best_ans_with_tol;
+        }
+        SolverOperation::Maximize
+        | SolverOperation::DirectedMaximize
+        | SolverOperation::ProjectedMaximize => {
+            better_than_best = this_sol_sq > *best_answer_so_far_sq;
+            let best_ans_with_tol = best_so_far - tol;
+            far_from_best = sol_value < best_ans_with_tol;
+        }
+        _ => {}
+    }
+
+    if better_than_best {
+        *best_answer_so_far_sq = this_sol_sq;
+    } else if far_from_best {
+        return false;
+    }
+
+    true
+}
+
+/// Non-generic sort-order comparison used by [`GlobalSolve::add_sorted_solution`].
+#[inline(never)]
+fn sorted_insert_before(
+    sort_key: SortKey,
+    op: SolverOperation,
+    test_type: SolutionType,
+    test_num_variables: usize,
+    test_start: &crate::geom::solution_array::SolutionEnd,
+    sol_start: &crate::geom::solution_array::SolutionEnd,
+) -> Result<bool> {
+    let mut found_place = false;
+    let mut by_parameters = false;
+    match sort_key {
+        SortKey::BySolutionValue => {
+            if op.is_plain_maximize() {
+                if test_start.solution_value < sol_start.solution_value {
+                    found_place = true;
+                }
+            } else if test_start.solution_value > sol_start.solution_value {
+                found_place = true;
+            }
+        }
+        SortKey::ByFirstTwoParameters => {
+            if test_start.param(0)? > sol_start.param(0)?
+                && test_start.param(1)? > sol_start.param(1)?
+            {
+                found_place = true;
+            }
+        }
+        SortKey::ByFirstParameter => {
+            let t0 = test_start.param(0)?;
+            let s0 = sol_start.param(0)?;
+            if t0 > s0 {
+                found_place = true;
+            }
+            let scale = (1.0 + t0) * EFF_ZERO;
+            if (t0 - s0).abs() < scale && test_type == SolutionType::RangeOfValues {
+                found_place = true;
+            }
+        }
+        SortKey::ByValueWithParameter => {
+            if is_zero(test_start.solution_value - sol_start.solution_value) {
+                by_parameters = true;
+            } else if op.is_plain_maximize() {
+                if test_start.solution_value < sol_start.solution_value {
+                    found_place = true;
+                }
+            } else if test_start.solution_value > sol_start.solution_value {
+                found_place = true;
+            }
+        }
+        SortKey::ByAllParameters => by_parameters = true,
+    }
+
+    if by_parameters {
+        let mut found_one = false;
+        for j in 0..test_num_variables {
+            let tj = test_start.param(j)?;
+            let sj = sol_start.param(j)?;
+            if !found_one {
+                if tj > sj {
+                    found_one = true;
+                    found_place = true;
+                } else if tj < sj {
+                    found_one = true;
+                    found_place = false;
+                }
+            }
+            let scale = (1.0 + tj) * EFF_ZERO_SQRT;
+            if (tj - sj).abs() > scale {
+                break;
+            }
+            if j + 1 < test_num_variables {
+                let tn = test_start.param(j + 1)?;
+                let sn = sol_start.param(j + 1)?;
+                let scale = (1.0 + tn) * EFF_ZERO_SQRT;
+                if (tn - sn).abs() > scale {
+                    found_place = tn > sn;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(found_place)
+}
+
 /// `1 - index` of a two-tree branch; upstream wraps around (and then reads
 /// out of bounds) for index 2.
 fn other_index(index: usize) -> Result<usize> {
@@ -1858,6 +2076,13 @@ where
     O: SolutionObject + 't,
     S: GlobalSolve<'t, O> + ?Sized,
 {
+    subdivide_dyn(solver.as_global_solve(), original)
+}
+
+fn subdivide_dyn<'t, O: SolutionObject + 't>(
+    solver: &dyn GlobalSolve<'t, O>,
+    original: &Branch,
+) -> Result<(Branch, Branch)> {
     let (best, swap_traversal_order) = solver.find_best_subdivision_node(original)?;
     let base = solver.solver();
     base.check_num_trees("geom::global_solver::subdivide")?;
@@ -2033,6 +2258,13 @@ where
     O: SolutionObject + 't,
     S: GlobalSolve<'t, O> + ?Sized,
 {
+    solve_branch_dyn(solver.as_global_solve_mut(), branch)
+}
+
+fn solve_branch_dyn<'t, O: SolutionObject + 't>(
+    solver: &mut dyn GlobalSolve<'t, O>,
+    branch: &Branch,
+) -> Result<()> {
     // Actual visits, not node counts: a DAG may revisit a shared subtree.
     // Branch records256 + bounded cull/readiness/ranking/copy/dispatch slots64.
     solver
@@ -2046,7 +2278,7 @@ where
         ));
     }
     solver.solver_mut().solve_depth = depth + 1;
-    let result = solve_branch_body(solver, branch);
+    let result = solve_branch_body_dyn(solver, branch);
     solver.solver_mut().solve_depth = depth;
     result
 }
@@ -2078,11 +2310,10 @@ where
 }
 
 /// The body of [`solve_branch`] at one nesting level.
-fn solve_branch_body<'t, O, S>(solver: &mut S, branch: &Branch) -> Result<()>
-where
-    O: SolutionObject + 't,
-    S: GlobalSolve<'t, O> + ?Sized,
-{
+fn solve_branch_body_dyn<'t, O: SolutionObject + 't>(
+    solver: &mut dyn GlobalSolve<'t, O>,
+    branch: &Branch,
+) -> Result<()> {
     // (not upstream) bound the work: see MAX_SOLVE_BRANCHES
     let s = solver.solver_mut();
     s.branches_visited += 1;
@@ -2159,18 +2390,13 @@ struct Compared<O> {
 
 /// The duplicate and order rules of `AddSortedSolution` between the new
 /// `solution` and the held `test`.
-fn compare_sorted<'t, O, S>(
-    solver: &S,
+fn compare_sorted<'t, O: SolutionObject + 't>(
+    solver: &dyn GlobalSolve<'t, O>,
     solution: &Solution<O>,
     test: &Solution<O>,
     sort_key: SortKey,
-) -> Result<Compared<O>>
-where
-    O: SolutionObject + 't,
-    S: GlobalSolve<'t, O> + ?Sized,
-{
+) -> Result<Compared<O>> {
     let op = solver.solver().operation;
-    let mut found_place = false;
 
     // don't add duplicate solutions (SolValues within ZeroSqrt and ParamValues within ScaledZero)
     let (pair, preferred) = solver.identical_solutions(solution, test)?;
@@ -2197,114 +2423,18 @@ where
         });
     }
 
-    let mut by_parameters = false;
-    match sort_key {
-        SortKey::BySolutionValue => {
-            if op.is_plain_maximize() {
-                // Best answer is biggest
-                if test.start.solution_value < solution.start.solution_value {
-                    found_place = true;
-                }
-            } else if test.start.solution_value > solution.start.solution_value {
-                // Best answer is the smallest
-                found_place = true;
-            }
-        }
-
-        SortKey::ByFirstTwoParameters => {
-            if test.start.param(0)? > solution.start.param(0)?
-                && test.start.param(1)? > solution.start.param(1)?
-            {
-                found_place = true;
-            }
-        }
-
-        SortKey::ByFirstParameter => {
-            let t0 = test.start.param(0)?;
-            let s0 = solution.start.param(0)?;
-            if t0 > s0 {
-                found_place = true;
-            }
-
-            // Do additional sorting based on intervals not just start and end values
-            // This should put single values in front of intervals with same start
-            // This will help us to process closed curves better
-            let scale = (1.0 + t0) * EFF_ZERO;
-            if (t0 - s0).abs() < scale && test.solution_type == SolutionType::RangeOfValues {
-                found_place = true;
-            }
-        }
-
-        SortKey::ByValueWithParameter => {
-            // when values are different - sort by value else sort by parameter
-            if is_zero(test.start.solution_value - solution.start.solution_value) {
-                // else fall through to next case and sort by parameters
-                by_parameters = true;
-            } else if op.is_plain_maximize() {
-                // Best answer is biggest
-                if test.start.solution_value < solution.start.solution_value {
-                    found_place = true;
-                }
-            } else if test.start.solution_value > solution.start.solution_value {
-                // best answer is smallest
-                found_place = true;
-            }
-        }
-
-        SortKey::ByAllParameters => by_parameters = true,
-    }
-
-    if by_parameters {
-        // The following should sort consecutive things together even if there
-        // is tangency and periodic cases.  Basically it says that if a tie
-        // exists then look at the next parameter to settle the deal.
-        let mut found_one = false;
-        for j in 0..test.num_variables {
-            let tj = test.start.param(j)?;
-            let sj = solution.start.param(j)?;
-            // Take default answer for this parameter
-            if !found_one {
-                // keep first answer
-                if tj > sj {
-                    found_one = true;
-                    found_place = true;
-                } else if tj < sj {
-                    found_one = true;
-                    found_place = false;
-                }
-            }
-
-            // This tol is bigger than the IdenticalSolutions() tolerance.
-            let scale = (1.0 + tj) * EFF_ZERO_SQRT;
-            if (tj - sj).abs() > scale {
-                // If answers are close to being same continue looking until you find
-                // an answer with acceptable deviation or until we have compared all of them
-                break;
-            }
-
-            // If we make it here then we have a tie so far.
-            // Look to see if the next one exists differentiates the answers
-            if j + 1 < test.num_variables {
-                let tn = test.start.param(j + 1)?;
-                let sn = solution.start.param(j + 1)?;
-                let scale = (1.0 + tn) * EFF_ZERO_SQRT;
-                if (tn - sn).abs() > scale {
-                    if tn > sn {
-                        // answer differentiates and should be inserted
-                        found_place = true;
-                    } else {
-                        // answer differentiates and should not be inserted
-                        found_place = false;
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    let before = sorted_insert_before(
+        sort_key,
+        op,
+        test.solution_type,
+        test.num_variables,
+        &test.start,
+        &solution.start,
+    )?;
 
     Ok(Compared {
         merged: None,
-        before: found_place,
+        before,
     })
 }
 
@@ -2435,16 +2565,12 @@ impl<O: SolutionObject> SortedRun<O> {
 /// largest key is that low is skipped, with twice the width for the rounding of
 /// the subtraction. This reads nothing from the list's order. The other keys
 /// compare every solution.
-fn add_to_run<'t, O, S>(
-    solver: &S,
+fn add_to_run<'t, O: SolutionObject + 't>(
+    solver: &dyn GlobalSolve<'t, O>,
     run: &mut SortedRun<O>,
     solution: &Solution<O>,
     sort_key: SortKey,
-) -> Result<()>
-where
-    O: SolutionObject + 't,
-    S: GlobalSolve<'t, O> + ?Sized,
-{
+) -> Result<()> {
     let floor = match sort_key {
         SortKey::BySolutionValue | SortKey::ByValueWithParameter => {
             run.key(solution) - 2.0 * EFF_ZERO_SQRT
@@ -2511,11 +2637,213 @@ where
     Ok(())
 }
 
+fn solve_it_dyn<'t, O: SolutionObject + 't>(
+    solver: &mut dyn GlobalSolve<'t, O>,
+    request: &SolveRequest<'_>,
+    solutions: &mut SolutionArray<O>,
+) -> Result<()> {
+    const OP: &str = "geom::global_solver::GlobalSolve::solve_it";
+    let SolveRequest {
+        operation,
+        solution_requested,
+        tolerance_3d,
+        best_answer_so_far_sq,
+        opt_vectors,
+    } = *request;
+    let s = solver.solver_mut();
+    s.reserve_proof_setup(
+        operation,
+        solution_requested,
+        opt_vectors.len(),
+        solutions.len(),
+    )?;
+
+    let (projected, category) = classify_operation(operation);
+    s.projected_operation = projected;
+    s.category = category;
+
+    s.operation = operation;
+    s.solution_requested = solution_requested;
+    s.best_answer_so_far_sq = best_answer_so_far_sq;
+    s.opt_vectors = opt_vectors.to_vec();
+    s.tolerance_3d = tolerance_3d;
+
+    if s.best_answer_so_far_sq == BIG_DOUBLE && s.category == OperationCategory::Maximize {
+        s.best_answer_so_far_sq = 0.0;
+    }
+
+    s.check_num_trees(OP)?;
+    let mut start_branch: Branch = [None; MAX_SOLVER_TREES];
+    for (i, slot) in start_branch.iter_mut().enumerate().take(s.num_trees) {
+        *slot = Some(s.tree(i)?.top_node().ok_or_else(|| null_node(OP))?);
+    }
+
+    s.check_solve_depth(&start_branch)?;
+
+    std::mem::swap(&mut s.solutions, solutions);
+    s.branches_visited = 0;
+    let result = solver.solve_branch(&start_branch);
+    std::mem::swap(&mut solver.solver_mut().solutions, solutions);
+    result
+}
+
+fn add_sorted_solution_dyn<'t, O: SolutionObject + 't>(
+    solver: &mut dyn GlobalSolve<'t, O>,
+    solution: &Solution<O>,
+    sort_key: SortKey,
+    combine_contiguous_ranges: bool,
+) -> Result<()> {
+    solver.solver().charge_proof(
+        Some(1),
+        "geom::global_solver::GlobalSolve::add_sorted_solution",
+    )?;
+    if solution.start.solution_value == BIG_DOUBLE {
+        return Ok(());
+    }
+    solver.solver().reserve_proof_single_add(solution)?;
+
+    let s = solver.solver_mut();
+    let op = s.operation;
+    let tol = s.tolerance_3d;
+    let category = s.category;
+    if !check_best_answer(
+        category,
+        op,
+        tol,
+        solution.start.solution_value,
+        &mut s.best_answer_so_far_sq,
+    ) {
+        return Ok(());
+    }
+
+    // a long list is held in chunks while its solve runs ([`SortedRun`])
+    if let Some(mut run) = solver.sorted_run().and_then(Option::take) {
+        if run.len == 0 && solver.solver().solutions.len() >= RUN_FROM {
+            let s = solver.solver_mut();
+            let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
+            run.fill(s.solutions.as_slice(), sign);
+            s.solutions.set_size(0);
+        }
+        let chunked = run.len > 0;
+        let result = if chunked {
+            add_to_run(solver, &mut run, solution, sort_key)
+        } else {
+            Ok(())
+        };
+        // below this the ranges are combined again, on the flat list
+        if run.len < COMBINE_BELOW {
+            run.drain_into(&mut solver.solver_mut().solutions);
+        }
+        if let Some(slot) = solver.sorted_run() {
+            *slot = Some(run);
+        }
+        if chunked {
+            return result;
+        }
+    }
+
+    let mut found_place = false;
+    let mut insertion_index = solver.solver().solutions.len();
+    let num_sols = solver.solver().solutions.len();
+    for ii in 0..num_sols {
+        let test = solver.solver().solutions.at(ii)?;
+        let compared = compare_sorted(solver, solution, test, sort_key)?;
+        if let Some(kept) = compared.merged {
+            solver.solver_mut().solutions.set_at(ii, &kept)?;
+            return Ok(());
+        }
+        if compared.before {
+            insertion_index = ii;
+            found_place = true;
+            break;
+        }
+    }
+
+    let s = solver.solver_mut();
+    if found_place {
+        s.solutions.insert_at(insertion_index, solution, 1);
+    } else {
+        s.solutions.add(solution);
+    }
+
+    let mut done = false;
+    while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
+        done = true;
+        let mut k = 0;
+        while k + 1 < s.solutions.len() {
+            let mut j = k + 1;
+            while j < s.solutions.len() {
+                let (min, max) = s.solutions.pair_mut(k, j)?;
+                let combined = combine_min_max(op, min, max, combine_contiguous_ranges)?;
+                if let Some(combined) = combined {
+                    s.solutions.set_at(k, &combined)?;
+                    s.solutions.remove_at(j, 1);
+                    done = false;
+                    break;
+                }
+                j += 1;
+            }
+            if !done {
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    if s.solution_requested == SolutionRequested::Single {
+        s.solutions.set_size(1);
+    }
+
+    if keeps_only_best(op) {
+        let first = s.solutions.get_at(0)?;
+        let mut last_index = s.solutions.len().saturating_sub(1);
+        let mut this_tol = tol;
+        if op == SolverOperation::Rayfire {
+            let last = s.solutions.get_at(last_index)?;
+            let first_tol = first.object_tolerance_with(0, |o| solver.object_zone_tol_3d(o))?;
+            let last_tol = last.object_tolerance_with(0, |o| solver.object_zone_tol_3d(o))?;
+            this_tol = max2(tol, first_tol + last_tol);
+        }
+        let s = solver.solver_mut();
+        while s.solutions.len() > 1
+            && (first.start.solution_value - s.solutions.get_at(last_index)?.start.solution_value)
+                .abs()
+                > this_tol
+        {
+            s.solutions.set_size(s.solutions.len() - 1);
+            last_index = s.solutions.len() - 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Erasure supertrait for [`GlobalSolve`] so its provided methods share one monomorphization per
+/// solution-handle type `O` across all concrete solvers.
+#[doc(hidden)]
+pub trait AsGlobalSolve<'t, O: SolutionObject + 't> {
+    /// Views `self` as a [`GlobalSolve`] trait object.
+    fn as_global_solve(&self) -> &dyn GlobalSolve<'t, O>;
+
+    /// Views `self` mutably as a [`GlobalSolve`] trait object.
+    fn as_global_solve_mut(&mut self) -> &mut dyn GlobalSolve<'t, O>;
+}
+
+impl<'t, O: SolutionObject + 't, S: GlobalSolve<'t, O>> AsGlobalSolve<'t, O> for S {
+    fn as_global_solve(&self) -> &dyn GlobalSolve<'t, O> {
+        self
+    }
+
+    fn as_global_solve_mut(&mut self) -> &mut dyn GlobalSolve<'t, O> {
+        self
+    }
+}
+
 /// The overridable interface of a global solver (the virtual methods of
 /// `SmGlobalSolver`). Implementors expose their [`GlobalSolver`] state and
 /// override the hooks they specialise; the base behaviour of each hook is
 /// the inherent method of the same name on [`GlobalSolver`].
-pub trait GlobalSolve<'t, O: SolutionObject + 't> {
+pub trait GlobalSolve<'t, O: SolutionObject + 't>: AsGlobalSolve<'t, O> {
     /// The solver state.
     fn solver(&self) -> &GlobalSolver<'t, O>;
 
@@ -2555,7 +2883,7 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
 
     /// `Subdivide`: the two child branches of `branch`.
     fn subdivide(&mut self, branch: &Branch) -> Result<(Branch, Branch)> {
-        subdivide(self, branch)
+        subdivide_dyn(self.as_global_solve(), branch)
     }
 
     /// `LocalSolve`: solve `branch` locally, adding solutions; returns whether
@@ -2577,7 +2905,7 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
     /// `SolveBranch`: recursively culls, subdivides and locally solves
     /// `branch`.
     fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
-        solve_branch(self, branch)
+        solve_branch_dyn(self.as_global_solve_mut(), branch)
     }
 
     /// `SolveIt`: runs the solve described by `request` from the top nodes of
@@ -2594,86 +2922,7 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         request: &SolveRequest<'_>,
         solutions: &mut SolutionArray<O>,
     ) -> Result<()> {
-        const OP: &str = "geom::global_solver::GlobalSolve::solve_it";
-        let SolveRequest {
-            operation,
-            solution_requested,
-            tolerance_3d,
-            best_answer_so_far_sq,
-            opt_vectors,
-        } = *request;
-        let s = self.solver_mut();
-        s.reserve_proof_setup(
-            operation,
-            solution_requested,
-            opt_vectors.len(),
-            solutions.len(),
-        )?;
-
-        // m_bProjectedOperation value from eSolverOperation
-        s.projected_operation = matches!(
-            operation,
-            SolverOperation::SignedDirectedMinimize
-                | SolverOperation::DirectedMinimize
-                | SolverOperation::ProjectedMinimize
-                | SolverOperation::SignedAngleMinimize
-                | SolverOperation::DirectedMaximize
-                | SolverOperation::ProjectedMaximize
-                | SolverOperation::SignedPivotMinimize
-                | SolverOperation::Signed3dDirectedMaximize
-        );
-
-        // m_eOperationCategory value from eSolverOperation
-        s.category = match operation {
-            SolverOperation::DirectedMinimize
-            | SolverOperation::ProjectedMinimize
-            | SolverOperation::Minimize
-            | SolverOperation::AngleMinimize
-            | SolverOperation::Rayfire => OperationCategory::Minimize,
-
-            SolverOperation::DirectedMaximize
-            | SolverOperation::ProjectedMaximize
-            | SolverOperation::Maximize => OperationCategory::Maximize,
-
-            SolverOperation::SignedDirectedMinimize
-            | SolverOperation::SignedAngleMinimize
-            | SolverOperation::SignedPivotMinimize
-            | SolverOperation::Signed3dDirectedMinimize
-            | SolverOperation::Signed3dDirectedMaximize => OperationCategory::Signed,
-
-            _ => OperationCategory::Other,
-        };
-
-        // load input values into this SmGlobalSolver member values
-        s.operation = operation;
-        s.solution_requested = solution_requested;
-        s.best_answer_so_far_sq = best_answer_so_far_sq;
-        s.opt_vectors = opt_vectors.to_vec();
-        s.tolerance_3d = tolerance_3d;
-
-        // special case dBestAnswerSoFarSq. Not upstream (SCX catalogue 147): every maximising
-        // operation starts from 0; upstream left ProjectedMaximize at the "none" sentinel, so
-        // no answer could beat it.
-        if s.best_answer_so_far_sq == BIG_DOUBLE && s.category == OperationCategory::Maximize {
-            s.best_answer_so_far_sq = 0.0;
-        }
-
-        // init start branches with tree top nodes
-        s.check_num_trees(OP)?;
-        let mut start_branch: Branch = [None; MAX_SOLVER_TREES];
-        for (i, slot) in start_branch.iter_mut().enumerate().take(s.num_trees) {
-            *slot = Some(s.tree(i)?.top_node().ok_or_else(|| null_node(OP))?);
-        }
-
-        // bound the SolveBranch recursion (not upstream: see MAX_SOLVE_DEPTH)
-        s.check_solve_depth(&start_branch)?;
-
-        // store the output array, execute the solver tree/tree iteration
-        std::mem::swap(&mut s.solutions, solutions);
-        s.branches_visited = 0;
-        let result = self.solve_branch(&start_branch);
-        std::mem::swap(&mut self.solver_mut().solutions, solutions);
-        result
+        solve_it_dyn(self.as_global_solve_mut(), request, solutions)
     }
 
     /// Not upstream: the slot of a solver whose long solution list is held as a
@@ -2698,215 +2947,12 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         sort_key: SortKey,
         combine_contiguous_ranges: bool,
     ) -> Result<()> {
-        self.solver().charge_proof(
-            Some(1),
-            "geom::global_solver::GlobalSolve::add_sorted_solution",
-        )?;
-        // skip BigSolutions
-        if solution.start.solution_value == BIG_DOUBLE {
-            return Ok(());
-        }
-        self.solver().reserve_proof_single_add(solution)?;
-
-        let s = self.solver_mut();
-        let op = s.operation;
-        let tol = s.tolerance_3d;
-
-        // locals
-        let sol_value = solution.start.solution_value;
-        let this_sol_sq = sol_value * sol_value;
-        let mut better_than_best = false;
-        let mut far_from_best = false;
-
-        // Note, using the squared value for BestAnswer (to avoid sqrt operations?)
-        // causes several extra sqrt operations below, so do only one here:
-        let best_so_far = sqrt(s.best_answer_so_far_sq.abs());
-
-        // When looking for a best solution - compare this solution to best
-        if s.category == OperationCategory::Signed {
-            // remember if solution is better than the current best
-            let sgn = if sol_value >= 0.0 { 1.0 } else { -1.0 };
-            better_than_best = (sgn * this_sol_sq) < s.best_answer_so_far_sq;
-
-            // remember if solution is worse than current best + tolerance
-            let sign = if s.best_answer_so_far_sq < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
-            let best_ans_with_tol = sign * best_so_far + tol;
-            far_from_best = sol_value > best_ans_with_tol;
-        }
-
-        // remember Best solution values - cull solutions not within tol of best solution
-        if better_than_best {
-            s.best_answer_so_far_sq = this_sol_sq;
-        } else if far_from_best {
-            return Ok(());
-        }
-
-        match op {
-            SolverOperation::Minimize
-            | SolverOperation::DirectedMinimize
-            | SolverOperation::ProjectedMinimize
-            | SolverOperation::Rayfire => {
-                better_than_best = this_sol_sq < s.best_answer_so_far_sq;
-                let best_ans_with_tol = best_so_far + tol;
-                far_from_best = sol_value > best_ans_with_tol;
-            }
-            SolverOperation::Maximize
-            | SolverOperation::DirectedMaximize
-            | SolverOperation::ProjectedMaximize => {
-                better_than_best = this_sol_sq > s.best_answer_so_far_sq;
-                let best_ans_with_tol = best_so_far - tol;
-                far_from_best = sol_value < best_ans_with_tol;
-            }
-            _ => {}
-        }
-
-        // remember Best solution values - cull solutions not within tol of best solution
-        if better_than_best {
-            s.best_answer_so_far_sq = this_sol_sq;
-        } else if far_from_best {
-            return Ok(());
-        }
-
-        // a long list is held in chunks while its solve runs ([`SortedRun`])
-        if let Some(mut run) = self.sorted_run().and_then(Option::take) {
-            if run.len == 0 && self.solver().solutions.len() >= RUN_FROM {
-                let s = self.solver_mut();
-                let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
-                run.fill(s.solutions.as_slice(), sign);
-                s.solutions.set_size(0);
-            }
-            let chunked = run.len > 0;
-            let result = if chunked {
-                add_to_run(self, &mut run, solution, sort_key)
-            } else {
-                Ok(())
-            };
-            // below this the ranges are combined again, on the flat list
-            if run.len < COMBINE_BELOW {
-                run.drain_into(&mut self.solver_mut().solutions);
-            }
-            if let Some(slot) = self.sorted_run() {
-                *slot = Some(run);
-            }
-            if chunked {
-                return result;
-            }
-        }
-
-        // Now do insertion sort
-        let mut found_place = false;
-        let mut insertion_index = self.solver().solutions.len();
-
-        // for every current solution
-        let num_sols = self.solver().solutions.len();
-        for ii in 0..num_sols {
-            // read in place: a copy per stored solution per insertion cost a memcpy each
-            let test = self.solver().solutions.at(ii)?;
-            let compared = compare_sorted(self, solution, test, sort_key)?;
-            if let Some(kept) = compared.merged {
-                self.solver_mut().solutions.set_at(ii, &kept)?;
-                return Ok(());
-            }
-
-            // If found an answer get out of loop
-            if compared.before {
-                insertion_index = ii;
-                found_place = true;
-                break;
-            }
-        }
-
-        let s = self.solver_mut();
-        if found_place {
-            // Insert it
-            s.solutions.insert_at(insertion_index, solution, 1);
-        } else {
-            // Just add it to the end
-            s.solutions.add(solution);
-        }
-
-        // Once done go back and combine sequential solutions
-        // Note that because things are not necessarily sequential
-        // we have to compare every thing in the list to every other
-        // thing in the list.
-        let mut done = false;
-        while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
-            done = true;
-
-            // For every solution
-            let mut k = 0;
-            while k + 1 < s.solutions.len() {
-                // for all other solutions
-                let mut j = k + 1;
-                while j < s.solutions.len() {
-                    // try to combine the solutions.
-                    //   contiguous and overlapping intervals get unioned.
-                    //   points contained in intervals get absorbed.
-                    //   disjoint intervals remain disjoint.
-                    //   point solutions remain distinct.
-                    // in place: combine_min_max changes the pair only on its split path,
-                    // after every fallible step, so an error leaves both as they were, as
-                    // the copies did
-                    let (min, max) = s.solutions.pair_mut(k, j)?;
-                    let combined = combine_min_max(op, min, max, combine_contiguous_ranges)?;
-                    if let Some(combined) = combined {
-                        s.solutions.set_at(k, &combined)?;
-                        s.solutions.remove_at(j, 1);
-                        done = false;
-                        break;
-                    }
-                    // (the split of a range around a tight point is made in place)
-                    j += 1;
-                }
-
-                // start over after combining solutions
-                if !done {
-                    break;
-                }
-                k += 1;
-            }
-        }
-
-        // If requesting only a single answer just keep the best
-        if s.solution_requested == SolutionRequested::Single {
-            // This assumes that we sorted by a meaningful
-            // value and that the first answer is the best.
-            s.solutions.set_size(1);
-        }
-
-        // If we are minimizing or maximizing only keep those
-        // solutions which are within tolerance of the best.
-        if keeps_only_best(op) {
-            let first = s.solutions.get_at(0)?;
-            let mut last_index = s.solutions.len().saturating_sub(1);
-            let mut this_tol = tol;
-
-            // To match old behavior, we check the distance between
-            // intersection points on the ray.
-            if op == SolverOperation::Rayfire {
-                let last = s.solutions.get_at(last_index)?;
-                let first_tol = first.object_tolerance_with(0, |o| self.object_zone_tol_3d(o))?;
-                let last_tol = last.object_tolerance_with(0, |o| self.object_zone_tol_3d(o))?;
-                this_tol = max2(tol, first_tol + last_tol);
-            }
-            let s = self.solver_mut();
-
-            while s.solutions.len() > 1
-                && (first.start.solution_value
-                    - s.solutions.get_at(last_index)?.start.solution_value)
-                    .abs()
-                    > this_tol
-            {
-                s.solutions.set_size(s.solutions.len() - 1);
-                last_index = s.solutions.len() - 1;
-            }
-        }
-
-        Ok(())
+        add_sorted_solution_dyn(
+            self.as_global_solve_mut(),
+            solution,
+            sort_key,
+            combine_contiguous_ranges,
+        )
     }
 }
 

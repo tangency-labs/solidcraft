@@ -13,7 +13,8 @@
 //! [`split_rail_along`] is not upstream (WR-19502): it splits a rail into given pieces.
 //! No recursion.
 use crate::blend::fillet_geom::p1::{
-    CliffHandle, FilStatus, FilletBrep, FilletEdgeType, FilletGeomId, FilletVertex,
+    cliff_curve_handle, cliff_surface_handle, FilStatus, FilletBrep, FilletEdgeType, FilletGeomId,
+    FilletVertex,
 };
 use crate::curve::curve::{p2::OwnerChange, Curve};
 use crate::error::blend::{BlendFailure, SolverFailure};
@@ -652,7 +653,7 @@ impl Rails<'_> {
         )?;
         let solutions = surface.global_curve_intersect(
             self.k,
-            [CliffHandle::Curve(&curve), CliffHandle::Surface(surface)],
+            [cliff_curve_handle(&curve), cliff_surface_handle(surface)],
             &surface.natural_uv_domain_with_nurb(self.k)?,
             &curve,
             &interval,

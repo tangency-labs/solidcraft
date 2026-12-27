@@ -49,7 +49,6 @@ use crate::error::{ignore_status, ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::solution_array::{Solution, SolutionType};
 use crate::geom::tol::{
     are_parallel, are_perpendicular, eff_zero_param, xsect_tol_3d_from_zones, zone_tol_3d,
@@ -75,33 +74,14 @@ use crate::surface::volume::{Discontinuities3d, Volume};
 /// plane; with the natural interval of the curve or the natural UV domain of the
 /// plane (upstream's objects are the curves and the plane, whose parameter intervals
 /// `IdenticalSolutions` reads).
-#[derive(Clone, Copy, PartialEq)]
-struct BoundaryObject(u8, Extent1d, Extent2d);
-impl BoundaryObject {
-    /// Curve `tag` with natural interval `ivl`.
-    fn curve(tag: u8, ivl: Extent1d) -> Self {
-        Self(tag, ivl, Extent2d::new())
-    }
+type BoundaryObject = crate::geom::solution_array::OperandObject;
 
-    /// The boundary plane with natural UV domain `domain`.
-    fn plane(domain: Extent2d) -> Self {
-        Self(PLANE_TAG, Extent1d::new(), domain)
-    }
+const fn boundary_curve(tag: u8, ivl: Extent1d) -> BoundaryObject {
+    crate::geom::solution_array::OperandObject::Curve(tag, ivl)
 }
-impl SolutionObject for BoundaryObject {
-    fn kind(&self) -> ObjectKind {
-        if self.0 == PLANE_TAG {
-            ObjectKind::Surface
-        } else {
-            ObjectKind::Curve
-        }
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        (self.0 != PLANE_TAG).then_some(self.1)
-    }
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        (self.0 == PLANE_TAG).then_some(self.2)
-    }
+
+const fn boundary_plane(domain: Extent2d) -> BoundaryObject {
+    crate::geom::solution_array::OperandObject::Surface(PLANE_TAG, domain)
 }
 
 const PLANE_TAG: u8 = 4;
@@ -114,14 +94,14 @@ const OP: &str = "intersect::curve_class::p8";
 /// The caller's geometry plus the temporary boundaries of one p8 call: native keeps
 /// every temporary alive (and resolvable through the end objects that insertion
 /// records) until the member returns.
-struct WithTemporaries<'a, G, O> {
-    inner: &'a G,
+struct WithTemporaries<'a, O> {
+    inner: &'a dyn ClassGeometry<O>,
     curves: Vec<(O, &'a Curve)>,
     surfaces: Vec<(O, &'a Surface)>,
 }
 
-impl<'a, G: ClassGeometry<O>, O: ClassObject> WithTemporaries<'a, G, O> {
-    fn curves(inner: &'a G, curves: &'a [Curve]) -> Self {
+impl<'a, O: ClassObject> WithTemporaries<'a, O> {
+    fn curves(inner: &'a dyn ClassGeometry<O>, curves: &'a [Curve]) -> Self {
         Self {
             inner,
             curves: curves
@@ -132,7 +112,7 @@ impl<'a, G: ClassGeometry<O>, O: ClassObject> WithTemporaries<'a, G, O> {
             surfaces: Vec::new(),
         }
     }
-    fn surfaces(inner: &'a G, surfaces: &'a [Surface]) -> Self {
+    fn surfaces(inner: &'a dyn ClassGeometry<O>, surfaces: &'a [Surface]) -> Self {
         Self {
             inner,
             curves: Vec::new(),
@@ -145,7 +125,7 @@ impl<'a, G: ClassGeometry<O>, O: ClassObject> WithTemporaries<'a, G, O> {
     }
 }
 
-impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithTemporaries<'_, G, O> {
+impl<O: ClassObject> ClassGeometry<O> for WithTemporaries<'_, O> {
     fn curve(&self, o: O) -> Option<&Curve> {
         match self.curves.iter().find(|(h, _)| *h == o) {
             Some((_, c)) => Some(*c),
@@ -192,7 +172,7 @@ impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithTemporaries<'
 /// updated in place as native (short ranges collapse to points).
 fn insert_solutions<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &mut CurveClassification<O>,
     solutions: &mut [Solution<BoundaryObject>],
     index: usize,
@@ -214,7 +194,7 @@ fn insert_solutions<O: ClassObject>(
             num_objects: s.num_objects,
             objects: s.objects.map(|o| {
                 o.and_then(|b| {
-                    if b.0 == 0 || b.0 == 2 {
+                    if b.tag() == 0 || b.tag() == 2 {
                         curve
                     } else {
                         Some(target)
@@ -228,7 +208,7 @@ fn insert_solutions<O: ClassObject>(
             limit_root: s.limit_root,
         })
         .collect();
-    super::p5::insert_solutions(k, geometry, cc, &mut mapped, target, Some(tol))?;
+    super::p5::insert_solutions(k, &geometry, cc, &mut mapped, target, Some(tol))?;
     for (s, m) in solutions.iter_mut().zip(&mapped) {
         s.solution_type = m.solution_type;
         s.num_variables = m.num_variables;
@@ -251,8 +231,8 @@ fn plane_intersections(
         .global_curve_intersect(
             k,
             [
-                BoundaryObject::curve(0, natural),
-                BoundaryObject::plane(plane.natural_uv_domain_with_nurb(k)?),
+                boundary_curve(0, natural),
+                boundary_plane(plane.natural_uv_domain_with_nurb(k)?),
             ],
             &plane.natural_uv_domain_with_nurb(k)?,
             curve,
@@ -323,8 +303,10 @@ fn intersections(
     tol: f64,
     fast: bool,
 ) -> Result<Vec<Solution<BoundaryObject>>> {
-    let this = BoundaryObject::curve(0, curve.natural_interval());
-    let other = BoundaryObject::curve(1, boundary.natural_interval());
+    let this_ivl = curve.natural_interval();
+    let other_ivl = boundary.natural_interval();
+    let this = boundary_curve(0, this_ivl);
+    let other = boundary_curve(1, other_ivl);
     if fast {
         if let CurveKind::Line(line) = boundary.kind() {
             let r =
@@ -360,8 +342,8 @@ fn intersections(
             &CurveIntersectOptions {
                 handles: [Some(this), Some(other)],
                 analytic_handles: [
-                    Some(BoundaryObject::curve(2, this.1)),
-                    Some(BoundaryObject::curve(3, other.1)),
+                    Some(boundary_curve(2, this_ivl)),
+                    Some(boundary_curve(3, other_ivl)),
                 ],
                 ..Default::default()
             },
@@ -376,11 +358,11 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_natural_bounds(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
-        let uv = self.curve_geometry(geometry)?.dim() == 2;
+        let uv = self.curve_geometry(&geometry)?.dim() == 2;
         self.natural_bounds(k, geometry, surface, surface_handle, uv)
     }
 
@@ -389,18 +371,18 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_natural_uv_bounds(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
-        let uv = self.curve_geometry(geometry)?.dim() != 3;
+        let uv = self.curve_geometry(&geometry)?.dim() != 3;
         self.natural_bounds(k, geometry, surface, surface_handle, uv)
     }
 
     fn natural_bounds(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         handle: O,
         uv: bool,
@@ -408,7 +390,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut detached = surface.clone_for_evaluation()?;
         let _ = detached.set_owner(None);
         let surface = &detached;
-        let curve = self.curve_geometry(geometry)?;
+        let curve = self.curve_geometry(&geometry)?;
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let surf_tol = if uv {
             eff_zero_param()
@@ -600,11 +582,11 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_uv_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
-        let uv = self.curve_geometry(geometry)?.dim() != 3;
+        let uv = self.curve_geometry(&geometry)?.dim() != 3;
         self.surface_discontinuities(k, geometry, surface, surface_handle, uv)
     }
 
@@ -613,18 +595,18 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_3d_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
-        let uv = self.curve_geometry(geometry)?.dim() == 2;
+        let uv = self.curve_geometry(&geometry)?.dim() == 2;
         self.surface_discontinuities(k, geometry, surface, surface_handle, uv)
     }
 
     fn surface_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         handle: O,
         uv: bool,
@@ -632,7 +614,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut detached = surface.clone_for_evaluation()?;
         let _ = detached.set_owner(None);
         let surface = &detached;
-        let curve = self.curve_geometry(geometry)?;
+        let curve = self.curve_geometry(&geometry)?;
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let surf_tol = if uv {
             eff_zero_param()
@@ -796,12 +778,12 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_volume_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         volume: &Volume,
         handle: O,
         in_param_space: bool,
     ) -> Result<()> {
-        let curve = self.curve_geometry(geometry)?;
+        let curve = self.curve_geometry(&geometry)?;
         if curve.dim() == 2 {
             return Err(SolidError::intersect(
                 OP,
@@ -829,7 +811,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn intersect_volume_discontinuity_report(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         curve: &Curve,
         volume: &Volume,
         d: &Discontinuities3d,
@@ -1014,7 +996,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn boundary_interval(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         t: f64,
         obj_tol: f64,
     ) -> Result<FoundInterval> {
@@ -1077,7 +1059,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn classify_crossing(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         t: f64,
         obj_tol: f64,
         tol: f64,
@@ -1167,6 +1149,7 @@ struct FreeGeometry<'a> {
     target: FreeTarget<'a>,
 }
 
+#[cfg(test)]
 impl ClassGeometry<FreeHandle> for FreeGeometry<'_> {
     fn curve(&self, o: FreeHandle) -> Option<&Curve> {
         (o == FreeHandle::Curve).then_some(self.curve)
@@ -1188,8 +1171,36 @@ impl ClassGeometry<FreeHandle> for FreeGeometry<'_> {
     }
 }
 
+const FREE_CURVE: crate::topology::brep::p1::HealLoopHandle =
+    crate::topology::brep::p1::HealLoopHandle::Curve(false);
+const FREE_TARGET: crate::topology::brep::p1::HealLoopHandle =
+    crate::topology::brep::p1::HealLoopHandle::Tagged(usize::MAX, ClassObjectKind::Other);
+
+impl ClassGeometry<crate::topology::brep::p1::HealLoopHandle> for FreeGeometry<'_> {
+    fn curve(&self, o: crate::topology::brep::p1::HealLoopHandle) -> Option<&Curve> {
+        (o == FREE_CURVE).then_some(self.curve)
+    }
+    fn surface(&self, o: crate::topology::brep::p1::HealLoopHandle) -> Option<&Surface> {
+        match (o, self.target) {
+            (FREE_TARGET, FreeTarget::Surface(s)) => Some(s),
+            _ => None,
+        }
+    }
+    fn volume(&self, o: crate::topology::brep::p1::HealLoopHandle) -> Option<&Volume> {
+        match (o, self.target) {
+            (FREE_TARGET, FreeTarget::Volume(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn point(&self, _o: crate::topology::brep::p1::HealLoopHandle) -> Option<Point3> {
+        None
+    }
+}
+
 /// The interval parameter ranges of `cc`, in order (`GetSize` / `GetAt(ii).m_vInterval`).
-fn interval_ranges(cc: &CurveClassification<FreeHandle>) -> Vec<Extent1d> {
+fn interval_ranges(
+    cc: &CurveClassification<crate::topology::brep::p1::HealLoopHandle>,
+) -> Vec<Extent1d> {
     cc.intervals().iter().map(|i| i.interval).collect()
 }
 
@@ -1216,20 +1227,20 @@ pub fn uv_discontinuity_intervals(
     let mut cc = CurveClassification::with_curve(
         k,
         &ClassificationInit {
-            curve: Some(FreeHandle::Curve),
+            curve: Some(FREE_CURVE),
             interval,
             uv_curve: None,
             src_zone_tol_3d: tol,
             opt_data_size: 0,
             is_curve_owned: false,
             is_curve_current: true,
-            surface1: Some(FreeHandle::Target),
+            surface1: Some(FREE_TARGET),
             surface2: None,
             uv_curve2: None,
             ti: None,
         },
     )?;
-    cc.intersect_uv_discontinuities(k, &geometry, surface, FreeHandle::Target)?;
+    cc.intersect_uv_discontinuities(k, &geometry, surface, FREE_TARGET)?;
     Ok(interval_ranges(&cc))
 }
 
@@ -1258,7 +1269,7 @@ pub fn volume_discontinuity_intervals(
     let mut cc = CurveClassification::with_curve(
         k,
         &ClassificationInit {
-            curve: Some(FreeHandle::Curve),
+            curve: Some(FREE_CURVE),
             interval,
             uv_curve: None,
             src_zone_tol_3d: tol,
@@ -1271,7 +1282,7 @@ pub fn volume_discontinuity_intervals(
             ti: None,
         },
     )?;
-    cc.intersect_volume_discontinuities(k, &geometry, volume, FreeHandle::Target, in_param_space)?;
+    cc.intersect_volume_discontinuities(k, &geometry, volume, FREE_TARGET, in_param_space)?;
     Ok(interval_ranges(&cc))
 }
 

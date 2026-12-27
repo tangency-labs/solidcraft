@@ -93,14 +93,8 @@ pub fn closest_point_to_ray(
     let ray_interval = ray.natural_interval();
     let opts = CurveSolveOptions {
         handles: [
-            Some(CurveHandle {
-                id: 0,
-                ivl: curve.natural_interval(),
-            }),
-            Some(CurveHandle {
-                id: 1,
-                ivl: ray_interval,
-            }),
+            Some(CurveHandle::Curve(0, curve.natural_interval())),
+            Some(CurveHandle::Curve(1, ray_interval)),
         ],
         ..CurveSolveOptions::default()
     };

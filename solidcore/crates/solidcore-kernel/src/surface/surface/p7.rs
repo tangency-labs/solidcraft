@@ -1701,19 +1701,22 @@ impl Surface {
         opt_target_distance: Option<f64>,
         requested: SolutionRequested,
     ) -> Result<SolutionArray<O>> {
-        self.global_point_solve_0_in(
-            k,
-            surface,
-            None,
-            None,
-            false,
-            uv_domain,
-            op,
-            test_point,
-            distance_tolerance,
-            opt_target_distance,
-            requested,
-        )
+        let erased = crate::geom::solution_array::OperandObject::erase(0, surface);
+        Ok(self
+            .global_point_solve_0_in(
+                k,
+                erased,
+                None,
+                None,
+                false,
+                uv_domain,
+                op,
+                test_point,
+                distance_tolerance,
+                opt_target_distance,
+                requested,
+            )?
+            .map_objects(|_| Some(surface)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1863,19 +1866,22 @@ impl Surface {
         requested: SolutionRequested,
         handles: [Option<O>; 2],
     ) -> Result<SolutionArray<O>> {
-        self.global_curve_solve_in(
-            k,
-            uv_domain,
-            curve,
-            interval,
-            op,
-            distance_tolerance,
-            opt_target_distance,
-            opt_vectors,
-            requested,
-            handles,
-            None,
-        )
+        let erased = crate::geom::solution_array::OperandObject::erase_handles(handles);
+        Ok(self
+            .global_curve_solve_in(
+                k,
+                uv_domain,
+                curve,
+                interval,
+                op,
+                distance_tolerance,
+                opt_target_distance,
+                opt_vectors,
+                requested,
+                erased,
+                None,
+            )?
+            .map_objects(|e| e.restore(&handles)))
     }
 
     /// [`Surface::global_curve_solve`] of a face's surface by a caller that holds the
@@ -2066,7 +2072,8 @@ impl Surface {
         requested: SolutionRequested,
         handles: [Option<O>; 2],
     ) -> Result<(SolutionArray<O>, Vec<SolutionNodes>)> {
-        self.global_surface_solve_in(
+        let erased = crate::geom::solution_array::OperandObject::erase_handles(handles);
+        let (sols, nodes) = self.global_surface_solve_in(
             k,
             uv_domain,
             other,
@@ -2076,9 +2083,10 @@ impl Surface {
             opt_target_distance,
             opt_vectors,
             requested,
-            handles,
+            erased,
             None,
-        )
+        )?;
+        Ok((sols.map_objects(|e| e.restore(&handles)), nodes))
     }
 
     /// [`Surface::global_surface_solve`] of face surfaces by a caller that holds the
@@ -3518,6 +3526,42 @@ pub struct SpGlobalSolver<'t, 's, O> {
     pub leaves_solved: usize,
 }
 
+#[inline(never)]
+fn sp_normalize_polar_disjoint(
+    pseudo_box: &PseudoBox,
+    test_pnt: Point3,
+    get_polar: &mut dyn FnMut() -> Result<PolarBox>,
+) -> Result<bool> {
+    if pseudo_box.contains_point(test_pnt, EFF_ZERO) {
+        return Ok(false);
+    }
+    let mut tmp_polar = PolarBox::default();
+    for corner in pseudo_box.corners() {
+        let vec = corner - test_pnt;
+        if vec.length_squared() > EFF_ZERO {
+            tmp_polar.add_vector(vec, None);
+        }
+    }
+    Ok(tmp_polar.are_disjoint(&get_polar()?))
+}
+
+#[inline(never)]
+fn ss_normalize_polar_disjoint(
+    bbox1: &crate::geom::extent3d::Extent3d,
+    bbox2: &crate::geom::extent3d::Extent3d,
+    get_polars: &mut dyn FnMut() -> Result<(PolarBox, PolarBox)>,
+) -> Result<Option<bool>> {
+    let Some((cone_vec, cone_angle)) = ignored(bbox1.cone_bound_to(bbox2))? else {
+        return Ok(None);
+    };
+    let (polar1, polar2) = get_polars()?;
+    Ok(Some(
+        polar1.is_disjoint_with_cone(cone_vec, cone_angle)
+            || polar2.is_disjoint_with_cone(cone_vec, cone_angle)
+            || polar1.are_disjoint(&polar2),
+    ))
+}
+
 impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
     /// `BranchMayContainAnswers`: false for a surface node outside its face, and when
     /// normalizing, for a patch whose normal cone misses every direction to the point;
@@ -3566,21 +3610,10 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
 
                 // when the point is in the surfaceNode's pseudoBox
                 let test_pnt = self.base.branch_node(branch, 0)?.bbox.min();
-                if !patch.pseudo_box.contains_point(test_pnt, EFF_ZERO) {
-                    // get pseudoBox's 8 corner points and build a polarBox of
-                    // corner-point vectors
-                    let mut tmp_polar = PolarBox::default();
-                    for corner in patch.pseudo_box.corners() {
-                        let vec = corner - test_pnt;
-                        if vec.length_squared() > EFF_ZERO {
-                            tmp_polar.add_vector(vec, None);
-                        }
-                    }
-
-                    // when the polar boxes are disjoint
-                    if tmp_polar.are_disjoint(&cache.polar_box_unstored(k, surface_id)?) {
-                        return Ok(false); // No answer
-                    }
+                if sp_normalize_polar_disjoint(&patch.pseudo_box, test_pnt, &mut || {
+                    cache.polar_box_unstored(k, surface_id)
+                })? {
+                    return Ok(false); // No answer
                 }
             }
         }
@@ -3695,20 +3728,16 @@ impl<O: SolutionObject> SsGlobalSolver<'_, '_, O> {
                     }
                     // (SER inside a SmBoolean function: a failure returns its non-zero
                     // status, TRUE)
-                    let Some((cone_vec, cone_angle)) =
-                        ignored(node1.bbox.cone_bound_to(&node2.bbox))?
-                    else {
-                        return Ok(true);
-                    };
-                    let polar1 = cache1.polar_box_unstored(k, id1)?;
-                    let polar2 = cache2.polar_box_unstored(k, id2)?;
-                    if polar1.is_disjoint_with_cone(cone_vec, cone_angle)
-                        || polar2.is_disjoint_with_cone(cone_vec, cone_angle)
-                        || polar1.are_disjoint(&polar2)
-                    {
-                        return Ok(false);
+                    match ss_normalize_polar_disjoint(&node1.bbox, &node2.bbox, &mut || {
+                        Ok((
+                            cache1.polar_box_unstored(k, id1)?,
+                            cache2.polar_box_unstored(k, id2)?,
+                        ))
+                    })? {
+                        None => return Ok(true),
+                        Some(true) => return Ok(false),
+                        Some(false) => return self.base.branch_may_contain_answers(branch),
                     }
-                    return self.base.branch_may_contain_answers(branch);
                 }
                 // The patches (the nodes' m_pData) are SurfaceCache::patch(node) of the
                 // two surface caches, which the branch above reads. Without them (a

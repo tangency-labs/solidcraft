@@ -134,7 +134,7 @@ use crate::geom::geom_utility::p1::{
 };
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::geom::pseudo_box::PseudoBox;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::{are_same, is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
@@ -161,20 +161,7 @@ const OP_EVAL_STEP: &str = "surface::surf_of_revolution::p1::SurfOfRevolution::e
 const OP_ISO_CIRCLES: &str = "surface::surf_of_revolution::p1::test_for_iso_circles";
 const OP_XPLANE: &str = "surface::surf_of_revolution::p1::SurfOfRevolution::intersect_with_plane";
 
-/// The generator's handle in `IntersectWithPlane`'s property analysis: its natural
-/// interval (what upstream reads through the curve pointer).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct GenHandle(Extent1d);
-
-impl SolutionObject for GenHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type GenHandle = crate::geom::solution_array::OperandObject;
 
 /// `ANALYTIC_TOL_SCALE` (`SmConfig.h`).
 const ANALYTIC_TOL_SCALE: f64 = 100.0;
@@ -2104,7 +2091,7 @@ impl SurfOfRevolution {
                         property_value: Some(d),
                         opt_vectors: &normals,
                         want_comb: false,
-                        handle: Some(GenHandle(gen_ivl)),
+                        handle: Some(GenHandle::Curve(0, gen_ivl)),
                     },
                 )?
                 .solutions;

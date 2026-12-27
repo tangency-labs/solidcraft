@@ -135,7 +135,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+use crate::geom::solution_array::ObjectKind;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
@@ -280,13 +280,10 @@ pub struct InteriorNodePair {
 }
 
 /// The two surfaces as objects of the global surface solve.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SolveSurface(u8);
+type SolveSurface = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for SolveSurface {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
+fn solve_surface(id: u8) -> SolveSurface {
+    crate::geom::solution_array::OperandObject::Tagged(u64::from(id), ObjectKind::Surface)
 }
 
 /// The `SmSurfaceIntersector` virtuals that `DoPointIntersection` and
@@ -830,7 +827,7 @@ impl SurfaceIntersector<'_> {
                 None,
                 &[],
                 SolutionRequested::Nodes,
-                [Some(SolveSurface(0)), Some(SolveSurface(1))],
+                [Some(solve_surface(0)), Some(solve_surface(1))],
             )?;
 
         // each solution's two tree nodes: their boxes and Bezier patch UV domains

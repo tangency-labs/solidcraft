@@ -986,7 +986,7 @@ fn swung_curve_scale(
         &PropertyAnalysisOptions {
             property_value: Some(d),
             opt_vectors: &[normal],
-            handle: Some(GeometryHandle(path.natural_interval())),
+            handle: Some(GeometryHandle::Curve(0, path.natural_interval())),
             ..Default::default()
         },
     )?;

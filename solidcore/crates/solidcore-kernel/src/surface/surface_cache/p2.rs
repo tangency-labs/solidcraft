@@ -448,14 +448,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
     /// surface calls.
     /// `InvalidInput` if an approximation still requires refinement after a sampled
     /// angle segment's length was non-finite (see the module deviations).
-    #[allow(clippy::too_many_lines)] // one upstream routine
     pub fn test_against_tolerances(&mut self, k: &Kernel, node: NodeId) -> Result<ToleranceTest> {
-        // init output
-        let mut out = ToleranceTest {
-            needs_subdivision: false,
-            direction: SurfParamType::U,
-        };
-
         // check state - nodes are properly labeled and have not yet been split
         let (aux_type, has_child, fields) = {
             let tree = self
@@ -518,34 +511,11 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         if aux_type == AuxDataType::AuxData {
             force_angle_test = true;
             let node_surface = self.node_surface(fields.surface)?;
-            // (upstream casts unchecked; a NURB-less surface gives a null pSur; a plane
-            // has its NURB, made here on a copy when the port has not made it yet)
-            sur = match node_surface.kind() {
-                SurfaceKind::Plane(p) => p.base_for_query().gw_nurb().cloned(),
-                _ => bspline_of(node_surface)
-                    .ok_or_else(|| invalid(OP_TEST, "node surface is not a B-spline"))?
-                    .gw_nurb()
-                    .cloned(),
-            };
-            if both_satisfied {
-                pseudo_box = PseudoBox::new();
-            } else {
-                let req = BoundingBoxRequest {
-                    normal: true,
-                    pseudo: true,
-                    polar: false,
-                    pseudo_guess: None,
-                    polar_guess: None,
-                    expand_by_zone_tol: true,
-                    expand_tolerance: None,
-                };
-                let boxes = calculate_bounding_box(k, node_surface, &node_domain, &req)?;
-                let bbox = boxes
-                    .normal
-                    .ok_or_else(|| invalid(OP_TEST, "no bounding box"))?;
-                pseudo_box = boxes
-                    .pseudo
-                    .ok_or_else(|| invalid(OP_TEST, "no pseudo box"))?;
+            let (s, new_bbox, pbox) =
+                aux_node_patch_boxes(k, node_surface, &node_domain, both_satisfied)?;
+            sur = s;
+            pseudo_box = pbox;
+            if let Some(bbox) = new_bbox {
                 self.tree_mut()
                     .ok_or_else(|| invalid(OP_TEST, "cache has no tree"))?
                     .node_mut(node)?
@@ -558,276 +528,29 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             sur = patch.bezier().cloned();
         }
 
-        // When the surface is not a SmBSplineSurface - test the surface over the
-        // node's subdomain. (The cache surface is copied only where the copy is read:
-        // the B-spline based kinds test the node's patch, and read the copy only in
-        // the surface-evaluation fallbacks below.)
-        let compound_copy: Option<Surface> = match self.surface().kind() {
-            SurfaceKind::Cone(_)
-            | SurfaceKind::Sphere(_)
-            | SurfaceKind::Torus(_)
-            | SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
-            | SurfaceKind::BallPatch(_)
-            | SurfaceKind::Plane(_)
-            | SurfaceKind::SurfOfRevolution(_)
-            | SurfaceKind::SurfOfExtrusion(_) => None,
-            SurfaceKind::CurveBounded(_)
-            | SurfaceKind::Step(_)
-            | SurfaceKind::OffsetSurface(_)
-            | SurfaceKind::SrfInVolume(_) => Some(self.surface().clone()),
-        };
-        let surface_to_test: Option<&Surface> = compound_copy.as_ref();
-
-        let mut subdivide = false;
-        let mut direction = SurfParamType::U;
-
-        // chordheight
-        if chord_height_squared >= EFF_ZERO {
-            let mut height = pseudo_box.interval(2).map_or(0.0, |i| i.length());
-
-            // Bezier patch boxes are padded by SM_ZONE_TOL_3D on each side, so a chord
-            // height tolerance no larger than that could never be met; test the
-            // unpadded height.
-            if aux_type == AuxDataType::BezierSurface && chord_tol <= 2.0 * ZONE_TOL_3D {
-                let unpadded = height - 2.0 * ZONE_TOL_3D;
-                height = if unpadded > 0.0 { unpadded } else { 0.0 };
-            }
-
-            if height * height <= chord_height_squared {
-                self.aux_mut(node)?.chord_height_satisfied = true;
-            } else {
-                subdivide = true;
-
-                let nc = net_constants(
-                    k,
-                    surface_to_test,
-                    &node_domain,
-                    sur.as_ref(),
-                    zone_tol,
-                    CHORD_HEIGHTS,
-                )?;
-                let u_ch = nc.u_chord_height.unwrap_or(0.0);
-                let v_ch = nc.v_chord_height.unwrap_or(0.0);
-                let uv_ch = nc.uv_chord_height.unwrap_or(0.0);
-
-                // If U- and V- chord heights are within tol but the diagonal is not,
-                // split the direction with the larger derivative x parameter range.
-                if u_ch <= chord_tol && v_ch <= chord_tol && uv_ch > chord_tol {
-                    // evaluate first derivatives at center of patch
-                    let sur = sur
-                        .as_ref()
-                        .ok_or_else(|| invalid(OP_TEST, "null Bezier patch"))?;
-                    let r = sur.parameter_bounds();
-                    let (us, ue, vs, ve) = (r.ul, r.ur, r.vb, r.vt);
-                    let sd = sur
-                        .derivs(
-                            (us + ue) / 2.0,
-                            (vs + ve) / 2.0,
-                            Side::Left,
-                            Side::Left,
-                            true,
-                            1,
-                            1,
-                        )
-                        .map_err(|_| invalid(OP_TEST, "N_SrfDerivs failed"))?;
-                    let du = sd
-                        .get(1)
-                        .and_then(|r| r.first())
-                        .copied()
-                        .ok_or_else(|| invalid(OP_TEST, "missing derivative"))?;
-                    let dv = sd
-                        .first()
-                        .and_then(|r| r.get(1))
-                        .copied()
-                        .ok_or_else(|| invalid(OP_TEST, "missing derivative"))?;
-
-                    // split the longer direction
-                    if du.length_squared() * (ue - us) < dv.length_squared() * (ve - vs) {
-                        direction = SurfParamType::V;
-                    }
-                }
-                // Otherwise split the direction with the larger directional chordheight error.
-                else if v_ch > u_ch {
-                    direction = SurfParamType::V;
-                }
-            }
-        } // end ChordHeight
-
-        // AngleTol
-        let mut u_ang_deg = -1.0;
-        let mut v_ang_deg = -1.0;
-        let mut nonfinite_angle_length = false;
-
-        if force_angle_test || (!subdivide && ang_tol_deg >= EFF_ZERO) {
-            let nc = net_constants(
-                k,
-                surface_to_test,
-                &node_domain,
-                sur.as_ref(),
-                zone_tol,
-                ANGLES,
-            )?;
-            u_ang_deg = nc.u_angle_deg.unwrap_or(0.0);
-            v_ang_deg = nc.v_angle_deg.unwrap_or(0.0);
-            nonfinite_angle_length |= nc.nonfinite_angle_length;
-
-            // Returning more than 1-1/2 full revolutions indicates that the control
-            // net is not suitable for estimating the angles: use surface evaluations.
-            if u_ang_deg > 540.0 || v_ang_deg > 540.0 {
-                let cache_surface;
-                let surf: &Surface = if let Some(s) = surface_to_test {
-                    s
-                } else {
-                    cache_surface = self.surface().clone();
-                    &cache_surface
-                };
-                let mut eval = |uv: Point2| surf.evaluate_point(k, uv);
-                let sc = compute_surf_constants(&mut eval, &node_domain, ANGLES)?;
-                u_ang_deg = sc.u_angle_deg.unwrap_or(0.0);
-                v_ang_deg = sc.v_angle_deg.unwrap_or(0.0);
-                nonfinite_angle_length |= sc.nonfinite_angle_length;
-            }
-
-            // Optimization for SmTessSrfCache::BuildTree(): switch to block subdivision
-            if force_angle_test
-                && u_ang_deg < self.start_fast_subdivision_angle_deg
-                && v_ang_deg < self.start_fast_subdivision_angle_deg
-            {
-                self.switch_to_fast_subdivision = true;
-            }
-
-            // look for passing/failing patches
-            if ang_tol_deg < EFF_ZERO || (u_ang_deg <= ang_tol_deg && v_ang_deg <= ang_tol_deg) {
-                self.aux_mut(node)?.angle_tol_satisfied = true;
-            } else {
-                // When direction is not yet picked - Split the direction with the larger angle.
-                if !subdivide && v_ang_deg > u_ang_deg {
-                    direction = SurfParamType::V;
-                }
-                subdivide = true;
-            }
-        } // end AngleTol
-
-        // node property locals
-        let mut aspect_ratio = Vec2::new(0.0, 0.0);
-        let mut max_side_length = Vec2::new(0.0, 0.0);
-        let mut min_side_length = Vec2::new(0.0, 0.0);
-
-        // when further testing is required - compute node properties
-        if (!subdivide && (opts.aspect_ratio_3d > 0.0 || opts.max_side_length_3d > 0.0))
-            || (subdivide && opts.min_side_length_3d > 0.0)
-        {
-            // compute dUAngDeg and dVAngDeg to see if patch is flat
-            if u_ang_deg < 0.0 || v_ang_deg < 0.0 {
-                let nc = net_constants(
-                    k,
-                    surface_to_test,
-                    &node_domain,
-                    sur.as_ref(),
-                    zone_tol,
-                    ANGLES,
-                )?;
-                u_ang_deg = nc.u_angle_deg.unwrap_or(0.0);
-                v_ang_deg = nc.v_angle_deg.unwrap_or(0.0);
-                nonfinite_angle_length |= nc.nonfinite_angle_length;
-            }
-
-            let sizes = if u_ang_deg <= ang_tol_deg && v_ang_deg <= ang_tol_deg {
-                // when patch is Flat enough, compute from surface corner points - cheap
-                let c = self.corners(k, sur.as_ref(), &node_domain)?;
-                Self::size_tolerances_from_corners(c.u0v0, c.u1v0, c.u1v1, c.u0v1)
-            } else {
-                // compute from sample surface IsoCurves - expensive
-                if let Some(s) = surface_to_test {
-                    Self::size_tolerances_from_surface(k, s, &node_domain)?
-                } else {
-                    let cache_surface = self.surface().clone();
-                    Self::size_tolerances_from_surface(k, &cache_surface, &node_domain)?
-                }
-            };
-            aspect_ratio = sizes.aspect_ratio;
-            max_side_length = sizes.max_side_length_3d;
-            min_side_length = sizes.min_side_length_3d;
+        let res = test_patch_against_tolerances(
+            k,
+            self.surface(),
+            self.uv_domain(),
+            opts,
+            zone_tol,
+            aux_type,
+            node_domain,
+            force_angle_test,
+            pseudo_box,
+            sur.as_ref(),
+            self.start_fast_subdivision_angle_deg,
+        )?;
+        if res.chord_height_satisfied {
+            self.aux_mut(node)?.chord_height_satisfied = true;
         }
-
-        // when asked - force division until MaxSideLengths < limit
-        if !subdivide
-            && opts.max_side_length_3d > 0.0
-            && max_side_length.length() > opts.max_side_length_3d
-        {
-            subdivide = true;
-            // always divide biggest dimension
-            direction = if max_side_length.x > max_side_length.y {
-                SurfParamType::U
-            } else {
-                SurfParamType::V
-            };
+        if res.angle_tol_satisfied {
+            self.aux_mut(node)?.angle_tol_satisfied = true;
         }
-
-        // when asked - force division until AspectRatio < limit
-        if !subdivide
-            && opts.aspect_ratio_3d > 0.0
-            && (aspect_ratio.x > opts.aspect_ratio_3d || aspect_ratio.y > opts.aspect_ratio_3d)
-        {
-            subdivide = true;
-            // always divide biggest dimension
-            direction = if max_side_length.x > max_side_length.y {
-                SurfParamType::U
-            } else {
-                SurfParamType::V
-            };
+        if res.switch_to_fast_subdivision {
+            self.switch_to_fast_subdivision = true;
         }
-
-        // when asked - stop division when MinSideLength < limit
-        if subdivide
-            && opts.min_side_length_3d > 0.0
-            && min_side_length.x <= opts.min_side_length_3d
-            && min_side_length.y <= opts.min_side_length_3d
-        {
-            subdivide = false;
-        }
-
-        // no more work - patch passes all subdivision tests
-        if !subdivide {
-            return Ok(out);
-        }
-
-        // Make sure that we eventually stop subdivision: don't let either node
-        // direction get less than the minimum ratio of the original UV domain
-        let uv_size = self.uv_domain().size();
-        let node_size = node_domain.size();
-        let min_slr = if opts.min_side_length_ratio_uv == 0.0 {
-            0.001
-        } else {
-            opts.min_side_length_ratio_uv
-        };
-
-        // USide or VSide too small When being split
-        if (direction == SurfParamType::U && node_size.x < uv_size.x * min_slr)
-            || (direction == SurfParamType::V && node_size.y < uv_size.y * min_slr)
-        {
-            // if USide or VSide is big enough - split it, otherwise stop splitting
-            if direction == SurfParamType::U && node_size.y > uv_size.y / 100.0 {
-                direction = SurfParamType::V;
-            } else if direction == SurfParamType::V && node_size.x > uv_size.x / 100.0 {
-                direction = SurfParamType::U;
-            } else {
-                out.needs_subdivision = false;
-                return Ok(out);
-            }
-        }
-
-        // set output for split
-        if surface_to_test.is_some() && nonfinite_angle_length {
-            return Err(invalid(
-                OP_TEST,
-                "non-finite approximation angle segment length",
-            ));
-        }
-        out.needs_subdivision = true;
-        out.direction = direction;
-        Ok(out)
+        Ok(res.test)
     }
 
     /// Subdivides the `SM_AD_AUX_DATA` node `node` in one pass: the tessellation
@@ -867,63 +590,8 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         // and a freshly
         // made plane NURB has no knots for the fix-up to move.
         let node_surface = self.node_surface(Some(handle))?;
-        let surface = if let SurfaceKind::Plane(_) = node_surface.kind() {
-            node_surface.clone()
-        } else {
-            node_surface.clone_for_evaluation()?
-        };
-        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
         let opts = *self.options();
-
-        // remember need to check diagonal when all natural isoParam Curves are linear
-        let mut check_diagonals = false;
-        // (SmBSplineSurface_TYPE or SmSurfOfExtrusion_TYPE: the extrusion's iso curves
-        // evaluate its inherited B-spline evaluation)
-        let diagonal_candidate = match surface.kind_with_nurb(k)? {
-            SurfaceKind::BSpline(bss) => Some(bss),
-            SurfaceKind::SurfOfExtrusion(s) => Some(s.base()),
-            _ => None,
-        };
-        if let Some(bss) = diagonal_candidate {
-            let tol = if opts.chord_height_tolerance > 0.0 {
-                opts.chord_height_tolerance / 2.0
-            } else {
-                EFF_ZERO_SQRT
-            };
-            let iso_linear = |param: SurfParamType, value: f64| -> Result<bool> {
-                let c = Curve::from(IsoCurve::new(bss.copy(), param, value, true, true));
-                Ok(c.is_linear(k, tol, false)?.linear)
-            };
-            if iso_linear(SurfParamType::U, uv_domain.min().x)?
-                && iso_linear(SurfParamType::V, uv_domain.min().y)?
-                && iso_linear(SurfParamType::U, uv_domain.max().x)?
-                && iso_linear(SurfParamType::V, uv_domain.max().y)?
-            {
-                check_diagonals = true;
-            }
-        }
-
-        let ang_deg = opts.ang_tol_rad * 180.0 / PI;
-        // UDir tessellation points
-        let mut v_splits = surface.find_tessellation_splits(
-            k,
-            SurfParamType::U,
-            &uv_domain,
-            opts.chord_height_tolerance,
-            ang_deg,
-            opts.max_side_length_3d,
-            check_diagonals,
-        )?;
-        // VDir tessellation points
-        let mut u_splits = surface.find_tessellation_splits(
-            k,
-            SurfParamType::V,
-            &uv_domain,
-            opts.chord_height_tolerance,
-            ang_deg,
-            opts.max_side_length_3d,
-            check_diagonals,
-        )?;
+        let (surface, mut u_splits, mut v_splits) = compute_block_splits(k, node_surface, &opts)?;
 
         self.block_from_splits(k, node, handle, &surface, &mut u_splits, &mut v_splits)
     }
@@ -1005,50 +673,11 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 });
 
                 // for the node's bounding box
-                let patch = match surface.kind_with_nurb(k)? {
-                    SurfaceKind::BSpline(b) => b.copy_sub_patch(&node_uv),
-                    SurfaceKind::ProceduralBlend(pb) => {
-                        let b = pb.net();
-                        b.copy_sub_patch(&node_uv)
-                    }
-                    SurfaceKind::BallPatch(bp) => {
-                        let b = bp.net();
-                        b.copy_sub_patch(&node_uv)
-                    }
-                    SurfaceKind::Plane(p) => p.base().copy_sub_patch(&node_uv),
-                    SurfaceKind::Cone(s) => s.rev().base().copy_sub_patch(&node_uv),
-                    SurfaceKind::Sphere(s) => s.base().base().copy_sub_patch(&node_uv),
-                    SurfaceKind::Torus(s) => s.base().base().copy_sub_patch(&node_uv),
-                    SurfaceKind::SurfOfRevolution(s) => s.base().copy_sub_patch(&node_uv),
-                    SurfaceKind::SurfOfExtrusion(s) => s.base().copy_sub_patch(&node_uv),
-                    SurfaceKind::CurveBounded(_)
-                    | SurfaceKind::Step(_)
-                    | SurfaceKind::OffsetSurface(_)
-                    | SurfaceKind::SrfInVolume(_) => {
-                        return Err(invalid(OP_BLOCK, "node surface is not a B-spline"));
-                    }
-                };
-                // If that fails, do what we can and continue.
-                let Some(patch) = ignore(patch)? else {
-                    continue;
-                };
-                let patch_domain = patch.natural_uv_domain();
-                let req = BoundingBoxRequest {
-                    normal: true,
-                    pseudo: false,
-                    polar: false,
-                    pseudo_guess: None,
-                    polar_guess: None,
-                    expand_by_zone_tol: true,
-                    expand_tolerance: None,
-                };
-                if let Some(boxes) = ignore(patch.calculate_bounding_box(k, &patch_domain, &req))? {
-                    if let Some(b) = boxes.normal {
-                        self.tree_mut()
-                            .ok_or_else(|| invalid(OP_BLOCK, "cache has no tree"))?
-                            .node_mut(base)?
-                            .bbox = b;
-                    }
+                if let Some(b) = sub_patch_bbox(k, surface, &node_uv)? {
+                    self.tree_mut()
+                        .ok_or_else(|| invalid(OP_BLOCK, "cache has no tree"))?
+                        .node_mut(base)?
+                        .bbox = b;
                 }
             }
         }
@@ -1185,6 +814,456 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         tree.node_mut(n2)?.parent = Some(new_node);
         Ok(new_node)
     }
+}
+
+/// Non-generic helper for [`SurfaceCache::test_against_tolerances`] on `AuxData` nodes.
+fn aux_node_patch_boxes(
+    k: &Kernel,
+    node_surface: &Surface,
+    node_domain: &Extent2d,
+    both_satisfied: bool,
+) -> Result<(Option<NurbSurface>, Option<Extent3d>, PseudoBox)> {
+    // (upstream casts unchecked; a NURB-less surface gives a null pSur; a plane
+    // has its NURB, made here on a copy when the port has not made it yet)
+    let sur = match node_surface.kind() {
+        SurfaceKind::Plane(p) => p.base_for_query().gw_nurb().cloned(),
+        _ => bspline_of(node_surface)
+            .ok_or_else(|| invalid(OP_TEST, "node surface is not a B-spline"))?
+            .gw_nurb()
+            .cloned(),
+    };
+    if both_satisfied {
+        Ok((sur, None, PseudoBox::new()))
+    } else {
+        let req = BoundingBoxRequest {
+            normal: true,
+            pseudo: true,
+            polar: false,
+            pseudo_guess: None,
+            polar_guess: None,
+            expand_by_zone_tol: true,
+            expand_tolerance: None,
+        };
+        let boxes = calculate_bounding_box(k, node_surface, node_domain, &req)?;
+        let bbox = boxes
+            .normal
+            .ok_or_else(|| invalid(OP_TEST, "no bounding box"))?;
+        let pseudo_box = boxes
+            .pseudo
+            .ok_or_else(|| invalid(OP_TEST, "no pseudo box"))?;
+        Ok((sur, Some(bbox), pseudo_box))
+    }
+}
+
+struct ToleranceTestOutcome {
+    test: ToleranceTest,
+    chord_height_satisfied: bool,
+    angle_tol_satisfied: bool,
+    switch_to_fast_subdivision: bool,
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn test_patch_against_tolerances(
+    k: &Kernel,
+    cache_surface_ref: &Surface,
+    cache_uv_domain: Extent2d,
+    opts: super::p1::SurfaceCacheOptions,
+    zone_tol: f64,
+    aux_type: AuxDataType,
+    node_domain: Extent2d,
+    force_angle_test: bool,
+    pseudo_box: PseudoBox,
+    sur: Option<&NurbSurface>,
+    start_fast_subdivision_angle_deg: f64,
+) -> Result<ToleranceTestOutcome> {
+    let mut out = ToleranceTest {
+        needs_subdivision: false,
+        direction: SurfParamType::U,
+    };
+    let mut chord_height_satisfied = false;
+    let mut angle_tol_satisfied = false;
+    let mut switch_to_fast_subdivision = false;
+
+    let chord_tol = opts.chord_height_tolerance;
+    let chord_height_squared = chord_tol * chord_tol;
+    let ang_tol_deg = opts.ang_tol_rad * 180.0 / PI;
+
+    // When the surface is not a SmBSplineSurface - test the surface over the
+    // node's subdomain. (The cache surface is copied only where the copy is read:
+    // the B-spline based kinds test the node's patch, and read the copy only in
+    // the surface-evaluation fallbacks below.)
+    let compound_copy: Option<Surface> = match cache_surface_ref.kind() {
+        SurfaceKind::Cone(_)
+        | SurfaceKind::Sphere(_)
+        | SurfaceKind::Torus(_)
+        | SurfaceKind::BSpline(_)
+        | SurfaceKind::ProceduralBlend(_)
+        | SurfaceKind::BallPatch(_)
+        | SurfaceKind::Plane(_)
+        | SurfaceKind::SurfOfRevolution(_)
+        | SurfaceKind::SurfOfExtrusion(_) => None,
+        SurfaceKind::CurveBounded(_)
+        | SurfaceKind::Step(_)
+        | SurfaceKind::OffsetSurface(_)
+        | SurfaceKind::SrfInVolume(_) => Some(cache_surface_ref.clone()),
+    };
+    let surface_to_test: Option<&Surface> = compound_copy.as_ref();
+
+    let mut subdivide = false;
+    let mut direction = SurfParamType::U;
+
+    // chordheight
+    if chord_height_squared >= EFF_ZERO {
+        let mut height = pseudo_box.interval(2).map_or(0.0, |i| i.length());
+
+        // Bezier patch boxes are padded by SM_ZONE_TOL_3D on each side, so a chord
+        // height tolerance no larger than that could never be met; test the
+        // unpadded height.
+        if aux_type == AuxDataType::BezierSurface && chord_tol <= 2.0 * ZONE_TOL_3D {
+            let unpadded = height - 2.0 * ZONE_TOL_3D;
+            height = if unpadded > 0.0 { unpadded } else { 0.0 };
+        }
+
+        if height * height <= chord_height_squared {
+            chord_height_satisfied = true;
+        } else {
+            subdivide = true;
+
+            let nc = net_constants(
+                k,
+                surface_to_test,
+                &node_domain,
+                sur,
+                zone_tol,
+                CHORD_HEIGHTS,
+            )?;
+            let u_ch = nc.u_chord_height.unwrap_or(0.0);
+            let v_ch = nc.v_chord_height.unwrap_or(0.0);
+            let uv_ch = nc.uv_chord_height.unwrap_or(0.0);
+
+            // If U- and V- chord heights are within tol but the diagonal is not,
+            // split the direction with the larger derivative x parameter range.
+            if u_ch <= chord_tol && v_ch <= chord_tol && uv_ch > chord_tol {
+                // evaluate first derivatives at center of patch
+                let sur = sur.ok_or_else(|| invalid(OP_TEST, "null Bezier patch"))?;
+                let r = sur.parameter_bounds();
+                let (us, ue, vs, ve) = (r.ul, r.ur, r.vb, r.vt);
+                let sd = sur
+                    .derivs(
+                        (us + ue) / 2.0,
+                        (vs + ve) / 2.0,
+                        Side::Left,
+                        Side::Left,
+                        true,
+                        1,
+                        1,
+                    )
+                    .map_err(|_| invalid(OP_TEST, "N_SrfDerivs failed"))?;
+                let du = sd
+                    .get(1)
+                    .and_then(|r| r.first())
+                    .copied()
+                    .ok_or_else(|| invalid(OP_TEST, "missing derivative"))?;
+                let dv = sd
+                    .first()
+                    .and_then(|r| r.get(1))
+                    .copied()
+                    .ok_or_else(|| invalid(OP_TEST, "missing derivative"))?;
+
+                // split the longer direction
+                if du.length_squared() * (ue - us) < dv.length_squared() * (ve - vs) {
+                    direction = SurfParamType::V;
+                }
+            }
+            // Otherwise split the direction with the larger directional chordheight error.
+            else if v_ch > u_ch {
+                direction = SurfParamType::V;
+            }
+        }
+    } // end ChordHeight
+
+    // AngleTol
+    let mut u_ang_deg = -1.0;
+    let mut v_ang_deg = -1.0;
+    let mut nonfinite_angle_length = false;
+
+    if force_angle_test || (!subdivide && ang_tol_deg >= EFF_ZERO) {
+        let nc = net_constants(k, surface_to_test, &node_domain, sur, zone_tol, ANGLES)?;
+        u_ang_deg = nc.u_angle_deg.unwrap_or(0.0);
+        v_ang_deg = nc.v_angle_deg.unwrap_or(0.0);
+        nonfinite_angle_length |= nc.nonfinite_angle_length;
+
+        // Returning more than 1-1/2 full revolutions indicates that the control
+        // net is not suitable for estimating the angles: use surface evaluations.
+        if u_ang_deg > 540.0 || v_ang_deg > 540.0 {
+            let cache_surface;
+            let surf: &Surface = if let Some(s) = surface_to_test {
+                s
+            } else {
+                cache_surface = cache_surface_ref.clone();
+                &cache_surface
+            };
+            let mut eval = |uv: Point2| surf.evaluate_point(k, uv);
+            let sc = compute_surf_constants(&mut eval, &node_domain, ANGLES)?;
+            u_ang_deg = sc.u_angle_deg.unwrap_or(0.0);
+            v_ang_deg = sc.v_angle_deg.unwrap_or(0.0);
+            nonfinite_angle_length |= sc.nonfinite_angle_length;
+        }
+
+        // Optimization for SmTessSrfCache::BuildTree(): switch to block subdivision
+        if force_angle_test
+            && u_ang_deg < start_fast_subdivision_angle_deg
+            && v_ang_deg < start_fast_subdivision_angle_deg
+        {
+            switch_to_fast_subdivision = true;
+        }
+
+        // look for passing/failing patches
+        if ang_tol_deg < EFF_ZERO || (u_ang_deg <= ang_tol_deg && v_ang_deg <= ang_tol_deg) {
+            angle_tol_satisfied = true;
+        } else {
+            // When direction is not yet picked - Split the direction with the larger angle.
+            if !subdivide && v_ang_deg > u_ang_deg {
+                direction = SurfParamType::V;
+            }
+            subdivide = true;
+        }
+    } // end AngleTol
+
+    // node property locals
+    let mut aspect_ratio = Vec2::new(0.0, 0.0);
+    let mut max_side_length = Vec2::new(0.0, 0.0);
+    let mut min_side_length = Vec2::new(0.0, 0.0);
+
+    // when further testing is required - compute node properties
+    if (!subdivide && (opts.aspect_ratio_3d > 0.0 || opts.max_side_length_3d > 0.0))
+        || (subdivide && opts.min_side_length_3d > 0.0)
+    {
+        // compute dUAngDeg and dVAngDeg to see if patch is flat
+        if u_ang_deg < 0.0 || v_ang_deg < 0.0 {
+            let nc = net_constants(k, surface_to_test, &node_domain, sur, zone_tol, ANGLES)?;
+            u_ang_deg = nc.u_angle_deg.unwrap_or(0.0);
+            v_ang_deg = nc.v_angle_deg.unwrap_or(0.0);
+            nonfinite_angle_length |= nc.nonfinite_angle_length;
+        }
+
+        let sizes = if u_ang_deg <= ang_tol_deg && v_ang_deg <= ang_tol_deg {
+            // when patch is Flat enough, compute from surface corner points - cheap
+            let c = super::p1::surface_corners_impl(k, cache_surface_ref, sur, &node_domain)?;
+            super::p1::size_tolerances_from_corners_impl(c.u0v0, c.u1v0, c.u1v1, c.u0v1)
+        } else {
+            // compute from sample surface IsoCurves - expensive
+            if let Some(s) = surface_to_test {
+                super::p1::size_tolerances_from_surface_impl(k, s, &node_domain)?
+            } else {
+                let cache_surface = cache_surface_ref.clone();
+                super::p1::size_tolerances_from_surface_impl(k, &cache_surface, &node_domain)?
+            }
+        };
+        aspect_ratio = sizes.aspect_ratio;
+        max_side_length = sizes.max_side_length_3d;
+        min_side_length = sizes.min_side_length_3d;
+    }
+
+    // when asked - force division until MaxSideLengths < limit
+    if !subdivide
+        && opts.max_side_length_3d > 0.0
+        && max_side_length.length() > opts.max_side_length_3d
+    {
+        subdivide = true;
+        // always divide biggest dimension
+        direction = if max_side_length.x > max_side_length.y {
+            SurfParamType::U
+        } else {
+            SurfParamType::V
+        };
+    }
+
+    // when asked - force division until AspectRatio < limit
+    if !subdivide
+        && opts.aspect_ratio_3d > 0.0
+        && (aspect_ratio.x > opts.aspect_ratio_3d || aspect_ratio.y > opts.aspect_ratio_3d)
+    {
+        subdivide = true;
+        // always divide biggest dimension
+        direction = if max_side_length.x > max_side_length.y {
+            SurfParamType::U
+        } else {
+            SurfParamType::V
+        };
+    }
+
+    // when asked - stop division when MinSideLength < limit
+    if subdivide
+        && opts.min_side_length_3d > 0.0
+        && min_side_length.x <= opts.min_side_length_3d
+        && min_side_length.y <= opts.min_side_length_3d
+    {
+        subdivide = false;
+    }
+
+    // no more work - patch passes all subdivision tests
+    if !subdivide {
+        return Ok(ToleranceTestOutcome {
+            test: out,
+            chord_height_satisfied,
+            angle_tol_satisfied,
+            switch_to_fast_subdivision,
+        });
+    }
+
+    // Make sure that we eventually stop subdivision: don't let either node
+    // direction get less than the minimum ratio of the original UV domain
+    let uv_size = cache_uv_domain.size();
+    let node_size = node_domain.size();
+    let min_slr = if opts.min_side_length_ratio_uv == 0.0 {
+        0.001
+    } else {
+        opts.min_side_length_ratio_uv
+    };
+
+    // USide or VSide too small When being split
+    if (direction == SurfParamType::U && node_size.x < uv_size.x * min_slr)
+        || (direction == SurfParamType::V && node_size.y < uv_size.y * min_slr)
+    {
+        // if USide or VSide is big enough - split it, otherwise stop splitting
+        if direction == SurfParamType::U && node_size.y > uv_size.y / 100.0 {
+            direction = SurfParamType::V;
+        } else if direction == SurfParamType::V && node_size.x > uv_size.x / 100.0 {
+            direction = SurfParamType::U;
+        } else {
+            out.needs_subdivision = false;
+            return Ok(ToleranceTestOutcome {
+                test: out,
+                chord_height_satisfied,
+                angle_tol_satisfied,
+                switch_to_fast_subdivision,
+            });
+        }
+    }
+
+    // set output for split
+    if surface_to_test.is_some() && nonfinite_angle_length {
+        return Err(invalid(
+            OP_TEST,
+            "non-finite approximation angle segment length",
+        ));
+    }
+    out.needs_subdivision = true;
+    out.direction = direction;
+    Ok(ToleranceTestOutcome {
+        test: out,
+        chord_height_satisfied,
+        angle_tol_satisfied,
+        switch_to_fast_subdivision,
+    })
+}
+
+/// Non-generic helper for [`SurfaceCache::block_from_splits`].
+fn sub_patch_bbox(k: &Kernel, surface: &Surface, node_uv: &Extent2d) -> Result<Option<Extent3d>> {
+    let patch = match surface.kind_with_nurb(k)? {
+        SurfaceKind::BSpline(b) => b.copy_sub_patch(node_uv),
+        SurfaceKind::ProceduralBlend(pb) => {
+            let b = pb.net();
+            b.copy_sub_patch(node_uv)
+        }
+        SurfaceKind::BallPatch(bp) => {
+            let b = bp.net();
+            b.copy_sub_patch(node_uv)
+        }
+        SurfaceKind::Plane(p) => p.base().copy_sub_patch(node_uv),
+        SurfaceKind::Cone(s) => s.rev().base().copy_sub_patch(node_uv),
+        SurfaceKind::Sphere(s) => s.base().base().copy_sub_patch(node_uv),
+        SurfaceKind::Torus(s) => s.base().base().copy_sub_patch(node_uv),
+        SurfaceKind::SurfOfRevolution(s) => s.base().copy_sub_patch(node_uv),
+        SurfaceKind::SurfOfExtrusion(s) => s.base().copy_sub_patch(node_uv),
+        SurfaceKind::CurveBounded(_)
+        | SurfaceKind::Step(_)
+        | SurfaceKind::OffsetSurface(_)
+        | SurfaceKind::SrfInVolume(_) => {
+            return Err(invalid(OP_BLOCK, "node surface is not a B-spline"));
+        }
+    };
+    // If that fails, do what we can and continue.
+    let Some(patch) = ignore(patch)? else {
+        return Ok(None);
+    };
+    let patch_domain = patch.natural_uv_domain();
+    let req = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+        pseudo_guess: None,
+        polar_guess: None,
+        expand_by_zone_tol: true,
+        expand_tolerance: None,
+    };
+    Ok(ignore(patch.calculate_bounding_box(k, &patch_domain, &req))?.and_then(|b| b.normal))
+}
+
+#[inline(never)]
+fn compute_block_splits(
+    k: &Kernel,
+    node_surface: &Surface,
+    opts: &crate::surface::surface_cache::p1::SurfaceCacheOptions,
+) -> Result<(Surface, Vec<f64>, Vec<f64>)> {
+    let surface = if let SurfaceKind::Plane(_) = node_surface.kind() {
+        node_surface.clone()
+    } else {
+        node_surface.clone_for_evaluation()?
+    };
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+
+    // remember need to check diagonal when all natural isoParam Curves are linear
+    let mut check_diagonals = false;
+    // (SmBSplineSurface_TYPE or SmSurfOfExtrusion_TYPE: the extrusion's iso curves
+    // evaluate its inherited B-spline evaluation)
+    let diagonal_candidate = match surface.kind_with_nurb(k)? {
+        SurfaceKind::BSpline(bss) => Some(bss),
+        SurfaceKind::SurfOfExtrusion(s) => Some(s.base()),
+        _ => None,
+    };
+    if let Some(bss) = diagonal_candidate {
+        let tol = if opts.chord_height_tolerance > 0.0 {
+            opts.chord_height_tolerance / 2.0
+        } else {
+            EFF_ZERO_SQRT
+        };
+        let iso_linear = |param: SurfParamType, value: f64| -> Result<bool> {
+            let c = Curve::from(IsoCurve::new(bss.copy(), param, value, true, true));
+            Ok(c.is_linear(k, tol, false)?.linear)
+        };
+        if iso_linear(SurfParamType::U, uv_domain.min().x)?
+            && iso_linear(SurfParamType::V, uv_domain.min().y)?
+            && iso_linear(SurfParamType::U, uv_domain.max().x)?
+            && iso_linear(SurfParamType::V, uv_domain.max().y)?
+        {
+            check_diagonals = true;
+        }
+    }
+
+    let ang_deg = opts.ang_tol_rad * 180.0 / PI;
+    // UDir tessellation points
+    let v_splits = surface.find_tessellation_splits(
+        k,
+        SurfParamType::U,
+        &uv_domain,
+        opts.chord_height_tolerance,
+        ang_deg,
+        opts.max_side_length_3d,
+        check_diagonals,
+    )?;
+    // VDir tessellation points
+    let u_splits = surface.find_tessellation_splits(
+        k,
+        SurfParamType::V,
+        &uv_domain,
+        opts.chord_height_tolerance,
+        ang_deg,
+        opts.max_side_length_3d,
+        check_diagonals,
+    )?;
+    Ok((surface, u_splits, v_splits))
 }
 
 /// An all-zero box (zero-filled `SmMemBlockMgr` memory).

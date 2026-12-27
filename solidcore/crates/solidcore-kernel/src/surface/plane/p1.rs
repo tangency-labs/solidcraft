@@ -118,9 +118,7 @@ use crate::geom::geom_utility::p1::{
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
-use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
-};
+use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, SolutionType};
 use crate::geom::tol::{are_same, scaled_zero, tol3d};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::sqrt;
@@ -2473,14 +2471,7 @@ pub fn is_grazing_intersection(
 
 /// A solution handle naming nothing (the curve/curve solutions of
 /// `CoincidenceCheck` only use their parameters).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct NoObject;
-
-impl SolutionObject for NoObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+type NoObject = crate::geom::solution_array::OperandObject;
 
 /// The uv of parameter `t` on boundary `index` of `domain` (0: v min, 1: u max,
 /// 2: v max, 3: u min) and the inward binormal of that boundary.
@@ -2652,6 +2643,7 @@ impl crate::geom::content::Content for Plane {
 mod tests {
     use super::*;
     use crate::error::SM_ERR_INVALID_INPUT;
+    use crate::surface::surface::p4::NoObject;
 
     fn unit_plane() -> Plane {
         Plane::new(

@@ -44,7 +44,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
@@ -248,35 +248,12 @@ impl BandCutCache {
 
 /// The operands of the plane's intersections: an edge's curve and the plane, named as
 /// upstream's solutions name them (the caches they build own their trees).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Operand {
-    /// The edge's curve, with its natural interval.
-    Curve(Extent1d),
-    /// The plane, with its natural domain.
-    Plane(Extent2d),
+fn operand_curve(ivl: Extent1d) -> crate::geom::solution_array::OperandObject {
+    crate::geom::solution_array::OperandObject::Curve(0, ivl)
 }
 
-impl SolutionObject for Operand {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Plane(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(ivl) => Some(*ivl),
-            Self::Plane(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Plane(domain) => Some(*domain),
-            Self::Curve(_) => None,
-        }
-    }
+fn operand_plane(domain: Extent2d) -> crate::geom::solution_array::OperandObject {
+    crate::geom::solution_array::OperandObject::Surface(0, domain)
 }
 
 /// `sm_EdgesCrossingPlane`: the points where `body`'s edges cross the plane through
@@ -310,10 +287,7 @@ fn edges_crossing_plane(
         k.work_counters.add_band_edge_solve();
         let solutions = plane.global_curve_intersect(
             k,
-            [
-                Operand::Curve(edge.natural_interval),
-                Operand::Plane(domain),
-            ],
+            [operand_curve(edge.natural_interval), operand_plane(domain)],
             &domain,
             &edge.curve,
             &edge.interval,

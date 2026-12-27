@@ -31,7 +31,6 @@ use crate::error::{EntityRef, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec2, Vec3};
@@ -628,14 +627,7 @@ impl FilletCorner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct StepEdgeHit;
-
-impl SolutionObject for StepEdgeHit {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
+type StepEdgeHit = crate::geom::solution_array::OperandObject;
 
 struct StepWallCrossing {
     cap_edge_index: usize,

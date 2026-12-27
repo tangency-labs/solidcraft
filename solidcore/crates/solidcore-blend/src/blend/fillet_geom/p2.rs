@@ -259,10 +259,10 @@ use crate::topology::vertexuse as vertexuse_unit;
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle, VertexId, VertexuseId};
 
 use super::p1::{
-    adjust_uv_on_seam, create_cubic_rail_rail_interpolant, evaluate_mate,
+    adjust_uv_on_seam, cliff_surface_handle, create_cubic_rail_rail_interpolant, evaluate_mate,
     interpolate_endpts_and_tangents, two_pnts_intersection, CornerLookup, FilStatus, FilletBrep,
     FilletCornerId, FilletCornerType, FilletEdgeType, FilletGeomId, FilletSolverId,
-    FilletVertexType, SurfaceHandle,
+    FilletVertexType,
 };
 use super::p4::{set_edge_curve, set_vertex_point};
 use super::surface_plane_curve::{ends_on_both, surface_plane_curve};
@@ -6146,7 +6146,7 @@ impl FilletBrep {
             // before the `!= 1` count below
             let solutions = surf.global_point_solve(
                 k,
-                Some(SurfaceHandle(&surf)),
+                Some(cliff_surface_handle(&surf)),
                 domain,
                 SolverOperation::Minimize,
                 plane_orig,

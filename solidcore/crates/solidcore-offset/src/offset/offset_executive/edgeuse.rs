@@ -30,8 +30,7 @@ use crate::geom::context::{Context, MarkType};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::ObjectRef;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
-use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind};
+use crate::intersect::point_class::{ClassGeometry, ClassObjectKind};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -76,41 +75,149 @@ enum Object {
     NewSurface(usize),
 }
 
-/// An object handle of the creator; curve handles carry their natural interval.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Handle {
-    object: Object,
-    interval: Option<[f64; 2]>,
-}
+/// An object handle of the creator backed by [`OperandObject::Keyed`] so the offset
+/// executive shares the single [`OperandObject`] solver and cache monomorphizations.
+pub(super) type Handle = crate::geom::solution_array::OperandObject;
 
-impl PartialEq for Handle {
-    fn eq(&self, other: &Self) -> bool {
-        self.object == other.object
-    }
-}
-
-impl Handle {
-    const fn new(object: Object) -> Self {
-        Self {
-            object,
-            interval: None,
+const fn pack_object(object: Object) -> u64 {
+    const fn arena_bit(arena: Arena) -> u64 {
+        match arena {
+            Arena::Original => 0,
+            Arena::Offset => 1,
         }
     }
-
-    const fn topology(arena: Arena, entity: EntityRef) -> Self {
-        Self::new(Object::Topology(arena, entity))
-    }
-
-    fn curve(object: Object, curve: &Curve) -> Self {
-        let interval = curve.natural_interval();
-        Self {
-            object,
-            interval: Some([interval.min(), interval.max()]),
+    match object {
+        Object::Topology(arena, entity) => {
+            let (tag, idx): (u64, u32) = match entity {
+                EntityRef::Brep(id) => (0, id.index()),
+                EntityRef::Shell(id) => (1, id.index()),
+                EntityRef::Face(id) => (2, id.index()),
+                EntityRef::Loop(id) => (3, id.index()),
+                EntityRef::Edge(id) => (4, id.index()),
+                EntityRef::Vertex(id) => (5, id.index()),
+                EntityRef::Region(id) => (6, id.index()),
+                EntityRef::Faceuse(id) => (7, id.index()),
+                EntityRef::Loopuse(id) => (8, id.index()),
+                EntityRef::Edgeuse(id) => (9, id.index()),
+                EntityRef::Vertexuse(id) => (10, id.index()),
+            };
+            (arena_bit(arena) << 56) | (tag << 48) | (idx as u64)
         }
+        Object::EdgeCurve(arena, id) => {
+            (arena_bit(arena) << 56) | (12u64 << 48) | (id.index() as u64)
+        }
+        Object::UvCurve(arena, id) => {
+            (arena_bit(arena) << 56) | (13u64 << 48) | (id.index() as u64)
+        }
+        Object::FaceSurface(arena, id) => {
+            (arena_bit(arena) << 56) | (14u64 << 48) | (id.index() as u64)
+        }
+        Object::NewCurve(idx) => (15u64 << 48) | (idx as u64),
+        Object::NewSurface(idx) => (16u64 << 48) | (idx as u64),
     }
+}
 
+const fn unpack_object(key: u64) -> Object {
+    let arena = if ((key >> 56) & 1) == 0 {
+        Arena::Original
+    } else {
+        Arena::Offset
+    };
+    let tag = (key >> 48) & 0xff;
+    let idx = (key & 0xffff_ffff) as u32;
+    match tag {
+        0 => Object::Topology(
+            arena,
+            EntityRef::Brep(crate::topology::BrepId::from_index(idx)),
+        ),
+        1 => Object::Topology(
+            arena,
+            EntityRef::Shell(crate::topology::ShellId::from_index(idx)),
+        ),
+        2 => Object::Topology(arena, EntityRef::Face(FaceId::from_index(idx))),
+        3 => Object::Topology(
+            arena,
+            EntityRef::Loop(crate::topology::LoopId::from_index(idx)),
+        ),
+        4 => Object::Topology(arena, EntityRef::Edge(EdgeId::from_index(idx))),
+        5 => Object::Topology(arena, EntityRef::Vertex(VertexId::from_index(idx))),
+        6 => Object::Topology(
+            arena,
+            EntityRef::Region(crate::topology::RegionId::from_index(idx)),
+        ),
+        7 => Object::Topology(
+            arena,
+            EntityRef::Faceuse(crate::topology::FaceuseId::from_index(idx)),
+        ),
+        8 => Object::Topology(
+            arena,
+            EntityRef::Loopuse(crate::topology::LoopuseId::from_index(idx)),
+        ),
+        9 => Object::Topology(arena, EntityRef::Edgeuse(EdgeuseId::from_index(idx))),
+        10 => Object::Topology(
+            arena,
+            EntityRef::Vertexuse(crate::topology::VertexuseId::from_index(idx)),
+        ),
+        12 => Object::EdgeCurve(arena, EdgeId::from_index(idx)),
+        13 => Object::UvCurve(arena, EdgeuseId::from_index(idx)),
+        14 => Object::FaceSurface(arena, FaceId::from_index(idx)),
+        15 => Object::NewCurve((key & 0x0000_ffff_ffff_ffff) as usize),
+        _ => Object::NewSurface((key & 0x0000_ffff_ffff_ffff) as usize),
+    }
+}
+
+const fn object_class_kind(object: Object) -> ClassObjectKind {
+    match object {
+        Object::Topology(_, entity) => match entity {
+            EntityRef::Vertex(_) => ClassObjectKind::Vertex,
+            EntityRef::Edge(_) => ClassObjectKind::Edge,
+            EntityRef::Face(_) => ClassObjectKind::Face,
+            EntityRef::Loop(_) => ClassObjectKind::Loop,
+            EntityRef::Region(_) => ClassObjectKind::Region,
+            EntityRef::Vertexuse(_) => ClassObjectKind::Vertexuse,
+            EntityRef::Edgeuse(_) => ClassObjectKind::Edgeuse,
+            EntityRef::Faceuse(_) => ClassObjectKind::Faceuse,
+            EntityRef::Loopuse(_) => ClassObjectKind::Loopuse,
+            EntityRef::Shell(_) | EntityRef::Brep(_) => ClassObjectKind::Other,
+        },
+        Object::EdgeCurve(..) | Object::UvCurve(..) | Object::NewCurve(_) => ClassObjectKind::Curve,
+        Object::FaceSurface(..) | Object::NewSurface(_) => ClassObjectKind::Surface,
+    }
+}
+
+const fn handle_new(object: Object) -> Handle {
+    Handle::keyed(pack_object(object), object_class_kind(object), None)
+}
+
+const fn handle_topology(arena: Arena, entity: EntityRef) -> Handle {
+    handle_new(Object::Topology(arena, entity))
+}
+
+fn handle_curve(object: Object, curve: &Curve) -> Handle {
+    let interval = curve.natural_interval();
+    Handle::keyed(
+        pack_object(object),
+        object_class_kind(object),
+        Some([interval.min(), interval.max()]),
+    )
+}
+
+const fn handle_object(h: Handle) -> Object {
+    unpack_object(h.tag())
+}
+
+trait HandleExt {
+    fn entity(self) -> Result<(Arena, EntityRef)>;
+    fn vertex(self) -> Result<(Arena, VertexId)>;
+    fn edge(self) -> Result<(Arena, EdgeId)>;
+    fn face(self) -> Result<(Arena, FaceId)>;
+    fn edgeuse(self) -> Result<(Arena, EdgeuseId)>;
+    fn faceuse(self) -> Result<(Arena, crate::topology::FaceuseId)>;
+}
+
+impl HandleExt for Handle {
     fn entity(self) -> Result<(Arena, EntityRef)> {
-        match self.object {
+        match handle_object(self) {
             Object::Topology(arena, entity) => Ok((arena, entity)),
             _ => Err(invalid_handle()),
         }
@@ -149,47 +256,6 @@ impl Handle {
             (arena, EntityRef::Faceuse(id)) => Ok((arena, id)),
             _ => Err(invalid_handle()),
         }
-    }
-}
-
-impl ClassObject for Handle {
-    fn class_kind(&self) -> ClassObjectKind {
-        match self.object {
-            Object::Topology(_, entity) => match entity {
-                EntityRef::Vertex(_) => ClassObjectKind::Vertex,
-                EntityRef::Edge(_) => ClassObjectKind::Edge,
-                EntityRef::Face(_) => ClassObjectKind::Face,
-                EntityRef::Loop(_) => ClassObjectKind::Loop,
-                EntityRef::Region(_) => ClassObjectKind::Region,
-                EntityRef::Vertexuse(_) => ClassObjectKind::Vertexuse,
-                EntityRef::Edgeuse(_) => ClassObjectKind::Edgeuse,
-                EntityRef::Faceuse(_) => ClassObjectKind::Faceuse,
-                EntityRef::Loopuse(_) => ClassObjectKind::Loopuse,
-                EntityRef::Shell(_) | EntityRef::Brep(_) => ClassObjectKind::Other,
-            },
-            Object::EdgeCurve(..) | Object::UvCurve(..) | Object::NewCurve(_) => {
-                ClassObjectKind::Curve
-            }
-            Object::FaceSurface(..) | Object::NewSurface(_) => ClassObjectKind::Surface,
-        }
-    }
-}
-
-impl SolutionObject for Handle {
-    fn kind(&self) -> ObjectKind {
-        match self.object {
-            Object::Topology(_, EntityRef::Vertex(_)) => ObjectKind::Vertex,
-            Object::Topology(_, EntityRef::Edge(_)) => ObjectKind::Edge,
-            Object::Topology(_, EntityRef::Face(_)) => ObjectKind::Face,
-            Object::Topology(..) => ObjectKind::Other,
-            Object::EdgeCurve(..) | Object::UvCurve(..) | Object::NewCurve(_) => ObjectKind::Curve,
-            Object::FaceSurface(..) | Object::NewSurface(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        self.interval
-            .map(|[min, max]| Extent1d::from_min_max(min, max))
     }
 }
 
@@ -299,7 +365,7 @@ impl EdgeBrep<'_> {
     }
 
     fn cloned_curve(&self, handle: Handle) -> Result<Curve> {
-        self.resolve_curve(handle.object)
+        self.resolve_curve(handle_object(handle))
             .cloned()
             .ok_or_else(invalid_handle)
     }
@@ -384,12 +450,9 @@ impl EdgeBrep<'_> {
     }
 
     fn take_output(mut self, made: EdgeuseOffset<Handle>) -> Result<EdgeCap> {
-        let surface = match made.surface {
+        let surface = match made.surface.map(handle_object) {
             None => None,
-            Some(Handle {
-                object: Object::NewSurface(index),
-                ..
-            }) => Some(
+            Some(Object::NewSurface(index)) => Some(
                 self.surfaces
                     .get_mut(index)
                     .and_then(Option::take)
@@ -400,7 +463,7 @@ impl EdgeBrep<'_> {
         let mut taken = BTreeSet::new();
         let mut trim_curves = Vec::new();
         for handle in made.trimming_curves {
-            let Object::NewCurve(index) = handle.object else {
+            let Object::NewCurve(index) = handle_object(handle) else {
                 return Err(invalid_handle());
             };
             if !taken.insert(index) {
@@ -432,10 +495,10 @@ pub(super) struct EdgeCap {
 
 impl ClassGeometry<Handle> for EdgeBrep<'_> {
     fn curve(&self, o: Handle) -> Option<&Curve> {
-        self.resolve_curve(o.object)
+        self.resolve_curve(handle_object(o))
     }
     fn surface(&self, o: Handle) -> Option<&Surface> {
-        self.resolve_surface(o.object)
+        self.resolve_surface(handle_object(o))
     }
     fn volume(&self, _o: Handle) -> Option<&Volume> {
         None
@@ -463,7 +526,7 @@ impl ClassGeometry<Handle> for EdgeBrep<'_> {
         Some((self.brep(arena), entity))
     }
     fn topology_handle_in(&self, brep: &Brep, entity: EntityRef) -> Option<Handle> {
-        Some(Handle::topology(self.arena_of(brep)?, entity))
+        Some(handle_topology(self.arena_of(brep)?, entity))
     }
     fn brep_id(&self, brep: &Brep) -> Option<crate::topology::BrepId> {
         let idx = match self.arena_of(brep)? {
@@ -571,7 +634,7 @@ impl ClassGeometry<Handle> for EdgeBrep<'_> {
 
 impl ProtoGeometry<Handle> for EdgeBrep<'_> {
     fn curve_mut(&mut self, o: Handle) -> Option<&mut Curve> {
-        match o.object {
+        match handle_object(o) {
             Object::EdgeCurve(arena, e) => self.brep_mut(arena).edge_mut(e).ok()?.curve.as_mut(),
             Object::UvCurve(arena, owner) => self
                 .brep_mut(arena)
@@ -586,7 +649,7 @@ impl ProtoGeometry<Handle> for EdgeBrep<'_> {
 }
 
 fn cache_handle(arena: Arena) -> impl Fn(EntityRef) -> Result<Handle> {
-    move |entity| Ok(Handle::topology(arena, entity))
+    move |entity| Ok(handle_topology(arena, entity))
 }
 
 impl FaceQueries<Handle> for EdgeBrep<'_> {
@@ -627,10 +690,10 @@ impl FaceQueries<Handle> for EdgeBrep<'_> {
     }
 
     fn curve_edge_tolerance(&self, curve: Handle) -> Option<Result<f64>> {
-        if let Object::EdgeCurve(arena, id) = curve.object {
+        if let Object::EdgeCurve(arena, id) = handle_object(curve) {
             Some(edge::tolerance(self.brep(arena), id))
         } else {
-            let c = self.resolve_curve(curve.object)?;
+            let c = self.resolve_curve(handle_object(curve))?;
             let edge_ref = match c.edge(|r| self.owner_of(r)) {
                 Ok(Some(r)) => r,
                 Ok(None) => return None,
@@ -660,15 +723,15 @@ impl EdgeBrep<'_> {
         let Some(owner) = surface.face()? else {
             return Ok(None);
         };
-        let (arena, face) = if let Some(Object::FaceSurface(arena, face)) = handle.map(|h| h.object)
-        {
-            (arena, face)
-        } else {
-            let Some(found) = self.face_for_owner(owner)? else {
-                return Ok(None);
+        let (arena, face) =
+            if let Some(Object::FaceSurface(arena, face)) = handle.map(handle_object) {
+                (arena, face)
+            } else {
+                let Some(found) = self.face_for_owner(owner)? else {
+                    return Ok(None);
+                };
+                found
             };
-            found
-        };
         let actual_owner = face2::surface(self.brep_mut(arena), face)?
             .ok_or_else(|| SolidError::invalid_input(OP, "cache face has no surface"))?
             .face()?;
@@ -726,7 +789,7 @@ impl EdgeBrep<'_> {
         // the surface's trimmed cache, kept with it as upstream keeps it
         let b = self.brep_mut(arena);
         match surface_cache_state_of_face(k, b, face, owner, surface, |entity| {
-            Handle::topology(arena, entity)
+            handle_topology(arena, entity)
         })? {
             Some(state) => Ok(state),
             None => make_surface_cache(k, surface, handle)?.state(),
@@ -736,7 +799,7 @@ impl EdgeBrep<'_> {
 
 impl OffsetBrep<Handle> for EdgeBrep<'_> {
     fn is_new_support(&self, handle: Handle) -> bool {
-        matches!(handle.object, Object::NewSurface(_))
+        matches!(handle_object(handle), Object::NewSurface(_))
     }
 
     fn prepare_surface_solve_cache(
@@ -762,19 +825,19 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
     }
 
     fn insert_curve(&mut self, curve: Curve) -> Option<Handle> {
-        let handle = Handle::curve(Object::NewCurve(self.curves.len()), &curve);
+        let handle = handle_curve(Object::NewCurve(self.curves.len()), &curve);
         self.curves.push(curve);
         Some(handle)
     }
 
     fn insert_surface(&mut self, surface: Surface) -> Option<Handle> {
-        let handle = Handle::new(Object::NewSurface(self.surfaces.len()));
+        let handle = handle_new(Object::NewSurface(self.surfaces.len()));
         self.surfaces.push(Some(surface));
         Some(handle)
     }
 
     fn surface_mut(&mut self, o: Handle) -> Option<&mut Surface> {
-        match o.object {
+        match handle_object(o) {
             Object::FaceSurface(arena, f) => {
                 self.brep_mut(arena).face_mut(f).ok()?.surface.as_mut()
             }
@@ -791,7 +854,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
     fn faceuse_face(&self, fu: Handle) -> Result<Option<Handle>> {
         let (arena, fu) = fu.faceuse()?;
         Ok(eu::faceuse_face(self.brep(arena), fu)?
-            .map(|f| Handle::topology(arena, EntityRef::Face(f))))
+            .map(|f| handle_topology(arena, EntityRef::Face(f))))
     }
 
     fn faceuse_orientation(&self, fu: Handle) -> Result<OrientType> {
@@ -806,7 +869,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
             .face(f)?
             .surface
             .as_ref()
-            .map(|_| Handle::new(Object::FaceSurface(arena, f))))
+            .map(|_| handle_new(Object::FaceSurface(arena, f))))
     }
 
     fn face_uv_domain(&self, face: Handle) -> Result<Extent2d> {
@@ -839,7 +902,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
             .edge(e)?
             .curve
             .as_ref()
-            .map(|c| Handle::curve(Object::EdgeCurve(arena, e), c)))
+            .map(|c| handle_curve(Object::EdgeCurve(arena, e), c)))
     }
 
     fn edge_interval(&self, e: Handle) -> Result<Extent1d> {
@@ -892,7 +955,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         let (arena, e) = e.edge()?;
         // a const reference upstream: the mating surface is only read
         let mating = self
-            .resolve_surface(surface.object)
+            .resolve_surface(handle_object(surface))
             .cloned()
             .ok_or_else(invalid_handle)?;
         self.with_env(arena, |b, env| {
@@ -919,7 +982,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         use crate::topology::brep::p2::OldSurface;
         let (arena, f) = face.face()?;
         let new_surface = self
-            .resolve_surface(surface.object)
+            .resolve_surface(handle_object(surface))
             .cloned()
             .ok_or_else(invalid_handle)?;
         let old = if add_to_deleted_list {
@@ -947,7 +1010,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         let (arena, e) = e.edge()?;
         Ok(edge::faces(self.brep(arena), e, None)?
             .into_iter()
-            .map(|f| Handle::topology(arena, EntityRef::Face(f)))
+            .map(|f| handle_topology(arena, EntityRef::Face(f)))
             .collect())
     }
 
@@ -955,7 +1018,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         let (arena, e) = e.edge()?;
         Ok(edge::edgeuses(self.brep(arena), e, None, None)?
             .into_iter()
-            .map(|u| Handle::topology(arena, EntityRef::Edgeuse(u)))
+            .map(|u| handle_topology(arena, EntityRef::Edgeuse(u)))
             .collect())
     }
 
@@ -968,14 +1031,14 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         let (arena, v) = v.vertex()?;
         Ok(vertex::edges(self.brep(arena), v, None)?
             .into_iter()
-            .map(|e| Handle::topology(arena, EntityRef::Edge(e)))
+            .map(|e| handle_topology(arena, EntityRef::Edge(e)))
             .collect())
     }
 
     fn faceuse_shell(&self, fu: Handle) -> Result<Option<Handle>> {
         let (arena, fu) = fu.faceuse()?;
         Ok(eu::faceuse_shell(self.brep(arena), fu)?
-            .map(|s| Handle::topology(arena, EntityRef::Shell(s))))
+            .map(|s| handle_topology(arena, EntityRef::Shell(s))))
     }
 
     fn edge_is_lamina(&self, e: Handle) -> Result<bool> {
@@ -999,8 +1062,10 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
 
     fn edge_vertex(&self, e: Handle) -> Result<Option<Handle>> {
         let (arena, e) = e.edge()?;
-        Ok(edge::vertex(self.brep(arena), e)?
-            .map(|v| Handle::topology(arena, EntityRef::Vertex(v))))
+        Ok(
+            edge::vertex(self.brep(arena), e)?
+                .map(|v| handle_topology(arena, EntityRef::Vertex(v))),
+        )
     }
 
     fn edge_other_vertex(&self, e: Handle, v: Handle) -> Result<Option<Handle>> {
@@ -1011,7 +1076,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
             _ => None,
         };
         Ok(edge::other_vertex(self.brep(arena), e, v)?
-            .map(|v| Handle::topology(arena, EntityRef::Vertex(v))))
+            .map(|v| handle_topology(arena, EntityRef::Vertex(v))))
     }
 
     fn edge_closest_point(
@@ -1083,32 +1148,29 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
 
     fn edgeuse_edge(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
-        Ok(eu::edge(self.brep(arena), u)?.map(|e| Handle::topology(arena, EntityRef::Edge(e))))
+        Ok(eu::edge(self.brep(arena), u)?.map(|e| handle_topology(arena, EntityRef::Edge(e))))
     }
 
     fn edgeuse_mate(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
-        Ok(eu::mate(self.brep(arena), u)?.map(|m| Handle::topology(arena, EntityRef::Edgeuse(m))))
+        Ok(eu::mate(self.brep(arena), u)?.map(|m| handle_topology(arena, EntityRef::Edgeuse(m))))
     }
 
     fn edgeuse_radial(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
-        Ok(
-            eu::radial(self.brep(arena), u)?
-                .map(|r| Handle::topology(arena, EntityRef::Edgeuse(r))),
-        )
+        Ok(eu::radial(self.brep(arena), u)?.map(|r| handle_topology(arena, EntityRef::Edgeuse(r))))
     }
 
     fn edgeuse_cw(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
         Ok(eu::cw_edgeuse(self.brep(arena), u)?
-            .map(|r| Handle::topology(arena, EntityRef::Edgeuse(r))))
+            .map(|r| handle_topology(arena, EntityRef::Edgeuse(r))))
     }
 
     fn edgeuse_ccw(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
         Ok(eu::ccw_edgeuse(self.brep(arena), u)?
-            .map(|r| Handle::topology(arena, EntityRef::Edgeuse(r))))
+            .map(|r| handle_topology(arena, EntityRef::Edgeuse(r))))
     }
 
     fn edgeuse_vertex(&self, u: Handle) -> Result<Option<Handle>> {
@@ -1119,12 +1181,12 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         };
         Ok(b.vertexuse(vu)?
             .vertex
-            .map(|v| Handle::topology(arena, EntityRef::Vertex(v))))
+            .map(|v| handle_topology(arena, EntityRef::Vertex(v))))
     }
 
     fn edgeuse_face(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
-        Ok(eu::face(self.brep(arena), u)?.map(|f| Handle::topology(arena, EntityRef::Face(f))))
+        Ok(eu::face(self.brep(arena), u)?.map(|f| handle_topology(arena, EntityRef::Face(f))))
     }
 
     fn edgeuse_orientation(&self, u: Handle) -> Result<OrientType> {
@@ -1134,14 +1196,16 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
 
     fn edgeuse_faceuse(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
-        Ok(eu::faceuse(self.brep(arena), u)?
-            .map(|f| Handle::topology(arena, EntityRef::Faceuse(f))))
+        Ok(
+            eu::faceuse(self.brep(arena), u)?
+                .map(|f| handle_topology(arena, EntityRef::Faceuse(f))),
+        )
     }
 
     fn edgeuse_uv_trim_curve(&self, u: Handle) -> Result<Option<Handle>> {
         let (arena, u) = u.edgeuse()?;
         Ok(match eu::uv_trim_curve(self.brep(arena), u)? {
-            (Some(c), Some(owner)) => Some(Handle::curve(Object::UvCurve(arena, owner), c)),
+            (Some(c), Some(owner)) => Some(handle_curve(Object::UvCurve(arena, owner), c)),
             _ => None,
         })
     }
@@ -1309,7 +1373,7 @@ impl Executive<'_> {
         if wall.owner().is_some() || extension.owner().is_some() || wall.kept_sweep().is_none() {
             return None;
         }
-        let Object::FaceSurface(arena, face) = wall_id.object else {
+        let Object::FaceSurface(arena, face) = handle_object(wall_id) else {
             return None;
         };
         let key_of = match arena {
@@ -1395,7 +1459,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn has_mated_edgeuse(&self, original: Handle) -> bool {
-        match original.object {
+        match handle_object(original) {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => {
                 self.inner.mated_edgeuses.contains(&u)
             }
@@ -1404,7 +1468,8 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn note_mated_edgeuse(&mut self, original: Handle) -> Result<()> {
-        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object else {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = handle_object(original)
+        else {
             return Err(SolidError::port_invariant(
                 OP,
                 "mated edge use outside the source arena",
@@ -1424,10 +1489,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(seam)),
             Object::Topology(Arena::Original, EntityRef::Edgeuse(across)),
         ) = (
-            event.edgeuse.object,
-            event.vertex.object,
-            event.seam.object,
-            event.across.object,
+            handle_object(event.edgeuse),
+            handle_object(event.vertex),
+            handle_object(event.seam),
+            handle_object(event.across),
         )
         else {
             return Err(SolidError::port_invariant(
@@ -1459,7 +1524,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner
             .shell_faces()
             .iter()
-            .map(|&f| Handle::topology(Arena::Original, EntityRef::Face(f)))
+            .map(|&f| handle_topology(Arena::Original, EntityRef::Face(f)))
             .collect()
     }
 
@@ -1468,7 +1533,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn moves_face_surface(&self, face: Handle) -> bool {
-        match face.object {
+        match handle_object(face) {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
                 self.inner.moved_faces.contains(&f)
             }
@@ -1493,14 +1558,14 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn keeps_edge(&self, original: Handle) -> bool {
-        match original.object {
+        match handle_object(original) {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),
             _ => false,
         }
     }
 
     fn crosses_at(&self, original: Handle) -> bool {
-        match original.object {
+        match handle_object(original) {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => {
                 self.inner.crosses_at_edgeuse(u)
             }
@@ -1513,13 +1578,13 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn note_inverted_face(&mut self, offset_face: Handle) {
-        if let Object::Topology(Arena::Offset, EntityRef::Face(f)) = offset_face.object {
+        if let Object::Topology(Arena::Offset, EntityRef::Face(f)) = handle_object(offset_face) {
             self.inner.inverted_faces.insert(f);
         }
     }
 
     fn is_collapsed_face(&self, face: Handle) -> bool {
-        match face.object {
+        match handle_object(face) {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
                 self.inner.is_collapsed_face(f)
             }
@@ -1528,10 +1593,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn strip_rails(&self, face: Handle) -> Option<[Handle; 2]> {
-        match face.object {
+        match handle_object(face) {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
                 self.inner.eliminated_strips.get(&f).map(|rails| {
-                    rails.map(|e| Handle::topology(Arena::Original, EntityRef::Edge(e)))
+                    rails.map(|e| handle_topology(Arena::Original, EntityRef::Edge(e)))
                 })
             }
             _ => None,
@@ -1539,58 +1604,57 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn in_round_end(&self, face: Handle) -> bool {
-        matches!(face.object, Object::Topology(Arena::Original, EntityRef::Face(f))
+        matches!(handle_object(face), Object::Topology(Arena::Original, EntityRef::Face(f))
             if self.inner.round_ends.faces.contains(&f))
     }
 
     fn round_end_rail(&self, edgeuse: Handle) -> Option<Handle> {
-        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = handle_object(edgeuse)
+        else {
             return None;
         };
         let &across = self.inner.round_ends.rails.get(&u)?;
-        Some(Handle::topology(
-            Arena::Original,
-            EntityRef::Edgeuse(across),
-        ))
+        Some(handle_topology(Arena::Original, EntityRef::Edgeuse(across)))
     }
 
     fn round_end_side(&self, edgeuse: Handle) -> Option<[(Handle, Handle); 2]> {
-        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = handle_object(edgeuse)
+        else {
             return None;
         };
         self.inner.round_ends.sides.get(&u).map(|at| {
             at.map(|(v, across)| {
                 (
-                    Handle::topology(Arena::Original, EntityRef::Vertex(v)),
-                    Handle::topology(Arena::Original, EntityRef::Edgeuse(across)),
+                    handle_topology(Arena::Original, EntityRef::Vertex(v)),
+                    handle_topology(Arena::Original, EntityRef::Edgeuse(across)),
                 )
             })
         })
     }
 
     fn band_opposite(&self, edge: Handle) -> Option<Handle> {
-        match edge.object {
+        match handle_object(edge) {
             Object::Topology(Arena::Original, EntityRef::Edge(e)) => self
                 .inner
                 .band_opposites
                 .get(&e)
-                .map(|&o| Handle::topology(Arena::Original, EntityRef::Edge(o))),
+                .map(|&o| handle_topology(Arena::Original, EntityRef::Edge(o))),
             _ => None,
         }
     }
 
     fn offset_edgeuse(&self, original: Handle) -> Option<Handle> {
-        match original.object {
+        match handle_object(original) {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self
                 .inner
                 .offset_edgeuse(u)
-                .map(|o| Handle::topology(Arena::Offset, EntityRef::Edgeuse(o))),
+                .map(|o| handle_topology(Arena::Offset, EntityRef::Edgeuse(o))),
             _ => None,
         }
     }
 
     fn note_unmated_edgeuse(&mut self, original: Handle) {
-        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = handle_object(original) {
             self.inner.unmated_edgeuses.insert(u);
         }
     }
@@ -1607,7 +1671,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         if let (
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
             Object::Topology(Arena::Original, EntityRef::Edgeuse(v)),
-        ) = (original.object, other.object)
+        ) = (handle_object(original), handle_object(other))
         {
             if !self.inner.pending_periodic_mates.contains(&(u, v)) {
                 self.inner.pending_periodic_mates.push((u, v));
@@ -1616,13 +1680,13 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
-        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = handle_object(original) {
             self.inner.closed_edgeuses.insert(u, point);
         }
     }
 
     fn note_unreached_edgeuse(&mut self, original: Handle) {
-        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = handle_object(original) {
             self.inner.unreached_edgeuses.insert(u);
         }
     }
@@ -1631,14 +1695,14 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         if let (
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
             Object::Topology(Arena::Original, EntityRef::Vertex(v)),
-        ) = (original.object, vertex.object)
+        ) = (handle_object(original), handle_object(vertex))
         {
             self.inner.dropped_ends.insert((u, v));
         }
     }
 
     fn is_kept_pinch(&self, vertex: Handle) -> bool {
-        match vertex.object {
+        match handle_object(vertex) {
             Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
                 self.inner.kept_pinches.contains(&v)
             }
@@ -1647,7 +1711,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn is_open_lens_vertex(&self, vertex: Handle) -> bool {
-        match vertex.object {
+        match handle_object(vertex) {
             Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
                 self.inner.open_lens_vertices.contains(&v)
             }
@@ -1656,7 +1720,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn is_eliminated_face(&self, face: Handle) -> bool {
-        match face.object {
+        match handle_object(face) {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
                 self.inner.eliminated_lenses.contains(&f)
             }
@@ -1665,7 +1729,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 
     fn take_mate_ssi_ahead(&mut self, surface1: Handle, surface2: Handle) -> Option<MateSsiAhead> {
-        match (surface1.object, surface2.object) {
+        match (handle_object(surface1), handle_object(surface2)) {
             (Object::FaceSurface(Arena::Offset, f1), Object::FaceSurface(Arena::Offset, f2)) => {
                 self.inner.mate_ssis_ahead.remove(&(f1, f2))
             }
@@ -1679,7 +1743,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     /// is half the body's bounding radius) is 2.5 times that radius. A surface no face
     /// owns has no recorded reach: the body's largest.
     fn analytic_extension_margin(&self, base: Handle, _upstream: f64) -> f64 {
-        match base.object {
+        match handle_object(base) {
             Object::FaceSurface(Arena::Original, f) => self.inner.original_extension_margin(f),
             Object::FaceSurface(Arena::Offset, f) => self.inner.offset_extension_margin(f),
             _ => self.inner.body_extension_reach(),
@@ -1692,7 +1756,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         brep: &mut B,
         base: Handle,
     ) -> Result<(Handle, Extent2d)> {
-        let Object::FaceSurface(arena, f) = base.object else {
+        let Object::FaceSurface(arena, f) = handle_object(base) else {
             return Err(SolidError::invalid_input(
                 OP,
                 "GetCreateExtendedSurface of a surface no face owns",
@@ -1796,8 +1860,8 @@ pub(super) fn build(
         offset_key_of: notifications.offset_key_of,
         made: BTreeMap::new(),
     };
-    let original_use = |u| Handle::topology(Arena::Original, EntityRef::Edgeuse(u));
-    let offset_use = |u| Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+    let original_use = |u| handle_topology(Arena::Original, EntityRef::Edgeuse(u));
+    let offset_use = |u| handle_topology(Arena::Offset, EntityRef::Edgeuse(u));
     let made = creator.edgeuse_offset(
         kernel,
         &mut backend,
@@ -1939,8 +2003,8 @@ pub(super) fn work_out_mates_ahead(
             MateSsiAhead::work_out(
                 wk,
                 [
-                    Some(Handle::new(Object::NewSurface(0))),
-                    Some(Handle::new(Object::NewSurface(1))),
+                    Some(handle_new(Object::NewSurface(0))),
+                    Some(handle_new(Object::NewSurface(1))),
                 ],
                 [Some(c1), Some(c2)],
                 [d1, d2],
@@ -2004,8 +2068,8 @@ pub(super) fn mate(
         offset_key_of: notifications.offset_key_of,
         made: BTreeMap::new(),
     };
-    let original_use = |u| Handle::topology(Arena::Original, EntityRef::Edgeuse(u));
-    let offset_use = |u| Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+    let original_use = |u| handle_topology(Arena::Original, EntityRef::Edgeuse(u));
+    let offset_use = |u| handle_topology(Arena::Offset, EntityRef::Edgeuse(u));
     creator.mate_edges(
         kernel,
         &mut backend,
@@ -2079,8 +2143,8 @@ mod tests {
             marks: MarkSource::Records,
         };
 
-        let v_h = Handle::topology(Arena::Offset, EntityRef::Vertex(v_id));
-        let self_h = Handle::topology(Arena::Offset, EntityRef::Edge(self_e));
+        let v_h = handle_topology(Arena::Offset, EntityRef::Vertex(v_id));
+        let self_h = handle_topology(Arena::Offset, EntityRef::Edge(self_e));
 
         // Within tolerance (`0.01 <= 1e-5 + 0.05`): accepted.
         OffsetGeometryCreation::verify_vertex_move_on_incident_edges(
@@ -2157,7 +2221,7 @@ mod tests {
             marks: MarkSource::Records,
         };
         let trim = backend.insert_curve(trim).unwrap();
-        let use_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+        let use_h = handle_topology(Arena::Offset, EntityRef::Edgeuse(u));
         backend.edgeuse_set_uv_trim_curve(k, use_h, Some(trim), before, extended)?;
         Ok([before, offset.edge(e)?.tolerance])
     }
@@ -2315,8 +2379,8 @@ mod tests {
                 &k,
                 &mut backend,
                 &mut executive,
-                Handle::topology(Arena::Original, EntityRef::Edgeuse(base)),
-                Some(Handle::topology(Arena::Original, EntityRef::Edgeuse(other))),
+                handle_topology(Arena::Original, EntityRef::Edgeuse(base)),
+                Some(handle_topology(Arena::Original, EntityRef::Edgeuse(other))),
                 None,
                 None,
                 curve,
@@ -2443,7 +2507,7 @@ mod tests {
             offset_key_of: &dummy_key,
             marks: MarkSource::Set(&marked),
         };
-        let use_of = |u| Handle::topology(Arena::Original, EntityRef::Edgeuse(u));
+        let use_of = |u| handle_topology(Arena::Original, EntityRef::Edgeuse(u));
         // the edge use that starts at the seam vertex is the base
         let starts_at_seam = |b: &EdgeBrep<'_>, u| -> Result<bool> {
             let v = b.edgeuse_vertex(use_of(u))?.unwrap();
@@ -2578,9 +2642,9 @@ mod tests {
         let empty_set: BTreeSet<EdgeuseId> = BTreeSet::new();
 
         let creator = OffsetGeometryCreation::new(1.5, 1e-5);
-        let across_h = Handle::topology(Arena::Original, EntityRef::Edgeuse(across_eu));
-        let off_across_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(off_eu));
-        let base_v_h = Handle::topology(Arena::Original, EntityRef::Vertex(base_v));
+        let across_h = handle_topology(Arena::Original, EntityRef::Edgeuse(across_eu));
+        let off_across_h = handle_topology(Arena::Offset, EntityRef::Edgeuse(off_eu));
+        let base_v_h = handle_topology(Arena::Original, EntityRef::Vertex(base_v));
 
         // Unmarked `across`: must yield zero solutions; span must match exact nearer distance.
         {

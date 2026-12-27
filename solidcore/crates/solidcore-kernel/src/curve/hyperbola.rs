@@ -76,7 +76,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p1::{line_line_closest_point, point_project_to_plane};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
+use crate::geom::solution_array::Solution;
 use crate::geom::tol::{are_same, is_zero};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
@@ -130,18 +130,7 @@ impl From<Hyperbola> for Curve {
 /// The handle of the hyperbola in its own global solve: a curve with the given
 /// natural interval (the solver's duplicate test reads it). The solutions returned
 /// name no object.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SelfHandle(Extent1d);
-
-impl SolutionObject for SelfHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type SelfHandle = crate::geom::solution_array::OperandObject;
 
 impl Hyperbola {
     /// `SmHyperbola_TYPE` (`CURV_BASE_TYPE + 24`).
@@ -464,7 +453,7 @@ impl Hyperbola {
         let ivl = curve.natural_interval();
         let opts = GlobalPointSolveOptions {
             target_distance,
-            handle: Some(SelfHandle(ivl)),
+            handle: Some(SelfHandle::Curve(0, ivl)),
             ..GlobalPointSolveOptions::default()
         };
         let sols = curve.global_point_solve(

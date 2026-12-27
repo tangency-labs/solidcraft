@@ -88,7 +88,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::distance;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p1::{line_closest_point, line_point_distance};
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::{size_estimate_to_zone_tol_3d, zone_tol3d, TOL_GAP_GAIN};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -160,18 +160,7 @@ const fn bspline_curve_of(curve: &Curve) -> Option<&BSplineCurve> {
 
 /// A curve named by the solutions of a curve intersection (upstream's curve
 /// pointer): the solvers' duplicate tests read its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(u8, Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
-}
+type CurveHandle = crate::geom::solution_array::OperandObject;
 
 /// [`SweepFailure::EdgeWithoutCurve`] for the caller's edge `e`, with the `SM_ERR` of
 /// upstream's `return SE(SM_ERR)` there.
@@ -622,12 +611,12 @@ fn check_edge_on_axis(
     let opts = CurveIntersectOptions {
         skip_global_coincidence_check: false,
         handles: [
-            Some(CurveHandle(0, this_ivl)),
-            Some(CurveHandle(1, other_ivl)),
+            Some(CurveHandle::Curve(0, this_ivl)),
+            Some(CurveHandle::Curve(1, other_ivl)),
         ],
         analytic_handles: [
-            Some(CurveHandle(2, this_ivl)),
-            Some(CurveHandle(3, other_ivl)),
+            Some(CurveHandle::Curve(2, this_ivl)),
+            Some(CurveHandle::Curve(3, other_ivl)),
         ],
     };
     let solutions = curve.global_curve_intersect(

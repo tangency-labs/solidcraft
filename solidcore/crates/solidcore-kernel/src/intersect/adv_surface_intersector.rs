@@ -194,15 +194,16 @@ pub struct Dupin {
 }
 
 /// The surface handle of an intersector built without surface caches (its solver
-/// never runs over trees).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NoSurfaceHandle;
+/// never runs over trees). Aliased onto [`crate::geom::solution_array::OperandObject`]
+/// so callers share one intersector/cache monomorphization.
+pub type NoSurfaceHandle = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for NoSurfaceHandle {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Surface
-    }
-}
+/// The zero-tag surface placeholder value for [`NoSurfaceHandle`].
+#[allow(non_upper_case_globals)]
+pub const NoSurfaceHandle: crate::geom::solution_array::OperandObject =
+    crate::geom::solution_array::OperandObject::none(
+        crate::geom::solution_array::ObjectKind::Surface,
+    );
 
 /// The outputs [`AdvSurfaceIntersector::find_interior_curves`] appends to.
 #[derive(Debug, Clone, Default)]
@@ -248,11 +249,11 @@ pub struct AdvSurfaceIntersector<'s, 't, O> {
     /// parallel, seeds of the tangential curve pass (none where that pass does not run,
     /// [`AdvSurfaceIntersector::trivial_solution_in_both_domains`]).
     pub(crate) tangent_curve_seeds: Vec<[Point2; 2]>,
-    /// Each surface's Bezier patches for [`AdvSurfaceIntersector::patches_apart`], made at
+    /// Each surface's Bezier patches for `patches_apart_inner`, made at
     /// its first use (`None`: the surface has no NURBS form it can measure).
     bezier_forms: [std::cell::OnceCell<Option<BezierPatches>>; 2],
     /// Not upstream (#27461): whether every leaf pair the last interior solve met has been
-    /// proved apart ([`AdvSurfaceIntersector::patches_apart`]); cleared by the first one that
+    /// proved apart (`patches_apart_inner`); cleared by the first one that
     /// is not, after which no pair is tested.
     all_pairs_apart: bool,
 }
@@ -287,21 +288,21 @@ fn add_sing_dir(sing_vec: Vec3, count: &mut usize, dirs: &mut [Vec3; MAX_SING_DI
     Ok(())
 }
 
-/// Not upstream (#27461): how many times [`AdvSurfaceIntersector::patches_apart`] may
+/// Not upstream (#27461): how many times `patches_apart_inner` may
 /// quarter the larger patch of a leaf pair. Measured on the shell of #27461: three levels
 /// prove all 2 212 pairs of a lofted face and its 2 mm offset apart; four and five prove
 /// none more and measure up to 75% more pieces.
 const APART_DEPTH: usize = 3;
 
 /// Not upstream (#27461): how many approximation tolerances apart
-/// [`AdvSurfaceIntersector::patches_apart`] must prove two patches: above every gap the
+/// `patches_apart_inner` must prove two patches: above every gap the
 /// interior passes accept (Newton's start points `tol / 100`, tangent contacts `1e-7 tol`,
 /// tangent curves' charts `10 tol`), twice the largest.
 const APART_TOLERANCES: f64 = 20.0;
 
 #[cfg(test)]
 thread_local! {
-    /// Tests only: turns [`AdvSurfaceIntersector::patches_apart`] off on this thread, so that a
+    /// Tests only: turns `patches_apart_inner` off on this thread, so that a
     /// test can compare an intersection with and without the hull test.
     pub(crate) static HULL_TEST_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -665,6 +666,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     ///
     /// Those of the solve and of the callees; [`SolidError::Unported`] (see the
     /// module deviations).
+    #[inline(never)]
     pub fn find_interior_curves(&mut self, k: &Kernel, out: &mut InteriorCurves) -> Result<()> {
         let mut solutions = SolutionArray::with_capacity(130);
 
@@ -679,15 +681,6 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         self.all_pairs_apart = true;
         self.solve_it(&request, &mut solutions)?;
 
-        // Not upstream (#27461): where every leaf pair whose boxes meet is proved farther apart
-        // than `APART_TOLERANCES` tolerances, the surfaces have no point within that distance
-        // of each other (the pairs whose boxes do not meet have none either). No start point
-        // can then reach an intersection, and no tangent contact or tangent curve exists to
-        // find (their passes accept gaps below `tol / 100`, `1e-7 tol` and `10 tol`), so the
-        // start points are not solved. Where any pair is not proved apart, every start point
-        // is solved as before, in its order: a start point of a pair proved apart can still
-        // lead Newton to a curve elsewhere, and dropping it alone would trace that curve from
-        // another start. Only for two surfaces ([`Self::skips_start_points`]).
         if self.skips_start_points() && !solutions.is_empty() {
             k.work_counters
                 .add_ssi_starts_skipped(u64::try_from(solutions.len()).unwrap_or(u64::MAX));
@@ -696,387 +689,28 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         k.work_counters
             .add_ssi_starts_solved(u64::try_from(solutions.len()).unwrap_or(u64::MAX));
 
-        // The caches of the drops on `out.curves_3d` (upstream keeps them on the
-        // curves): this loop only appends curves, so slot `i` stays curve `i`'s.
-        let mut drop_caches = DropPointCaches::default();
-
-        // Not upstream (WR-74, #394): the patch UV domains of the node pairs that cannot
-        // start a crossing curve seed the tangential contact point search below.
-        let mut tangent_seeds: Vec<[Extent2d; 2]> = Vec::new();
-        // Fix WR-79 part 2 (#396): the 3D curves traced from low-angle start points and
-        // then rejected (and those start points), with their drop caches; later
-        // low-angle start points on them are not traced again.
-        let mut rejected_curves: Vec<Curve> = Vec::new();
-        let mut rejected_caches = DropPointCaches::default();
-        // The smallest normal angle worth tracing from: on a transversal loop of radius
-        // r between surfaces of relative curvature radius R the normals differ by about
-        // r/R, so loops above the tolerance on surfaces curved at model scale stay above
-        // tol/modelSize, while tangent curves and tangent points fall below it.
-        let min_loop_angle_rad = self.min_loop_angle_rad(k)?;
-        // (WR-75) seeds of the tangential curve pass, which does not run where a self
-        // intersection's trivial solution lies in both domains (#18930)
-        let collect_tangent_curve_seeds = !self.trivial_solution_in_both_domains();
-
-        // Now for each node pair do a test to see if produces a unique start point
+        // Extract the handle-independent start guesses and patch UV domains so the heavy
+        // tracing/probation loop compiles once instead of per handle type `O`.
+        let mut candidates = Vec::new();
         for sol in solutions.as_slice() {
-            let uv_guess1 = Point2::new(sol.start.parameters[0], sol.start.parameters[1]);
-            let uv_guess2 = Point2::new(sol.start.parameters[2], sol.start.parameters[3]);
-            let node1 = sol.nodes[0];
-            let node2 = sol.nodes[1];
-            self.patch(0, node1)?;
-            self.patch(1, node2)?;
-            let bss1 = self.base.surface(SrfIndex::First);
-            let bss2 = self.base.surface(SrfIndex::Second);
-
-            // Cases where surface normals are very close (upstream skips them; the
-            // WR-79 fix traces them on probation, keeping only a closed transversal
-            // loop larger than the tolerance)
-            let mut low_angle_start = false;
-            {
-                let norm1 = surface_evaluate_normal(k, bss1, uv_guess1)?;
-                let norm2 = surface_evaluate_normal(k, bss2, uv_guess2)?;
-                let mut angle_rad = norm1.angle_between(norm2)?;
-                if angle_rad > PI / 2.0 {
-                    angle_rad = PI - angle_rad;
-                }
-                if angle_rad * (180.0 / PI) < 5.0 {
-                    self.push_tangent_seed(&mut tangent_seeds, node1, node2)?;
-                    // (WR-75) a seed of the tangential curve pass
-                    if collect_tangent_curve_seeds {
-                        self.tangent_curve_seeds.push([uv_guess1, uv_guess2]);
-                    }
-                    low_angle_start = true;
-                }
-            }
-
-            // Get an intersection curve start point
-            let (found_answer, start) = surface_local_surface_intersect(
-                k,
-                bss1,
-                &self.base.uv_domains[0],
-                bss2,
-                &self.base.uv_domains[1],
-                self.base.this_approx_tol_3d / 100.0,
-                uv_guess1,
-                uv_guess2,
-                None,
-                None,
-                false,
-            )?;
-
-            // for nodes that do not intersect - skip to next node pair
-            if !found_answer {
-                self.push_tangent_seed(&mut tangent_seeds, node1, node2)?;
-                continue;
-            }
-
-            // Get solution 3d and UV points point
-            let uv = Point2::new(start[0], start[1]);
-            let uv2 = Point2::new(start[2], start[3]);
-            let surf_pnt = bss1.evaluate_point(k, uv)?;
-
-            // Cases where surface normals are very close (traced on probation, above)
-            {
-                let norm1 = surface_evaluate_normal(k, bss1, uv)?;
-                let norm2 = surface_evaluate_normal(k, bss2, uv2)?;
-                let mut angle_rad = norm1.angle_between(norm2)?;
-                if angle_rad > PI / 2.0 {
-                    angle_rad = PI - angle_rad;
-                }
-                if angle_rad * (180.0 / PI) < 2.0 {
-                    self.push_tangent_seed(&mut tangent_seeds, node1, node2)?;
-                    // (WR-75) a seed of the tangential curve pass
-                    if collect_tangent_curve_seeds {
-                        self.tangent_curve_seeds.push([uv, uv2]);
-                    }
-                    low_angle_start = true;
-                }
-                // too small an angle for a loop above the tolerance
-                if low_angle_start && angle_rad < min_loop_angle_rad {
-                    continue;
-                }
-            }
-
-            // skip start points that are already on xsect curves
-            if self.base.is_point_on_curve_cached(
-                k,
-                surf_pnt,
-                &out.curves_3d,
-                None,
-                &mut drop_caches,
-            )? {
-                continue;
-            }
-            if low_angle_start
-                && self.base.is_point_on_curve_cached(
-                    k,
-                    surf_pnt,
-                    &rejected_curves,
-                    None,
-                    &mut rejected_caches,
-                )?
-            {
-                continue;
-            }
-
-            // make a SmTSectPnt for the intersection solution
-            let uv_pts = [uv, Point2::new(start[2], start[3])];
-            let start_tsp = self.base.alloc_point(TsectPnt::zeroed());
-            self.base.curve_trace_direction = 1.0;
-            match compute_point_values(k, &mut self.base, uv_pts, start_tsp) {
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => continue,
-                Ok(()) => {}
-            }
-
-            // init trace params
-            self.base.start_point = Some(start_tsp);
-
-            // do the trace, and when appropriate in the other direction as well
-            trace_both_ways(k, &mut self.base, start_tsp, &out.curves_3d)?;
-
-            // a low-angle start point only yields output when it traced a closed
-            // loop that is not a single point within tolerance, or an arc of a
-            // crossing that is proved to be one ([`side_arcs`])
-            let mut proved_crossing = false;
-            let mut keep_curve = if !low_angle_start || self.probation_loop_is_large()? {
-                true
-            } else {
-                // `Err`: not proved, so the trace is dropped, as without this
-                let mut proved_arc = || -> Result<Option<Vec<_>>> {
-                    let Some(side) = side_arcs::prove(k, &self.base)? else {
-                        return Ok(None);
-                    };
-                    let known = self.base.is_point_on_curve_cached(
-                        k,
-                        side.found_at(k)?,
-                        &out.curves_3d,
-                        None,
-                        &mut drop_caches,
-                    )?;
-                    if known {
-                        return Ok(None);
-                    }
-                    let Some(arc) = side.arc(k)? else {
-                        return Ok(None);
-                    };
-                    let known = side.is_among(k, &arc, &out.curves_3d, &mut drop_caches)?;
-                    Ok((!known).then_some(arc))
-                };
-                let arc = match proved_arc() {
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => None,
-                    Ok(arc) => arc,
-                };
-                if let Some(arc) = arc {
-                    side_arcs::take_as_trace(&mut self.base, arc);
-                    proved_crossing = true;
-                }
-                proved_crossing
-            };
-
-            // turn m_vCurvePoints into an intersection curve
-            let num_curves = out.curves_3d.len();
-            match flush_curve(k, &mut self.base, out) {
-                // an arc no curve can be made of is dropped like one that is not proved
-                Err(e) if proved_crossing && !e.is_unported_or_cancelled() => keep_curve = false,
-                flushed => flushed?,
-            }
-            self.base.start_point = None;
-
-            // the surfaces change sides across a proved crossing, whatever the angle at its
-            // first point says
-            if proved_crossing && keep_curve && out.curves_3d.len() > num_curves {
-                if let Some(t @ TsectCurveType::Tangent) = out.curve_types.last_mut() {
-                    *t = TsectCurveType::NearTangent;
-                }
-            }
-
-            // drop a probationary curve that is not a transversal loop, and remember it
-            // and its start point so nearby start points are not traced again
-            let reject = low_angle_start
-                && (out.curves_3d.len() == num_curves
-                    || !keep_curve
-                    || matches!(
-                        out.curve_types.last(),
-                        Some(
-                            TsectCurveType::Tangent
-                                | TsectCurveType::Coincident
-                                | TsectCurveType::Touching
-                        )
-                    ));
-            if reject {
-                while out.curves_3d.len() > num_curves {
-                    if let Some(c) = out.curves_3d.pop() {
-                        rejected_curves.push(c);
-                    }
-                    if out.surface1_uv_curves.len() > num_curves {
-                        out.surface1_uv_curves.pop();
-                    }
-                    if out.surface2_uv_curves.len() > num_curves {
-                        out.surface2_uv_curves.pop();
-                    }
-                    if out.curve_types.len() > num_curves {
-                        out.curve_types.pop();
-                    }
-                    if out.deviations.len() > num_curves {
-                        out.deviations.pop();
-                    }
-                }
-                // the popped curves' slots may be taken by later curves
-                drop_caches.truncate(num_curves);
-                rejected_curves.push(Curve::from(BSplineCurve::create_degenerate_curve(
-                    3, surf_pnt,
-                )?));
-            }
+            let p1 = self.patch(0, sol.nodes[0])?;
+            let p2 = self.patch(1, sol.nodes[1])?;
+            candidates.push((
+                [
+                    Point2::new(sol.start.parameters[0], sol.start.parameters[1]),
+                    Point2::new(sol.start.parameters[2], sol.start.parameters[3]),
+                ],
+                [*p1.aux.uv_domain(), *p2.aux.uv_domain()],
+            ));
         }
 
-        // Not upstream (WR-74, #394): isolated tangential contact points
-        if !self.base.doing_self_intersection {
-            tangent_contacts::find_tangent_contact_points(
-                k,
-                &self.base,
-                &tangent_seeds,
-                out,
-                &mut drop_caches,
-            )?;
-        }
-
-        Ok(())
-    }
-
-    /// Not upstream (#27461): whether the patches of the two surfaces over `uv` are proved
-    /// farther apart than [`APART_TOLERANCES`] tolerances, so that their leaf pair holds no
-    /// point of either surface within that distance of the other. `size` is the size of each
-    /// leaf's box. [`AdvSurfaceIntersector::find_interior_curves`] skips its start points
-    /// only when every pair is proved apart.
-    ///
-    /// The pseudo boxes of two leaves can meet where the surfaces do not: a large patch of a
-    /// curved face (a lofted side, 75 mm wide and curving 8 mm off its chord) has a box thicker
-    /// than the gap to a parallel surface 2 mm away (its shell's offset), and meets the boxes
-    /// of dozens of the small patches across it. Each such pair otherwise costs a local solve
-    /// and a tangent-contact search that find nothing.
-    ///
-    /// The test measures both patches along three directions, the smaller patch's normal at
-    /// its middle and two across it, and separates them when one direction shows a gap
-    /// larger than the tolerance (a separating axis). The ranges are certified: a rational
-    /// patch with positive weights lies in the convex hull of its control points (Piegl and
-    /// Tiller, *The NURBS Book*, 2nd ed., section 4.4), and [`Piece::extent_along`] widens
-    /// each range by the rounding of its arithmetic. Where the larger patch is not separated
-    /// whole, it is split by de Casteljau into quarters, down to [`APART_DEPTH`] levels, and
-    /// the pair is apart when every piece is (the fat-plane refinement of Bezier clipping,
-    /// Sederberg and Nishita, *Curve intersection using Bezier clipping*, 1990). Anything
-    /// that cannot be measured (a surface without a NURBS form of positive weights, a
-    /// vanishing normal) proves nothing: the pair is kept.
-    ///
-    /// [`Piece::extent_along`]: crate::surface::distance_bound::Piece::extent_along
-    fn patches_apart(&self, k: &Kernel, uv: [Extent2d; 2], size: [f64; 2]) -> bool {
-        #[cfg(test)]
-        if HULL_TEST_OFF.with(std::cell::Cell::get) {
-            return false;
-        }
-        let tolerance = APART_TOLERANCES * self.solver.tolerance_3d;
-        let index = |i: usize| {
-            if i == 0 {
-                SrfIndex::First
-            } else {
-                SrfIndex::Second
-            }
-        };
-        let form = |i: usize| {
-            self.bezier_forms
-                .get(i)?
-                .get_or_init(|| BezierPatches::of(k, self.base.surface(index(i))).ok())
-                .as_ref()
-        };
-        // the larger leaf is split; the smaller one gives the directions
-        let (large, small) = if size[0] >= size[1] { (0, 1) } else { (1, 0) };
-        let (Some(large_form), Some(small_form)) = (form(large), form(small)) else {
-            return false;
-        };
-        let (Some(&large_uv), Some(&small_uv)) = (uv.get(large), uv.get(small)) else {
-            return false;
-        };
-        let small_surface = self.base.surface(index(small));
-        let large_surface = self.base.surface(index(large));
-        let middle = small_uv.evaluate(0.5, 0.5);
-        let (Ok(normal), Ok(small_point), Ok(large_point)) = (
-            surface_evaluate_normal(k, small_surface, middle),
-            small_surface.evaluate_point(k, middle),
-            large_surface.evaluate_point(k, large_uv.evaluate(0.5, 0.5)),
-        ) else {
-            return false;
-        };
-        let Some(axes) = frame_of(normal) else {
-            return false;
-        };
-        // both measured about one point between them, so their ranges compare
-        let about = (small_point + large_point) * 0.5;
-        let (Ok((small_pieces, small_slack)), Ok((large_pieces, large_slack))) = (
-            small_form.pieces_about(Some(&small_uv), about),
-            large_form.pieces_about(Some(&large_uv), about),
-        ) else {
-            return false;
-        };
-        let margin = tolerance + small_slack + large_slack;
-        let mut ranges = [(f64::INFINITY, f64::NEG_INFINITY); 3];
-        for piece in &small_pieces {
-            for (range, axis) in ranges.iter_mut().zip(axes) {
-                let Ok((lo, hi)) = piece.extent_along(axis) else {
-                    return false;
-                };
-                *range = (range.0.min(lo), range.1.max(hi));
-            }
-        }
-        let deepest = large_pieces.iter().map(|p| p.depth).max().unwrap_or(0);
-        let mut pieces = large_pieces;
-        let mut measured = 0_u64;
-        let apart = loop {
-            let Some(piece) = pieces.pop() else {
-                break true;
-            };
-            measured += 1;
-            let mut separated = false;
-            for (range, axis) in ranges.iter().zip(axes) {
-                let Ok((lo, hi)) = piece.extent_along(axis) else {
-                    break;
-                };
-                if lo > range.1 + margin || hi < range.0 - margin {
-                    separated = true;
-                    break;
-                }
-            }
-            if separated {
-                continue;
-            }
-            if piece.depth >= deepest.saturating_add(APART_DEPTH) {
-                break false;
-            }
-            match piece.quarters() {
-                Ok(quarters) => pieces.extend(quarters),
-                Err(_) => break false,
-            }
-        };
-        k.work_counters.add_ssi_apart_pieces(measured);
-        if apart {
-            k.work_counters.add_ssi_leaf_pair_apart();
-        }
-        apart
-    }
-
-    /// Not upstream (WR-74, #394): records the patch UV domains of a node pair
-    /// `FindInteriorCurves` drops as a seed of the tangential contact point search.
-    fn push_tangent_seed(
-        &self,
-        seeds: &mut Vec<[Extent2d; 2]>,
-        node1: Option<NodeId>,
-        node2: Option<NodeId>,
-    ) -> Result<()> {
-        seeds.push([
-            *self.patch(0, node1)?.aux.uv_domain(),
-            *self.patch(1, node2)?.aux.uv_domain(),
-        ]);
-        Ok(())
+        find_interior_curves_body(
+            k,
+            &mut self.base,
+            &mut self.tangent_curve_seeds,
+            &candidates,
+            out,
+        )
     }
 
     /// Not upstream (#18930): whether the trivial solution of a self intersection, a point of
@@ -1087,58 +721,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     /// not run there. Two disjoint domains of one surface hold no such point: the pass keeps
     /// each solve in its own domain.
     pub(crate) fn trivial_solution_in_both_domains(&self) -> bool {
-        let [d1, d2] = &self.base.uv_domains;
-        self.base.doing_self_intersection && !d1.are_disjoint(d2, 0.0)
-    }
-
-    /// The WR-79 fix's (#396 part 2) smallest normal angle worth tracing from:
-    /// `2 tol / modelSize`, with the model size the larger diagonal of the two
-    /// surfaces' boxes over their UV domains (`PI`, nothing, when that is not above the
-    /// tolerance).
-    fn min_loop_angle_rad(&self, k: &Kernel) -> Result<f64> {
-        let tol = self.base.this_approx_tol_3d;
-        let mut sizes = [0.0; 2];
-        for (size, (which, dom)) in sizes.iter_mut().zip(
-            [SrfIndex::First, SrfIndex::Second]
-                .into_iter()
-                .zip(&self.base.uv_domains),
-        ) {
-            let boxes = self.base.surface(which).calculate_bounding_box(
-                k,
-                dom,
-                [true, false, false],
-                true,
-            )?;
-            *size = boxes.normal_box.unwrap_or_default().size().length();
-        }
-        let model_size = max2(sizes[0], sizes[1]);
-        Ok(if model_size > tol {
-            2.0 * tol / model_size
-        } else {
-            PI
-        })
-    }
-
-    /// The WR-79 fix's (#396 part 2) test of a probationary trace: the curve just
-    /// traced is closed, has more than two points and the diagonal of their box exceeds
-    /// twice the tolerance.
-    fn probation_loop_is_large(&self) -> Result<bool> {
-        if !self.base.curve_is_closed {
-            return Ok(false);
-        }
-        let pnts = self.base.curve_points();
-        if pnts.len() <= 2 {
-            return Ok(false);
-        }
-        let mut loop_box: Option<Extent3d> = None;
-        for &id in pnts {
-            let p = Extent3d::from_point(self.base.point(id)?.crv_pos());
-            loop_box = Some(match loop_box {
-                None => p,
-                Some(b) => b.union(&p),
-            });
-        }
-        Ok(loop_box.is_some_and(|b| b.size().length() > 2.0 * self.base.this_approx_tol_3d))
+        trivial_solution_in_both_domains_base(&self.base)
     }
 
     // ---- Gauss maps --------------------------------------------------------------------------
@@ -1181,6 +764,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     }
 
     /// The body of [`GlobalSolve::solve_branch`] (`SolveBranch`).
+    #[inline(never)]
     fn solve_branch_at_depth(&mut self, k: &Kernel, branch: &Branch) -> Result<()> {
         if self.solver.operation == SolverOperation::Intersect {
             self.solver.branches_visited += 1;
@@ -1317,142 +901,66 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
     /// `SM_SO_INTERSECTION_TEST`, accumulates the union of the overlapping leaf boxes
     /// and patch domains in the first solution (`m_vStart` 3D box and count,
     /// `m_vEnd` both UV domains). Never needs more subdivision.
-    #[allow(clippy::too_many_lines)] // one upstream function
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         let k = self.kernel;
-        let surface_node1 = self.node(0, branch[0])?;
-        let surface_node2 = self.node(1, branch[1])?;
+        let bbox1 = self.node(0, branch[0])?.bbox;
+        let bbox2 = self.node(1, branch[1])?.bbox;
         let bez_patch1 = self.patch(0, branch[0])?;
         let bez_patch2 = self.patch(1, branch[1])?;
-        let bsp1 = self.base.surface(SrfIndex::First);
-        let bsp2 = self.base.surface(SrfIndex::Second);
-        let mut uv_domain1 = *bez_patch1.aux.uv_domain();
-        let mut uv_domain2 = *bez_patch2.aux.uv_domain();
-
-        // Do interval tests and reject if disjoint
-        if uv_domain1.are_disjoint(&self.base.uv_domains[0], 0.0) {
-            return Ok(false);
-        }
-        if uv_domain2.are_disjoint(&self.base.uv_domains[1], 0.0) {
-            return Ok(false);
-        }
-
-        // If we are doing self intersection then reject case where domains are not
-        // disjoint (not upstream, #18117: nor neighbours across the surface's closure).
-        if self.base.doing_self_intersection
-            && (!uv_domain1.are_disjoint(&uv_domain2, 0.0)
-                || neighbours_across_closure(&self.base, &uv_domain1, &uv_domain2))
-        {
-            return Ok(false);
-        }
-
-        if self.solver.operation == SolverOperation::Intersect {
-            let mut tmp_pbox0 = *bez_patch1.pseudo_box();
-            tmp_pbox0.expand_absolute(self.solver.tolerance_3d);
-            if !tmp_pbox0.are_disjoint(bez_patch2.pseudo_box(), None) {
-                // (#27461) the pair is still a candidate start point below, as upstream
-                if self.all_pairs_apart {
-                    self.all_pairs_apart = self.patches_apart(
-                        k,
-                        [uv_domain1, uv_domain2],
-                        [
-                            surface_node1.bbox.size().length(),
-                            surface_node2.bbox.size().length(),
-                        ],
-                    );
-                }
-                let size1 = surface_node1.bbox.size();
-                let size2 = surface_node2.bbox.size();
-                let mut uv1 = uv_domain1.evaluate(0.5, 0.5);
-                let mut uv2 = uv_domain2.evaluate(0.5, 0.5);
-                let p1 = bsp1.evaluate_point(k, uv1)?;
-                let p2 = bsp2.evaluate_point(k, uv2)?;
-                let mut dist = p1.distance(p2);
-
-                // If the sizes are very different - try taking one Newton step to
-                // get a closer guess point on the big surface.
-                if size1.length() > 4.0 * size2.length() {
-                    let uv_points = drop_points_to_tangent_plane(k, bsp1, uv1, &[p2])?;
-                    let uv1_new = uv_domain1.clamp_point(uv_points.first().copied().unwrap_or(uv1));
-                    let p1_new = bsp1.evaluate_point(k, uv1_new)?;
-                    let new_dist = p1_new.distance(p2);
-                    if new_dist < dist {
-                        uv1 = uv1_new;
-                        dist = new_dist;
-                    }
-                } else if size2.length() > 4.0 * size1.length() {
-                    let uv_points = drop_points_to_tangent_plane(k, bsp2, uv2, &[p1])?;
-                    let uv2_new = uv_domain2.clamp_point(uv_points.first().copied().unwrap_or(uv2));
-                    let p2_new = bsp2.evaluate_point(k, uv2_new)?;
-                    let new_dist = p2_new.distance(p1);
-                    if new_dist < dist {
-                        uv2 = uv2_new;
-                        dist = new_dist;
-                    }
-                }
-
-                if dist < self.closest_value {
-                    self.closest_value = dist;
-                    self.uvs = [uv1, uv2];
-                    self.nodes = [branch[0], branch[1]];
-                }
+        let uv_domains = [*bez_patch1.aux.uv_domain(), *bez_patch2.aux.uv_domain()];
+        let pboxes = [*bez_patch1.pseudo_box(), *bez_patch2.pseudo_box()];
+        let existing_test = if self.solver.operation == SolverOperation::IntersectionTest {
+            self.solver
+                .solutions
+                .get(0)
+                .map(|sol| (sol.start.parameters, sol.end.parameters))
+        } else {
+            None
+        };
+        match adv_local_solve_inner(
+            k,
+            &self.base,
+            &self.bezier_forms,
+            self.solver.operation,
+            self.solver.tolerance_3d,
+            [bbox1, bbox2],
+            uv_domains,
+            pboxes,
+            &mut self.all_pairs_apart,
+            self.closest_value,
+            existing_test,
+        )? {
+            AdvLocalAction::None => {}
+            AdvLocalAction::Closest { dist, uvs } => {
+                self.closest_value = dist;
+                self.uvs = uvs;
+                self.nodes = [branch[0], branch[1]];
             }
-        } else if self.solver.operation == SolverOperation::IntersectionTest {
-            let mut tmp_pbox0 = *bez_patch1.pseudo_box();
-            let tmp_pbox1 = *bez_patch2.pseudo_box();
-            tmp_pbox0.expand_absolute(self.solver.tolerance_3d);
-
-            // when Patch1 and Patch2 PseudoBoxes intersect
-            if !tmp_pbox0.are_disjoint(&tmp_pbox1, None) {
-                // Update the bounding box information in the solution.
-                let mut bbox = surface_node1.bbox;
-                bbox.expand_absolute(self.solver.tolerance_3d);
-                // (fork e7ebc8d passes this status on: `SER`)
-                let mut result = bbox.intersect(&surface_node2.bbox)?;
-
-                let solutions = &mut self.solver.solutions;
-                if solutions.is_empty() {
-                    // the first solution
-                    let mut sol = Solution::new();
-                    sol.nodes[0] = branch[0];
-                    sol.nodes[1] = branch[1];
-                    sol.num_variables = 7;
-                    sol.solution_type = SolutionType::SingleValue;
-                    let (mn, mx) = (result.min(), result.max());
-                    sol.start.parameters[..7]
-                        .copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z, 1.0]);
-                    let (a, b) = (uv_domain1.min(), uv_domain1.max());
-                    let (c, d) = (uv_domain2.min(), uv_domain2.max());
-                    sol.end.parameters[..8]
-                        .copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y]);
-                    solutions.add(&sol);
-                } else if let Some(sol) = solutions.get_mut(0) {
-                    // add this solution to the previous solutions
-                    let s = &mut sol.start.parameters;
-                    s[6] += 1.0; // Number of contributors to intersection
-
-                    let old_box = Extent3d::from_points(
-                        Vec3::new(s[0], s[1], s[2]),
-                        Vec3::new(s[3], s[4], s[5]),
-                    );
-                    result = result.union(&old_box);
-                    let (mn, mx) = (result.min(), result.max());
-                    s[..6].copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z]);
-
-                    let e = &mut sol.end.parameters;
-                    let old_uv1 =
-                        Extent2d::from_points(Point2::new(e[0], e[1]), Point2::new(e[2], e[3]));
-                    let old_uv2 =
-                        Extent2d::from_points(Point2::new(e[4], e[5]), Point2::new(e[6], e[7]));
-                    uv_domain1 = old_uv1.union(&uv_domain1);
-                    uv_domain2 = old_uv2.union(&uv_domain2);
-                    let (a, b) = (uv_domain1.min(), uv_domain1.max());
-                    let (c, d) = (uv_domain2.min(), uv_domain2.max());
-                    e[..8].copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y]);
+            AdvLocalAction::FirstTest { start, end } => {
+                let mut sol = Solution::new();
+                sol.nodes[0] = branch[0];
+                sol.nodes[1] = branch[1];
+                sol.num_variables = 7;
+                sol.solution_type = SolutionType::SingleValue;
+                for (dst, src) in sol.start.parameters.iter_mut().zip(start) {
+                    *dst = src;
+                }
+                for (dst, src) in sol.end.parameters.iter_mut().zip(end) {
+                    *dst = src;
+                }
+                self.solver.solutions.add(&sol);
+            }
+            AdvLocalAction::UpdateTest { start, end } => {
+                if let Some(sol) = self.solver.solutions.get_mut(0) {
+                    for (dst, src) in sol.start.parameters.iter_mut().zip(start) {
+                        *dst = src;
+                    }
+                    for (dst, src) in sol.end.parameters.iter_mut().zip(end) {
+                        *dst = src;
+                    }
                 }
             }
         }
-
         Ok(false)
     }
 
@@ -1471,6 +979,499 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
         let c2 = child(1, node2)?;
         Ok((find_largest_non_leaf(node1, c1, node2, c2), false))
     }
+}
+
+enum AdvLocalAction {
+    None,
+    Closest { dist: f64, uvs: [Point2; 2] },
+    FirstTest { start: [f64; 7], end: [f64; 8] },
+    UpdateTest { start: [f64; 7], end: [f64; 8] },
+}
+
+fn trivial_solution_in_both_domains_base(base: &SurfaceIntersector<'_>) -> bool {
+    let [d1, d2] = &base.uv_domains;
+    base.doing_self_intersection && !d1.are_disjoint(d2, 0.0)
+}
+
+#[inline(never)]
+fn min_loop_angle_rad_inner(k: &Kernel, base: &SurfaceIntersector<'_>) -> Result<f64> {
+    let tol = base.this_approx_tol_3d;
+    let mut sizes = [0.0; 2];
+    for (size, (which, dom)) in sizes.iter_mut().zip(
+        [SrfIndex::First, SrfIndex::Second]
+            .into_iter()
+            .zip(&base.uv_domains),
+    ) {
+        let boxes =
+            base.surface(which)
+                .calculate_bounding_box(k, dom, [true, false, false], true)?;
+        *size = boxes.normal_box.unwrap_or_default().size().length();
+    }
+    let model_size = max2(sizes[0], sizes[1]);
+    Ok(if model_size > tol {
+        2.0 * tol / model_size
+    } else {
+        PI
+    })
+}
+
+#[inline(never)]
+fn probation_loop_is_large_inner(base: &SurfaceIntersector<'_>) -> Result<bool> {
+    if !base.curve_is_closed {
+        return Ok(false);
+    }
+    let pnts = base.curve_points();
+    if pnts.len() <= 2 {
+        return Ok(false);
+    }
+    let mut loop_box: Option<Extent3d> = None;
+    for &id in pnts {
+        let p = Extent3d::from_point(base.point(id)?.crv_pos());
+        loop_box = Some(match loop_box {
+            None => p,
+            Some(b) => b.union(&p),
+        });
+    }
+    Ok(loop_box.is_some_and(|b| b.size().length() > 2.0 * base.this_approx_tol_3d))
+}
+
+#[inline(never)]
+fn patches_apart_inner(
+    k: &Kernel,
+    base: &SurfaceIntersector<'_>,
+    bezier_forms: &[std::cell::OnceCell<Option<BezierPatches>>; 2],
+    tolerance_3d: f64,
+    uv: [Extent2d; 2],
+    size: [f64; 2],
+) -> bool {
+    #[cfg(test)]
+    if HULL_TEST_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    let tolerance = APART_TOLERANCES * tolerance_3d;
+    let index = |i: usize| {
+        if i == 0 {
+            SrfIndex::First
+        } else {
+            SrfIndex::Second
+        }
+    };
+    let form = |i: usize| {
+        bezier_forms
+            .get(i)?
+            .get_or_init(|| BezierPatches::of(k, base.surface(index(i))).ok())
+            .as_ref()
+    };
+    let (large, small) = if size[0] >= size[1] { (0, 1) } else { (1, 0) };
+    let (Some(large_form), Some(small_form)) = (form(large), form(small)) else {
+        return false;
+    };
+    let (Some(&large_uv), Some(&small_uv)) = (uv.get(large), uv.get(small)) else {
+        return false;
+    };
+    let small_surface = base.surface(index(small));
+    let large_surface = base.surface(index(large));
+    let middle = small_uv.evaluate(0.5, 0.5);
+    let (Ok(normal), Ok(small_point), Ok(large_point)) = (
+        surface_evaluate_normal(k, small_surface, middle),
+        small_surface.evaluate_point(k, middle),
+        large_surface.evaluate_point(k, large_uv.evaluate(0.5, 0.5)),
+    ) else {
+        return false;
+    };
+    let Some(axes) = frame_of(normal) else {
+        return false;
+    };
+    let about = (small_point + large_point) * 0.5;
+    let (Ok((small_pieces, small_slack)), Ok((large_pieces, large_slack))) = (
+        small_form.pieces_about(Some(&small_uv), about),
+        large_form.pieces_about(Some(&large_uv), about),
+    ) else {
+        return false;
+    };
+    let margin = tolerance + small_slack + large_slack;
+    let mut ranges = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    for piece in &small_pieces {
+        for (range, axis) in ranges.iter_mut().zip(axes) {
+            let Ok((lo, hi)) = piece.extent_along(axis) else {
+                return false;
+            };
+            *range = (range.0.min(lo), range.1.max(hi));
+        }
+    }
+    let deepest = large_pieces.iter().map(|p| p.depth).max().unwrap_or(0);
+    let mut pieces = large_pieces;
+    let mut measured = 0_u64;
+    let apart = loop {
+        let Some(piece) = pieces.pop() else {
+            break true;
+        };
+        measured += 1;
+        let mut separated = false;
+        for (range, axis) in ranges.iter().zip(axes) {
+            let Ok((lo, hi)) = piece.extent_along(axis) else {
+                break;
+            };
+            if lo > range.1 + margin || hi < range.0 - margin {
+                separated = true;
+                break;
+            }
+        }
+        if separated {
+            continue;
+        }
+        if piece.depth >= deepest.saturating_add(APART_DEPTH) {
+            break false;
+        }
+        match piece.quarters() {
+            Ok(quarters) => pieces.extend(quarters),
+            Err(_) => break false,
+        }
+    };
+    k.work_counters.add_ssi_apart_pieces(measured);
+    if apart {
+        k.work_counters.add_ssi_leaf_pair_apart();
+    }
+    apart
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn adv_local_solve_inner(
+    k: &Kernel,
+    base: &SurfaceIntersector<'_>,
+    bezier_forms: &[std::cell::OnceCell<Option<BezierPatches>>; 2],
+    operation: SolverOperation,
+    tolerance_3d: f64,
+    bboxes: [Extent3d; 2],
+    uv_domains: [Extent2d; 2],
+    pboxes: [crate::geom::pseudo_box::PseudoBox; 2],
+    all_pairs_apart: &mut bool,
+    closest_value: f64,
+    existing_test: Option<([f64; 10], [f64; 10])>,
+) -> Result<AdvLocalAction> {
+    let bsp1 = base.surface(SrfIndex::First);
+    let bsp2 = base.surface(SrfIndex::Second);
+    let [mut uv_domain1, mut uv_domain2] = uv_domains;
+
+    if uv_domain1.are_disjoint(&base.uv_domains[0], 0.0) {
+        return Ok(AdvLocalAction::None);
+    }
+    if uv_domain2.are_disjoint(&base.uv_domains[1], 0.0) {
+        return Ok(AdvLocalAction::None);
+    }
+
+    if base.doing_self_intersection
+        && (!uv_domain1.are_disjoint(&uv_domain2, 0.0)
+            || neighbours_across_closure(base, &uv_domain1, &uv_domain2))
+    {
+        return Ok(AdvLocalAction::None);
+    }
+
+    if operation == SolverOperation::Intersect {
+        let mut tmp_pbox0 = pboxes[0];
+        tmp_pbox0.expand_absolute(tolerance_3d);
+        if !tmp_pbox0.are_disjoint(&pboxes[1], None) {
+            if *all_pairs_apart {
+                *all_pairs_apart = patches_apart_inner(
+                    k,
+                    base,
+                    bezier_forms,
+                    tolerance_3d,
+                    [uv_domain1, uv_domain2],
+                    [bboxes[0].size().length(), bboxes[1].size().length()],
+                );
+            }
+            let size1 = bboxes[0].size();
+            let size2 = bboxes[1].size();
+            let mut uv1 = uv_domain1.evaluate(0.5, 0.5);
+            let mut uv2 = uv_domain2.evaluate(0.5, 0.5);
+            let p1 = bsp1.evaluate_point(k, uv1)?;
+            let p2 = bsp2.evaluate_point(k, uv2)?;
+            let mut dist = p1.distance(p2);
+
+            if size1.length() > 4.0 * size2.length() {
+                let uv_points = drop_points_to_tangent_plane(k, bsp1, uv1, &[p2])?;
+                let uv1_new = uv_domain1.clamp_point(uv_points.first().copied().unwrap_or(uv1));
+                let p1_new = bsp1.evaluate_point(k, uv1_new)?;
+                let new_dist = p1_new.distance(p2);
+                if new_dist < dist {
+                    uv1 = uv1_new;
+                    dist = new_dist;
+                }
+            } else if size2.length() > 4.0 * size1.length() {
+                let uv_points = drop_points_to_tangent_plane(k, bsp2, uv2, &[p1])?;
+                let uv2_new = uv_domain2.clamp_point(uv_points.first().copied().unwrap_or(uv2));
+                let p2_new = bsp2.evaluate_point(k, uv2_new)?;
+                let new_dist = p2_new.distance(p1);
+                if new_dist < dist {
+                    uv2 = uv2_new;
+                    dist = new_dist;
+                }
+            }
+
+            if dist < closest_value {
+                return Ok(AdvLocalAction::Closest {
+                    dist,
+                    uvs: [uv1, uv2],
+                });
+            }
+        }
+    } else if operation == SolverOperation::IntersectionTest {
+        let mut tmp_pbox0 = pboxes[0];
+        let tmp_pbox1 = pboxes[1];
+        tmp_pbox0.expand_absolute(tolerance_3d);
+
+        if !tmp_pbox0.are_disjoint(&tmp_pbox1, None) {
+            let mut bbox = bboxes[0];
+            bbox.expand_absolute(tolerance_3d);
+            let mut result = bbox.intersect(&bboxes[1])?;
+
+            if let Some((old_s, old_e)) = existing_test {
+                let old_box = Extent3d::from_points(
+                    Vec3::new(old_s[0], old_s[1], old_s[2]),
+                    Vec3::new(old_s[3], old_s[4], old_s[5]),
+                );
+                result = result.union(&old_box);
+                let (mn, mx) = (result.min(), result.max());
+                let start = [mn.x, mn.y, mn.z, mx.x, mx.y, mx.z, old_s[6] + 1.0];
+
+                let old_uv1 = Extent2d::from_points(
+                    Point2::new(old_e[0], old_e[1]),
+                    Point2::new(old_e[2], old_e[3]),
+                );
+                let old_uv2 = Extent2d::from_points(
+                    Point2::new(old_e[4], old_e[5]),
+                    Point2::new(old_e[6], old_e[7]),
+                );
+                uv_domain1 = old_uv1.union(&uv_domain1);
+                uv_domain2 = old_uv2.union(&uv_domain2);
+                let (a, b) = (uv_domain1.min(), uv_domain1.max());
+                let (c, d) = (uv_domain2.min(), uv_domain2.max());
+                let end = [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y];
+                return Ok(AdvLocalAction::UpdateTest { start, end });
+            }
+            let (mn, mx) = (result.min(), result.max());
+            let start = [mn.x, mn.y, mn.z, mx.x, mx.y, mx.z, 1.0];
+            let (a, b) = (uv_domain1.min(), uv_domain1.max());
+            let (c, d) = (uv_domain2.min(), uv_domain2.max());
+            let end = [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y];
+            return Ok(AdvLocalAction::FirstTest { start, end });
+        }
+    }
+
+    Ok(AdvLocalAction::None)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn find_interior_curves_body(
+    k: &Kernel,
+    base: &mut SurfaceIntersector<'_>,
+    tangent_curve_seeds: &mut Vec<[Point2; 2]>,
+    candidates: &[([Point2; 2], [Extent2d; 2])],
+    out: &mut InteriorCurves,
+) -> Result<()> {
+    let mut drop_caches = DropPointCaches::default();
+    let mut tangent_seeds: Vec<[Extent2d; 2]> = Vec::new();
+    let mut rejected_curves: Vec<Curve> = Vec::new();
+    let mut rejected_caches = DropPointCaches::default();
+    let min_loop_angle_rad = min_loop_angle_rad_inner(k, base)?;
+    let collect_tangent_curve_seeds = !trivial_solution_in_both_domains_base(base);
+
+    for &([uv_guess1, uv_guess2], patch_uvs) in candidates {
+        let bss1 = base.surface(SrfIndex::First);
+        let bss2 = base.surface(SrfIndex::Second);
+
+        let mut low_angle_start = false;
+        {
+            let norm1 = surface_evaluate_normal(k, bss1, uv_guess1)?;
+            let norm2 = surface_evaluate_normal(k, bss2, uv_guess2)?;
+            let mut angle_rad = norm1.angle_between(norm2)?;
+            if angle_rad > PI / 2.0 {
+                angle_rad = PI - angle_rad;
+            }
+            if angle_rad * (180.0 / PI) < 5.0 {
+                tangent_seeds.push(patch_uvs);
+                if collect_tangent_curve_seeds {
+                    tangent_curve_seeds.push([uv_guess1, uv_guess2]);
+                }
+                low_angle_start = true;
+            }
+        }
+
+        let (found_answer, start) = surface_local_surface_intersect(
+            k,
+            bss1,
+            &base.uv_domains[0],
+            bss2,
+            &base.uv_domains[1],
+            base.this_approx_tol_3d / 100.0,
+            uv_guess1,
+            uv_guess2,
+            None,
+            None,
+            false,
+        )?;
+
+        if !found_answer {
+            tangent_seeds.push(patch_uvs);
+            continue;
+        }
+
+        let uv = Point2::new(start[0], start[1]);
+        let uv2 = Point2::new(start[2], start[3]);
+        let surf_pnt = bss1.evaluate_point(k, uv)?;
+
+        {
+            let norm1 = surface_evaluate_normal(k, bss1, uv)?;
+            let norm2 = surface_evaluate_normal(k, bss2, uv2)?;
+            let mut angle_rad = norm1.angle_between(norm2)?;
+            if angle_rad > PI / 2.0 {
+                angle_rad = PI - angle_rad;
+            }
+            if angle_rad * (180.0 / PI) < 2.0 {
+                tangent_seeds.push(patch_uvs);
+                if collect_tangent_curve_seeds {
+                    tangent_curve_seeds.push([uv, uv2]);
+                }
+                low_angle_start = true;
+            }
+            if low_angle_start && angle_rad < min_loop_angle_rad {
+                continue;
+            }
+        }
+
+        if base.is_point_on_curve_cached(k, surf_pnt, &out.curves_3d, None, &mut drop_caches)? {
+            continue;
+        }
+        if low_angle_start
+            && base.is_point_on_curve_cached(
+                k,
+                surf_pnt,
+                &rejected_curves,
+                None,
+                &mut rejected_caches,
+            )?
+        {
+            continue;
+        }
+
+        let uv_pts = [uv, Point2::new(start[2], start[3])];
+        let start_tsp = base.alloc_point(TsectPnt::zeroed());
+        base.curve_trace_direction = 1.0;
+        match compute_point_values(k, base, uv_pts, start_tsp) {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+            Ok(()) => {}
+        }
+
+        base.start_point = Some(start_tsp);
+        trace_both_ways(k, base, start_tsp, &out.curves_3d)?;
+
+        // a low-angle start point only yields output when it traced a closed
+        // loop that is not a single point within tolerance, or an arc of a
+        // crossing that is proved to be one ([`side_arcs`])
+        let mut proved_crossing = false;
+        let mut keep_curve = if !low_angle_start || probation_loop_is_large_inner(base)? {
+            true
+        } else {
+            // `Err`: not proved, so the trace is dropped, as without this
+            let mut proved_arc = || -> Result<Option<Vec<_>>> {
+                let Some(side) = side_arcs::prove(k, base)? else {
+                    return Ok(None);
+                };
+                let known = base.is_point_on_curve_cached(
+                    k,
+                    side.found_at(k)?,
+                    &out.curves_3d,
+                    None,
+                    &mut drop_caches,
+                )?;
+                if known {
+                    return Ok(None);
+                }
+                let Some(arc) = side.arc(k)? else {
+                    return Ok(None);
+                };
+                let known = side.is_among(k, &arc, &out.curves_3d, &mut drop_caches)?;
+                Ok((!known).then_some(arc))
+            };
+            let arc = match proved_arc() {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+                Ok(arc) => arc,
+            };
+            if let Some(arc) = arc {
+                side_arcs::take_as_trace(base, arc);
+                proved_crossing = true;
+            }
+            proved_crossing
+        };
+
+        let num_curves = out.curves_3d.len();
+        match flush_curve(k, base, out) {
+            // an arc no curve can be made of is dropped like one that is not proved
+            Err(e) if proved_crossing && !e.is_unported_or_cancelled() => keep_curve = false,
+            flushed => flushed?,
+        }
+        base.start_point = None;
+
+        // the surfaces change sides across a proved crossing, whatever the angle at its
+        // first point says
+        if proved_crossing && keep_curve && out.curves_3d.len() > num_curves {
+            if let Some(t @ TsectCurveType::Tangent) = out.curve_types.last_mut() {
+                *t = TsectCurveType::NearTangent;
+            }
+        }
+
+        let reject = low_angle_start
+            && (out.curves_3d.len() == num_curves
+                || !keep_curve
+                || matches!(
+                    out.curve_types.last(),
+                    Some(
+                        TsectCurveType::Tangent
+                            | TsectCurveType::Coincident
+                            | TsectCurveType::Touching
+                    )
+                ));
+        if reject {
+            while out.curves_3d.len() > num_curves {
+                if let Some(c) = out.curves_3d.pop() {
+                    rejected_curves.push(c);
+                }
+                if out.surface1_uv_curves.len() > num_curves {
+                    out.surface1_uv_curves.pop();
+                }
+                if out.surface2_uv_curves.len() > num_curves {
+                    out.surface2_uv_curves.pop();
+                }
+                if out.curve_types.len() > num_curves {
+                    out.curve_types.pop();
+                }
+                if out.deviations.len() > num_curves {
+                    out.deviations.pop();
+                }
+            }
+            drop_caches.truncate(num_curves);
+            rejected_curves.push(Curve::from(BSplineCurve::create_degenerate_curve(
+                3, surf_pnt,
+            )?));
+        }
+    }
+
+    if !base.doing_self_intersection {
+        tangent_contacts::find_tangent_contact_points(
+            k,
+            base,
+            &tangent_seeds,
+            out,
+            &mut drop_caches,
+        )?;
+    }
+
+    Ok(())
 }
 
 /// `pSrf->DropPointsToTangentPlane(uv, TRUE, TRUE, n, points, uvs)`.

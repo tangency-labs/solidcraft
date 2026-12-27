@@ -833,70 +833,10 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
             ));
         }
         let eval_surface = cache.surface();
-        let mut domain = patch.aux.uv_domain;
-        let u_interval = domain.u_interval();
-        let v_interval = domain.v_interval();
-        let mut interval = *span.interval();
         let modes = SolveModes::of(cache, self.modes);
         if !super::p1::is_node_valid(self.base.tree(1)?.owner(), cache, modes, &surface_node)? {
             return Ok(false);
         }
-        if domain.are_disjoint(&self.uv_domain, 0.0) || self.interval.are_disjoint(&interval, 0.0) {
-            return Ok(false);
-        }
-        let mut pseudo_box = span.pseudo_box;
-        pseudo_box.expand_absolute(self.base.tolerance_3d);
-        if pseudo_box.are_disjoint(&patch.pseudo_box, None) {
-            return Ok(false);
-        }
-        let scaled_zero = EFF_ZERO * (1.0 + curve_node.bbox.max().max_dimension());
-        let bigger = curve_node.bbox.size().length() > surface_node.bbox.size().length() * 2.0;
-        let mut t_conts = span.aux.conts;
-        let mut u_conts = patch.u_curve_conts;
-        let mut v_conts = patch.v_curve_conts;
-        if self.uv_domain.min().x >= domain.min().x {
-            u_conts[0] = ContinuityType::Discontinuous;
-        }
-        if self.uv_domain.max().x <= domain.max().x {
-            u_conts[1] = ContinuityType::Discontinuous;
-        }
-        if self.uv_domain.min().y >= domain.min().y {
-            v_conts[0] = ContinuityType::Discontinuous;
-        }
-        if self.uv_domain.max().y <= domain.max().y {
-            v_conts[1] = ContinuityType::Discontinuous;
-        }
-        // a branch outside the domain or interval of interest has no answers, as the
-        // fork (WR-663, tangency-labs/smlib 21dcf69)
-        if !domain.is_contained_by(&self.uv_domain, EFF_ZERO) {
-            domain = match domain.intersect(&self.uv_domain) {
-                Ok(d) => d,
-                Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            if crate::geom::tol::are_same(domain.max().x, domain.min().x)
-                || crate::geom::tol::are_same(domain.max().y, domain.min().y)
-            {
-                return Ok(false);
-            }
-        }
-        if self.interval.min() >= interval.min() {
-            t_conts[0] = ContinuityType::Discontinuous;
-        }
-        if self.interval.max() <= interval.max() {
-            t_conts[1] = ContinuityType::Discontinuous;
-        }
-        if !interval.is_contained_by(&self.interval, EFF_ZERO) {
-            interval = match interval.intersect(&self.interval) {
-                Ok(i) => i,
-                Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            if crate::geom::tol::are_same(interval.max(), interval.min()) {
-                return Ok(false);
-            }
-        }
-        // (the solver's curve, read again below: checked once here)
         let curve = self.curve.ok_or_else(|| {
             SolidError::surface(
                 OP,
@@ -905,136 +845,39 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
                 },
             )
         })?;
-        let natural = curve.natural_interval();
-        if (crate::geom::tol::is_zero(interval.min() - natural.min())
-            || crate::geom::tol::is_zero(interval.max() - natural.max()))
-            && crate::geom::tol::is_zero(self.interval.min() - natural.min())
-            && crate::geom::tol::is_zero(self.interval.max() - natural.max())
-            && curve.is_closed(k, &natural, 0.0)?
-        {
-            // (status ignored upstream; passed on as the fork does, WR-663,
-            // tangency-labs/smlib 21dcf69)
-            let continuity = crate::curve::curve::p2::evaluate_continuity(
-                k,
-                curve,
-                natural.min(),
-                false,
-                curve,
-                natural.max(),
-                true,
-                0.5,
-            )?
-            .continuity;
-            if crate::geom::tol::is_zero(interval.min() - natural.min()) {
-                t_conts[0] = continuity;
-            }
-            if crate::geom::tol::is_zero(interval.max() - natural.max()) {
-                t_conts[1] = continuity;
-            }
-        }
-        let natural_domain = parent_surface.natural_uv_domain_with_nurb(k)?;
-        for (dir, leaf, parent, work, conts) in [
-            (
-                SurfParamType::U,
-                u_interval,
-                natural_domain.u_interval(),
-                self.uv_domain.u_interval(),
-                &mut u_conts,
-            ),
-            (
-                SurfParamType::V,
-                v_interval,
-                natural_domain.v_interval(),
-                self.uv_domain.v_interval(),
-                &mut v_conts,
-            ),
-        ] {
-            if (crate::geom::tol::is_zero(leaf.min() - parent.min())
-                || crate::geom::tol::is_zero(leaf.max() - parent.max()))
-                && crate::geom::tol::is_zero(work.min() - parent.min())
-                && crate::geom::tol::is_zero(work.max() - parent.max())
-            {
-                let (closed, continuity) = surface_closed(k, parent_surface, &natural_domain, dir)?;
-                if closed {
-                    if crate::geom::tol::is_zero(leaf.min() - parent.min()) {
-                        conts[0] = continuity;
-                    }
-                    if crate::geom::tol::is_zero(leaf.max() - parent.max()) {
-                        conts[1] = continuity;
-                    }
-                }
-            }
-        }
+        let Some(CsiLeafPrep {
+            domain,
+            interval,
+            natural_domain,
+            pseudo_box,
+            scaled_zero,
+            u_conts,
+            v_conts,
+            t_conts,
+            mut guesses,
+        }) = csi_prepare_leaf(
+            k,
+            parent_surface,
+            eval_surface,
+            curve,
+            &self.uv_domain,
+            &self.interval,
+            patch.aux.uv_domain,
+            *span.interval(),
+            &span.pseudo_box,
+            &patch.pseudo_box,
+            &curve_node.bbox,
+            &surface_node.bbox,
+            span.aux.conts,
+            patch.u_curve_conts,
+            patch.v_curve_conts,
+            self.base.tolerance_3d,
+            self.found_coincidence,
+        )?
+        else {
+            return Ok(false);
+        };
         let conts = [u_conts, v_conts, t_conts];
-        let mut guesses = vec![(domain.evaluate(0.5, 0.5), interval.evaluate(0.5))];
-        let mut uv = domain.evaluate(0.5, 0.5);
-        let mut t = interval.evaluate(0.5);
-        if bigger {
-            let point = eval_surface.evaluate_point(k, uv)?;
-            let (found, solution) = curve.local_point_solve::<O>(
-                k,
-                &interval,
-                SolverOperation::Minimize,
-                point,
-                &PointSolveOptions::default(),
-                t,
-            )?;
-            if found {
-                t = solution.start.param(0)?;
-            }
-        }
-        uv = tangent_drop(k, eval_surface, uv, curve.evaluate_point(k, t)?)?;
-        if !domain.contains_point(uv, 0.0) {
-            if bigger {
-                uv = domain.clamp_point(uv);
-                let (found, solution) = curve.local_point_solve::<O>(
-                    k,
-                    &interval,
-                    SolverOperation::Minimize,
-                    eval_surface.evaluate_point(k, uv)?,
-                    &PointSolveOptions::default(),
-                    interval.evaluate(0.5),
-                )?;
-                if found {
-                    let t2 = solution.start.param(0)?;
-                    let uv2 = domain.clamp_point(tangent_drop(
-                        k,
-                        eval_surface,
-                        uv,
-                        curve.evaluate_point(k, t2)?,
-                    )?);
-                    guesses.push((uv2, t2));
-                }
-            } else {
-                uv = domain.evaluate(0.5, 0.5);
-                t = interval.min();
-                uv = tangent_drop(k, eval_surface, uv, curve.evaluate_point(k, t)?)?;
-                if !domain.contains_point(uv, 0.0) {
-                    uv = domain.evaluate(0.5, 0.5);
-                    t = interval.max();
-                    uv = tangent_drop(k, eval_surface, uv, curve.evaluate_point(k, t)?)?;
-                    if !domain.contains_point(uv, 0.0) {
-                        t = interval.evaluate(0.5);
-                        uv = domain.evaluate(0.5, 0.5);
-                        uv = domain.clamp_point(tangent_drop(
-                            k,
-                            eval_surface,
-                            uv,
-                            curve.evaluate_point(k, t)?,
-                        )?);
-                        for fraction in [0.5, 0.0, 1.0] {
-                            guesses.push((domain.evaluate(0.5, 0.5), interval.evaluate(fraction)));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(first) = guesses.first_mut() {
-            *first = (uv, t);
-        }
-        if self.found_coincidence {
-            guesses.clear();
-        }
         let mut found_intersection = false;
         let mut deviation = 0.0;
         let mut index = 0;
@@ -1106,36 +949,30 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
         }
         // (the span's two end continuities, in order)
         for (j, t_cont) in t_conts.into_iter().enumerate() {
-            if (t_cont as i32) <= ContinuityType::C0 as i32 && !self.found_coincidence {
-                let t = if j == 0 {
-                    interval.min()
-                } else {
-                    interval.max()
-                };
-                let point = curve.evaluate_point(k, t)?;
-                if pseudo_box.distance_to_point(point) < EFF_ZERO {
-                    let (found, mut solution) = surface_point_solve::<O>(
-                        self.kernel,
-                        parent_surface,
-                        &natural_domain,
-                        point,
-                        domain.evaluate(0.5, 0.5),
-                    )?;
-                    if found && solution.start.solution_value < self.base.tolerance_3d {
-                        let uv = Point2::new(solution.start.param(0)?, solution.start.param(1)?);
-                        let value = solution.start.solution_value;
-                        solution = self.solution(branch, t, uv, value)?;
-                        self.keep(
-                            k,
-                            branch,
-                            parent_surface,
-                            &natural_domain,
-                            &interval,
-                            conts,
-                            &solution,
-                        )?;
-                    }
-                }
+            if let Some((t, uv, value)) = csi_end_hit(
+                k,
+                self.kernel,
+                parent_surface,
+                &natural_domain,
+                &domain,
+                curve,
+                &interval,
+                &pseudo_box,
+                self.base.tolerance_3d,
+                j,
+                t_cont,
+                self.found_coincidence,
+            )? {
+                let solution = self.solution(branch, t, uv, value)?;
+                self.keep(
+                    k,
+                    branch,
+                    parent_surface,
+                    &natural_domain,
+                    &interval,
+                    conts,
+                    &solution,
+                )?;
             }
             if !modes.process_boundary_curves {
                 continue;
@@ -1165,108 +1002,480 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
                 if cont.is_none_or(|c| (*c as i32) > ContinuityType::C0 as i32) {
                     continue;
                 }
-                let iso = implicit_iso(k, eval_surface, dir, constant, j == 0)?;
-                if iso.is_degenerate(k, EFF_ZERO, None)? {
-                    continue;
-                }
-                let coincident = curve.simple_coincidence_checker::<O>(
+                let CsiIsoResult {
+                    hits,
+                    found_coincidence,
+                } = csi_iso_boundary(
+                    k,
                     self.kernel,
+                    eval_surface,
+                    curve,
                     &interval,
-                    &iso,
+                    &span.pseudo_box,
+                    &patch.pseudo_box,
+                    dir,
+                    constant,
                     &iso_interval,
+                    j == 0,
                     self.base.tolerance_3d,
-                    Some(&span.pseudo_box),
-                    Some(&patch.pseudo_box),
-                    [None, None],
+                    found_intersection,
+                    deviation,
+                    scaled_zero,
                 )?;
-                let count = coincident.len();
-                let mut max_error = 0.0;
-                let mut found_coincidence = false;
-                for mut solution in coincident {
-                    solution.num_variables = 3;
-                    let other_t = solution.start.param(1)?;
-                    let uv = if dir == SurfParamType::U {
-                        Point2::new(constant, other_t)
-                    } else {
-                        Point2::new(other_t, constant)
-                    };
-                    let t = solution.start.param(0)?;
-                    let value = solution.start.solution_value;
-                    let mut adapted = self.solution(branch, t, uv, value)?;
-                    adapted.solution_type = solution.solution_type;
-                    if found_intersection
-                        && (if dir == SurfParamType::U {
-                            value + EFF_ZERO > deviation
-                        } else {
-                            value > deviation + EFF_ZERO
-                        })
-                    {
-                        continue;
-                    }
-                    max_error = max2(max_error, value);
-                    if solution.solution_type == SolutionType::RangeOfValues {
-                        found_coincidence = true;
-                        let end_other = solution.end.param(1)?;
-                        let end_uv = if dir == SurfParamType::U {
-                            Point2::new(constant, end_other)
-                        } else {
-                            Point2::new(end_other, constant)
-                        };
-                        let end_t = solution.end.param(0)?;
-                        for (slot, value) in solution
-                            .end
-                            .parameters
-                            .iter_mut()
-                            .zip([end_t, end_uv.x, end_uv.y])
-                        {
-                            *slot = value;
+                for hit in hits {
+                    match hit {
+                        CsiIsoHit::Range {
+                            start_t,
+                            start_uv,
+                            value,
+                            end_t,
+                            end_uv,
+                            end_value,
+                        } => {
+                            let mut adapted = self.solution(branch, start_t, start_uv, value)?;
+                            adapted.solution_type = SolutionType::RangeOfValues;
+                            adapted.end.solution_value = end_value;
+                            for (slot, val) in adapted
+                                .end
+                                .parameters
+                                .iter_mut()
+                                .zip([end_t, end_uv.x, end_uv.y])
+                            {
+                                *slot = val;
+                            }
+                            self.add_sorted_solution(&adapted, SortKey::ByAllParameters, true)?;
                         }
-                        adapted.end = solution.end;
-                        self.add_sorted_solution(&adapted, SortKey::ByAllParameters, true)?;
-                    } else {
-                        self.keep(k, branch, eval_surface, &domain, &interval, conts, &adapted)?;
+                        CsiIsoHit::Point { t, uv, value } => {
+                            let adapted = self.solution(branch, t, uv, value)?;
+                            self.keep(
+                                k,
+                                branch,
+                                eval_surface,
+                                &domain,
+                                &interval,
+                                conts,
+                                &adapted,
+                            )?;
+                        }
                     }
                 }
                 if found_coincidence {
                     return Ok(false);
                 }
-                let zero = if dir == SurfParamType::U {
-                    EFF_ZERO
-                } else {
-                    scaled_zero
-                };
-                if max_error > zero || count == 0 {
-                    if let Some(hit) = local_curve_intersect(
-                        k,
-                        &iso,
-                        &iso_interval,
-                        curve,
-                        &interval,
-                        self.base.tolerance_3d,
-                        iso_interval.evaluate(0.5),
-                        interval.evaluate(0.5),
-                    )? {
-                        let uv = if dir == SurfParamType::U {
-                            Point2::new(constant, hit.my_param)
-                        } else {
-                            Point2::new(hit.my_param, constant)
-                        };
-                        let solution = self.solution(branch, hit.other_param, uv, hit.deviation)?;
-                        self.keep(
-                            k,
-                            branch,
-                            eval_surface,
-                            &domain,
-                            &interval,
-                            conts,
-                            &solution,
-                        )?;
-                    }
-                }
             }
         }
         Ok(false)
     }
+}
+
+struct CsiLeafPrep {
+    domain: Extent2d,
+    interval: Extent1d,
+    natural_domain: Extent2d,
+    pseudo_box: crate::geom::pseudo_box::PseudoBox,
+    scaled_zero: f64,
+    u_conts: [ContinuityType; 2],
+    v_conts: [ContinuityType; 2],
+    t_conts: [ContinuityType; 2],
+    guesses: Vec<(Point2, f64)>,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn csi_prepare_leaf(
+    k: &Kernel,
+    parent_surface: &Surface,
+    eval_surface: &Surface,
+    curve: &Curve,
+    solver_uv_domain: &Extent2d,
+    solver_interval: &Extent1d,
+    mut domain: Extent2d,
+    mut interval: Extent1d,
+    span_pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    patch_pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    curve_bbox: &crate::geom::extent3d::Extent3d,
+    surface_bbox: &crate::geom::extent3d::Extent3d,
+    mut t_conts: [ContinuityType; 2],
+    mut u_conts: [ContinuityType; 2],
+    mut v_conts: [ContinuityType; 2],
+    tolerance_3d: f64,
+    found_coincidence: bool,
+) -> Result<Option<CsiLeafPrep>> {
+    let u_interval = domain.u_interval();
+    let v_interval = domain.v_interval();
+    if domain.are_disjoint(solver_uv_domain, 0.0) || solver_interval.are_disjoint(&interval, 0.0) {
+        return Ok(None);
+    }
+    let mut pseudo_box = *span_pseudo_box;
+    pseudo_box.expand_absolute(tolerance_3d);
+    if pseudo_box.are_disjoint(patch_pseudo_box, None) {
+        return Ok(None);
+    }
+    let scaled_zero = EFF_ZERO * (1.0 + curve_bbox.max().max_dimension());
+    let bigger = curve_bbox.size().length() > surface_bbox.size().length() * 2.0;
+    if solver_uv_domain.min().x >= domain.min().x {
+        u_conts[0] = ContinuityType::Discontinuous;
+    }
+    if solver_uv_domain.max().x <= domain.max().x {
+        u_conts[1] = ContinuityType::Discontinuous;
+    }
+    if solver_uv_domain.min().y >= domain.min().y {
+        v_conts[0] = ContinuityType::Discontinuous;
+    }
+    if solver_uv_domain.max().y <= domain.max().y {
+        v_conts[1] = ContinuityType::Discontinuous;
+    }
+    if !domain.is_contained_by(solver_uv_domain, EFF_ZERO) {
+        domain = match domain.intersect(solver_uv_domain) {
+            Ok(d) => d,
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if crate::geom::tol::are_same(domain.max().x, domain.min().x)
+            || crate::geom::tol::are_same(domain.max().y, domain.min().y)
+        {
+            return Ok(None);
+        }
+    }
+    if solver_interval.min() >= interval.min() {
+        t_conts[0] = ContinuityType::Discontinuous;
+    }
+    if solver_interval.max() <= interval.max() {
+        t_conts[1] = ContinuityType::Discontinuous;
+    }
+    if !interval.is_contained_by(solver_interval, EFF_ZERO) {
+        interval = match interval.intersect(solver_interval) {
+            Ok(i) => i,
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if crate::geom::tol::are_same(interval.max(), interval.min()) {
+            return Ok(None);
+        }
+    }
+    let natural = curve.natural_interval();
+    if (crate::geom::tol::is_zero(interval.min() - natural.min())
+        || crate::geom::tol::is_zero(interval.max() - natural.max()))
+        && crate::geom::tol::is_zero(solver_interval.min() - natural.min())
+        && crate::geom::tol::is_zero(solver_interval.max() - natural.max())
+        && curve.is_closed(k, &natural, 0.0)?
+    {
+        let continuity = crate::curve::curve::p2::evaluate_continuity(
+            k,
+            curve,
+            natural.min(),
+            false,
+            curve,
+            natural.max(),
+            true,
+            0.5,
+        )?
+        .continuity;
+        if crate::geom::tol::is_zero(interval.min() - natural.min()) {
+            t_conts[0] = continuity;
+        }
+        if crate::geom::tol::is_zero(interval.max() - natural.max()) {
+            t_conts[1] = continuity;
+        }
+    }
+    let natural_domain = parent_surface.natural_uv_domain_with_nurb(k)?;
+    for (dir, leaf, parent, work, conts) in [
+        (
+            SurfParamType::U,
+            u_interval,
+            natural_domain.u_interval(),
+            solver_uv_domain.u_interval(),
+            &mut u_conts,
+        ),
+        (
+            SurfParamType::V,
+            v_interval,
+            natural_domain.v_interval(),
+            solver_uv_domain.v_interval(),
+            &mut v_conts,
+        ),
+    ] {
+        if (crate::geom::tol::is_zero(leaf.min() - parent.min())
+            || crate::geom::tol::is_zero(leaf.max() - parent.max()))
+            && crate::geom::tol::is_zero(work.min() - parent.min())
+            && crate::geom::tol::is_zero(work.max() - parent.max())
+        {
+            let (closed, continuity) = surface_closed(k, parent_surface, &natural_domain, dir)?;
+            if closed {
+                if crate::geom::tol::is_zero(leaf.min() - parent.min()) {
+                    conts[0] = continuity;
+                }
+                if crate::geom::tol::is_zero(leaf.max() - parent.max()) {
+                    conts[1] = continuity;
+                }
+            }
+        }
+    }
+    let mut guesses = vec![(domain.evaluate(0.5, 0.5), interval.evaluate(0.5))];
+    let mut uv = domain.evaluate(0.5, 0.5);
+    let mut t = interval.evaluate(0.5);
+    if bigger {
+        let point = eval_surface.evaluate_point(k, uv)?;
+        let (found, solution) = curve
+            .local_point_solve::<crate::geom::solution_array::OperandObject>(
+                k,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                &PointSolveOptions::default(),
+                t,
+            )?;
+        if found {
+            t = solution.start.param(0)?;
+        }
+    }
+    uv = tangent_drop(k, eval_surface, uv, curve.evaluate_point(k, t)?)?;
+    if !domain.contains_point(uv, 0.0) {
+        if bigger {
+            uv = domain.clamp_point(uv);
+            let (found, solution) = curve
+                .local_point_solve::<crate::geom::solution_array::OperandObject>(
+                    k,
+                    &interval,
+                    SolverOperation::Minimize,
+                    eval_surface.evaluate_point(k, uv)?,
+                    &PointSolveOptions::default(),
+                    interval.evaluate(0.5),
+                )?;
+            if found {
+                let t2 = solution.start.param(0)?;
+                let uv2 = domain.clamp_point(tangent_drop(
+                    k,
+                    eval_surface,
+                    uv,
+                    curve.evaluate_point(k, t2)?,
+                )?);
+                guesses.push((uv2, t2));
+            }
+        } else {
+            uv = domain.evaluate(0.5, 0.5);
+            t = interval.min();
+            uv = tangent_drop(k, eval_surface, uv, curve.evaluate_point(k, t)?)?;
+            if !domain.contains_point(uv, 0.0) {
+                uv = domain.evaluate(0.5, 0.5);
+                t = interval.max();
+                uv = tangent_drop(k, eval_surface, uv, curve.evaluate_point(k, t)?)?;
+                if !domain.contains_point(uv, 0.0) {
+                    t = interval.evaluate(0.5);
+                    uv = domain.evaluate(0.5, 0.5);
+                    uv = domain.clamp_point(tangent_drop(
+                        k,
+                        eval_surface,
+                        uv,
+                        curve.evaluate_point(k, t)?,
+                    )?);
+                    for fraction in [0.5, 0.0, 1.0] {
+                        guesses.push((domain.evaluate(0.5, 0.5), interval.evaluate(fraction)));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(first) = guesses.first_mut() {
+        *first = (uv, t);
+    }
+    if found_coincidence {
+        guesses.clear();
+    }
+    Ok(Some(CsiLeafPrep {
+        domain,
+        interval,
+        natural_domain,
+        pseudo_box,
+        scaled_zero,
+        u_conts,
+        v_conts,
+        t_conts,
+        guesses,
+    }))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn csi_end_hit(
+    k: &Kernel,
+    solver_kernel: &Kernel,
+    parent_surface: &Surface,
+    natural_domain: &Extent2d,
+    domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    tolerance_3d: f64,
+    j: usize,
+    t_cont: ContinuityType,
+    found_coincidence: bool,
+) -> Result<Option<(f64, Point2, f64)>> {
+    if (t_cont as i32) <= ContinuityType::C0 as i32 && !found_coincidence {
+        let t = if j == 0 {
+            interval.min()
+        } else {
+            interval.max()
+        };
+        let point = curve.evaluate_point(k, t)?;
+        if pseudo_box.distance_to_point(point) < EFF_ZERO {
+            let (found, solution) =
+                surface_point_solve::<crate::geom::solution_array::OperandObject>(
+                    solver_kernel,
+                    parent_surface,
+                    natural_domain,
+                    point,
+                    domain.evaluate(0.5, 0.5),
+                )?;
+            if found && solution.start.solution_value < tolerance_3d {
+                let uv = Point2::new(solution.start.param(0)?, solution.start.param(1)?);
+                return Ok(Some((t, uv, solution.start.solution_value)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+enum CsiIsoHit {
+    Range {
+        start_t: f64,
+        start_uv: Point2,
+        value: f64,
+        end_t: f64,
+        end_uv: Point2,
+        end_value: f64,
+    },
+    Point {
+        t: f64,
+        uv: Point2,
+        value: f64,
+    },
+}
+
+struct CsiIsoResult {
+    hits: Vec<CsiIsoHit>,
+    found_coincidence: bool,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn csi_iso_boundary(
+    k: &Kernel,
+    solver_kernel: &Kernel,
+    eval_surface: &Surface,
+    curve: &Curve,
+    interval: &Extent1d,
+    span_pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    patch_pseudo_box: &crate::geom::pseudo_box::PseudoBox,
+    dir: SurfParamType,
+    constant: f64,
+    iso_interval: &Extent1d,
+    from_left: bool,
+    tolerance_3d: f64,
+    found_intersection: bool,
+    deviation: f64,
+    scaled_zero: f64,
+) -> Result<CsiIsoResult> {
+    let iso = implicit_iso(k, eval_surface, dir, constant, from_left)?;
+    if iso.is_degenerate(k, EFF_ZERO, None)? {
+        return Ok(CsiIsoResult {
+            hits: Vec::new(),
+            found_coincidence: false,
+        });
+    }
+    let coincident = curve
+        .simple_coincidence_checker::<crate::geom::solution_array::OperandObject>(
+            solver_kernel,
+            interval,
+            &iso,
+            iso_interval,
+            tolerance_3d,
+            Some(span_pseudo_box),
+            Some(patch_pseudo_box),
+            [None, None],
+        )?;
+    let count = coincident.len();
+    let mut max_error = 0.0;
+    let mut found_coincidence = false;
+    let mut hits = Vec::new();
+    for solution in coincident {
+        let other_t = solution.start.param(1)?;
+        let uv = if dir == SurfParamType::U {
+            Point2::new(constant, other_t)
+        } else {
+            Point2::new(other_t, constant)
+        };
+        let t = solution.start.param(0)?;
+        let value = solution.start.solution_value;
+        if found_intersection
+            && (if dir == SurfParamType::U {
+                value + EFF_ZERO > deviation
+            } else {
+                value > deviation + EFF_ZERO
+            })
+        {
+            continue;
+        }
+        max_error = max2(max_error, value);
+        if solution.solution_type == SolutionType::RangeOfValues {
+            found_coincidence = true;
+            let end_other = solution.end.param(1)?;
+            let end_uv = if dir == SurfParamType::U {
+                Point2::new(constant, end_other)
+            } else {
+                Point2::new(end_other, constant)
+            };
+            let end_t = solution.end.param(0)?;
+            hits.push(CsiIsoHit::Range {
+                start_t: t,
+                start_uv: uv,
+                value,
+                end_t,
+                end_uv,
+                end_value: solution.end.solution_value,
+            });
+        } else {
+            hits.push(CsiIsoHit::Point { t, uv, value });
+        }
+    }
+    if found_coincidence {
+        return Ok(CsiIsoResult {
+            hits,
+            found_coincidence: true,
+        });
+    }
+    let zero = if dir == SurfParamType::U {
+        EFF_ZERO
+    } else {
+        scaled_zero
+    };
+    if max_error > zero || count == 0 {
+        if let Some(hit) = local_curve_intersect(
+            k,
+            &iso,
+            iso_interval,
+            curve,
+            interval,
+            tolerance_3d,
+            iso_interval.evaluate(0.5),
+            interval.evaluate(0.5),
+        )? {
+            let uv = if dir == SurfParamType::U {
+                Point2::new(constant, hit.my_param)
+            } else {
+                Point2::new(hit.my_param, constant)
+            };
+            hits.push(CsiIsoHit::Point {
+                t: hit.other_param,
+                uv,
+                value: hit.deviation,
+            });
+        }
+    }
+    Ok(CsiIsoResult {
+        hits,
+        found_coincidence: false,
+    })
 }
 
 #[cfg(test)]

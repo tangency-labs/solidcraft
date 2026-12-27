@@ -3913,6 +3913,8 @@ pub enum HealLoopHandle {
     /// A temporary curve ([`ClassObject::temporary`]): the seam curves of
     /// `SmFace::HasSeamProblem`.
     Temp(usize),
+    /// A caller-tagged temporary or free-standing handle of any [`ClassObjectKind`].
+    Tagged(usize, ClassObjectKind),
 }
 
 impl ClassObject for HealLoopHandle {
@@ -3923,11 +3925,16 @@ impl ClassObject for HealLoopHandle {
             Self::Curve(_) | Self::EdgeCurve(_) | Self::Trim(_) | Self::Temp(_) => {
                 ClassObjectKind::Curve
             }
+            Self::Tagged(_, kind) => *kind,
         }
     }
 
     fn temporary(index: usize, kind: ClassObjectKind) -> Option<Self> {
-        (kind == ClassObjectKind::Curve).then_some(Self::Temp(index))
+        if kind == ClassObjectKind::Curve {
+            Some(Self::Temp(index))
+        } else {
+            Some(Self::Tagged(index, kind))
+        }
     }
 }
 
