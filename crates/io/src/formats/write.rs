@@ -103,6 +103,7 @@ impl Format {
     pub const GLB: Format = Format(&super::GLB_KIND);
     pub const SDF: Format = Format(&super::SDF_KIND);
     pub const MJCF: Format = Format(&super::MJCF_KIND);
+    pub const SCAD: Format = Format(&super::SCAD_KIND);
     pub const USD: Format = Format(&super::usd::KIND);
     pub const RHINO: Format = Format(&super::rhino::KIND);
     /// Named so that `file.export` can say why it is not written yet.

@@ -882,6 +882,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             ],
         ),
         Item::sep(),
+        row("export_scad", tr!(app, "file_menu.openscad"), "", "export", shown),
         row("export_json", tr!(app, "file_menu.design_json"), "", "export", shown),
     ];
     let plugin_exports = crate::plugin_slots::export_slots(app)
@@ -1049,6 +1050,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         }
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
+        "export_scad" => FileAction::Export("scad").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
         EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
@@ -5511,7 +5513,7 @@ mod header_report_tests {
                 || item.id.starts_with("file.insert_")
                 || matches!(
                     item.id.as_str(),
-                    "export_json" | "export_iges" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
+                    "export_json" | "export_iges" | "export_scad" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
                 )
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);

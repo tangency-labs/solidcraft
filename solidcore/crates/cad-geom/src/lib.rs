@@ -40,6 +40,7 @@ pub mod close_points;
 pub mod constraint;
 pub mod correlation;
 pub mod cover;
+pub mod csg;
 pub mod curve_joins;
 pub mod cylinder;
 pub mod det;

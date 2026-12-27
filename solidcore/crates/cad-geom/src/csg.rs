@@ -1,0 +1,460 @@
+//! A solid written as a recipe (boxes, turned and drawn shapes, moved, joined, cut and
+//! intersected), and whether a point lies in it (#14193): what a design written out as
+//! constructive code stands for, so that it can be compared with the solid it was written from.
+//!
+//! Every function takes plain values and returns a value; none panics. No outside sources.
+
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+use cad_values::{Plane, Vec2, Vec3};
+
+use crate::affine::{IDENTITY, Matrix, apply_point};
+use crate::det::DetMath;
+use crate::prelude::*;
+use crate::ring::Ring;
+
+/// A solid as a recipe.
+#[derive(Clone, Debug)]
+pub enum Solid {
+    /// From the origin to these three lengths.
+    Block([f64; 3]),
+    /// About +Z from z = 0: the radius there, the radius at `height`, and the height.
+    Cone {
+        bottom: f64,
+        top: f64,
+        height: f64,
+    },
+    /// About the origin.
+    Ball(f64),
+    /// Closed outlines in XY (a point is inside when it lies in an odd number of them), from z = 0
+    /// up to the height.
+    Prism(Vec<Ring<Vec2>>, f64),
+    /// Outlines in (distance from Z, height along Z), turned about Z by an angle in radians from
+    /// the half plane of +X towards +Y.
+    Turned(Vec<Ring<Vec2>>, f64),
+    /// Triangles closed round the solid.
+    Facets(Arc<Facets>),
+    /// A solid placed; the matrix takes a point of the placed solid back to the solid.
+    Placed(Box<Matrix>, Arc<Solid>),
+    Union(Vec<Arc<Solid>>),
+    /// The first less all the others.
+    Difference(Vec<Arc<Solid>>),
+    Intersection(Vec<Arc<Solid>>),
+}
+
+/// The triangles of a closed surface, with its box.
+#[derive(Clone, Debug)]
+pub struct Facets {
+    points: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+    low: [f64; 3],
+    high: [f64; 3],
+}
+
+impl Facets {
+    #[must_use]
+    pub fn new(points: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Facets {
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in &points {
+            for ((l, h), v) in low.iter_mut().zip(&mut high).zip(p) {
+                *l = l.min(*v);
+                *h = h.max(*v);
+            }
+        }
+        Facets {
+            points,
+            triangles,
+            low,
+            high,
+        }
+    }
+
+    #[must_use]
+    pub fn points(&self) -> &[[f64; 3]] {
+        &self.points
+    }
+
+    #[must_use]
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+
+    /// Whether a ray from `p` meets the triangles an odd number of times. The ray leans off every
+    /// axis, so that it does not run along the edges of upright faces.
+    fn contains(&self, p: Vec3) -> bool {
+        let inside_box = [p.x, p.y, p.z]
+            .iter()
+            .zip(self.low.iter().zip(&self.high))
+            .all(|(v, (l, h))| v >= l && v <= h);
+        if !inside_box {
+            return false;
+        }
+        let ray = Vec3::new(0.577_213_1, 0.301_029_9, 0.758_213_7);
+        let corner = |i: u32| self.points.get(i as usize).map(|q| Vec3::from(*q));
+        let crossings = self
+            .triangles
+            .iter()
+            .filter(|&&[a, b, c]| {
+                let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) else {
+                    return false;
+                };
+                let (u, v) = (b - a, c - a);
+                let h = ray.cross(v);
+                let det = u.dot(h);
+                if det == 0.0 {
+                    return false;
+                }
+                let s = p - a;
+                let along_u = s.dot(h) / det;
+                let q = s.cross(u);
+                let along_v = ray.dot(q) / det;
+                along_u >= 0.0 && along_v >= 0.0 && along_u + along_v <= 1.0 && v.dot(q) / det > 0.0
+            })
+            .count();
+        crossings % 2 == 1
+    }
+}
+
+/// Whether `p` lies in an odd number of the outlines.
+fn in_outlines(loops: &[Ring<Vec2>], p: Vec2) -> bool {
+    loops.iter().filter(|ring| ring.contains(p)).count() % 2 == 1
+}
+
+impl Solid {
+    /// `solid` placed; `back` takes a placed point back to it.
+    #[must_use]
+    pub fn placed(back: Matrix, solid: Arc<Solid>) -> Arc<Solid> {
+        if back == IDENTITY {
+            solid
+        } else {
+            Arc::new(Solid::Placed(Box::new(back), solid))
+        }
+    }
+
+    /// Whether the point lies in the solid. On its surface either answer may come.
+    #[must_use]
+    pub fn contains(&self, p: Vec3) -> bool {
+        match self {
+            Solid::Block([x, y, z]) => {
+                (0.0..=*x).contains(&p.x) && (0.0..=*y).contains(&p.y) && (0.0..=*z).contains(&p.z)
+            }
+            Solid::Cone {
+                bottom,
+                top,
+                height,
+            } => {
+                if !(0.0..=*height).contains(&p.z) || *height <= 0.0 {
+                    return false;
+                }
+                let r = bottom + (top - bottom) * p.z / height;
+                r >= 0.0 && p.x * p.x + p.y * p.y <= r * r
+            }
+            Solid::Ball(r) => p.dot(p) <= r * r,
+            Solid::Prism(loops, height) => {
+                (0.0..=*height).contains(&p.z) && in_outlines(loops, Vec2::new(p.x, p.y))
+            }
+            Solid::Turned(loops, sweep) => {
+                let turned = p.y.det_atan2(p.x).rem_euclid(TAU);
+                turned <= *sweep
+                    && in_outlines(loops, Vec2::new((p.x * p.x + p.y * p.y).sqrt(), p.z))
+            }
+            Solid::Facets(facets) => facets.contains(p),
+            Solid::Placed(back, solid) => {
+                solid.contains(Vec3::from(apply_point(back, [p.x, p.y, p.z])))
+            }
+            Solid::Union(parts) => parts.iter().any(|s| s.contains(p)),
+            Solid::Difference(parts) => parts.split_first().is_some_and(|(first, rest)| {
+                first.contains(p) && !rest.iter().any(|s| s.contains(p))
+            }),
+            Solid::Intersection(parts) => !parts.is_empty() && parts.iter().all(|s| s.contains(p)),
+        }
+    }
+}
+
+/// The two points `by` off `p` along the unit vector `normal`, and against it.
+#[must_use]
+pub fn either_side(p: Vec3, normal: Vec3, by: f64) -> [Vec3; 2] {
+    [p + normal * by, p - normal * by]
+}
+
+/// Points spread through a box a tenth larger than the one from `low` to `high`, `n` a side, each
+/// off the middle of its cell so that they do not lie on the planes parts are drawn on.
+#[must_use]
+pub fn spread(low: Vec3, high: Vec3, n: u32) -> Vec<Vec3> {
+    let span = high - low;
+    let (from, span) = (low - span * 0.05, span * 1.1);
+    let at = |i: u32, off: f64| (f64::from(i) + off) / f64::from(n.max(1));
+    (0..n)
+        .flat_map(|i| (0..n).flat_map(move |j| (0..n).map(move |k| (i, j, k))))
+        .map(|(i, j, k)| {
+            from + Vec3::new(
+                span.x * at(i, 0.437),
+                span.y * at(j, 0.561),
+                span.z * at(k, 0.523),
+            )
+        })
+        .collect()
+}
+
+/// The placement whose X, Y and Z axes are these three, at `origin`.
+#[must_use]
+pub fn frame(origin: Vec3, [x, y, z]: [Vec3; 3]) -> Matrix {
+    [
+        [x.x, x.y, x.z, 0.0],
+        [y.x, y.y, y.z, 0.0],
+        [z.x, z.y, z.z, 0.0],
+        [origin.x, origin.y, origin.z, 1.0],
+    ]
+}
+
+/// The placement of a sketch plane `up` along its normal: sketch x, sketch y and the normal.
+#[must_use]
+pub fn plane_frame(plane: &Plane, up: f64) -> Matrix {
+    let n = plane.normal();
+    frame(plane.origin + n * up, [plane.x, plane.y, n])
+}
+
+/// A placement at `origin` with Z along the unit vector `axis`; X as close to world X (or, when
+/// the axis runs along it, Y) as it can be.
+#[must_use]
+pub fn axis_frame(origin: Vec3, axis: Vec3) -> Option<Matrix> {
+    let near = if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let x = (near - axis * near.dot(axis)).normalized()?;
+    Some(frame(origin, [x, axis.cross(x), axis]))
+}
+
+/// Outlines drawn on `plane`, to be turned about the line through `origin` along `direction` (in
+/// the plane's coordinates), as (distance from the line, place along it), with the placement that
+/// takes them there: Z along `axis` (the line's own direction in space, or against it) and X
+/// towards the side the outlines lie on. `None` for a line without a direction, and for outlines
+/// on both sides of it.
+#[must_use]
+pub fn turned_frame(
+    plane: &Plane,
+    (origin, direction): (Vec2, Vec2),
+    axis: Vec3,
+    loops: &[Vec<Vec2>],
+) -> Option<(Matrix, Vec<Vec<Vec2>>)> {
+    let d = direction.normalized()?;
+    let side = Vec2::new(-d.y, d.x);
+    let line = plane.x * d.x + plane.y * d.y;
+    let along = if line.dot(axis) < 0.0 { -1.0 } else { 1.0 };
+    let reach = |p: &Vec2| (*p - origin).dot(side);
+    let (low, high) = loops
+        .iter()
+        .flatten()
+        .map(reach)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), r| {
+            (l.min(r), h.max(r))
+        });
+    let slack = 1e-7 * (high - low).abs().max(1.0);
+    let out = if low >= -slack {
+        1.0
+    } else if high <= slack {
+        -1.0
+    } else {
+        return None;
+    };
+    let turned = loops
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .map(|p| Vec2::new((reach(p) * out).max(0.0), (*p - origin).dot(d) * along))
+                .collect()
+        })
+        .collect();
+    let z = line * along;
+    let x = (plane.x * side.x + plane.y * side.y) * out;
+    let at = plane.origin + plane.x * origin.x + plane.y * origin.y;
+    Some((frame(at, [x, z.cross(x), z]), turned))
+}
+
+/// The axis (a unit vector) and the angle, between 0 and a half turn, of a placement's turn.
+/// `None` for no turn, and for a half turn, whose axis this does not read.
+#[must_use]
+pub fn turn_of(m: &Matrix) -> Option<(Vec3, f64)> {
+    let [x, y, z, _] = m;
+    let twice = Vec3::new(y[2] - z[1], z[0] - x[2], x[1] - y[0]);
+    let sine = twice.dot(twice).sqrt();
+    let cosine = x[0] + y[1] + z[2] - 1.0;
+    (sine > 1e-9).then(|| (twice * (1.0 / sine), sine.det_atan2(cosine)))
+}
+
+/// Whether two placements are the same to a ten-millionth of a millimetre, and of a unit axis.
+#[must_use]
+pub fn same_placement(a: &Matrix, b: &Matrix) -> bool {
+    a.iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .all(|(p, q)| (p - q).abs() <= 1e-7)
+}
+
+/// The turns about X, then Y, then Z, in whole quarter turns, that make the matrix's axes, when
+/// there are such turns.
+#[must_use]
+pub fn quarter_turns(m: &Matrix) -> Option<[i32; 3]> {
+    let quarter = |k: i32| match k {
+        0 => (0.0, 1.0),
+        1 => (1.0, 0.0),
+        2 => (0.0, -1.0),
+        _ => (-1.0, 0.0),
+    };
+    let turned = |[a, b, c]: [i32; 3], p: [f64; 3]| {
+        let ((sa, ca), (sb, cb), (sc, cc)) = (quarter(a), quarter(b), quarter(c));
+        let [x, y, z] = p;
+        let (y, z) = (ca * y - sa * z, sa * y + ca * z);
+        let (x, z) = (cb * x + sb * z, cb * z - sb * x);
+        [cc * x - sc * y, sc * x + cc * y, z]
+    };
+    let [x, y, z, _] = m;
+    (0..64).map(|k| [k % 4, k / 4 % 4, k / 16]).find(|&turns| {
+        [
+            ([1.0, 0.0, 0.0], x),
+            ([0.0, 1.0, 0.0], y),
+            ([0.0, 0.0, 1.0], z),
+        ]
+        .iter()
+        .all(|(axis, image)| {
+            turned(turns, *axis)
+                .iter()
+                .zip(image.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3::new(x, y, z)
+    }
+
+    /// A plate with a hole through it and a post on it: points in the plate, in the hole, in the
+    /// post and above the plate, each worked out by hand.
+    #[test]
+    fn a_plate_cut_and_joined_holds_the_points_it_should() {
+        let plate = Arc::new(Solid::Block([20.0, 10.0, 4.0]));
+        let move_back = |x: f64, y: f64, z: f64| {
+            let mut m = IDENTITY;
+            m[3] = [-x, -y, -z, 1.0];
+            m
+        };
+        let bar = |r: f64| {
+            Arc::new(Solid::Cone {
+                bottom: r,
+                top: r,
+                height: 10.0,
+            })
+        };
+        let hole = Solid::placed(move_back(5.0, 5.0, -1.0), bar(2.0));
+        let post = Solid::placed(move_back(15.0, 5.0, 0.0), bar(1.0));
+        let part = Solid::Union(vec![Arc::new(Solid::Difference(vec![plate, hole])), post]);
+        assert!(part.contains(at(1.0, 1.0, 1.0)));
+        assert!(!part.contains(at(5.0, 5.0, 2.0)), "in the hole");
+        assert!(part.contains(at(15.0, 5.0, 9.0)), "in the post");
+        assert!(!part.contains(at(10.0, 5.0, 5.0)), "over the plate");
+        assert!(!part.contains(at(15.0, 5.0, 10.5)), "over the post");
+    }
+
+    /// A ring turned by a quarter holds only that quarter, and its hole stays open.
+    #[test]
+    fn a_quarter_ring_ends_where_its_turn_does() {
+        let ring = |a: f64, b: f64| {
+            Ring::new(vec![
+                Vec2::new(a, 0.0),
+                Vec2::new(b, 0.0),
+                Vec2::new(b, 3.0),
+                Vec2::new(a, 3.0),
+            ])
+        };
+        let quarter = Solid::Turned(vec![ring(4.0, 8.0)], TAU / 4.0);
+        assert!(quarter.contains(at(4.0, 4.0, 1.0)));
+        assert!(!quarter.contains(at(4.0, -4.0, 1.0)), "past the turn");
+        assert!(!quarter.contains(at(1.0, 1.0, 1.0)), "in the hole");
+        assert!(!quarter.contains(at(4.0, 4.0, 3.5)), "over the ring");
+    }
+
+    /// Triangles closed round a corner of a cube hold the points of that corner only.
+    #[test]
+    fn facets_hold_what_they_close_round() {
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+            [0.0, 6.0, 0.0],
+            [0.0, 0.0, 6.0],
+        ];
+        let triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let corner = Solid::Facets(Arc::new(Facets::new(points, triangles)));
+        for p in spread(at(0.0, 0.0, 0.0), at(6.0, 6.0, 6.0), 7) {
+            let by_hand = p.x > 0.0 && p.y > 0.0 && p.z > 0.0 && p.x + p.y + p.z < 6.0;
+            assert_eq!(corner.contains(p), by_hand, "{p:?}");
+        }
+    }
+
+    /// A turn is read back from its placement: about an upright and a leaning axis.
+    #[test]
+    fn a_turn_is_read_from_its_placement() {
+        let (s, c) = (0.6, 0.8);
+        let about_z = frame(at(4.0, 2.0, 0.0), [at(c, s, 0.0), at(-s, c, 0.0), Vec3::Z]);
+        let (axis, angle) = turn_of(&about_z).expect("a turn");
+        assert!((axis - Vec3::Z).dot(axis - Vec3::Z) < 1e-24);
+        assert!((angle - s.det_atan2(c)).abs() < 1e-12);
+        // X to Y, Y to Z and Z to X: a third of a turn about the diagonal.
+        let (axis, angle) =
+            turn_of(&frame(Vec3::ZERO, [Vec3::Y, Vec3::Z, Vec3::X])).expect("a turn");
+        assert!((axis.x - axis.y).abs() + (axis.y - axis.z).abs() < 1e-12 && axis.x > 0.0);
+        assert!((angle - TAU / 3.0).abs() < 1e-12);
+        assert!(turn_of(&IDENTITY).is_none());
+        assert!(same_placement(&about_z, &about_z) && !same_placement(&about_z, &IDENTITY));
+    }
+
+    /// The quarter turns found give back every one of the 24 ways a cube can stand; a lean and a
+    /// mirror have none.
+    #[test]
+    fn quarter_turns_are_found_for_every_way_a_cube_stands() {
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y, -Vec3::Z];
+        let mut ways = 0;
+        for x in axes {
+            for y in axes.iter().copied().filter(|y| x.dot(*y) == 0.0) {
+                assert!(quarter_turns(&frame(Vec3::ZERO, [x, y, x.cross(y)])).is_some());
+                assert!(quarter_turns(&frame(Vec3::ZERO, [x, y, y.cross(x)])).is_none());
+                ways += 1;
+            }
+        }
+        assert_eq!(ways, 24);
+        // About X first: Y goes to Z and Z to -Y.
+        let m = frame(Vec3::ZERO, [Vec3::X, Vec3::Z, -Vec3::Y]);
+        assert_eq!(quarter_turns(&m), Some([1, 0, 0]));
+        let lean = frame(Vec3::ZERO, [at(0.8, 0.6, 0.0), at(-0.6, 0.8, 0.0), Vec3::Z]);
+        assert_eq!(quarter_turns(&lean), None);
+    }
+
+    /// Outlines on either side of the line they turn about are measured away from it, along the
+    /// axis given, and the placement takes each point back to where it was drawn.
+    #[test]
+    fn an_outline_is_measured_from_the_line_it_turns_about() {
+        let plane = Plane::XZ;
+        let drawn = vec![
+            Vec2::new(-5.0, 1.0),
+            Vec2::new(-9.0, 1.0),
+            Vec2::new(-9.0, 4.0),
+        ];
+        let line = (Vec2::new(-2.0, 0.0), Vec2::new(0.0, 3.0));
+        for axis in [plane.y, -plane.y] {
+            let (place, rings) =
+                turned_frame(&plane, line, axis, std::slice::from_ref(&drawn)).expect("one side");
+            let ring = rings.first().expect("one outline");
+            for (rz, p) in ring.iter().zip(&drawn) {
+                assert!((rz.x - (-2.0 - p.x)).abs() < 1e-12);
+                let back = Vec3::from(apply_point(&place, [rz.x, 0.0, rz.y]));
+                let there = plane.origin + plane.x * p.x + plane.y * p.y;
+                assert!((back - there).dot(back - there) < 1e-20);
+            }
+        }
+        let across = [vec![Vec2::new(-5.0, 0.0), Vec2::new(1.0, 0.0)]];
+        assert!(turned_frame(&plane, line, plane.y, &across).is_none());
+    }
+}

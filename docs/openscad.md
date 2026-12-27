@@ -1,0 +1,34 @@
+# OpenSCAD export
+
+**File → Export → OpenSCAD…** writes a design as `.scad` code: its parameters as variables and one
+module for each step that shapes a body, so that the design can be read, changed and shared as
+code. Lengths are in millimetres, angles in degrees.
+
+- **Commands:** `file.export {"path": "bracket.scad"}`; `bodies` and `visible_only` choose what is
+  written
+- **MCP:** the `export` tool with `format: "scad"`
+
+## What becomes code
+
+| Step | Written as |
+|---|---|
+| Box, Cylinder, Cone, Sphere, Torus | `cube`, `cylinder`, `sphere`, `rotate_extrude` |
+| Extrude (distance, two sides, symmetric, Through All) | `linear_extrude` of circles, squares and polygons; a circle alone is a `cylinder`, with a taper a cone |
+| Revolve | `rotate_extrude` |
+| Hole (plain, drilled, counterbore, countersink) | the cylinders and cones it takes away |
+| Join, Cut, Intersect, Combine | `union`, `difference`, `intersection` |
+| Rectangular and circular patterns | a `for` loop with the pattern's count and spacing |
+| Mirror, Move, placed components | `translate`, `rotate`, `multmatrix` |
+
+Dimensions keep their expressions (`width / 2 - wall`). The points of a sketch are written as
+numbers, at the values they have now: OpenSCAD has no sketch constraints. A circle with a radius or
+diameter dimension keeps the dimension.
+
+## What doesn't
+
+OpenSCAD has no word for a fillet, a chamfer, a shell, a loft, a sweep, a modelled thread or an
+imported body. Each such step is written as the body's facets (a `polyhedron`), and so is any step
+whose code would not give the same shape: before a step is written, its code is compared with the
+body at points on both sides of its faces and spread through its box. The reply and the messages
+name each step written that way. The facets don't follow the parameters. `facets = false;` at the
+top of the file leaves those steps out, and the rest of the design follows its variables again.

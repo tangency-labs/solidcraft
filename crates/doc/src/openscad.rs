@@ -1,0 +1,1026 @@
+//! A design written as OpenSCAD code (#14193): its parameters as variables, a module for each
+//! step that shapes a body, and the bodies where the design has them.
+//!
+//! Each step is written the way it was modelled (a plate as `cube`, a hole as the cylinder it
+//! takes away) and kept beside a solid that says which points lie in it ([`Solid`]). That solid is
+//! then asked about points on both sides of the body's faces and spread through its box, and has
+//! to answer as the body does. A step that OpenSCAD has no word for (a fillet, a loft), or whose
+//! code does not answer the same, is written as the body's facets, and [`ScadFile::left_out`]
+//! names it: what is written is never a guess.
+//!
+//! No outside sources: the design follows this evaluator and the language's published manual.
+
+use std::collections::BTreeSet;
+use std::f64::consts::TAU;
+use std::fmt::Write as _;
+
+use cad_geom::csg::{self, Facets, Solid};
+use cad_geom::ring::Ring;
+use cad_values::Seg2;
+
+use super::*;
+use crate::expr::scad::{Scad, number, translated};
+use crate::{Direction, HoleKind, Operation, PatternKind};
+
+/// How far off a face its two test points lie (mm), at most.
+const ASIDE: f64 = 0.02;
+/// Faces of a body tested at most, evenly picked, and test points through its box a side.
+const FACES_TESTED: usize = 400;
+const SPREAD: u32 = 9;
+/// How far a hole's tool starts above its face, so that no skin is left over it.
+const PROUD: f64 = 0.01;
+
+/// A design in OpenSCAD's language.
+#[derive(Clone, Debug, Default)]
+pub struct ScadFile {
+    pub text: String,
+    /// The bodies written.
+    pub bodies: usize,
+    /// The steps written as facets, in the timeline's order.
+    pub left_out: Vec<ScadLeftOut>,
+}
+
+/// A step written as facets: the feature and the body it gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScadLeftOut {
+    pub feature: String,
+    pub body: String,
+}
+
+/// Code and the solid it makes.
+#[derive(Clone, Debug)]
+struct Shape {
+    code: String,
+    solid: Arc<Solid>,
+}
+
+struct Module {
+    name: String,
+    comment: String,
+    code: String,
+}
+
+/// What a feature does to the bodies, as far as it can be written.
+#[derive(Clone, Default)]
+struct Step {
+    /// Tools joined to a body, cut from it or crossed with it, one operation after another.
+    tools: Vec<(Operation, Vec<Shape>)>,
+    /// Bodies it copies or moves, where it puts them.
+    copies: Vec<Shape>,
+}
+
+struct Writer<'a> {
+    doc: &'a Document,
+    /// The parameters: their values and what stands for them.
+    known: BTreeMap<String, (Value, Scad)>,
+    modules: Vec<Module>,
+    /// Modules of facets, which go to the end of the file.
+    facets: Vec<Module>,
+    names: BTreeSet<String>,
+    /// Each body as last written: its content's key and its shape.
+    now: BTreeMap<String, (u64, Shape)>,
+    /// What stands for a body when the facets are left out: its last step written as code.
+    plain: BTreeMap<String, String>,
+    /// The tools of each feature written, for the patterns that repeat it.
+    made: BTreeMap<u64, Step>,
+    left_out: Vec<ScadLeftOut>,
+}
+
+/// The bodies of `model` (`only` these, by their names in the world; all when empty) as OpenSCAD
+/// code.
+pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<ScadFile> {
+    let mut writer = Writer {
+        doc,
+        known: BTreeMap::new(),
+        modules: Vec::new(),
+        facets: Vec::new(),
+        names: BTreeSet::new(),
+        now: BTreeMap::new(),
+        plain: BTreeMap::new(),
+        made: BTreeMap::new(),
+        left_out: Vec::new(),
+    };
+    let variables = writer.parameters();
+    let defs = doc.param_defs();
+    for (i, f) in doc.features.iter().enumerate() {
+        let Some(result) = model.result(f.id).filter(|r| !r.skipped && r.error.is_none()) else { continue };
+        if crate::progress::cancelled() {
+            return Err(DocError::Kernel(kernel::KernelError::Stopped("export: cancelled".into())));
+        }
+        let before = model.state_before(f.id);
+        let vals = evaluation_values_for_state(doc, i, &before, &defs, &doc.driven_params()).0;
+        writer.step(f, &vals, &before, &result.state)?;
+    }
+    writer.file(&model.state(), only, &variables)
+}
+
+/// `text` with every line two spaces in.
+fn inner(text: &str) -> String {
+    text.lines().map(|l| format!("  {l}\n")).collect::<String>().trim_end().to_string()
+}
+
+/// `head { … }` round these.
+fn group(head: &str, children: &[&str]) -> String {
+    let mut out = format!("{head}() {{\n");
+    for child in children {
+        let _ = writeln!(out, "{}", inner(child));
+    }
+    out.push('}');
+    out
+}
+
+fn list(parts: &[Scad]) -> String {
+    let parts: Vec<String> = parts.iter().map(Scad::to_string).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn numbers(parts: &[f64]) -> String {
+    let parts: Vec<String> = parts.iter().map(|v| number(*v)).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// Lines of at most eight entries, two spaces in.
+fn wrapped(entries: &[String]) -> String {
+    let lines: Vec<String> = entries.chunks(8).map(|row| format!("  {}", row.join(", "))).collect();
+    lines.join(",\n")
+}
+
+fn moved(by: [f64; 3]) -> crate::Mat {
+    let mut m = crate::IDENTITY;
+    let [x, y, z] = by;
+    m[3] = [x, y, z, 1.0];
+    m
+}
+
+fn values([x, y, z]: &[Scad; 3]) -> [f64; 3] {
+    [x.value(), y.value(), z.value()]
+}
+
+fn coordinates(p: Vec3) -> [Scad; 3] {
+    [p.x.into(), p.y.into(), p.z.into()]
+}
+
+fn nought() -> [Scad; 3] {
+    coordinates(Vec3::ZERO)
+}
+
+/// A name OpenSCAD takes for `text`.
+fn identifier(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = if c.is_ascii_alphanumeric() { c } else { '_' };
+        if !(c == '_' && out.ends_with('_')) {
+            out.push(c);
+        }
+    }
+    let out = out.trim_matches('_');
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) { format!("p_{out}") } else { out.to_string() }
+}
+
+/// The names in a piece of code.
+fn words(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+impl Shape {
+    fn new(code: String, solid: Solid) -> Shape {
+        Shape { code, solid: Arc::new(solid) }
+    }
+
+    /// Moved to `at` after the turn (or mirroring) of `turn`.
+    fn placed(&self, at: &[Scad; 3], turn: &crate::Mat) -> Option<Shape> {
+        let [x, y, z, _] = turn;
+        let turn = [*x, *y, *z, [0.0, 0.0, 0.0, 1.0]];
+        let back = crate::mat_inverse(&crate::mat_mul(&moved(values(at)), &turn))?;
+        let mut head = String::new();
+        if at.iter().any(|v| v.follows() || v.value() != 0.0) {
+            let _ = write!(head, "translate({}) ", list(at));
+        }
+        if !csg::same_placement(&turn, &crate::IDENTITY) {
+            match csg::quarter_turns(&turn) {
+                Some(turns) => {
+                    let _ = write!(head, "rotate({}) ", numbers(&turns.map(|t| f64::from(t) * 90.0)));
+                }
+                None => {
+                    let row = |i: usize| numbers(&[x, y, z].map(|c| c.get(i).copied().unwrap_or(0.0)));
+                    let _ = write!(head, "multmatrix([{}, {}, {}]) ", row(0), row(1), row(2));
+                }
+            }
+        }
+        let code = if head.is_empty() { self.code.clone() } else { format!("{}\n{}", head.trim_end(), inner(&self.code)) };
+        Some(Shape { code, solid: Solid::placed(back, self.solid.clone()) })
+    }
+
+    fn at(&self, m: &crate::Mat) -> Option<Shape> {
+        let [_, _, _, [x, y, z, _]] = *m;
+        self.placed(&[x.into(), y.into(), z.into()], m)
+    }
+
+    fn of(head: &str, parts: &[Shape], solid: fn(Vec<Arc<Solid>>) -> Solid) -> Shape {
+        match parts {
+            [only] => only.clone(),
+            _ => {
+                let codes: Vec<&str> = parts.iter().map(|p| p.code.as_str()).collect();
+                Shape::new(group(head, &codes), solid(parts.iter().map(|p| p.solid.clone()).collect()))
+            }
+        }
+    }
+    fn union(parts: &[Shape]) -> Shape {
+        Shape::of("union", parts, Solid::Union)
+    }
+
+    /// It with these tools.
+    fn with(&self, operation: Operation, tools: &[Shape]) -> Shape {
+        let mut parts = vec![self.clone()];
+        match operation {
+            Operation::Cut => {
+                parts.extend_from_slice(tools);
+                Shape::of("difference", &parts, Solid::Difference)
+            }
+            Operation::Intersect => {
+                parts.push(Shape::union(tools));
+                Shape::of("intersection", &parts, Solid::Intersection)
+            }
+            Operation::Join | Operation::NewBody => {
+                parts.extend_from_slice(tools);
+                Shape::union(&parts)
+            }
+        }
+    }
+
+    /// A cylinder or a cone along Z from `from`, `height` high.
+    fn round([bottom, top]: [Scad; 2], from: Scad, height: Scad) -> Option<Shape> {
+        let [r1, r2, h] = [&bottom, &top, &height].map(Scad::value);
+        if !(r1 >= 0.0 && r2 >= 0.0 && r1 + r2 > 0.0 && h > 0.0) {
+            return None;
+        }
+        let code = if bottom == top {
+            format!("cylinder(h = {height}, r = {bottom});")
+        } else {
+            format!("cylinder(h = {height}, r1 = {bottom}, r2 = {top});")
+        };
+        Shape::new(code, Solid::Cone { bottom: r1, top: r2, height: h }).placed(&[0.0.into(), 0.0.into(), from], &crate::IDENTITY)
+    }
+}
+
+/// A closed outline drawn in 2D: its code and its points.
+struct Outline {
+    code: String,
+    ring: Vec<Vec2>,
+    /// Its middle and radius, for a whole circle.
+    circle: Option<(Vec2, Scad)>,
+}
+
+/// The middle and the radius of a loop that is one whole circle.
+fn whole_circle(l: &Loop2) -> Option<(Vec2, f64)> {
+    let mut found: Option<(Vec2, f64)> = None;
+    let mut turned = 0.0;
+    for s in &l.segs {
+        let Seg2::Arc { center, radius, sweep, .. } = *s else { return None };
+        let (c, r) = *found.get_or_insert((center, radius));
+        if (c.x - center.x).abs() + (c.y - center.y).abs() + (r - radius).abs() > 1e-7 {
+            return None;
+        }
+        turned += sweep;
+    }
+    found.filter(|_| (turned.abs() - TAU).abs() < 1e-6)
+}
+
+/// The low corner and the sides of a loop that is a rectangle along the axes.
+fn upright_rectangle(ring: &[Vec2]) -> Option<(Vec2, [f64; 2])> {
+    let [a, b, c, d] = <[Vec2; 4]>::try_from(ring).ok()?;
+    let level = |p: Vec2, q: Vec2| (p.y - q.y).abs() < 1e-9;
+    let upright = |p: Vec2, q: Vec2| (p.x - q.x).abs() < 1e-9;
+    let square = level(a, b) && upright(b, c) && level(c, d) && upright(d, a) || upright(a, b) && level(b, c) && upright(c, d) && level(d, a);
+    square.then(|| (Vec2::new(a.x.min(c.x), a.y.min(c.y)), [(a.x - c.x).abs(), (a.y - c.y).abs()]))
+}
+
+impl Writer<'_> {
+    /// The parameters as assignments, each after those it reads, with the names in it.
+    fn parameters(&mut self) -> Vec<(String, String)> {
+        let vals = self.doc.evaluation_values();
+        let mut waiting: Vec<&crate::Param> = self.doc.params.iter().collect();
+        let mut out = Vec::new();
+        let mut taken: BTreeSet<String> = [
+            "module", "function", "if", "else", "for", "let", "each", "true", "false", "undef", "use", "include", "assert", "echo", "PI", "facets",
+            "i", "j", "m",
+        ]
+        .map(String::from)
+        .into();
+        // A parameter is written once all it reads is; one that reads something else is a number.
+        for last in [false, true] {
+            loop {
+                let found = waiting.len();
+                waiting.retain(|p| {
+                    let Some(value) = vals.get(&p.name) else { return false };
+                    let Some(kind @ (Kind::Length | Kind::Angle | Kind::Unitless)) = value.kind() else { return false };
+                    if !last
+                        && self
+                            .doc
+                            .params
+                            .iter()
+                            .any(|q| q.name != p.name && !self.known.contains_key(&q.name) && words(&p.expr).any(|w| w == q.name))
+                    {
+                        return true;
+                    }
+                    let says = self.expression(&p.expr, kind, value.v);
+                    let mut name = identifier(&p.name);
+                    while !taken.insert(name.clone()) {
+                        name.push('_');
+                    }
+                    let comment = p.comment.lines().next().filter(|c| !c.trim().is_empty()).map(|c| format!("  // {}", c.trim())).unwrap_or_default();
+                    out.push((name.clone(), format!("{name} = {says};{comment}")));
+                    self.known.insert(p.name.clone(), (*value, Scad::Variable(name, says.value())));
+                    false
+                });
+                if waiting.len() == found {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// `e`, whose value is `value` (millimetres, radians or a number).
+    fn expression(&self, e: &str, kind: Kind, value: f64) -> Scad {
+        let len = expr::Defaults { len: self.doc.evaluation_values().get(DESIGN_LEN).map_or(1.0, |v| v.v), ..expr::Defaults::default() };
+        translated(e, (kind, value), len, &|name| self.known.get(name).cloned())
+    }
+    fn read(&self, vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<Scad> {
+        Ok(self.expression(e, kind, val(vals, e, kind)?))
+    }
+    fn length(&self, vals: &BTreeMap<String, Value>, e: &str) -> Result<Scad> {
+        self.read(vals, e, Kind::Length)
+    }
+    fn point(&self, vals: &BTreeMap<String, Value>, [x, y, z]: &crate::PointExpr) -> Result<[Scad; 3]> {
+        Ok([self.length(vals, x)?, self.length(vals, y)?, self.length(vals, z)?])
+    }
+    /// The point `at`, by the expressions it was placed with where they still say so.
+    fn stays(&self, vals: &BTreeMap<String, Value>, e: &crate::PointExpr, at: Vec3) -> [Scad; 3] {
+        let says = self.point(vals, e).unwrap_or_else(|_| nought());
+        let same = values(&says).iter().zip([at.x, at.y, at.z]).all(|(a, b)| (a - b).abs() < 1e-9);
+        if same { says } else { coordinates(at) }
+    }
+
+    fn module_name(&mut self, wanted: &str) -> String {
+        let base = identifier(wanted);
+        let mut name = base.clone();
+        let mut n = 2;
+        while !self.names.insert(name.clone()) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        name
+    }
+
+    /// Writes what feature `f` made of each body it changed.
+    fn step(&mut self, f: &Feature, vals: &BTreeMap<String, Value>, before: &ModelState, after: &ModelState) -> Result<()> {
+        let changed: Vec<&ModelBody> = after.bodies.iter().filter(|b| self.now.get(&b.name).is_none_or(|(key, _)| *key != b.key)).collect();
+        // Bodies taken into others by a join, before they are forgotten.
+        let gone: Vec<Shape> =
+            before.bodies.iter().filter(|b| after.body(&b.name).is_none()).filter_map(|b| self.now.get(&b.name)).map(|(_, s)| s.clone()).collect();
+        let ways = if changed.is_empty() { Vec::new() } else { self.ways(f, vals, before) };
+        for body in changed {
+            // Only solids have an inside to write.
+            if body.sheet {
+                continue;
+            }
+            // The same content under another name.
+            if let Some((_, shape)) = before.bodies.iter().find(|b| b.key == body.key).and_then(|b| self.now.get(&b.name)).cloned() {
+                self.now.insert(body.name.clone(), (body.key, shape));
+                continue;
+            }
+            let was = before.body(&body.name).and_then(|b| self.now.get(&b.name)).map(|(_, s)| s.clone());
+            let test = Test::of(&body.body)?;
+            let found = ways.iter().find_map(|way| way.gives(was.as_ref(), &gone).into_iter().find(|s| test.passes(&s.solid)).map(|s| (s, way)));
+            let name = self.module_name(&format!("{}_{}", body.name, f.name));
+            let comment = f.name.clone();
+            let shape = match found {
+                Some((shape, way)) => {
+                    self.made.entry(f.id).or_insert_with(|| way.clone());
+                    self.modules.push(Module { name: name.clone(), comment, code: shape.code });
+                    self.plain.insert(body.name.clone(), name.clone());
+                    shape.solid
+                }
+                None => {
+                    self.left_out.push(ScadLeftOut { feature: f.name.clone(), body: body.name.clone() });
+                    let (code, solid) = facets(&body.body)?;
+                    let mesh = self.module_name(&format!("{name}_facets"));
+                    self.facets.push(Module { name: mesh.clone(), comment: comment.clone(), code });
+                    let otherwise = self.plain.get(&body.name).map(|p| format!("\nelse {p}();")).unwrap_or_default();
+                    let code = format!("if (facets) {mesh}();{otherwise}");
+                    self.modules.push(Module { name: name.clone(), comment: format!("{comment}: no OpenSCAD code for it, so its facets"), code });
+                    solid
+                }
+            };
+            self.now.insert(body.name.clone(), (body.key, Shape { code: format!("{name}();"), solid: shape }));
+        }
+        self.now.retain(|name, _| after.body(name).is_some());
+        Ok(())
+    }
+
+    /// The ways to write what `f` does, the likeliest first. None for a feature that can't be.
+    fn ways(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Vec<Step> {
+        let operation = feature_operation(f).unwrap_or(Operation::Cut);
+        let tools = |tools: Vec<Shape>| Step { tools: vec![(operation, tools)], copies: Vec::new() };
+        let found = match &f.kind {
+            FeatureKind::Extrude { .. } => self.extrude(f, vals, st).map(|all| all.into_iter().map(tools).collect()),
+            FeatureKind::Revolve { .. } => self.revolve(f, vals, st).map(|all| all.into_iter().map(tools).collect()),
+            FeatureKind::Hole { .. } => self.hole(f, vals, st).map(|t| vec![tools(t)]),
+            FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } => self.repeated(f, vals, st).map(|s| vec![s]),
+            FeatureKind::Move { .. } => self.shifted(f, vals, st).map(|copies| vec![Step { tools: Vec::new(), copies }]),
+            FeatureKind::Combine { tools: names, operation, .. } => {
+                let shapes = names.iter().filter_map(|n| self.now.get(n.trim())).map(|(_, s)| s.clone()).collect();
+                Ok(vec![Step { tools: vec![(*operation, shapes)], copies: Vec::new() }])
+            }
+            _ => self.primitive(f, vals, st).map(|t| t.map(|t| tools(vec![t])).into_iter().collect()),
+        };
+        // What can't be read here was still evaluated: the body's facets are written.
+        found.unwrap_or_default()
+    }
+
+    fn primitive(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Option<Shape>> {
+        let upright = |axis: &crate::DirExpr| -> Result<(Vec3, Option<crate::Mat>)> {
+            let axis = super::direction(vals, axis, "axis")?;
+            Ok((axis, csg::axis_frame(Vec3::ZERO, axis)))
+        };
+        Ok(match &f.kind {
+            FeatureKind::Box { corner, length, width, height, centred, turn, .. } => {
+                let sides = [self.length(vals, length)?, self.length(vals, width)?, self.length(vals, height)?];
+                let size = values(&sides);
+                let mut shape = Shape::new(format!("cube({}{});", list(&sides), if *centred { ", center = true" } else { "" }), Solid::Block(size));
+                if *centred {
+                    shape.solid = Solid::placed(moved(size.map(|v| v * 0.5)), shape.solid);
+                }
+                shape.placed(&self.point(vals, corner)?, turn.as_ref().unwrap_or(&crate::IDENTITY))
+            }
+            FeatureKind::Cylinder { base, axis, radius, height, .. } => {
+                let (axis, turn) = upright(axis)?;
+                let r = self.length(vals, radius)?;
+                let at = self.stays(vals, base, cylinder_base(vals, st, f, base, axis)?);
+                Shape::round([r.clone(), r], 0.0.into(), self.length(vals, height)?).zip(turn).and_then(|(s, t)| s.placed(&at, &t))
+            }
+            FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
+                let (axis, turn) = upright(axis)?;
+                let radii = [self.length(vals, radius)?, self.length(vals, top_radius)?];
+                let at = self.stays(vals, base, cylinder_base(vals, st, f, base, axis)?);
+                Shape::round(radii, 0.0.into(), self.length(vals, height)?).zip(turn).and_then(|(s, t)| s.placed(&at, &t))
+            }
+            FeatureKind::Sphere { center, radius, .. } => {
+                let r = self.length(vals, radius)?;
+                Shape::new(format!("sphere(r = {r});"), Solid::Ball(r.value())).placed(&self.point(vals, center)?, &crate::IDENTITY)
+            }
+            FeatureKind::Torus { center, major, minor, .. } => {
+                let (major, minor) = (self.length(vals, major)?, self.length(vals, minor)?);
+                let circle = Seg2::Arc { center: Vec2::new(major.value(), 0.0), radius: minor.value(), start: 0.0, sweep: TAU };
+                let mut ring = cad_geom::sketch::seg_polyline(&circle, ASIDE / 8.0);
+                ring.pop();
+                let code = format!("rotate_extrude()\n  translate([{major}, 0]) circle(r = {minor});");
+                Shape::new(code, Solid::Turned(vec![Ring::new(ring)], TAU)).placed(&self.point(vals, center)?, &crate::IDENTITY)
+            }
+            _ => None,
+        })
+    }
+
+    /// The radius of a circle of the sketch, by its dimension when it has one.
+    fn radius(&self, vals: &BTreeMap<String, Value>, ss: &SolvedSketch, center: Vec2, r: f64) -> Scad {
+        use solidcraft_sketch::ConstraintKind::{Diameter, Radius};
+        let here = |c: usize| {
+            matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { c, r: own }) if (own - r).abs() < 1e-9
+                && ss.sketch.points.get(*c).is_some_and(|p| (p.x - center.x).abs() + (p.y - center.y).abs() < 1e-9))
+        };
+        let named = ss.sketch.constraints.iter().filter(|c| !c.driven).find_map(|k| {
+            let (c, share) = match k.kind {
+                Radius { c, .. } => (c, 1.0),
+                Diameter { c, .. } => (c, 2.0),
+                _ => return None,
+            };
+            let name = k.param.as_ref().filter(|_| here(c))?;
+            let value = vals.get(name)?;
+            Some(self.expression(name, Kind::Length, value.v).over(share))
+        });
+        named.filter(|n| (n.value() - r).abs() < 1e-7).unwrap_or(Scad::Number(r))
+    }
+
+    fn outline(&self, vals: &BTreeMap<String, Value>, ss: &SolvedSketch, l: &Loop2) -> Outline {
+        let mut ring: Vec<Vec2> = Vec::new();
+        for s in &l.segs {
+            let mut points = cad_geom::sketch::seg_polyline(s, ASIDE / 8.0);
+            points.pop();
+            ring.append(&mut points);
+        }
+        if let Some((c, r)) = whole_circle(l) {
+            let r = self.radius(vals, ss, c, r);
+            let at = if c.x == 0.0 && c.y == 0.0 { String::new() } else { format!("translate({}) ", numbers(&[c.x, c.y])) };
+            return Outline { code: format!("{at}circle(r = {r});"), ring, circle: Some((c, r)) };
+        }
+        let code = match upright_rectangle(&ring) {
+            Some((at, sides)) if at.x == 0.0 && at.y == 0.0 => format!("square({});", numbers(&sides)),
+            Some((at, sides)) => format!("translate({}) square({});", numbers(&[at.x, at.y]), numbers(&sides)),
+            None => {
+                let points: Vec<String> = ring.iter().map(|p| numbers(&[p.x, p.y])).collect();
+                format!("polygon([\n{}\n]);", wrapped(&points))
+            }
+        };
+        Outline { code, ring, circle: None }
+    }
+
+    /// The profiles' outlines as one 2D shape, and their rings.
+    fn outlines(&self, vals: &BTreeMap<String, Value>, ss: &SolvedSketch, regions: &[Region2]) -> (String, Vec<Vec<Vec2>>) {
+        let mut rings = Vec::new();
+        let mut codes = Vec::new();
+        for r in regions {
+            let all: Vec<Outline> = std::iter::once(&r.outer).chain(&r.holes).map(|l| self.outline(vals, ss, l)).collect();
+            let parts: Vec<&str> = all.iter().map(|o| o.code.as_str()).collect();
+            codes.push(if let [one] = parts.as_slice() { (*one).to_string() } else { group("difference", &parts) });
+            rings.extend(all.into_iter().map(|o| o.ring));
+        }
+        let parts: Vec<&str> = codes.iter().map(String::as_str).collect();
+        (if let [one] = parts.as_slice() { (*one).to_string() } else { group("union", &parts) }, rings)
+    }
+
+    fn extrude(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Vec<Shape>>> {
+        let FeatureKind::Extrude { sketch, profiles, extent, thin: None, .. } = &f.kind else { return Ok(Vec::new()) };
+        if extent.to.is_some() || extent.to2.is_some() || extent.from.is_some() || extent.to_next || extent.taper2.is_some() {
+            return Ok(Vec::new());
+        }
+        let ss = constructor_profile_in_frame(self.doc, require_sketch(self.doc, st, sketch.0, "sketch")?, f)?;
+        let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
+        let start = match &extent.start_offset {
+            Some(e) => self.length(vals, e)?,
+            None => 0.0.into(),
+        };
+        // From where along the sketch's normal, and how high.
+        let mut spans: Vec<(Scad, Scad)> = Vec::new();
+        if extent.through_all || extent.through_all2 {
+            let reach = through_all_distance(st, &ss.plane, start.value(), &[])?.ceil();
+            let up = (start.clone(), Scad::from(reach));
+            let down = (start.clone().less(reach), Scad::from(reach));
+            let both = (start.clone().less(reach), Scad::from(2.0 * reach));
+            spans.extend(if extent.direction == Direction::Negative { [down, up, both] } else { [up, down, both] });
+        } else {
+            let d = self.length(vals, &extent.distance)?;
+            if extent.direction == Direction::Symmetric {
+                let half = if extent.convention.symmetric_half_distance(1.0) == 1.0 { d } else { d.over(2.0) };
+                spans.push((start.less(half.clone()), Scad::from(2.0).times(half)));
+            } else {
+                let second = extent.distance2.as_ref().map(|e| self.length(vals, e)).transpose()?;
+                let (mut up, mut down) = (d, second.unwrap_or(Scad::Number(0.0)));
+                if extent.direction == Direction::Negative {
+                    std::mem::swap(&mut up, &mut down);
+                }
+                // A distance below nought goes the other way.
+                if down.value() == 0.0 && up.value() < 0.0 || up.value() == 0.0 && down.value() < 0.0 {
+                    (up, down) = (down.negated(), up.negated());
+                }
+                spans.push((start.less(down.clone()), if up.value() == 0.0 { down } else { up.plus(down) }));
+            }
+        }
+        let taper = extent.taper.as_ref().map(|e| self.read(vals, e, Kind::Angle)).transpose()?.filter(|t| t.value() != 0.0);
+        let base = csg::plane_frame(&ss.plane, 0.0);
+        let mut out = Vec::new();
+        for (from, height) in spans {
+            let at = |shape: Shape, x: f64, y: f64| shape.placed(&[x.into(), y.into(), from.clone()], &crate::IDENTITY).and_then(|s| s.at(&base));
+            // A circle alone is a cylinder, or with a taper a cone.
+            let circle = match regions.as_slice() {
+                [r] if r.holes.is_empty() => self.outline(vals, &ss, &r.outer).circle,
+                _ => None,
+            };
+            match (circle, &taper) {
+                (Some((c, r)), None) => {
+                    out.push(Shape::round([r.clone(), r], 0.0.into(), height).and_then(|s| at(s, c.x, c.y)).into_iter().collect())
+                }
+                (Some((c, r)), Some(t)) => {
+                    let grows = height.clone().times(Scad::call("tan", vec![t.clone()]));
+                    let ends = [r.clone().plus(grows.clone()), r.clone().less(grows)];
+                    for end in ends {
+                        for radii in [[r.clone(), end.clone()], [end, r.clone()]] {
+                            out.extend(Shape::round(radii, 0.0.into(), height.clone()).and_then(|s| at(s, c.x, c.y)).map(|s| vec![s]));
+                        }
+                    }
+                }
+                (None, None) => {
+                    let (code, rings) = self.outlines(vals, &ss, &regions);
+                    let solid = Solid::Prism(rings.into_iter().map(Ring::new).collect(), height.value());
+                    let shape = Shape::new(format!("linear_extrude(height = {height})\n{}", inner(&code)), solid);
+                    out.push(at(shape, 0.0, 0.0).into_iter().collect());
+                }
+                (None, Some(_)) => {}
+            }
+        }
+        out.retain(|tools: &Vec<Shape>| !tools.is_empty());
+        Ok(out)
+    }
+
+    fn revolve(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Vec<Shape>>> {
+        let FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, .. } = &f.kind else { return Ok(Vec::new()) };
+        let (ss, regions, o, d) = revolve_profile(self.doc, vals, st, f, *sketch, profiles, axis)?;
+        let turn = self.read(vals, angle, Kind::Angle)?;
+        let angles = (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?);
+        let in_space = |v: Vec2| ss.plane.x * v.x + ss.plane.y * v.y;
+        let line = (ss.plane.origin + in_space(o), in_space(d));
+        let extent = revolve_extent_with_convention(st, &ss.plane, &regions, line, angles, *symmetric, None, *convention)?;
+        let (code, rings) = self.outlines(vals, &ss, &regions);
+        let whole = extent.sweep.abs() > TAU - 1e-9;
+        let mut out = Vec::new();
+        // The profile is turned from its own plane: only the side it starts on differs.
+        for axis in [line.1, -line.1] {
+            let Some((frame, turned)) = csg::turned_frame(&ss.plane, (o, d), axis, &rings) else { return Ok(Vec::new()) };
+            let points: Vec<Vec<Vec2>> = turned;
+            // The outlines keep their own code where the sketch already lies the way they turn.
+            let as_drawn = points.iter().flatten().zip(rings.iter().flatten()).all(|(p, q)| (p.x - q.x).abs() + (p.y - q.y).abs() < 1e-9);
+            let code = if as_drawn { code.clone() } else { polygons(&points) };
+            let sweep = extent.sweep.abs().min(TAU);
+            let says =
+                if (turn.value().abs() - sweep.to_degrees()).abs() < 1e-9 && turn.value() > 0.0 { turn.clone() } else { sweep.to_degrees().into() };
+            let head = if whole { "rotate_extrude()".to_string() } else { format!("rotate_extrude(angle = {says})") };
+            let shape = Shape::new(format!("{head}\n{}", inner(&code)), Solid::Turned(points.into_iter().map(Ring::new).collect(), sweep));
+            let starts = if whole {
+                vec![0.0]
+            } else {
+                vec![0.0, -sweep, -sweep * 0.5, extent.start, -extent.start, extent.start - sweep, -extent.start - sweep]
+            };
+            for start in starts {
+                let turned = if start == 0.0 {
+                    Some(shape.clone())
+                } else {
+                    let back = crate::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, -start);
+                    let code = format!("rotate([0, 0, {}])\n{}", number(start.to_degrees()), inner(&shape.code));
+                    Some(Shape { code, solid: Solid::placed(back, shape.solid.clone()) })
+                };
+                out.extend(turned.and_then(|s| s.at(&frame)).map(|s| vec![s]));
+            }
+            if whole {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn hole(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
+        let FeatureKind::Hole { diameter, depth, hole, to: None, to_ref: None, far: None, .. } = &f.kind else { return Ok(Vec::new()) };
+        let (spots, dir, _) = hole_spots(self.doc, vals, st, f)?;
+        let r = self.length(vals, diameter)?.over(2.0);
+        let deep = match depth {
+            Some(e) => self.length(vals, e)?,
+            None => {
+                let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+                Scad::from((size * 1.1 + 1.0).ceil())
+            }
+        };
+        let proud = || Scad::Number(-PROUD);
+        let half = |angle: &str| -> Result<Scad> { Ok(Scad::call("tan", vec![self.read(vals, angle, Kind::Angle)?.over(2.0)])) };
+        let mut parts = vec![Shape::round([r.clone(), r.clone()], proud(), deep.clone().plus(PROUD))];
+        let tip = match hole {
+            HoleKind::Simple => None,
+            HoleKind::Drilled { tip_angle } => Some(tip_angle),
+            HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, .. } => {
+                let wide = self.length(vals, cb_diameter)?.over(2.0);
+                parts.push(Shape::round([wide.clone(), wide], proud(), self.length(vals, cb_depth)?.plus(PROUD)));
+                tip_angle.as_ref()
+            }
+            HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => {
+                let wide = self.length(vals, cs_diameter)?.over(2.0);
+                let clear = head_clearance.as_ref().map(|e| self.length(vals, e)).transpose()?.unwrap_or(Scad::Number(0.0));
+                parts.push(Shape::round([wide.clone(), r.clone()], clear.clone(), wide.clone().less(r.clone()).over(half(cs_angle)?)));
+                parts.push(Shape::round([wide.clone(), wide], proud(), clear.plus(PROUD)));
+                tip_angle.as_ref()
+            }
+        };
+        if let (Some(tip), Some(_)) = (tip, depth) {
+            parts.push(Shape::round([r.clone(), 0.0.into()], deep, r.over(half(tip)?)));
+        }
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<Shape>>>() else { return Ok(Vec::new()) };
+        let drill = Shape::union(&parts);
+        let Some(turn) = csg::axis_frame(Vec3::ZERO, dir) else { return Ok(Vec::new()) };
+        Ok(spots.iter().filter_map(|s| drill.placed(&coordinates(s.at), &turn)).collect())
+    }
+
+    /// Bodies moved or copied by a Move.
+    fn shifted(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
+        let FeatureKind::Move { bodies, translate, .. } = &f.kind else { return Ok(Vec::new()) };
+        let (t, origin, axis, angle) = move_motion(self.doc, vals, st, f, &mut None)?;
+        let m = crate::rigid(t, origin, axis, angle);
+        let [_, _, _, [x, y, z, _]] = m;
+        let at = self.stays(vals, translate, Vec3::new(x, y, z));
+        Ok(bodies.iter().filter_map(|b| self.now.get(b.trim())).filter_map(|(_, s)| s.placed(&at, &m)).collect())
+    }
+
+    /// What a pattern or a mirror repeats: the tools of its features, or its bodies.
+    fn repeated(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Step> {
+        let (features, bodies, mats, pattern, join) = match &f.kind {
+            FeatureKind::Mirror { features, plane, bodies, combine, .. } => {
+                (features, bodies, vec![mirror_copy(self.doc, vals, st, f, plane)?], None, *combine)
+            }
+            FeatureKind::Pattern { features, bodies, pattern, join, .. } => {
+                (features, bodies, own_copies(self.doc, vals, st, f)?, Some(pattern), *join)
+            }
+            _ => return Ok(Step::default()),
+        };
+        if mats.is_empty() {
+            return Ok(Step::default());
+        }
+        let shapes: Vec<&Shape> = bodies.iter().filter_map(|b| self.now.get(b.trim())).map(|(_, s)| s).collect();
+        if !shapes.is_empty() {
+            let copies: Vec<Shape> = shapes.iter().flat_map(|s| mats.iter().filter_map(|m| s.at(m))).collect();
+            let tools =
+                if join { vec![(Operation::Join, shapes.iter().filter_map(|s| self.loops(vals, s, &mats, pattern)).collect())] } else { Vec::new() };
+            return Ok(Step { tools, copies });
+        }
+        let mut tools = Vec::new();
+        for id in features {
+            let Some(step) = self.made.get(&id.0) else { return Ok(Step::default()) };
+            for (operation, seeds) in &step.tools {
+                let Some(repeated) = self.loops(vals, &Shape::union(seeds), &mats, pattern) else { return Ok(Step::default()) };
+                tools.push((*operation, vec![repeated]));
+            }
+        }
+        Ok(Step { tools, copies: Vec::new() })
+    }
+
+    /// `shape` at each of the placements, as a loop.
+    fn loops(&self, vals: &BTreeMap<String, Value>, shape: &Shape, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Shape> {
+        let copies = mats.iter().map(|m| shape.at(m)).collect::<Option<Vec<Shape>>>()?;
+        if let [only] = copies.as_slice() {
+            return Some(only.clone());
+        }
+        let head = self.row(vals, mats, pattern).or_else(|| self.ring(vals, mats, pattern)).unwrap_or_else(|| {
+            let rows: Vec<String> = mats
+                .iter()
+                .map(|[x, y, z, t]| {
+                    let row = |i: usize| numbers(&[x, y, z, t].map(|c| c.get(i).copied().unwrap_or(0.0)));
+                    format!("  [{}, {}, {}]", row(0), row(1), row(2))
+                })
+                .collect();
+            format!("for (m = [\n{}\n]) multmatrix(m)", rows.join(",\n"))
+        });
+        Some(Shape::new(format!("{head}\n{}", inner(&shape.code)), Solid::Union(copies.into_iter().map(|c| c.solid).collect())))
+    }
+
+    /// The loop of a row or a grid: placements that only move, by whole steps of one or two.
+    fn row(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<String> {
+        let first = mats.first()?;
+        let step = |m: &crate::Mat| [m[3][0], m[3][1], m[3][2]];
+        let held = |by: [f64; 3]| mats.iter().any(|m| csg::same_placement(m, &moved(by)));
+        let times = |n: usize, d: [f64; 3]| d.map(|v| v * n as f64);
+        let one = step(first);
+        let across = (1..=mats.len()).take_while(|n| held(times(*n, one))).count();
+        // The second way: the first placement that is no whole number of steps along the first.
+        let other = mats.iter().map(step).find(|t| !(1..=across).any(|n| csg::same_placement(&moved(*t), &moved(times(n, one)))));
+        let two = other.unwrap_or([0.0; 3]);
+        let down = if other.is_some() { (1..=mats.len()).take_while(|n| held(times(*n, two))).count() } else { 0 };
+        let at = |i: usize, j: usize| {
+            let (a, b) = (times(i, one), times(j, two));
+            [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+        };
+        if across == 0 || (across + 1) * (down + 1) != mats.len() + 1 || !(0..=across).all(|i| (0..=down).all(|j| i + j == 0 || held(at(i, j)))) {
+            return None;
+        }
+        // The count and the spacing by their expressions, where they say the same.
+        let mut written = [(across, one, None, None), (down, two, None, None)];
+        if let Some(PatternKind::Rectangular { count1, spacing1, count2, spacing2, .. }) = pattern {
+            for (n, by, count, spacing) in &mut written {
+                for (c, s) in [(Some(count1), Some(spacing1)), (count2.as_ref(), spacing2.as_ref())] {
+                    let (Some(c), Some(s)) = (c, s) else { continue };
+                    let (Ok(c), Ok(s)) = (self.read(vals, c, Kind::Unitless), self.length(vals, s)) else { continue };
+                    let along =
+                        by.iter().filter(|v| **v != 0.0).count() == 1 && by.iter().any(|v| (v.abs() - s.value().abs()).abs() < 1e-9 && *v != 0.0);
+                    if count.is_none() && along && c.value() == *n as f64 + 1.0 {
+                        (*count, *spacing) = (Some(c), Some(s));
+                    }
+                }
+            }
+        }
+        let last = |n: usize, count: &Option<Scad>| count.clone().map_or(Scad::from(n as f64), |c| c.less(1.0));
+        let part = |k: usize, by: [f64; 3], spacing: &Option<Scad>, index: &str| {
+            let v = by.get(k).copied().unwrap_or(0.0);
+            let index = Scad::Variable(index.into(), 1.0);
+            match spacing {
+                _ if v == 0.0 => Scad::Number(0.0),
+                Some(s) if (s.value() - v).abs() < 1e-9 => index.times(s.clone()),
+                Some(s) => index.times(s.clone()).negated(),
+                None => index.times(v),
+            }
+        };
+        let [(n, one, c1, s1), (m, two, c2, s2)] = &written;
+        let by: Vec<String> = (0..3).map(|k| part(k, *one, s1, "i").plus(part(k, *two, s2, "j")).to_string()).collect();
+        Some(if *m == 0 {
+            format!("for (i = [1 : {}]) translate([{}])", last(*n, c1), by.join(", "))
+        } else {
+            format!("for (i = [0 : {}], j = [0 : {}]) if (i + j > 0) translate([{}])", last(*n, c1), last(*m, c2), by.join(", "))
+        })
+    }
+
+    /// The loop of placements that turn about one axis by whole steps.
+    fn ring(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<String> {
+        let Some(PatternKind::Circular { origin, count, .. }) = pattern else { return None };
+        let (axis, step) = csg::turn_of(mats.first()?)?;
+        let at = super::point(vals, origin).ok()?;
+        let turned = |n: usize| crate::rigid(Vec3::ZERO, at, axis, step * n as f64);
+        if !mats.iter().enumerate().all(|(i, m)| csg::same_placement(m, &turned(i + 1))) {
+            return None;
+        }
+        let count = self.read(vals, count, Kind::Unitless).ok().filter(|c| c.value() == mats.len() as f64 + 1.0);
+        let full = (step * (mats.len() as f64 + 1.0) - TAU).abs() < 1e-9;
+        let by = match &count {
+            Some(c) if full => Scad::from(360.0).over(c.clone()),
+            _ => step.to_degrees().into(),
+        };
+        let last = count.map_or(Scad::from(mats.len() as f64), |c| c.less(1.0));
+        let axis = numbers(&[axis.x, axis.y, axis.z]);
+        let index = Scad::Variable("i".into(), 1.0);
+        let turn = format!("rotate(a = {}, v = {axis})", index.times(by));
+        let there = self.stays(vals, origin, at);
+        Some(if there.iter().all(|v| v.value() == 0.0) {
+            format!("for (i = [1 : {last}]) {turn}")
+        } else {
+            let back = there.clone().map(Scad::negated);
+            format!("for (i = [1 : {last}]) translate({}) {turn} translate({})", list(&there), list(&back))
+        })
+    }
+
+    /// The whole file: what the bodies asked for need, and nothing else.
+    fn file(self, st: &ModelState, only: &[String], variables: &[(String, String)]) -> Result<ScadFile> {
+        let mut placed: Vec<(String, String)> = Vec::new();
+        let mut everywhere = self.doc.placements();
+        if !everywhere.iter().any(|(c, ..)| *c == 0) {
+            everywhere.insert(0, (0, Vec::new(), crate::IDENTITY));
+        }
+        for body in &st.bodies {
+            let Some((_, shape)) = self.now.get(&body.name) else { continue };
+            let component = self.doc.model_body_component(body);
+            for (_, path, m) in everywhere.iter().filter(|(c, ..)| *c == component) {
+                let name = self.doc.world_body_name(st, &body.name, component, path);
+                if !only.is_empty() && !only.contains(&name) {
+                    continue;
+                }
+                let m = self.doc.model_body_offset(body).map_or(*m, |offset| crate::mat_mul(m, offset));
+                let shape = shape.at(&m).ok_or_else(|| DocError::Invalid(format!("the placement of `{name}` has no inverse")))?;
+                placed.push((name, shape.code));
+            }
+        }
+        // Everything a piece of code names, and what that names in turn.
+        let all: BTreeMap<&str, &Module> = self.modules.iter().chain(&self.facets).map(|m| (m.name.as_str(), m)).collect();
+        let assigned: BTreeMap<&str, &str> = variables.iter().map(|(n, line)| (n.as_str(), line.split("  //").next().unwrap_or(line))).collect();
+        let mut used: BTreeSet<&str> = BTreeSet::new();
+        let mut open: Vec<&str> = placed.iter().map(|(_, code)| code.as_str()).collect();
+        while let Some(code) = open.pop() {
+            for w in words(code) {
+                let next = all.get(w).map(|m| m.code.as_str()).or_else(|| assigned.get(w).copied());
+                if let Some(next) = next
+                    && used.insert(w)
+                {
+                    open.push(next);
+                }
+            }
+        }
+        let mut text = format!("// {}: written by SolidCraft.\n// Lengths are in millimetres, angles in degrees.\n\n", one_line(&self.doc.name));
+        let own: BTreeSet<&str> = self
+            .doc
+            .params
+            .iter()
+            .filter(|p| !p.model)
+            .filter_map(|p| self.known.get(&p.name))
+            .filter_map(|(_, s)| if let Scad::Variable(n, _) = s { Some(n.as_str()) } else { None })
+            .collect();
+        let lines: Vec<&str> =
+            variables.iter().filter(|(n, _)| own.contains(n.as_str()) || used.contains(n.as_str())).map(|(_, l)| l.as_str()).collect();
+        if !lines.is_empty() {
+            let _ = writeln!(text, "// Parameters\n{}\n", lines.join("\n"));
+        }
+        text.push_str(
+            "/* [Hidden] */\n// How finely circles are drawn: at most so many degrees, or so many millimetres, a side.\n$fa = 4;\n$fs = 0.4;\n",
+        );
+        let meshes: Vec<&Module> = self.facets.iter().filter(|m| used.contains(m.name.as_str())).collect();
+        if !meshes.is_empty() {
+            text.push_str("// Steps without OpenSCAD code are drawn from their facets, which don't follow the\n// parameters; false leaves those steps out.\nfacets = true;\n");
+        }
+        text.push('\n');
+        for (name, code) in &placed {
+            let _ = writeln!(text, "// {}\n{code}", one_line(name));
+        }
+        for m in self.modules.iter().filter(|m| used.contains(m.name.as_str())).chain(meshes) {
+            let _ = writeln!(text, "\n// {}\nmodule {}() {{\n{}\n}}", one_line(&m.comment), m.name, inner(&m.code));
+        }
+        let wanted: BTreeSet<&str> = self.modules.iter().filter(|m| used.contains(m.name.as_str())).map(|m| m.comment.as_str()).collect();
+        let left_out = self
+            .left_out
+            .into_iter()
+            .filter(|l| wanted.iter().any(|c| c.strip_prefix(l.feature.as_str()).is_some_and(|rest| rest.starts_with(':'))))
+            .collect();
+        Ok(ScadFile { text, bodies: placed.len(), left_out })
+    }
+}
+
+/// `text` without the line breaks that would end a comment.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control()).collect::<Vec<_>>().join(" ")
+}
+
+/// Outlines as one polygon, a ring inside another its hole.
+fn polygons(rings: &[Vec<Vec2>]) -> String {
+    let points: Vec<String> = rings.iter().flatten().map(|p| numbers(&[p.x, p.y])).collect();
+    if rings.len() == 1 {
+        return format!("polygon([\n{}\n]);", wrapped(&points));
+    }
+    let mut from = 0;
+    let paths: Vec<String> = rings
+        .iter()
+        .map(|r| {
+            let path: Vec<String> = (from..from + r.len()).map(|i| i.to_string()).collect();
+            from += r.len();
+            format!("[{}]", path.join(", "))
+        })
+        .collect();
+    format!("polygon(points = [\n{}\n], paths = [\n  {}\n]);", wrapped(&points), paths.join(",\n  "))
+}
+
+impl Step {
+    /// The solids it may leave of a body that was `was`; `gone` are the bodies it used up.
+    fn gives(&self, was: Option<&Shape>, gone: &[Shape]) -> Vec<Shape> {
+        let mut out = Vec::new();
+        let tools: Vec<Shape> = self.tools.iter().flat_map(|(_, t)| t.iter().cloned()).collect();
+        match was {
+            Some(was) if !tools.is_empty() => {
+                let joined = self.tools.iter().fold(was.clone(), |s, (operation, t)| s.with(*operation, t));
+                if !gone.is_empty() && self.tools.iter().any(|(o, _)| *o == Operation::Join) {
+                    let all: Vec<Shape> = gone.iter().chain(&tools).cloned().collect();
+                    out.push(was.with(Operation::Join, &all));
+                }
+                out.push(joined);
+            }
+            None if !tools.is_empty() => {
+                out.push(Shape::union(&tools));
+                if tools.len() > 1 {
+                    out.extend(tools);
+                }
+            }
+            _ => {}
+        }
+        out.extend(self.copies.iter().cloned());
+        out
+    }
+}
+
+/// Points of a body whose side is known.
+struct Test(Vec<(Vec3, bool)>);
+
+impl Test {
+    fn of(body: &Body) -> Result<Test> {
+        let aside = ASIDE.min(body.size() * 1e-3);
+        let mut points = Vec::new();
+        let faces = body.face_count();
+        for face in (0..faces).step_by(faces.div_ceil(FACES_TESTED).max(1)) {
+            // A face without such a point or normal is covered by the others and by the spread.
+            if let Ok(p) = body.point_inside_face(face)
+                && let Ok(Some(n)) = body.face_normal_at(face, p)
+            {
+                points.extend(csg::either_side(p, n, aside));
+            }
+        }
+        let bounds = body.exact_bounds()?;
+        points.extend(csg::spread(bounds.min, bounds.max, SPREAD));
+        let sides = body.classify_points(&points)?;
+        Ok(Test(
+            points
+                .into_iter()
+                .zip(sides)
+                .filter_map(|(p, side)| match side {
+                    kernel::PointClass::Inside => Some((p, true)),
+                    kernel::PointClass::Outside => Some((p, false)),
+                    kernel::PointClass::OnBoundary => None,
+                })
+                .collect(),
+        ))
+    }
+
+    fn passes(&self, solid: &Solid) -> bool {
+        self.0.iter().any(|(_, inside)| *inside) && self.0.iter().all(|(p, inside)| solid.contains(*p) == *inside)
+    }
+}
+
+/// A body's facets as a `polyhedron`.
+fn facets(body: &Body) -> Result<(String, Arc<Solid>)> {
+    let (mesh, _) = body.export_mesh(&kernel::MeshSpec::chord(ASIDE.min(body.size() * 1e-3) / 2.0))?;
+    // One entry a corner, however many faces meet there.
+    let mut index: BTreeMap<[u64; 3], u32> = BTreeMap::new();
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    let at: Vec<u32> = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            let q = [p.x, p.y, p.z].map(|v| (v * 1e6).round() / 1e6 + 0.0);
+            *index.entry(q.map(f64::to_bits)).or_insert_with(|| {
+                points.push(q);
+                (points.len() - 1) as u32
+            })
+        })
+        .collect();
+    let corner = |i: u32| at.get(i as usize).copied().unwrap_or(0);
+    let triangles: Vec<[u32; 3]> = mesh.triangles.iter().map(|t| t.map(corner)).filter(|[a, b, c]| a != b && b != c && c != a).collect();
+    let listed: Vec<String> = points.iter().map(|p| numbers(p)).collect();
+    // OpenSCAD wants a face's corners clockwise seen from outside.
+    let faces: Vec<String> = triangles.iter().map(|[a, b, c]| format!("[{a}, {c}, {b}]")).collect();
+    let code = format!("polyhedron(points = [\n{}\n], faces = [\n{}\n]);", wrapped(&listed), wrapped(&faces));
+    Ok((code, Arc::new(Solid::Facets(Arc::new(Facets::new(points, triangles))))))
+}
