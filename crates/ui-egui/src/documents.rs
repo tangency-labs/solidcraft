@@ -3444,7 +3444,7 @@ pub(crate) fn close_clean_tab(
         .and_then(|t| crate::agent_chat::turn_target_tab(app, t))
         .and_then(|tab| app.docs.tab_index(tab))
         .unwrap_or(app.docs.active);
-    let active_id = open_sessions(app)[active_idx].document_id.clone();
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
         document_id: active_id.clone(),
@@ -3516,7 +3516,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         .and_then(|t| crate::agent_chat::turn_target_tab(app, &t))
         .and_then(|tab| app.docs.tab_index(tab))
         .unwrap_or(app.docs.active);
-    let active_id = open_sessions(app)[active_idx].document_id.clone();
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
         document_id: active_id.clone(),
