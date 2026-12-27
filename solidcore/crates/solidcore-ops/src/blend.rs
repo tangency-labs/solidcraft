@@ -4272,6 +4272,7 @@ fn blend_impl_tried(
         Err(e) => Err(e),
         Ok(None) => held_or_one_offset(
             body,
+            !options.square_wall_runs,
             || build(body, order, sizes),
             || round_the_rim(body, order, sizes),
         ),
@@ -4516,7 +4517,12 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each), || Ok(None))
+                held_or_one_offset(
+                    &copy,
+                    false,
+                    || build(&copy, mapped.as_ref(), &each),
+                    || Ok(None),
+                )
             })
         });
         tried.end(&verified);
@@ -14047,7 +14053,7 @@ fn chamfer_sides_impl_in(
         )
     };
     match in_turn {
-        InTurn::No => held_or_one_offset(body, once, || {
+        InTurn::No => held_or_one_offset(body, true, once, || {
             let sizes = apex_cone::Sizes::Sides {
                 along,
                 distance,
@@ -14086,12 +14092,16 @@ fn chamfer_sides_impl_in(
 /// in the runs before ([`watching_traces_past_the_edge`]) these are left out, as they would only be
 /// refused again. They are left out too for a size only tried to see what fits
 /// ([`with_estimated_sizes`]): two runs more for each size would make a refusal wait for its answer,
-/// and a size named is still one that builds. Where they are refused, the rest goes as if none of
-/// these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or all the others.
+/// and a size named is still one that builds. And they are left out where this is not `first_asked`:
+/// the same chamfer asked again after a refusal, to be cut off by an open run of walls
+/// ([`BlendOptions::square_wall_runs`]), at which they were refused before. Where they are refused,
+/// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
+/// all the others.
 ///
 /// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
     body: &Body,
+    first_asked: bool,
     attempt: impl Fn() -> Result<T>,
     round_the_rim: impl Fn() -> Result<Option<T>>,
 ) -> Result<T> {
@@ -14155,7 +14165,7 @@ fn held_or_one_offset<T>(
     }
     // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
     // seams cleared
-    if past_the_edge && !estimated_sizes() {
+    if past_the_edge && first_asked && !estimated_sizes() {
         let mut seams = seam_to_clear;
         for clear in [false, true] {
             if clear && !seams {
