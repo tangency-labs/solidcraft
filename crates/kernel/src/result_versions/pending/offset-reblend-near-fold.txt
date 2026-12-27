@@ -1,0 +1,1 @@
+offset: Move and Offset Faces reblend near-fold chamfers and rounds cleanly where they previously failed or fell back to a smaller reduced size (#40839)
