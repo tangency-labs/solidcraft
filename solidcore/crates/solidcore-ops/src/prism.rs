@@ -17,6 +17,9 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use cad_geom::aabb2::Aabb2;
+use cad_geom::half_spaces::{kept_in_plane, Kept};
+use cad_geom::profile::Region2Geom as _;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
@@ -1840,6 +1843,37 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
             .map(convert::record_region2)
             .collect::<Vec<_>>())
     })
+}
+
+/// [`plane_section_regions`], kept to what every one of `half_spaces` keeps. Each is a point of its
+/// own plane and that plane's normal, which points away from what is kept. A strip no deeper than
+/// `tolerance` is neither cut off nor kept, so a half-space whose plane is `plane` keeps the whole
+/// section. The boundary of a region stays the section's own, cut where a half-space ends it.
+///
+/// # Errors
+/// Those of [`plane_section_regions`] and of [`planar_regions_boolean`]; [`Error::Argument`] also
+/// for a half-space whose point is not finite or whose normal has no direction.
+pub fn plane_section_regions_within(
+    body: &Body,
+    plane: &Plane,
+    half_spaces: &[(Vec3, Vec3)],
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let regions = plane_section_regions(body, plane, tolerance)?;
+    let reach = regions
+        .iter()
+        .fold(Aabb2::EMPTY, |all, r| all.union(&r.bounds()));
+    match kept_in_plane(plane, &reach, half_spaces, tolerance).ok_or(Error::Argument)? {
+        Kept::All => Ok(regions),
+        Kept::Nothing => Ok(Vec::new()),
+        Kept::Within(outer) => {
+            let kept = Region2 {
+                outer,
+                holes: Vec::new(),
+            };
+            planar_regions_boolean(&regions, &[kept], BooleanOp::Intersect, tolerance)
+        }
+    }
 }
 
 /// One region of a body's section, measured ([`section_measure`]): each value with the bound the
