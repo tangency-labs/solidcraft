@@ -159,7 +159,7 @@ impl Crossing<'_> {
     /// has no such `a > 0`, or a heading vanishes.
     fn shot(&self, k: &Kernel, mut slope: f64) -> Result<Option<Shot>> {
         let [mut at, end] = self.ends;
-        let mut vertices = Vec::with_capacity(self.stations.len());
+        let mut vertices = Vec::new();
         let mut greatest = 1.0_f64;
         for &u in &self.stations {
             at = Point2::new(u, at.y + slope * (u - at.x));
