@@ -8202,13 +8202,6 @@ pub struct LocalReach {
     pub crossing: Vec<crate::topology::EdgeId>,
 }
 
-/// Every face at `vertex` other than `own` (each once): its edge neighbours at the vertex
-/// and, where four or more faces meet, those across the vertex from it, which share no
-/// edge with it.
-///
-/// # Errors
-///
-/// [`SolidError::NotFound`] for a dangling id.
 /// Whether the faces `f` and `g` share an edge through `vertex`: the seam along which two
 /// tangent walls' offsets run on into each other at a corner (#35649 review).
 ///
@@ -8230,6 +8223,13 @@ fn share_edge_at(
     Ok(false)
 }
 
+/// Every face at `vertex` other than `own` (each once): its edge neighbours at the vertex
+/// and, where four or more faces meet, those across the vertex from it, which share no
+/// edge with it.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
 fn faces_around(
     b: &Brep,
     vertex: crate::topology::VertexId,
