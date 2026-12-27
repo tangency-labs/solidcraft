@@ -1440,6 +1440,9 @@ fn build_to(
         let frozen_info = frozen_info_at_feat.get(feat_index).unwrap_or(&empty_frozen_info);
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
+        if origin.other_design {
+            super::clipboard_foreign::freeze_bolt(source, &mut f);
+        }
         if let Some((units, values)) = &other_units {
             super::clipboard_foreign::keep_foreign_units(&mut f.kind, units, values);
         }
@@ -1683,6 +1686,9 @@ fn build_to(
         if !source.adds_mass(old) {
             scratch.doc_mut().massless_bodies.insert(new.clone());
         }
+        if let Some(mass) = source.body_masses.get(old) {
+            scratch.doc_mut().body_masses.insert(new.clone(), *mass);
+        }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
@@ -1867,7 +1873,13 @@ fn build_to(
         rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
     }
     if !origin.other_design {
-        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+        // The top placement is a new one, which no row has suppressed; what is inside it is copied.
+        let mut inside = occurrences.clone();
+        if let Some(o) = &source_occurrence {
+            inside.remove(&o.id);
+        }
+        inside.remove(&0);
+        scratch.doc_mut().clone_suppression_configs(&features, &inside, &joint_map)?;
     } else {
         // A motion link's offset expression names the other design's parameters, so the copy
         // keeps the offset as a number, as a linked design's carried links do (#34095).

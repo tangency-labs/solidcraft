@@ -51,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
          design does not have. Also listed in omitted, having no step: identification colours, drawings, notes, design notes, model annotations, welds, \
-         weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, \
+         weld standard and symbol appearance, bodies excluded from mass, masses given to bodies, component mass overrides, joint dynamics, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, material contact properties, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
@@ -655,13 +655,13 @@ script_fields! {
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
-        edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
+        edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
         bend_notes, plugin_screens, file_materials,
     ],
     other: [
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
-        newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        param_name_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
@@ -670,7 +670,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::joints::Assembly,
     handled: [joints, origins, links],
-    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, studies, traces, exploded, item_numbers, mirrors],
+    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, item_numbers, mirrors],
     other: [
         // Grouped STEP imports and their clones contain nested components, which script export
         // refuses before collecting omissions.
@@ -730,11 +730,13 @@ fn timeline_steps(
         (doc.weld_standard.is_none(), "weld standard (weld.standard)"),
         (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
+        (doc.body_masses.is_empty(), "masses given to bodies (body.mass)"),
         (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
         (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),
         (doc.assembly.intended_contacts.is_empty(), "intended contacts (assembly.intended_contact.add)"),
+        (doc.assembly.clash_review.is_empty(), "clash decisions and the saved clash check (assembly.clash_review.set, .save_check)"),
         (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
