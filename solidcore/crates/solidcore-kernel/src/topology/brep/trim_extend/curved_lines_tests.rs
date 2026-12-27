@@ -522,6 +522,7 @@ fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
             &carry,
             tip,
             4.0,
+            false,
             1e-6,
         )
         .expect("read");
@@ -566,7 +567,18 @@ fn a_failed_continuation_beside_a_near_miss_is_passed_on() {
         let [met, beside] = meeting(&k, &carry, &moved, at, 1e-6).expect("read");
         assert!(met.is_none() && beside.is_some());
         let lines = KnotLines::Met;
-        corner(&k, &on.surface, &dom, lines, at, &carry, tip, 4.0, 1e-6)
+        corner(
+            &k,
+            &on.surface,
+            &dom,
+            lines,
+            at,
+            &carry,
+            tip,
+            4.0,
+            false,
+            1e-6,
+        )
     };
     let failure = geodesic(
         &k,

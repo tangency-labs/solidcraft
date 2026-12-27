@@ -54,8 +54,8 @@ pub struct Keeping<'a> {
     /// Whether interior split vertices along the ungrown sides of a whole-box face stay, for a sheet
     /// whose edge count or neighbour sewing relies on them.
     pub side_splits: bool,
-    /// Whether a curved face's trim grows as releases to 0.75.0 grew it wherever they did, for a
-    /// design made with one ([`solidcore_ops::extend::Keeping::geodesics_only`]).
+    /// Whether a curved face's trim grows only as releases to 0.75.0 grew it, for a design made
+    /// with one ([`solidcore_ops::extend::Keeping::geodesics_only`]).
     pub geodesics_only: bool,
 }
 
