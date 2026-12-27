@@ -595,6 +595,11 @@ pub enum NotKept {
 }
 
 impl Session {
+    /// Whether a kept measurement accounts for this issued ID even after undo and a new edit.
+    pub fn issued_for_measurement(&self, id: u64) -> bool {
+        self.last_measurement_id == Some(id)
+    }
+
     /// Why `measurement.add` can't keep the picked `sel` (`None`: it can).
     pub fn measurement_refusal(&self, sel: &Sel) -> Option<NotKept> {
         match sel {
