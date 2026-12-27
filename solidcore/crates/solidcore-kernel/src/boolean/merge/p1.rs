@@ -466,9 +466,9 @@ pub(crate) fn recheck_wrong_void_region(
         };
         let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
             k,
-            brep,
+            (&mut *brep).into(),
             mate,
-            Some(&mut *other),
+            Some((&mut *other).into()),
             other_eu,
             OrientType::Same,
         ))?
@@ -734,23 +734,28 @@ fn find_brep_region_of_other_face_inner(
         if let Some(witness) =
             crate::boolean::wall_strips::strip_witness(k, other, other_face, brep)?
         {
-            let query = BrepQuery::of_brep(brep);
-            if let Some(pc) = ignore_failure(classify_point_editing_disabled(
-                k,
-                &query,
-                brep,
-                witness,
-                crate::math::EFF_ZERO,
-                true,
-            ))? {
-                if pc.point_class() == PointClassType::Region {
+            let mut region = witness.region;
+            if region.is_none() {
+                let query = BrepQuery::of_brep(brep);
+                let located = ignore_failure(classify_point_editing_disabled(
+                    k,
+                    &query,
+                    brep,
+                    witness.point,
+                    crate::math::EFF_ZERO,
+                    true,
+                ))?;
+                if let Some(pc) = located.filter(|c| c.point_class() == PointClassType::Region) {
                     if let Some(EntityRef::Region(r)) = pc.object() {
-                        if is_eligible(brep, r)? {
-                            return Ok(Some(r));
-                        }
-                        fallback.get_or_insert(r);
+                        region = Some(r);
                     }
                 }
+            }
+            if let Some(r) = region {
+                if is_eligible(brep, r)? {
+                    return Ok(Some(r));
+                }
+                fallback.get_or_insert(r);
             }
         }
     }
@@ -775,9 +780,9 @@ fn find_brep_region_of_other_face_inner(
             };
             let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
                 k,
-                brep,
+                (&mut *brep).into(),
                 mate,
-                Some(&mut *other),
+                Some((&mut *other).into()),
                 other_eu,
                 OrientType::Same,
             ))?

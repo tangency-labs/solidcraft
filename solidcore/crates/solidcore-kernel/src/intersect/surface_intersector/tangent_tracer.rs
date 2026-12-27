@@ -62,10 +62,6 @@ use crate::surface::surface::Surface;
 
 const OP: &str = "intersect::surface_intersector::tangent_tracer";
 
-/// The largest gap between the two surfaces at a contact ([`TangentTracer::solve`]), as a
-/// share of the approximation tolerance: farther apart, parallel surfaces do not meet there.
-pub(crate) const CONTACT_GAP: f64 = 0.1;
-
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
 
@@ -715,7 +711,7 @@ impl<'a> TangentTracer<'a> {
         let [e0, e1] = cur.e;
         let gap = len(e0.p - e1.p);
         let dn = e0.n - e1.n * self.sign;
-        if gap > CONTACT_GAP * self.tol {
+        if gap > 0.1 * self.tol {
             return Ok(None);
         }
         if self.tangent && len(dn) > 1e-8 {
@@ -761,7 +757,7 @@ impl<'a> TangentTracer<'a> {
         i_fix: Option<usize>,
         d_fix: f64,
     ) -> Result<f64> {
-        let gap = CONTACT_GAP * self.tol;
+        let gap = 0.1 * self.tol;
         let mut c = gap * gap;
         if self.tangent {
             let dn = self.l * 1e-8;
@@ -1024,6 +1020,8 @@ impl<'a> TangentTracer<'a> {
         let mut travel = 0.0;
         let mut node_passes = 0;
         let mut cur_is_node = p0.ang < deg2rad(0.01);
+        // whether a step has left its branch for the one beside it ([`crossing_way`])
+        let mut beside = false;
         let mut iter = 0;
         while iter < 20000 && pts.len() < 5000 {
             k.check_cancelled(OP)?;
@@ -1148,6 +1146,23 @@ impl<'a> TangentTracer<'a> {
                     continue;
                 }
             }
+            // Not the fork's (solidcraft#38652): a crossing curve's direction is known, and a step
+            // that left its branch for the one beside it is seen by it. The march goes on by it
+            // only from the first such step: elsewhere its points stay the fork's.
+            let mut heading = tn;
+            if let (false, Some(way)) = (self.tangent, crossing_way(&nxt)) {
+                let side = |way: Vec3, t: Vec3| if way.dot(t) < 0.0 { -1.0 } else { 1.0 };
+                let ahead = side(way, tn);
+                let came = crossing_way(&cur).filter(|_| !cur_is_node);
+                if h > h_min && came.is_some_and(|w| side(w, t) * ahead < 0.0) {
+                    h *= 0.5;
+                    beside = true;
+                    continue;
+                }
+                if beside {
+                    heading = way * ahead;
+                }
+            }
             // closing back onto the start point
             if res == 1 && pts.len() >= 3 && travel > 4.0 * h {
                 let ds = start.p - cur.p;
@@ -1164,7 +1179,7 @@ impl<'a> TangentTracer<'a> {
             }
             cur = nxt;
             cur_is_node = false;
-            t = tn;
+            t = heading;
             if d_cos > det::cos(deg2rad(1.5)) {
                 h = smin(h * 1.5, h_max);
             }
@@ -1544,6 +1559,25 @@ impl<'a> TangentTracer<'a> {
         }
         i32::try_from(dirs.len()).map_err(|_| oob())
     }
+}
+
+/// The sine between the two normals below which the direction of their cross product is not read
+/// ([`crossing_way`]), as the singular-point splits read it.
+const BRANCH_SINE: f64 = 1e-6;
+
+/// The direction of the crossing curve through `p`, `n1 x n2` (not the fork's; solidcraft#38652);
+/// `None` where the surfaces are too near tangent to read it.
+///
+/// Along one branch the surfaces cross at an angle, so it never vanishes and keeps its side of the
+/// way travelled. The branch next to it bounds the same strip of the surfaces from its other side,
+/// and there it runs against the way travelled. Two cylinders of nearly equal radius that touch on
+/// one side pass each other on the other side in two branches a neck apart: a step longer than the
+/// neck went from one branch to the other, straight across it. The direction the march otherwise
+/// goes on in, its last chord's turned on by as much again, swings from side to side where a
+/// branch turns that tightly, and held the step at its least for thousands of points.
+fn crossing_way(p: &TcPt) -> Option<Vec3> {
+    let c = p.n.cross(p.n2);
+    (len(c) > BRANCH_SINE).then(|| unit(c))
 }
 
 /// Not the fork's (#18930): a bound on `|computed - exact|` of [`Plane::evaluate_point`]'s

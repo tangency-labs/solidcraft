@@ -728,6 +728,12 @@ pub struct FilletExecutive<O> {
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
     pub concave_overflow_trim: bool,
+    /// Not upstream (#32426; `false` from the constructor): an open concave round is trimmed by
+    /// the rim beside its end wall (`FilletSession::set_end_rim_trim`).
+    pub end_rim_trim: bool,
+    /// Not upstream (`false` from the constructor): a rail left its face across such a rim with
+    /// [`Self::end_rim_trim`] off (`FilletSession::passed_end_rim`).
+    pub passed_end_rim: bool,
     /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
     /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
@@ -964,7 +970,7 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
 
 /// `SmFilletExecutive::SmFilletOpenEnd` (the fork's, WR-631): an end of a fillet the Nx1
 /// corner there left uncut, its rails missing its side edges, in a cliff overflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenEnd<O> {
     /// `m_pSolver`: the solver of the filleted edge.
     pub solver: O,
@@ -976,6 +982,9 @@ pub struct OpenEnd<O> {
     /// fillet is cut off by its section through the vertex, the plane normal to the
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
+    /// Not the fork's (tangency-labs/solidcraft#39951): the faces the fillet ends
+    /// on, where `end_face` is not all of its end; empty where they were not looked for.
+    pub ends_on: Vec<crate::topology::FaceId>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.
@@ -3672,6 +3681,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             index += 1;
             let judged = access.geometry_rails_fit_judged(k, solver, self)?;
             let continued = !judged.continued_cliffs.is_empty();
+            self.passed_end_rim |= judged.end_rim_passed;
             if judged.concave_overflow_trim {
                 self.took_concave_overflow_trim = true;
             }
@@ -3806,6 +3816,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 && !concave
                 && !round_into_material)
         {
+            if !self.classify_only && concave_crash {
+                // Overlapping bands on a shared face take precedence over splitting a
+                // concave crash first: otherwise a boss on a low step's wall lets
+                // `overflow_first` bypass `BandsOverlap` and build the concave foot before
+                // the convex top edge.
+                self.refuse_overlapping_bands(k, access)?;
+            }
             self.overflow_edges = overflowing;
             self.overflow_end_pairs = overflow_end_pairs;
             // The fork's (tangency-labs/smlib@9ba2b12): two blends mitred at a face's

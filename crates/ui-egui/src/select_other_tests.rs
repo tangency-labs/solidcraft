@@ -706,7 +706,7 @@ fn a_drag_under_a_lit_navigation_mode_moves_the_view_and_opens_nothing() {
 #[test]
 fn a_preset_chord_held_still_does_not_open_the_list() {
     let (mut h, at) = two_lines();
-    h.app.preferences.nav = "maya".into();
+    h.app.preferences.navigation.nav = "maya".into();
     let (x, y) = (at[0].as_f64().unwrap_or_default(), at[1].as_f64().unwrap_or_default());
     h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y, "steps": 1, "hold": 40, "alt": true}));
     h.settle();
@@ -1604,6 +1604,38 @@ fn a_face_beside_the_pointer_is_not_listed() {
     h.step(&json!({"hold": inside})).unwrap();
     let rows = labels(&h);
     assert!(rows.iter().any(|r| r.starts_with("Face ")) && rows.contains(&"Body · Block".to_string()), "{rows:?}");
+}
+
+#[test]
+fn grouped_section_rows_keep_rim_numbers_and_point_coordinates() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    for (name, z) in [("Lower", 0), ("Upper", 15)] {
+        h.app.run("component.create", json!({"name":name})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":10,"height":10,"base":[0,0,z]})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"hold":{"world":[6,-7.95,25]}})).unwrap();
+    let popup = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let (display, grouped) = super::build_display_rows(&popup.rows, None, &popup.collapsed);
+    assert!(grouped);
+    let mut labels = Vec::new();
+    for row in display {
+        let super::DisplayRow::Item { row_idx, label, .. } = row else { continue };
+        match popup.rows[row_idx].sel {
+            Sel::Edge { index, .. } => assert_eq!(label, format!("Axis · Edge {}", index + 1)),
+            Sel::Vertex { point, .. } => assert!(label.ends_with(&crate::snap_wake::label(point)), "{label}"),
+            _ => continue,
+        }
+        labels.push(label);
+    }
+    for kind in ["Axis", "Center", "Point on edge"] {
+        assert!(labels.iter().any(|label| label.starts_with(kind)), "{labels:?}");
+    }
 }
 
 #[test]
