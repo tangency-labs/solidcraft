@@ -1989,7 +1989,7 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 }
 
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
-/// wider than a body may have is refused by its size ([`within_widest_gap`]).
+/// wider than a body may have is refused ([`within_widest_gap`]).
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Requested, false, None)
 }
@@ -2100,22 +2100,19 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
     Ok(body.with_checked_history(h, &record::counts(bodies)))
 }
 
-/// Refuses a stitch's result sewn across a wider gap than a body may have, naming the widest: a
-/// sewn corner or edge has a tolerance of twice its gap, and above
-/// [`solidcraft_smlib::flat::MAX_TOLERANCE`] nothing can measure the body or work on it.
+/// Refuses a stitch's result sewn across a wider gap than a body may have: above a tolerance of
+/// [`solidcraft_smlib::flat::MAX_TOLERANCE`] nothing can measure the body or work on it. The
+/// message names no size, because a tolerance doesn't tell the gap: it is twice the gap where two
+/// straight edges meet, four times or more round a corner or a closed seam, and as wide as the
+/// sheet where a sheet's own corners were joined.
 fn within_widest_gap(record: &Brep) -> Result<()> {
-    let most = solidcraft_smlib::flat::MAX_TOLERANCE;
-    let tolerances = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
-    let widest = tolerances.fold(0.0, f64::max);
-    if widest <= most {
+    let mut tolerances = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
+    if tolerances.all(|t| t <= solidcraft_smlib::flat::MAX_TOLERANCE) {
         return Ok(());
     }
-    let (gap, limit) = (widest / 2.0, most / 2.0);
-    // Three decimals would show a gap a hair over the limit as the limit.
-    let apart = if gap < limit + 5e-4 { format!("just over {limit} mm") } else { format!("about {gap:.3} mm") };
-    Err(invalid(format!(
-        "stitch: the surfaces are {apart} apart where they would be joined, and Stitch closes gaps of up to {limit} mm. Move them closer together, or fill the gap with a surface first"
-    )))
+    Err(invalid(
+        "stitch: a gap that would be joined is too wide to close. Move the surfaces closer together, use a smaller tolerance, or fill the gap with a surface first",
+    ))
 }
 
 /// [`stitch`] at `tol` exactly, taking a result whose SMLib check fails no more tests than the
@@ -9115,13 +9112,21 @@ mod tests {
         }
     }
 
+    /// The refusal of a gap too wide to close: what helps, and no size, which would be a guess.
+    #[track_caller]
+    fn assert_too_wide_a_gap(stitched: Result<Body>) {
+        let refused = stitched.unwrap_err().to_string();
+        assert!(refused.contains("too wide to close") && refused.contains("use a smaller tolerance"), "{refused}");
+        assert!(!refused.contains(|c: char| c.is_ascii_digit()), "{refused}");
+    }
+
     /// #41913: two square sheets, one level and one upright, `gap` above it. Up to half a millimetre
     /// they are sewn, both areas whole and six edges open. Over it a joined corner would need a
-    /// tolerance above the 1 mm a body may have, so the refusal says how far apart they are and how
-    /// wide a gap can be closed. The upright sheet leaning away (its lower edge 0.2 mm up at one end
-    /// and 2 mm at the other) is refused by its wider end.
+    /// tolerance above the 1 mm a body may have, so the refusal says the gap is too wide and what
+    /// helps. The upright sheet leaning away (its lower edge 0.2 mm up at one end and 2 mm at the
+    /// other) is refused for its wider end.
     #[test]
-    fn a_stitch_across_too_wide_a_gap_names_the_gap_and_the_limit() {
+    fn a_stitch_across_too_wide_a_gap_says_so_and_what_helps() {
         for side in [100.0, 1000.0] {
             let slab = box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();
             let level = copy_faces(&slab, &[Vec3::new(side / 2.0, side / 2.0, 0.0)]).unwrap();
@@ -9138,9 +9143,8 @@ mod tests {
                     assert_eq!((body.face_count(), body.open_edge_count().unwrap()), (2, 6), "{side} {gap}");
                     assert!(rel(measure(&body).unwrap().area, 2.0 * side * side) < 1e-6, "{side} {gap}");
                 }
-                for (gap, named) in [(0.501, "about 0.501 mm"), (0.50001, "just over 0.5 mm"), (1.0, "about 1.000 mm"), (5.0, "about 5.000 mm")] {
-                    let refused = sewn(&upright(gap)).unwrap_err().to_string();
-                    assert!(refused.contains(named) && refused.contains("up to 0.5 mm"), "{side} {gap}: {refused}");
+                for gap in [0.50001, 0.501, 1.0, 5.0] {
+                    assert_too_wide_a_gap(sewn(&upright(gap)));
                 }
             }
         }
@@ -9153,9 +9157,30 @@ mod tests {
         };
         let slab = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
         let level = copy_faces(&slab, &[Vec3::new(50.0, 50.0, 0.0)]).unwrap();
-        let refused = stitch_at_requested_tolerance(&[&level, &upright(0.2, 2.0)], 10.0).unwrap_err().to_string();
-        assert!(refused.contains("about 2.000 mm"), "{refused}");
+        assert_too_wide_a_gap(stitch_at_requested_tolerance(&[&level, &upright(0.2, 2.0)], 10.0));
         assert_eq!(stitch_at_requested_tolerance(&[&level, &upright(0.2, 0.4)], 10.0).unwrap().open_edge_count().unwrap(), 6);
+    }
+
+    /// #41913: a round and a square tube with a lid below them. The seam closes on itself, so its
+    /// corners need a wider tolerance than the straight seam's: a lid 0.24 mm below is sewn, the
+    /// tube's top the only rim left open, and one 0.3 mm below is refused, without naming a gap or
+    /// a limit that don't hold there.
+    #[test]
+    fn a_tube_with_a_lid_too_far_below_it_is_refused_without_a_wrong_size() {
+        let round = |from: f64, to: f64| cylinder(Vec3::new(0.0, 0.0, from), Vec3::Z, 10.0, to - from).unwrap();
+        let square = |from: f64, to: f64| box_solid(Vec3::new(-10.0, -10.0, from), Vec3::new(10.0, 10.0, to)).unwrap();
+        let sides = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y].map(|d| d * 10.0 + Vec3::Z * 10.0);
+        let round_tube = copy_faces(&round(0.0, 20.0), &[sides[0]]).unwrap();
+        let square_tube = copy_faces(&square(0.0, 20.0), &sides).unwrap();
+        for (tube, open) in [(&round_tube, 1), (&square_tube, 4)] {
+            let sewn = |gap: f64| {
+                let below = if open == 1 { round(-gap - 5.0, -gap) } else { square(-gap - 5.0, -gap) };
+                let lid = copy_faces(&below, &[Vec3::new(0.0, 0.0, -gap)]).unwrap();
+                stitch_at_requested_tolerance(&[tube, &lid], 1.0)
+            };
+            assert_eq!(sewn(0.24).unwrap().open_edge_count().unwrap(), open);
+            assert_too_wide_a_gap(sewn(0.3));
+        }
     }
 
     /// #2693: thickening a closed sheet (sphere, box, or hexagonal torus) builds a hollow two-shell
