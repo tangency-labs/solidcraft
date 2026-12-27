@@ -1661,13 +1661,13 @@ Each entry says:
 - **Decided:** Brett, 2026-12-26 (brett19/solidcraft pull request 2).
 - **Tests:** engine `linked_rings_of_a_design_that_does_not_certify_are_measured_on_a_sample`, `a_distance_taken_on_a_sample_is_not_reused_for_a_certified_design`; kernel `linked_rings_are_measured_within_a_measurements_budget`.
 
-### 194. A copy's carried rounds of several radii are not blended again with a later round, for now
+### 194. (Gone in round 47) A copy's carried rounds of several radii were not blended again with a later round
 - **The case:** main #34474 lets a moved or mirrored copy remember the rounds it was copied with, so that a later round at their corner is made with them, as on the original.
 - **The trouble:** where those rounds have different radii, scx makes a wrong corner without a word: a 2 mm upright round between a 4 mm top rim and a 2 mm bottom one takes 96.250 mm³ where 76.311 is right. On the original body that fault is older; the copy came out right before.
-- **Now:** where the rounds blended again have more than one radius, the copy's round is made without them, as before #34474. Rounds of one radius are blended again.
-- **Until:** scx makes that corner right; then this goes.
+- **In round 46:** where the rounds blended again have more than one radius, the copy's round is made without them, as before #34474. Rounds of one radius are blended again.
+- **Gone:** scx d9d18e1004 makes that corner right (PF10347), on the original body and on a copy, so a copy's carried rounds are blended again whatever their radii.
 - **Decided:** this port, 2026-12-27.
-- **Tests:** engine `a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with`.
+- **Tests:** engine `a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with`, `an_upright_round_between_rims_of_two_radii_takes_what_it_should_on_the_original_too`.
 
 ### 195. Flip swaps a chamfer's two distances on an upright edge too
 - **Before (scx builds to round 45):** the two faces of an upright edge lean alike along up, and Flip changed nothing there. Several such edges in one chamfer could take the first distance on different sides.
@@ -1688,3 +1688,10 @@ Each entry says:
 - **Until:** scx refuses it or makes it right; then this goes.
 - **Decided:** this port, 2026-12-27, at the kernel coordinator's suggestion.
 - **Tests:** engine `a_side_that_would_leave_its_corner_behind_is_refused`.
+
+### 198. A wall fitted less closely than usual says so
+- **The case:** the inner wall of a very long or large curved pipe's shell can only be fitted to a ten-thousandth of its thickness, not to the model's tolerance (scx PF10227).
+- **Before:** nothing was said.
+- **Now:** Shell, Thicken, Offset Face, Move Face and Draft say how accurate such a face is, where it is past the model's tolerance. Within it nothing is said.
+- **Decided:** this port, 2026-12-27, at the kernel coordinator's suggestion.
+- **Tests:** kernel `a_face_fitted_past_the_resolution_is_said`.

@@ -251,8 +251,10 @@ pub(crate) fn leaves_no_solid(op: &str, e: &scx_local::LocalError) -> Option<Ker
 /// what scx warns of said on the feature, but for the kinds the caller says itself (`own`).
 fn result(what: &str, input: &Body, done: scx_brep::op::Done<impl Sized>, own: impl Fn(&WarningKind) -> bool) -> Result<Body> {
     crate::scx::warned::say(what, Some(input), &done.report.warnings, own);
-    let held = made(done.body, &done.changes, &[input.scx_held()?])?;
-    Ok(Body::held(held))
+    let raised = done.report.raised;
+    let out = Body::held(made(done.body, &done.changes, &[input.scx_held()?])?);
+    crate::scx::warned::say_coarser(what, &out, &raised);
+    Ok(out)
 }
 
 /// [`crate::shell`] on scx: walls of `thickness` inside, open at the selected faces (each

@@ -2578,6 +2578,12 @@ fn a_pocket_mitre_seam_picked_alone_on_a_moved_or_mirrored_copy_is_rounded_as_in
 /// `bottom` (none where `None`), mirrored in x = -60, then the copy's upright edge at
 /// (-120, 0, `at`) rounded `radius` with its tangent chain: what that round takes off the copy.
 fn taken_by_the_upright_round_of_a_mirrored_prism(points: [[f64; 2]; 4], height: f64, top: f64, bottom: Option<f64>, at: f64, radius: f64) -> f64 {
+    taken_by_the_upright_round(points, height, top, bottom, at, radius, true)
+}
+
+/// [`taken_by_the_upright_round_of_a_mirrored_prism`], or the same round on the prism itself, at
+/// (0, 0, `at`), where not `mirrored`.
+fn taken_by_the_upright_round(points: [[f64; 2]; 4], height: f64, top: f64, bottom: Option<f64>, at: f64, radius: f64, mirrored: bool) -> f64 {
     let rim = |z: f64| -> Vec<[f64; 3]> {
         let next = points.iter().cycle().skip(1);
         points.iter().zip(next).map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), z]).collect()
@@ -2591,10 +2597,15 @@ fn taken_by_the_upright_round_of_a_mirrored_prism(points: [[f64; 2]; 4], height:
     if let Some(bottom) = bottom {
         run(&mut s, "solid.fillet", json!({"edges": rim(0.0), "radius": bottom, "body": "A", "tangent_chain": true}));
     }
-    run(&mut s, "solid.mirror", json!({"bodies": ["A"], "plane": {"origin": [-60, 0, 0], "normal": [1, 0, 0]}}));
-    let before = valid_volume(&mut s, "A (2)");
-    run(&mut s, "solid.fillet", json!({"edges": [[-120.0, 0.0, at]], "radius": radius, "body": "A (2)", "tangent_chain": true}));
-    before - valid_volume(&mut s, "A (2)")
+    let (body, x) = if mirrored {
+        run(&mut s, "solid.mirror", json!({"bodies": ["A"], "plane": {"origin": [-60, 0, 0], "normal": [1, 0, 0]}}));
+        ("A (2)", -120.0)
+    } else {
+        ("A", 0.0)
+    };
+    let before = valid_volume(&mut s, body);
+    run(&mut s, "solid.fillet", json!({"edges": [[x, 0.0, at]], "radius": radius, "body": body, "tangent_chain": true}));
+    before - valid_volume(&mut s, body)
 }
 
 /// #34474 review, first kind (11 of 12): top edges 4 mm, bottom edges 2 mm, then a 60° upright edge
@@ -2610,6 +2621,18 @@ fn a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with(
     let k = 3f64.sqrt() - std::f64::consts::PI / 3.0;
     let want = k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912764154956;
     let taken = taken_by_the_upright_round_of_a_mirrored_prism(points, 30.0, 4.0, Some(2.0), 13.5, 2.0);
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
+}
+
+/// The round of [`a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with`] on
+/// the prism itself, between a 4 mm top rim and a 2 mm bottom one: the same 76.311227467 mm³ by
+/// hand. scx took 96.250 without a word (its row PF10347).
+#[test]
+fn an_upright_round_between_rims_of_two_radii_takes_what_it_should_on_the_original_too() {
+    let points = [[0.0, 0.0], [50.0, 0.0], [50.0, 34.64101615137754], [20.000000000000004, 34.64101615137754]];
+    let k = 3f64.sqrt() - std::f64::consts::PI / 3.0;
+    let want = k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912764154956;
+    let taken = taken_by_the_upright_round(points, 30.0, 4.0, Some(2.0), 13.5, 2.0, false);
     assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
 }
 

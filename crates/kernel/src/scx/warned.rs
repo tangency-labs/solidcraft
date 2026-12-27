@@ -37,13 +37,37 @@ pub(crate) fn say_all(what: &str, on: Option<&Body>, warnings: &[Warning]) {
     say(what, on, warnings, |_| false);
 }
 
+/// Says which faces of `made` the operation `what` could only fit past the model's resolution
+/// (`scx_brep::op::Raise`: a long wall whose finer fit is given up, scx PF10227), each with how
+/// far off it may be. A raise within the resolution is no news.
+pub(crate) fn say_coarser(what: &str, made: &Body, raised: &[scx_brep::op::Raise]) {
+    for r in raised {
+        let (Entity::Face(_), aimed, off) = (r.entity, r.before.length().mm(), r.after.length().mm()) else { continue };
+        if off <= solidcraft_geom::LINEAR_TOL || off <= aimed {
+            continue;
+        }
+        let mut sites = Vec::new();
+        let place = face(Some(made), r.entity, &mut sites);
+        // The accuracy is said rounded up, so that the wall is as near as said.
+        let within = trimmed_mm((off * 1e6).ceil() / 1e6);
+        crate::validation::notice_once(
+            format!(
+                "the {what}: {place} is accurate to {within} mm, not to {} mm as usual, because it is too large for a finer fit",
+                trimmed_mm(aimed)
+            ),
+            sites,
+        );
+    }
+}
+
 /// The kinds that are no news to the user: the body is as asked, to the model's resolution.
 fn quiet(kind: &WarningKind) -> bool {
     match kind {
         // What is sampled and not proved: Certify Geometry and the check on request tell it
         // (decision 157).
         WarningKind::Sampled { .. } | WarningKind::Deferred { .. } | WarningKind::Decided { .. }
-        // How exactly the body's points and curves meet: the check of the finished body judges it.
+        // How exactly the body's points and curves meet: the check of the finished body judges it. A face
+        // fitted past the resolution is said from the report's raises ([`say_coarser`]).
         | WarningKind::AccuracyRaised | WarningKind::Coincident | WarningKind::AccuracyPastResolution
         // A repair in the record: the solid is the one the file means.
         | WarningKind::ShellReversed
@@ -306,6 +330,31 @@ mod tests {
 
     fn volume(b: &Body) -> f64 {
         crate::measure(b).unwrap().volume
+    }
+
+    /// A face fitted past the model's resolution is said with its number and how far off it may be;
+    /// one raised within the resolution is not.
+    #[test]
+    fn a_face_fitted_past_the_resolution_is_said() {
+        use scx_brep::op::Raise;
+        use scx_num::units::{Accuracy, Length};
+        let body = block([0.0; 3], [10.0; 3]);
+        let entity = scx_brep::Entity::Face(body.scx().unwrap().faces().next().unwrap().id());
+        let to = |after: f64| {
+            let mm = |x: f64| Accuracy::new(Length::from_mm(x)).unwrap();
+            [Raise { entity, before: mm(5e-7), after: mm(after) }]
+        };
+        let (_, notes) = said(|| {
+            super::say_coarser("shell", &body, &to(9e-7));
+            body.clone()
+        });
+        assert!(notes.is_empty(), "{notes:?}");
+        let (_, notes) = said(|| {
+            super::say_coarser("shell", &body, &to(1.9e-4));
+            body.clone()
+        });
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("the shell: face ") && notes[0].contains("is accurate to 0.00019 mm"), "{notes:?}");
     }
 
     /// Two blocks that overlap are joined without a word.

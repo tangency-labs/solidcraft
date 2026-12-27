@@ -212,13 +212,6 @@ pub(crate) enum OnRecord {
 }
 
 impl Later {
-    /// Whether the earlier rounds blended again have more than one radius.
-    fn earlier_radii_differ(&self) -> bool {
-        let earlier = self.edges.len().saturating_sub(self.new.len());
-        let mut radii = self.edges.iter().take(earlier).map(|(_, radius, ..)| radius.to_bits());
-        radii.next().is_some_and(|first| radii.any(|radius| radius != first))
-    }
-
     /// How many of `edges`, the last ones, are the new edges.
     pub(crate) fn new_count(&self) -> usize {
         self.new.len()
@@ -418,15 +411,6 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
         OnRecord::Own => made,
     };
     let found = later_over(looked_at, made.len(), body, picked, sizes, turn)?;
-    // scx makes a corner of such rounds of several radii wrong without a word (decision 194): the
-    // copy's round is then made as before its rounds were carried.
-    if let Some(Some((later, _))) = &found
-        && later.carried
-        && later.earlier_radii_differ()
-        && let Some(own) = later_over(made, made.len(), body, picked, sizes, turn)?
-    {
-        return Ok(own);
-    }
     if !matches!(found, Some(Some(_)))
         && made.len() < looked_at.len()
         && let Some(own) = later_over(made, made.len(), body, picked, sizes, turn)?
