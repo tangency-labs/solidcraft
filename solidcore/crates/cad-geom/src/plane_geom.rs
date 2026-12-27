@@ -1066,12 +1066,14 @@ mod gap_to_plane_tests {
         assert!(farthest_from_plane(Vec3::ZERO, tilted, [far]).is_none());
         assert!(gap_to_plane(Vec3::ZERO, tilted, [[far, far, far]]).is_none());
         // a height past the largest double
-        assert!(farthest_from_plane(
-            Vec3::new(-f64::MAX, 0.0, 0.0),
-            Vec3::X,
-            [Vec3::new(f64::MAX, 0.0, 0.0)]
-        )
-        .is_none());
+        assert!(
+            farthest_from_plane(
+                Vec3::new(-f64::MAX, 0.0, 0.0),
+                Vec3::X,
+                [Vec3::new(f64::MAX, 0.0, 0.0)]
+            )
+            .is_none()
+        );
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
             (Vec3::new(0.0, 0.0, -20.0), 25.0),
