@@ -96,7 +96,7 @@ contributors without write access can't push to them. To update one:
 You need [rustup](https://rustup.rs/). The repository pins Rust 1.100.0 in
 `rust-toolchain.toml`, the version CI builds with, and rustup installs it with rustfmt, clippy and
 the `wasm32-unknown-unknown` target the first time you run `cargo` here. The code itself builds on
-Rust 1.98 or newer (`rust-version` in Cargo.toml, required by the TypeScript parser in `craft-script`). For the web build
+Rust 1.100 or newer (`rust-version` in Cargo.toml). For the web build
 you also need [`trunk`](https://github.com/trunk-rs/trunk)
 ([documentation](https://trunk-rs.github.io/trunk/)).
 
