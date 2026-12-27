@@ -268,6 +268,7 @@ pub fn hint(id: &str) -> String {
         "sketch.constraint.vertical" => tr!("sketch.hint.constraint.vertical").into(),
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
+        "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
         _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
@@ -924,7 +925,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
     }
-    if !tool.finished && !crate::sketch_text::editing(app) && !crate::sketch_tools::image_placement_finished(&tool) {
+    let text_placed = crate::sketch_text::editing(app) && !crate::sketch_text::waiting(app);
+    if !tool.finished && !text_placed && !crate::sketch_tools::image_placement_finished(&tool) {
         app.tool = Some(tool);
     }
 }
@@ -950,8 +952,9 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
     crate::sketch_line_arc::rejoin(app, &mut tool);
     if tool.kind == Kind::Ext {
         crate::sketch_tools::place_point(app, &mut tool, p);
-        // A placed text opens Edit Text, which ends the tool.
-        if !crate::sketch_text::editing(app) {
+        // A placed text opens Edit Text, which ends the tool. One that could not be placed after
+        // Apply leaves the dialog waiting for another click.
+        if !crate::sketch_text::editing(app) || crate::sketch_text::waiting(app) {
             app.tool = Some(tool);
         }
         return;
@@ -1100,7 +1103,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             let d = (p1 - a).normalized().ok_or("the edge's end must differ from its middle")?;
             let corner = a + d * (p1 - a).len() + d.perp() * (p[2].0 - a).dot(d.perp());
             let anchor = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             json!({"anchor": anchor, "direction": [d.x, d.y], "corner": xy(&(corner, None))})
@@ -1111,7 +1114,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // body-vertex snap goes as itself, so the centre is held there. A second click
             // snapped to a point keeps the circle on that point (#3099).
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             let mut v = json!({"center": center, "radius": d(0, 1)});
@@ -1130,7 +1133,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // them with a Coincident the sketch shows (#7299); a midpoint, on-curve, crossing or
             // body-vertex snap goes as itself, so the centre is held there.
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             match crate::sketch_dims::locked_value(app, t, "Sweep") {
@@ -1157,7 +1160,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         // there (#4691, #15387); a snap to an existing point goes as its place, where `connect`
         // joins them.
         "sketch.point" => match &p[0].1 {
-            Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!({"point": id}),
+            Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!({"point": id}),
             _ => json!({"point": xy(&p[0])}),
         },
         _ => return Err(format!("drawing {} is not supported", t.cmd)),
@@ -1673,6 +1676,34 @@ fn held_link(
 /// `result` (#30210).
 pub(crate) fn result_note(reply: &Value) -> Option<&str> {
     reply["note"].as_str().or_else(|| reply["result"]["note"].as_str())
+}
+
+/// Whether the running tool takes a box or lasso drawn in the sketch: Fix/UnFix, whose picks are
+/// any number of points and curves (#11663). The other tools' picks have roles or an order.
+pub(crate) fn takes_box(app: &SolveApp) -> bool {
+    app.session.active_sketch.is_some() && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.fix")
+}
+
+/// Fix the points and curves of a box or lasso drawn while Fix/UnFix runs, in one step; when all
+/// of them are fixed already they are freed, as a click frees one. Its dimensions and constraint
+/// icons can't be fixed and are passed over. The tool goes on.
+pub(crate) fn fix_boxed(app: &mut SolveApp, boxed: &[solidcraft_engine::Sel]) {
+    use solidcraft_engine::Sel::{SketchCurve, SketchPoint};
+    let entities: Vec<&str> = boxed
+        .iter()
+        .filter_map(|sel| match sel {
+            SketchCurve { id, sketch: None } | SketchPoint { id } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    if entities.is_empty() {
+        return;
+    }
+    if let Ok(reply) = app.run("sketch.constraint.fix", json!({ "entities": entities }))
+        && let Some(note) = result_note(&reply)
+    {
+        app.set_status(note, false);
+    }
 }
 
 fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
