@@ -46961,12 +46961,14 @@ mod cut_cavity_tests {
         let pushed = |at| Openings { at, faces: &[], of: &whole.body, picked: false };
         // the open face stays where it is, every other one stands 2 mm out
         let beside = traced(joined([[[-2.0, -2.0, -2.0], [42.0, 32.0, 12.0]], [[-2.0, -2.0, 12.0], [20.0, 32.0, 22.0]]]));
-        let refused = cut_cavity(&beside, part(), &pushed(&[Vec3::new(20.0, 15.0, 15.0)]), 2.0, 5.0);
+        let side = [Vec3::new(20.0, 15.0, 15.0)];
+        let refused = cut_cavity(&beside, part(), &pushed(&side), 2.0, 5.0);
         let refused = refused.map(|(made, _)| kernel::measure(&made).unwrap().volume).unwrap_err().to_string();
         assert!(refused.contains("the wall beside it"), "{refused}");
 
         let above = traced(joined([[[-2.0, -2.0, -2.0], [42.0, 32.0, 12.0]], [[-2.0, -2.0, 12.0], [22.0, 32.0, 20.0]]]));
-        let (made, _) = cut_cavity(&above, part(), &pushed(&[Vec3::new(10.0, 15.0, 20.0)]), 2.0, 5.0).unwrap();
+        let top = [Vec3::new(10.0, 15.0, 20.0)];
+        let (made, _) = cut_cavity(&above, part(), &pushed(&top), 2.0, 5.0).unwrap();
         let (got, want) = (kernel::measure(&made).unwrap().volume, (44.0 * 14.0 + 24.0 * 8.0) * 34.0 - 18000.0);
         assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
     }
