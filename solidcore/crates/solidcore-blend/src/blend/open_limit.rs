@@ -280,7 +280,7 @@ fn polygons_of(
             reach,
         };
         if reach.is_some() {
-            blended.push(([v, w], line));
+            blended.push(Some(([v, w], line)));
         }
         // (a picked edge is known to be straight)
         whole = whole && (reach.is_some() || straight(k, b, e)?);
@@ -292,14 +292,11 @@ fn polygons_of(
         }
     }
     let mut out = Vec::new();
-    while let Some(first) = blended.pop() {
-        let ([mut start, mut end], line) = first;
+    while let Some(([mut start, mut end], line)) = blended.iter_mut().find_map(Option::take) {
         let mut run = vec![line];
-        while let Some(next) = blended
-            .iter()
-            .position(|(ends, _)| start != end && (ends.contains(&start) || ends.contains(&end)))
-        {
-            let ([v, w], line) = blended.swap_remove(next);
+        while let Some(([v, w], line)) = blended.iter_mut().find_map(|side| {
+            side.take_if(|(ends, _)| start != end && (ends.contains(&start) || ends.contains(&end)))
+        }) {
             run.push(line);
             match (v == start, w == start, v == end) {
                 (true, _, _) => start = w,

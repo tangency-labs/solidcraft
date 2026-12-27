@@ -89,8 +89,9 @@ enum OpenEnds {
     /// No: each end is a mitre of two, at a convex corner.
     No,
     /// Yes. The blend ends there as it does alone, on whatever stands there: the rib's end face, or
-    /// the wall it runs into.
-    Yes,
+    /// the wall it runs into. The size is the limit of a face taken whole with a side left sharp, or
+    /// near it; `too_large` as [`at_open_limit`]'s.
+    Yes { too_large: bool },
 }
 
 /// [`at_limit_apart`] for blends that take a face whole though some of its sides stay sharp
@@ -111,13 +112,28 @@ pub(super) fn at_open_limit(
     options: BlendOptions,
     too_large: bool,
 ) -> Result<Option<Vec<usize>>> {
-    let Some(&size) = each.first() else {
-        return Ok(None);
-    };
-    if each.iter().any(|&r| r != size) {
-        return Ok(None);
-    }
-    let limit = with_body("taken_whole_open_limit", body, |k, b| {
+    apart(
+        body,
+        order,
+        kind,
+        edges,
+        each,
+        options,
+        OpenEnds::Yes { too_large },
+    )
+}
+
+/// The size [`at_open_limit`] builds the blends of `size` at, `None` where it leaves them. `snapshot`
+/// is a copy: reading its limit opens it to change.
+fn open_size(
+    snapshot: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    size: f64,
+    too_large: bool,
+) -> Result<Option<f64>> {
+    let limit = with_body("taken_whole_open_limit", snapshot, |k, b| {
         let list = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let picked: Option<Vec<_>> = edges.iter().map(|&i| list.get(i).copied()).collect();
         match picked {
@@ -127,14 +143,12 @@ pub(super) fn at_open_limit(
             _ => Ok(None),
         }
     })?;
-    let size = match (limit, kind) {
-        (Some(OpenLimit::At(limit)), Blend::Round) => limit,
-        (Some(OpenLimit::At(_)), _) => size,
-        (Some(OpenLimit::Near), _) if !too_large => size,
-        _ => return Ok(None),
-    };
-    let each = vec![size; edges.len()];
-    apart(body, order, kind, edges, &each, options, OpenEnds::Yes)
+    Ok(match (limit, kind) {
+        (Some(OpenLimit::At(limit)), Blend::Round) => Some(limit),
+        (Some(OpenLimit::At(_)), _) => Some(size),
+        (Some(OpenLimit::Near), _) if !too_large => Some(size),
+        _ => None,
+    })
 }
 
 /// [`at_limit_apart`], with blends of open ends too as `open` says.
@@ -162,6 +176,16 @@ fn apart(
     } else {
         let (copy, seen) = body.copy_counted()?;
         (copy, None, seen)
+    };
+    let size = match open {
+        OpenEnds::No => size,
+        OpenEnds::Yes { too_large } => {
+            let order = copied_order.as_ref();
+            match open_size(&snapshot, order, kind, edges, size, too_large)? {
+                Some(size) => size,
+                None => return Ok(None),
+            }
+        }
     };
     let planned = with_body("taken_whole_at_limit", &snapshot, |k, b| {
         let edge_order = copied_order
@@ -205,7 +229,7 @@ fn apart(
                 };
                 let at = vertex::edges(b, v, None)?;
                 let picks = at.iter().filter(|x| picked.contains(x)).count();
-                if open == OpenEnds::Yes && picks == 1 {
+                if open != OpenEnds::No && picks == 1 {
                     continue;
                 }
                 if mitres && (at.len() != 3 || picks != 2) {
