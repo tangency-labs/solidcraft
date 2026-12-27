@@ -1643,6 +1643,22 @@ impl OffsetExecutive {
             } else {
                 tol
             };
+        // At a corner whose ends the trim chose (#41630), a face in the plane of `f` itself (a flat
+        // bottom split in two there) holds whatever `f` does: it says nothing about the segment,
+        // which may run along a round wall.
+        let of_f = if chord.is_some() && self.settled_corners.contains(&v0) {
+            Some(ext.is_planar(kernel, tol)?).filter(|found| found.is_planar)
+        } else {
+            None
+        };
+        let own_plane = |origin: Point3, normal: Vec3| {
+            of_f.as_ref().is_some_and(|own| {
+                own.normal
+                    .parallel_sense(normal, crate::geom::tol::ANG_TOL_DEG)
+                    .0
+                    && (own.point - origin).dot(normal).abs() <= tol
+            })
+        };
         for g in bp1::faces(b, None)? {
             if g == f {
                 continue;
@@ -1670,7 +1686,7 @@ impl OffsetExecutive {
             // and no section is sought. Any other plane is passed over.
             if chord.is_some() {
                 let off = |p: Point3| (p - origin).dot(normal).abs();
-                if off(from) > tol || off(to) > tol {
+                if off(from) > tol || off(to) > tol || own_plane(origin, normal) {
                     continue;
                 }
                 return Ok(None);

@@ -1633,6 +1633,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn settles_corners(&self) -> bool {
+        self.inner.settles_corners()
+    }
+
     fn note_settled_corner(&mut self, vertex: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
             self.inner.settled_corners.insert(v);

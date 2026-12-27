@@ -980,6 +980,12 @@ pub trait OffsetExecutive<O> {
     fn note_inverted_face(&mut self, offset_face: O) {
         let _ = offset_face;
     }
+    /// Not upstream (#41630): whether the edges at a corner of two walls on a tangent edge end by
+    /// the side the new corner lies on ([`OffsetGeometryCreation::end_beside_kept_tangent_edge`]);
+    /// `false` unless the adapter says so.
+    fn settles_corners(&self) -> bool {
+        false
+    }
     /// Not upstream (#41630): the ends of the edges at `vertex` of the original were read from
     /// the side its new corner lies on: no later step chooses them again.
     fn note_settled_corner(&mut self, vertex: O) {
@@ -6700,13 +6706,13 @@ impl OffsetGeometryCreation {
 
     /// Not upstream (#41630): the end on `curve`, the offset curve of `base_edge`, at `vertex`,
     /// where the vertex is a corner of two walls on a tangent edge between two faces that keep
-    /// their surfaces (a bottom that turns from flat to round where the front bends), and one
-    /// wall moved. The walls then meet beside the tangent edge, over one of its two faces, and the
-    /// tangent edge ends on one wall only: of the two places where the walls' new surfaces cross it, at
-    /// the first from its far end where the two faces' outline has an outward corner there, at
-    /// the last where it has an inward one. The new corner lies over the face beside the *other* wall. So the walls' edge
-    /// ends on that face, and that face's edge with the other wall ends on the wall the tangent
-    /// edge ends on.
+    /// their surfaces (a bottom that turns from flat to round where the front bends, or a flat one
+    /// split in two there), and one wall moved. The walls then meet beside the tangent edge, over
+    /// one of its two faces, and the tangent edge ends on one wall only: of the two places where
+    /// the walls' new surfaces cross it, at the first from its far end where the two faces' outline
+    /// has an outward corner there, at the last where it has an inward one. The new corner lies
+    /// over the face beside the *other* wall. So the walls' edge ends on that face, and that face's
+    /// edge with the other wall ends on the wall the tangent edge ends on.
     ///
     /// `None` for the edge that ends on the tangent edge itself
     /// ([`Self::end_on_kept_tangent_edge`]), at any other vertex, and where a crossing is
@@ -7413,7 +7419,7 @@ impl OffsetGeometryCreation {
             // Not upstream (#41630): where that edge's vertex is a corner of two walls and the
             // walls come to meet beside the edge, not on it, the other edges end by the side
             // the new corner lies on
-            if executive.is_local_operation() && !brep.edge_is_closed(base_edge)? {
+            if executive.settles_corners() && !brep.edge_is_closed(base_edge)? {
                 if let Some(param) = self.end_beside_kept_tangent_edge(
                     k,
                     brep,
@@ -9054,6 +9060,10 @@ impl OffsetGeometryCreation {
             // a fold there that is all but flat is not told as a crease, so that corner is cut as
             // upstream cuts it: this one has to be too, or the edge between them ends by both
             let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? else {
+                // (#41630) one on a tangent edge has no crease of its own to end this edge by
+                if Self::walls_on_tangent_edge(k, brep, executive, other, tan_tol_deg)?.is_some() {
+                    continue;
+                }
                 return Ok(None);
             };
             match Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? {

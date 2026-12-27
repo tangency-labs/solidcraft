@@ -10,7 +10,7 @@
 
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
-use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
+use solidcore_ops::{draft, offset_faces, session, Body, BooleanOp, CheckLevel};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// The solid over the polygon `points` of `plane`, from `start` to `end` along its normal.
@@ -287,4 +287,152 @@ fn a_wall_moves_over_a_bottom_that_turns_from_flat_to_round() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A body from x = -20 to 20 with its back at y = 30, whose front and bottom and top each change
+/// at x = 0. The front starts as y = 0 and goes on by `front`, up to (20, `end`); the bottom is
+/// z = 0 in two halves, the second level or an arc of radius 300 that rises; the top is z = 20
+/// before x = 0 and rises by `rise` x after it.
+fn over_a_split_bottom(front: Seg2, end: f64, round: bool, rise: f64) -> Body {
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    };
+    let extruded = |plane: &Plane, segs: Vec<Seg2>, from: f64, to: f64| {
+        let region = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        extrude_planar_regions(plane, &[region], from, to).unwrap()
+    };
+    let plan = vec![
+        line([-20.0, 0.0], [0.0, 0.0]),
+        front,
+        line([20.0, end], [20.0, 30.0]),
+        line([20.0, 30.0], [-20.0, 30.0]),
+        line([-20.0, 30.0], [-20.0, 0.0]),
+    ];
+    let turn = (30.0_f64 / 300.0).asin();
+    let lift = if round {
+        300.0 - 300.0 * turn.cos()
+    } else {
+        0.0
+    };
+    let second = if round {
+        Seg2::Arc {
+            center: Vec2::new(0.0, 300.0),
+            radius: 300.0,
+            start: -std::f64::consts::FRAC_PI_2,
+            sweep: turn,
+        }
+    } else {
+        line([0.0, 0.0], [30.0, 0.0])
+    };
+    let high = 20.0 + 30.0 * rise;
+    let mut side = vec![
+        line([-30.0, 0.0], [0.0, 0.0]),
+        second,
+        line([30.0, lift], [30.0, high]),
+    ];
+    if rise == 0.0 {
+        side.push(line([30.0, high], [-30.0, 20.0]));
+    } else {
+        side.push(line([30.0, high], [0.0, 20.0]));
+        side.push(line([0.0, 20.0], [-30.0, 20.0]));
+    }
+    side.push(line([-30.0, 20.0], [-30.0, 0.0]));
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    combine(
+        extruded(&Plane::XY, plan, -10.0, 60.0),
+        extruded(&upright, side, -60.0, 60.0),
+        BooleanOp::Intersect,
+    )
+}
+
+/// Moves the front of [`over_a_split_bottom`] before x = 0 out by 1, from the volume `before` to
+/// `after`.
+fn its_front_moves(b: &Body, before: f64, after: f64) {
+    is_right(b, before);
+    let order = b.to_record().unwrap().1;
+    let wall = b.face_at(&order, [-10.0, 0.0, 10.0], 1e-3).unwrap();
+    offset_faces(b, &order, &[wall.expect("a wall")], 1.0).unwrap();
+    is_right(b, after);
+}
+
+/// (tangency-labs/solidcraft#41630, bherbruck's part) A flat bottom split in two along x = 0, where
+/// a flat wall and an arc wall of radius 100 meet. The flat wall moves out by 1, so that the arc
+/// wall grows past its old end, along an arc: the bottom's other half lies in the same plane and
+/// had the straight line between that arc's ends taken for its foot, and the move refused.
+#[test]
+fn an_arc_wall_over_a_split_bottom_grows_past_its_old_end() {
+    // as the app has them: the arc wall is a cylinder, which runs on round its axis
+    let fixes = solidcore::kernel::UpstreamFixes::NAMES;
+    session::set_thread_fixes(fixes.iter().copied()).unwrap();
+    // the arc starts at the origin with slope 0.2
+    let (radius, slope) = (100.0_f64, 0.2_f64);
+    let long = (1.0 + slope * slope).sqrt();
+    let (cx, cy) = (-radius * slope / long, radius / long);
+    let front = |x: f64| cy - (radius * radius - (x - cx) * (x - cx)).sqrt();
+    let end = front(20.0);
+    let start = (-cy).atan2(-cx);
+    let arc = Seg2::Arc {
+        center: Vec2::new(cx, cy),
+        radius,
+        start,
+        sweep: (end - cy).atan2(20.0 - cx) - start,
+    };
+    // the area under the arc from x = `a` to 20
+    let under = |a: f64| {
+        let upto = |x: f64| {
+            let (u, s) = (x - cx, cy - front(x));
+            cy * x - (u * s + radius * radius * (u / radius).asin()) / 2.0
+        };
+        upto(20.0) - upto(a)
+    };
+    // the moved wall y = -1 meets the arc at x = c
+    let c = cx + (radius * radius - (cy + 1.0) * (cy + 1.0)).sqrt();
+    let before = 20.0 * (1200.0 - under(0.0));
+    let after = 20.0 * (1200.0 + (c + 20.0) - under(c));
+    assert!((after - 23_250.578).abs() < 0.001, "{after}");
+    its_front_moves(&over_a_split_bottom(arc, end, false, 0.0), before, after);
+}
+
+/// (tangency-labs/solidcraft#41630, bherbruck's part) The same with a wall that falls away by
+/// y = -0.2 x and a top that rises from a fold at x = 0. The new corner stands at x = 5, where the
+/// top has risen by 1: the fold runs on to the moved wall, over a round bottom and over a split flat
+/// one. The top had run on level to the corner, which left out a corner of 5 x 1 x 1.
+#[test]
+fn a_top_s_fold_runs_on_over_a_split_bottom() {
+    let front = Seg2::Line {
+        a: Vec2::new(0.0, 0.0),
+        b: Vec2::new(20.0, -4.0),
+    };
+    // depth times height: 30 x 20 before x = 0, (30 + 0.2 x) (20 + 0.2 x) after it, and the moved
+    // wall adds 1 x 20 before x = 0 and (1 - 0.2 x) (20 + 0.2 x) from there to x = 5
+    let whole = 12_000.0 + 12_000.0 + 10.0 * 200.0 + 0.04 * 8_000.0 / 3.0;
+    let added = 400.0 + 100.0 - 3.8 * 12.5 - 0.04 * 125.0 / 3.0;
+    // under the arc: 300 - s with s = sqrt(300^2 - x^2), whose integral is
+    // (x s + 300^2 asin(x / 300)) / 2 and that of x s is -s^3 / 3
+    let s = |x: f64| (90_000.0 - x * x).sqrt();
+    let (plain, first) = (
+        |x: f64| 300.0 * x - (x * s(x) + 90_000.0 * (x / 300.0).asin()) / 2.0,
+        |x: f64| 150.0 * x * x + (s(x).powi(3) - 27_000_000.0) / 3.0,
+    );
+    let taken = 30.0 * plain(20.0) + 0.2 * first(20.0);
+    let taken_more = plain(5.0) - 0.2 * first(5.0);
+    for round in [false, true] {
+        let (before, after) = if round {
+            (whole - taken, whole + added - taken - taken_more)
+        } else {
+            (whole, whole + added)
+        };
+        if round {
+            assert!((after - 26_410.717).abs() < 0.001, "{after}");
+        }
+        its_front_moves(&over_a_split_bottom(front, -4.0, round, 0.2), before, after);
+    }
 }
