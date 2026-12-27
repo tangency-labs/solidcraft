@@ -11590,8 +11590,7 @@ fn slanted_record(hole: &solidcore::blend::carried_face::Slanted) -> Slanted {
     }
 }
 
-/// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
-/// itself needs.
+/// `c` as the kernel's own, its face `face`.
 fn kernel_carried_face(
     c: &CarriedFace,
     face: FaceId,
@@ -11609,8 +11608,8 @@ fn kernel_carried_face(
         reach: c.reach,
         contact: c.contact,
         other_side: c.other_side,
-        other: None,
-        other_turns: None,
+        other: c.other,
+        other_turns: c.other_turns,
     }
 }
 

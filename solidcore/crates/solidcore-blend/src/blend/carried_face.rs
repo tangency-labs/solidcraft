@@ -1361,7 +1361,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             let mut sides = r.outer.segs.iter();
             sides.all(|s| mouth.holds(s.point_at(0.5)) == Some(true))
         };
-        if above.iter().flatten().any(within) {
+        if above.iter().flatten().any(within) || covered_at_other(k, b, c, &bore, shallow, tol)? {
             plain.push(mouth);
             continue;
         }
@@ -1461,7 +1461,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             match round_bore(k, b, c, &hole, depth, tol)? {
                 Some((d, _)) if is_square(d, up) => bores.push((at, hole)),
                 // (it comes out of what stands there somewhere else than it goes in)
-                Some((_, Some(bore))) => {
+                Some((_, Some(bore))) if !covered_at_other(k, b, c, &bore, shallow, tol)? => {
                     if let Some(foot) = feet.get(at) {
                         let mouth = left_turning(foot.clone())?;
                         out.slanted.push(Slanted { mouth, bore });
@@ -1480,9 +1480,14 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             if let Some((d, Some(bore))) = round_bore(k, b, c, &hole, depth, tol)? {
                 let back = depth / bore.steep;
                 let on = Point2::new(at.x + d.dot(c.along) * back, at.y + d.dot(c.across) * back);
-                if let Some(foot) = feet.iter().find(|foot| foot.holds(on) == Some(true)) {
-                    let mouth = left_turning(foot.clone())?;
-                    out.slanted.push(Slanted { mouth, bore });
+                let over = |(_, foot): &(usize, &Loop2)| foot.holds(on) == Some(true);
+                if let Some((at, foot)) = feet.iter().enumerate().find(over) {
+                    if covered_at_other(k, b, c, &bore, shallow, tol)? {
+                        left_open.push(at);
+                    } else {
+                        let mouth = left_turning(foot.clone())?;
+                        out.slanted.push(Slanted { mouth, bore });
+                    }
                     continue;
                 }
             }
@@ -1522,6 +1527,75 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         holes: Vec::new(),
     }));
     Ok(out)
+}
+
+/// Whether something stands in `bore`, or covers it in part, where it comes out of the other flat face
+/// beside the edge, read `just` in front of that face. A blend open all along the bore would be open
+/// over that too. (A bore that ends higher, in a boss on that face, is closed there from side to
+/// side: nothing of the blend is left out.)
+///
+/// # Errors
+/// A cancellation; where the body can't be read there, nothing is known to stand in the bore.
+fn covered_at_other(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    bore: &Bore,
+    just: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some([u, w]) = c.other else {
+        return Ok(false);
+    };
+    let normal = c.across * u + c.along.cross(c.across) * w;
+    let way = bore.x.cross(bore.y);
+    let nearer = -way.dot(normal);
+    if nearer < LEAST_STEEP {
+        return Ok(false);
+    }
+    let (at, y) = (c.origin + normal * just, normal.cross(c.along));
+    let front = Frame {
+        origin: [at.x, at.y, at.z],
+        x_axis: [c.along.x, c.along.y, c.along.z],
+        y_axis: [y.x, y.y, y.z],
+    };
+    let there = match plane_section_regions(k, b, &front, tol) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        read => read.unwrap_or_default(),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let along = |seg: &Seg2, i: usize| seg.point_at(i as f64 / FOOT_SAMPLES as f64);
+    // the bore's outline where it comes out
+    let mut points: Vec<Point2> = Vec::new();
+    for seg in &bore.outline.outer.segs {
+        points.extend((0..FOOT_SAMPLES).map(|i| {
+            let p = along(seg, i);
+            let p = bore.origin + bore.x * p.x + bore.y * p.y - at;
+            let p = p + way * (p.dot(normal) / nearer);
+            Point2::new(p.dot(c.along), p.dot(y))
+        }));
+    }
+    let ends = points.iter().zip(points.iter().cycle().skip(1));
+    let sides: Vec<(Point2, Point2)> = ends.map(|(&a, &b)| (a, b)).collect();
+    let outline = Loop2 {
+        segs: sides.iter().map(|&(a, b)| Seg2::Line { a, b }).collect(),
+    };
+    // (what lies along the bore's own wall is that wall)
+    let off_wall = WIDER * half_width(&outline);
+    let clear_of = |p: Point2, (a, b): (Point2, Point2)| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let long = dx * dx + dy * dy;
+        let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / long;
+        let t = if long > 0.0 { t.clamp(0.0, 1.0) } else { 0.0 };
+        p.distance(Point2::new(a.x + t * dx, a.y + t * dy)) > off_wall
+    };
+    let within =
+        |p: Point2| outline.holds(p) == Some(true) && sides.iter().all(|&side| clear_of(p, side));
+    Ok(there
+        .iter()
+        .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
+        .flat_map(|side| &side.segs)
+        .any(|seg| (0..FOOT_SAMPLES).any(|i| within(along(seg, i)))))
 }
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes

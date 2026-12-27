@@ -367,3 +367,31 @@ fn a_chamfer_over_a_pin_that_stands_in_a_hole_at_an_angle_builds() {
         assert!((added - want).abs() < 1e-5, "{lean}: {added} against {want}");
     }
 }
+
+/// A blind hole at an angle that runs on into a wall 9 high, under a chamfer of 14 that reaches past
+/// the wall's top. Alone it stays open along its own way, as with the chamfer made first. With a pin
+/// that stands in its mouth on the floor the chamfer is refused: cut along that way the opening would
+/// take out what belongs over the pin.
+#[test]
+fn a_hole_at_an_angle_from_the_floor_into_the_wall_is_not_cut_through_a_pin_in_it() {
+    let part = |chamfer_first: bool, pin: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -60, -22], "length": 100, "width": 72, "height": 22, "operation": "new", "body_name": "S"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 12, "height": 9, "operation": "join"}));
+        let chamfer = json!({"edges": [[3, 0, 0]], "distance": 14});
+        if chamfer_first {
+            run(&mut s, "solid.chamfer", chamfer.clone());
+        }
+        run(&mut s, "solid.cylinder", json!({"radius": 0.8, "height": 60, "base": [47, -1.85, -1], "axis": [0.15, 0.45, 1], "operation": "cut"}));
+        if pin {
+            run(&mut s, "solid.cylinder", json!({"radius": 0.45, "height": 1.3, "base": [47.15, -1.55, -1], "axis": [0, 0, 1], "operation": "join"}));
+        }
+        if !chamfer_first {
+            s.execute("solid.chamfer", &chamfer).ok()?;
+        }
+        Some(volume(&mut s))
+    };
+    let (made, want) = (part(false, false).unwrap(), part(true, false).unwrap());
+    assert!((made - want).abs() < 1e-5, "{made} against {want}");
+    assert!(part(false, true).is_none(), "built through the pin");
+}
