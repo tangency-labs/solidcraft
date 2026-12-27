@@ -192,8 +192,7 @@ impl Domain {
 /// Damped Gauss–Newton (Levenberg–Marquardt) for the parameters nearest to `p`, from `start`.
 /// Returns the parameters and their distance to `p`.
 fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f64; 2], f64)> {
-    // Damping is isotropic on the unit square. In native parameters a long knot
-    // interval makes even the minimum damping dominate that direction's derivative.
+    // Measure steps in fractions of the knot intervals.
     let [du, dv] = s.spline_spans();
     let mut uv = dom.clamp(start);
     let (mut q, mut su, mut sv) = s.derivs(uv[0], uv[1])?;
@@ -208,7 +207,11 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         if !(scale > 0.0) || !scale.is_finite() {
             break;
         }
-        let (a2, c2) = (a + lambda * scale, c + lambda * scale);
+        // Marquardt scaling damps each direction by its own squared speed.
+        // A zero column contributes no step, but still needs a positive pivot
+        // so the other direction can move at a pole.
+        let damp = |x: f64| x + lambda * if x > 0.0 { x } else { scale };
+        let (a2, c2) = (damp(a), damp(c));
         let det = a2 * c2 - b * b;
         if !(det.abs() > 0.0) {
             break;
@@ -571,6 +574,25 @@ mod tests {
             ],
             swap: false,
         }
+    }
+
+    #[test]
+    fn projection_can_leave_a_pole_along_the_nonzero_tangent() {
+        // S = (uv, v, 0). At v = 0 the u column vanishes.
+        let s = EvalSurface::nurbs(
+            [1, 1],
+            [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+            [2, 2],
+            vec![
+                [0., 0., 0., 1.],
+                [0., 0., 0., 1.],
+                [0., 1., 0., 1.],
+                [1., 1., 0., 1.],
+            ],
+        );
+        let p = Vec3::new(0.25, 0.5, 0.);
+        let (_, distance) = newton(&s, &domain(&s), p, [0.5, 0.]).unwrap();
+        assert!(distance < 1e-12);
     }
 
     #[test]

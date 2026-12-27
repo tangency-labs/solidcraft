@@ -927,6 +927,103 @@ fn bilinear_nurbs_patch_and_derivatives() {
     assert!(close(dv, Vec3::new(0.0, 1.0, 0.5), 1e-12), "{dv:?}");
 }
 
+fn check_positive_z_normals(points: Vec<Vec<[f64; 3]>>, uv: [f64; 2]) {
+    let surface = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points,
+    };
+    let eval = SurfaceEval::new(&surface).unwrap();
+    let SurfaceEval::Eval(spline, _) = &eval else {
+        unreachable!()
+    };
+    let domain = [[0., 1.]; 2];
+    let query = query::Query::new(query::Record {
+        edges: vec![],
+        faces: vec![query::Face {
+            parameters: Some(surface),
+            surface: None,
+            deviation: Some(0.),
+            domain,
+            forward: Some(true),
+            loops: vec![],
+        }],
+    });
+    let (_, n) = spline.eval(uv[0], uv[1]).unwrap();
+    assert!(close(n, Vec3::Z, 1e-12), "{n:?}");
+    assert!(close(query.face_normal(0, uv).unwrap(), Vec3::Z, 1e-12));
+    assert_eq!(eval.opposed_to(domain, &eval, domain), Some(false));
+}
+
+#[test]
+fn translated_sheet_keeps_its_normal_just_inside_the_upper_pole() {
+    // S_u × S_v = 28(1-v) Z, positive all the way to the tip.
+    let z = 268_435_456.;
+    check_positive_z_normals(
+        vec![
+            vec![[0., 0., z], [0., 7., z]],
+            vec![[4., 0., z], [0., 7., z]],
+        ],
+        [0.5, 1. - det::powi(2., -20)],
+    );
+}
+
+#[test]
+fn sheared_sheet_keeps_its_regular_normal() {
+    for rise in [1e-5, 5e-5] {
+        // S_u × S_v = 1e6 * rise * Z even though the angle is tiny.
+        check_positive_z_normals(
+            vec![
+                vec![[0., 0., 0.], [1e6, rise, 0.]],
+                vec![[1e6, 0., 0.], [2e6, rise, 0.]],
+            ],
+            [0.5, 0.5],
+        );
+    }
+}
+
+#[test]
+fn projection_resolves_the_short_axis_of_an_anisotropic_sheet() {
+    let (u, v) = (1e5, 0.001);
+    let s = EvalSurface::nurbs(
+        [1, 1],
+        [vec![0., 0., u, u], vec![0., 0., v, v]],
+        [2, 2],
+        vec![
+            [0., 0., 0., 1.],
+            [u, 0., 0., 1.],
+            [0., v, 0., 1.],
+            [u, v, 0., 1.],
+        ],
+    );
+    let p = Vec3::new(50_000., 0.0001, 0.);
+    let [a, b] = uv::project(&s, &uv::domain(&s), p, None, 1e-6).unwrap();
+    assert!(Vec3::new(a, b, 0.).dist(p) <= 1e-6);
+}
+
+#[test]
+fn a_short_span_amplifies_rounding_in_a_collapsed_row() {
+    // The middle apex control differs by one ulp. On this short interval
+    // its apparent u speed at the corner is 2 * ulp(z) / h = 2^-11.
+    let z = 1_048_576_f64;
+    let h = det::powi(2., -20);
+    let s = EvalSurface::nurbs(
+        [2, 1],
+        [vec![0., 0., 0., h, h, h], vec![0., 0., 1., 1.]],
+        [3, 2],
+        vec![
+            [0., 0., z, 1.],
+            [2., 0., z, 1.],
+            [4., 0., z, 1.],
+            [0., 7., z, 1.],
+            [0., 7., z.next_up(), 1.],
+            [0., 7., z, 1.],
+        ],
+    );
+    let (_, n) = s.eval(0., 1.).unwrap();
+    assert!(close(n, Vec3::Z, 1e-9), "{n:?}");
+}
+
 #[test]
 fn spline_surface_normal_on_long_intervals_including_a_pole() {
     // S = (0, 4s, 7t(1-s)) with s = u/U, t = v/V. The +X normal

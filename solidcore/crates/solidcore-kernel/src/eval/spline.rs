@@ -19,7 +19,7 @@ use crate::math::{det3, Vec3};
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
-use crate::nurbs::srf_basic::Surface as NlSurface;
+use crate::nurbs::srf_basic::{NetSide, Surface as NlSurface};
 use crate::nurbs::srf_nurb::EuclidNet;
 
 /// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
@@ -631,26 +631,50 @@ impl EvalSurface {
         let unevaluable = || EvalError::Unevaluable(format!("the surface at ({u}, {v})"));
         let (p, du, dv) = self.derivs(u, v).ok_or_else(unevaluable)?;
         let [u_span, v_span] = self.spline_spans().map(|span| span.max(1.0));
-        // Summing weighted points can leave a small residual along a pole,
-        // especially far from the origin. Before amplifying it, check the
-        // iso-line itself. A small but regular tangent must survive.
+        // At a collapsed boundary, summing weighted points can leave a small
+        // residual. Inside the domain the rounding bound on a translated
+        // iso-line can hide real motion, so keep the actual tangent there.
         let limit = crate::surface::surface::p2::derivative_limit(p);
-        let tangent = |d, t: Vec3, span| {
-            if matches!(self, Self::Nurbs(_))
-                && t.len2() <= limit * limit
-                && matches!(super::collapse::collapsed(self, [u, v], d, 0.0), Ok(true))
-            {
-                Vec3::ZERO
+        let at_pole = |d, across, t: Vec3, min, max| {
+            let Self::Nurbs(net) = self else {
+                return false;
+            };
+            let Some((lo, hi)) = self.interval(1 - d) else {
+                return false;
+            };
+            let side = if across == lo {
+                min
+            } else if across == hi {
+                max
             } else {
-                t * span
+                return false;
+            };
+            if t.len2() < limit * limit {
+                matches!(super::collapse::collapsed(self, [u, v], d, 0.0), Ok(true))
+            } else {
+                net.nl_surface().is_some_and(|s| s.rounded_pole(side, true))
             }
         };
-        let (du, dv) = (tangent(0, du, u_span), tangent(1, dv, v_span));
+        let du = if at_pole(0, v, du, NetSide::VMin, NetSide::VMax) {
+            Vec3::ZERO
+        } else {
+            du * u_span
+        };
+        let dv = if at_pole(1, u, dv, NetSide::UMin, NetSide::UMax) {
+            Vec3::ZERO
+        } else {
+            dv * v_span
+        };
         let n = self.oriented(du.cross(dv));
-        if let Some(n) = n
-            .normalized()
-            .filter(|_| n.len2() > 1e-20 * (du.len2() * dv.len2()).max(1e-300))
-        {
+        // A shear can make the angle arbitrarily small on a regular spline.
+        // Once pole residuals are removed, only a zero cross product is singular.
+        let normal = match self {
+            Self::Nurbs(_) => n.length_and_unit().map(|(_, unit)| unit),
+            _ => n
+                .normalized()
+                .filter(|_| n.len2() > 1e-20 * (du.len2() * dv.len2()).max(1e-300)),
+        };
+        if let Some(n) = normal {
             return Ok((p, n));
         }
         // The limit at the pole, by NLib's rule (N_SrfEvalPtNormalAtPole): where S_u vanishes,

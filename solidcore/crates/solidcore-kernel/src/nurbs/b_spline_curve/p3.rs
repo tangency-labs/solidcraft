@@ -2710,8 +2710,17 @@ impl BSplineCurve {
                 let (Some(p), Some(q)) = (image(a)?, image(b)?) else {
                     return Ok(true);
                 };
+                if !p
+                    .to_array()
+                    .into_iter()
+                    .chain(q.to_array())
+                    .all(f64::is_finite)
+                {
+                    return Ok(true);
+                }
                 let zero = EFF_ZERO * (1.0 + p.max_dimension().max(q.max_dimension()));
-                Ok(is_zero_to_tol(p.distance(q), zero))
+                let distance = p.distance(q);
+                Ok(!distance.is_finite() || !zero.is_finite() || is_zero_to_tol(distance, zero))
             };
 
             // check for start ControlPoint coincidence
@@ -4406,6 +4415,20 @@ mod tests {
         };
         assert_eq!(runs(true), 0);
         assert_eq!(runs(false), 2);
+    }
+
+    #[test]
+    fn non_finite_trim_images_keep_both_endpoint_findings() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let row = |x| vec![CPoint::new(x, 0., 0., NOW), CPoint::new(x, 1., 0., NOW)];
+        let knots = vec![0., 0., 1., 1.];
+        let net = NlSurface::new(vec![row(0.), row(f64::NAN)], 1, 1, knots.clone(), knots).unwrap();
+        let face = Surface::from(BSplineSurface::from_nurb(net, false));
+        let trim = uv_bezier(&[[1., 0.], [1., 0.], [1., 1.], [1., 1.]]);
+        let idx = failed_tests(&Kernel::default(), &trim, Some(&face));
+        assert!(idx.contains(&3) && idx.contains(&4), "{idx:?}");
     }
 
     #[test]
