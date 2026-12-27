@@ -4443,3 +4443,150 @@ fn an_inside_corner_s_round_leaves_a_duct_between_its_foot_chamfers_open() {
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
+
+/// The radius-3 section is a 3-by-3 square less a quarter disk:
+/// `A = 9 (1 - pi/4)`, `M = integral x dA = integral y dA = 27 (5/6 - pi/4)`.
+/// Above the plane `z = y + 1` the addition is `11 A - M`. Continuing both feet gives
+/// `min(y + 1, x + 1 - d)`, so add `C(d) = integral max(d + y - x, 0) dA`, and the
+/// tetrahedron `d^3/6` behind the selected edge. Integration along `x = y + t` gives
+/// `C(d) + d^3/6 = 27/2 - 9 sqrt(2) + d A/2 + 3 d^2/2 + d^3/12 - I`, where
+/// `I = integral_0^d (d-t) sqrt(4.5-t^2/4) dt`. Its antiderivative is evaluated below.
+/// The slot removes `2 integral_1.5^3 (3 - sqrt(9-(3-y)^2)) dy`, namely
+/// `9 - 9 sqrt(3)/4 - 3 pi/2`. Thus unlike feet add `20.544303243` cubic millimetres;
+/// equal feet add `20.332913471`. These values come from the planes and cylinder alone.
+/// Before rounding, the L is `8400`; the two feet remove `15 + 15 b^2` along their
+/// 30 mm walls and `integral_0^b integral_0^1 min(u,v) dv du = b^2/2 - b^3/6`
+/// at the corner, where `b = 1 - d`. The slot removes another `10 * 3 * 2 = 60`.
+fn slotted_corner_round_volume(delta: f64) -> f64 {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let area = 9.0 * (1.0 - quarter);
+    let moment = 27.0 * (5.0 / 6.0 - quarter);
+    let a = 3.0 / 2.0_f64.sqrt();
+    let b = (a * a - delta * delta / 4.0).sqrt();
+    let integral = delta * (delta * b / 2.0 + a * a * (delta / (2.0 * a)).asin())
+        - 4.0 * (a.powi(3) - b.powi(3)) / 3.0;
+    let foot = 13.5 - 9.0 * 2.0_f64.sqrt()
+        + delta * area / 2.0
+        + 1.5 * delta * delta
+        + delta.powi(3) / 12.0
+        - integral;
+    let slot = 9.0 - 9.0 * 3.0_f64.sqrt() / 4.0 - 1.5 * std::f64::consts::PI;
+    11.0 * area - moment + foot - slot
+}
+
+/// The report's box/cut/chamfer sequence, then a slot across either wall. The x/y reflection
+/// exchanges both walls and their feet; the turn also reverses the selected edge's direction.
+/// Each call pairs the failing unlike feet with the already working equal-foot neighbor.
+/// Before the fix the shared trim treats the slot's roof and floor as independent cliffs:
+/// below 4 it deletes the round for lying past the roof, above 6 for lying past the floor.
+fn check_slotted_corner_round(mirror: bool, turn: bool) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, PointClass, Turn};
+
+    all_fixes();
+    for lower in [0.8_f64, 1.0] {
+        for swapped in [false, true] {
+            let mut b = boolean(
+                make_box([-10.0, -10.0, 0.0], [40.0, 40.0, 12.0]).unwrap(),
+                make_box([0.0, 0.0, -1.0], [31.0, 31.0, 14.0]).unwrap(),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            for (at, distance) in [([15.0, 0.0, 0.0], 1.0), ([0.0, 15.0, 0.0], lower)] {
+                blend(
+                    &b,
+                    Blend::Chamfer,
+                    &[edge_at(&b, at)],
+                    &[distance],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+            }
+            let (corner, size) = if swapped {
+                ([1.5, -11.0, 4.0], [3.0, 12.0, 2.0])
+            } else {
+                ([-11.0, 1.5, 4.0], [12.0, 3.0, 2.0])
+            };
+            b = boolean(b, make_box(corner, size).unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            if mirror {
+                b.transform(&[
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+            }
+            if turn {
+                b.transform(&[
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, -1.0, 12.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            let want_before = 8340.0 - 15.0 - 15.5 * lower * lower + lower.powi(3) / 6.0;
+            assert!(
+                (before - want_before).abs() < 1e-6,
+                "{before} vs {want_before}"
+            );
+            blend_with(
+                &b,
+                Blend::Round,
+                &[edge_at(&b, [0.0, 0.0, 7.0])],
+                &[3.0],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    turn: Turn::Auto,
+                    ..BlendOptions::default()
+                },
+            )
+            .unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "{lower} {swapped} {mirror} {turn}: {report}"
+            );
+            let added = b.volume(1e-12).unwrap() - before;
+            let want = slotted_corner_round_volume(1.0 - lower);
+            assert!((added - want).abs() < 1e-6, "{added} vs {want}");
+            // The slot remains open through the added band. Beside it, between the same
+            // floor and roof planes, the round remains material; below and above it too.
+            let map = |mut p: [f64; 3]| {
+                if swapped != mirror {
+                    p = [p[1], p[0], p[2]];
+                }
+                if turn {
+                    p = [-p[0], p[1], 12.0 - p[2]];
+                }
+                p
+            };
+            assert_eq!(
+                b.classify_point(map([0.1, 2.0, 5.0])).unwrap(),
+                PointClass::Outside
+            );
+            for p in [[0.1, 1.0, 5.0], [0.1, 2.0, 3.5], [0.1, 2.0, 6.5]] {
+                assert_eq!(b.classify_point(map(p)).unwrap(), PointClass::Inside);
+            }
+        }
+    }
+}
+
+/// Unlike feet and the equal-foot neighbor keep the slot open and the surrounding round.
+#[test]
+fn an_inside_corner_round_keeps_a_slot_above_unlike_feet() {
+    check_slotted_corner_round(false, false);
+}
+
+/// Reflection and a half-turn keep the same volumes and reverse neither trim decision.
+#[test]
+fn a_turned_mirrored_inside_corner_round_keeps_a_slot_above_unlike_feet() {
+    check_slotted_corner_round(true, true);
+}
