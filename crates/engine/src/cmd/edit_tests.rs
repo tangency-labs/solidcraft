@@ -7632,6 +7632,30 @@ fn moving_a_body_aside_leaves_driven_parts_where_they_are() {
     }
 }
 
+/// A saved section on a face of the body that moves aside stays where the design has it, though
+/// the face is found again where the history is rolled to.
+#[test]
+fn moving_a_body_aside_leaves_a_saved_section_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+    small_box(&mut s, "Base", 0.0);
+    let size = json!({"length": 15, "width": 10, "height": "h", "corner": [10, 0, 0], "operation": "new", "body_name": "Rib"});
+    run(&mut s, "solid.box", size);
+    steel_without_mass(&mut s, "Rib");
+    for face in 0..6 {
+        let follow = json!({"follow": {"body": "Rib", "face": face}, "save": format!("S{face}")});
+        run(&mut s, "inspect.section", follow);
+    }
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Rib"], "operation": "join"}));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "30 mm"}));
+    let planes = |s: &Session| -> Vec<_> { s.doc.saved_sections.iter().flat_map(|x| &x.planes).map(|p| (p.origin, p.normal)).collect() };
+    let before = planes(&s);
+    assert_eq!(before.len(), 6);
+    assert_eq!(small_box(&mut s, "Rib", 60.0)["created_bodies"], json!(["Rib"]));
+    assert_eq!(weighed(&mut s, "Rib").0, "Default");
+    assert_eq!(planes(&s), before);
+}
+
 /// Several bodies renamed at once: they pass over a name whose body can't move aside, and take it
 /// where it can.
 #[test]

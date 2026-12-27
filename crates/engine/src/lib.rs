@@ -2506,44 +2506,6 @@ fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
     a == *b
 }
 
-/// Give `doc`, the same design as `source` after its history marker was rolled, the positions
-/// `source` has: rolling the marker solves the joints and stores the result.
-pub(crate) fn keep_solved_positions(doc: &mut Document, source: &Document) {
-    // Rolling the marker solves the joints again and stores where that puts each occurrence...
-    if doc.occurrences.len() == source.occurrences.len() {
-        for e in &mut doc.occurrences {
-            if let Some(s) = source.occurrences.iter().find(|s| s.id == e.id) {
-                e.transform = s.transform;
-                e.base_transform = s.base_transform;
-                e.expressed_moves.clone_from(&s.expressed_moves);
-            }
-        }
-    }
-    // ...and stores the solved degrees of freedom, offsets, and angles of matching joints...
-    if doc.assembly.joints.len() == source.assembly.joints.len() {
-        for e in &mut doc.assembly.joints {
-            if let Some(s) = source.assembly.joints.iter().find(|s| s.id == e.id) {
-                e.values.clone_from(&s.values);
-                e.captured.clone_from(&s.captured);
-                e.exprs.values.clone_from(&s.exprs.values);
-                e.base_values.clone_from(&s.base_values);
-                e.base_exprs.clone_from(&s.base_exprs);
-                e.offset = s.offset;
-                e.angle = s.angle;
-            }
-        }
-    }
-    // ...and works out each coupled joint's ratio and lift from the faces at that marker.
-    if doc.assembly.links.len() == source.assembly.links.len() {
-        for e in &mut doc.assembly.links {
-            if let Some(s) = source.assembly.links.iter().find(|s| (s.a, s.ia, s.b, s.ib) == (e.a, e.ia, e.b, e.ib)) {
-                e.ratio = s.ratio;
-                e.lift.clone_from(&s.lift);
-            }
-        }
-    }
-}
-
 impl Session {
     /// Where the component being worked in went since `from`, as the undo step of what did it keeps it.
     fn active_switch_since(&self, from: &ActiveComponent) -> Option<ActiveSwitch> {
@@ -8160,7 +8122,39 @@ impl Session {
         // The id counter is no model input: opening the editor right after an undo raises it
         // past the ids the session gave out (#28014).
         expected.next_id = source.doc.next_id;
-        keep_solved_positions(&mut expected, &source.doc);
+        // Rolling the marker solves the joints again and stores where that puts each occurrence...
+        if expected.occurrences.len() == source.doc.occurrences.len() {
+            for e in &mut expected.occurrences {
+                if let Some(s) = source.doc.occurrences.iter().find(|s| s.id == e.id) {
+                    e.transform = s.transform;
+                    e.base_transform = s.base_transform;
+                    e.expressed_moves.clone_from(&s.expressed_moves);
+                }
+            }
+        }
+        // ...and stores the solved degrees of freedom, offsets, and angles of matching joints...
+        if expected.assembly.joints.len() == source.doc.assembly.joints.len() {
+            for e in &mut expected.assembly.joints {
+                if let Some(s) = source.doc.assembly.joints.iter().find(|s| s.id == e.id) {
+                    e.values.clone_from(&s.values);
+                    e.captured.clone_from(&s.captured);
+                    e.exprs.values.clone_from(&s.exprs.values);
+                    e.base_values.clone_from(&s.base_values);
+                    e.base_exprs.clone_from(&s.base_exprs);
+                    e.offset = s.offset;
+                    e.angle = s.angle;
+                }
+            }
+        }
+        // ...and works out each coupled joint's ratio and lift from the faces at that marker.
+        if expected.assembly.links.len() == source.doc.assembly.links.len() {
+            for e in &mut expected.assembly.links {
+                if let Some(s) = source.doc.assembly.links.iter().find(|s| (s.a, s.ia, s.b, s.ib) == (e.a, e.ia, e.b, e.ib)) {
+                    e.ratio = s.ratio;
+                    e.lift.clone_from(&s.lift);
+                }
+            }
+        }
         if expected != *source.doc {
             return Err(EngineError::Other("the original editor model does not match its source design".into()));
         }

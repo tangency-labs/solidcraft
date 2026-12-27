@@ -3685,8 +3685,9 @@ pub(super) fn move_recorded_body_aside(s: &mut Session, cmd: &str, name: &str, s
 /// ([`removed_body_new_name`]), as [`move_removed_body_aside`] says. False, and nothing changed,
 /// when it can't move.
 ///
-/// The history is rolled on a copy and only the names are taken over: rolling it solves the joints
-/// again, and in the design itself parts driven past a captured position went back to it.
+/// The history is rolled on a copy, and what is renamed there is the design as it was: rolling it
+/// solves the joints and places the saved sections again, and in the design itself parts driven
+/// past a captured position went back to it.
 fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &[String]) -> bool {
     let mut copy = s.scratch();
     // Every feature built, those past the marker too, to see every body that ever has the name;
@@ -3695,13 +3696,15 @@ fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &
     copy.settle_feature_checks(true);
     let Some(free) = removed_body_new_name(&copy, name, at, sources) else { return false };
     set_marker(&mut copy, Some(at));
+    let before = s.doc.clone();
+    let rolled = copy.doc_mut();
+    *rolled = (*before).clone();
+    rolled.marker = Some(at);
     if rename_one(&mut copy, cmd, name, &free, false).is_err() {
         return false;
     }
-    let before = s.doc.clone();
     let mut renamed = (*copy.doc).clone();
     renamed.marker = before.marker;
-    crate::keep_solved_positions(&mut renamed, &before);
     let (selection, visibility) = (s.selection.clone(), s.visibility.clone());
     *s.doc_mut() = renamed;
     s.refresh_from(&before, false);
