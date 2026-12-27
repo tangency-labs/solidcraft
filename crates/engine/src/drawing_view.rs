@@ -124,7 +124,7 @@ pub enum Unmeasured {
 }
 
 /// Why a choice of occurrences that draws nothing is refused.
-pub const NOTHING_CHOSEN: &str = "the source and hide leave no bodies to draw";
+pub const NOTHING_CHOSEN: &str = "a view must show at least one body";
 
 impl Unmeasured {
     /// Its name in replies.

@@ -202,6 +202,14 @@ fn open_a_drawing(app: &mut SolveApp) {
     open_drawing(app, id);
 }
 
+/// Says on the status line why command `id` was refused: the tool's name, then the reason, with
+/// the command's own words ("invalid parameters for `...`") taken off, as the rest of the app says
+/// it (#40129). Every drawing tool's refusal goes through here; an error that doesn't come from a
+/// command, such as a line not found under the pointer, is shown as it is.
+pub(crate) fn say_refused(app: &mut SolveApp, id: &str, error: &str) {
+    app.set_status(crate::friendly_error(id, error), true);
+}
+
 /// Opens the design's drawing `id` on its first sheet, fitted, in place of the one open: the
 /// drawing picker's choice, and the drawing beside a deleted one. The panels and picks of the
 /// drawing left go with it.
@@ -218,7 +226,7 @@ pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
             app.session.selection.retain(|item| !matches!(item, solidcraft_engine::Sel::Drawing { drawing, .. } if *drawing != id));
             crate::drawing_sheet_page::fit(app);
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => say_refused(app, "drawing.open", &error),
     }
 }
 
@@ -256,7 +264,7 @@ pub(crate) fn new_drawing(app: &mut SolveApp) {
         }
         Err(error) => {
             app.drawing_workspace.return_to = None;
-            app.set_status(error, true);
+            say_refused(app, "drawing.close", &error);
         }
     }
 }
@@ -517,7 +525,7 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     let encode = solidcraft_engine::doc::ids::encode;
     if id == "drawing.view.flat_pattern" {
         if let Err(why) = app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
-            app.set_status(why, true);
+            say_refused(app, "drawing.view.flat", &why);
         }
         return;
     }
@@ -532,7 +540,7 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
                 let text = tr!(app, "ui.drawing_ribbon.model_dimensions_added", added = &count("added"), skipped = &count("skipped"));
                 app.set_status(text, false);
             }
-            Err(why) => app.set_status(why, true),
+            Err(why) => say_refused(app, "drawing.dimension.from_model", &why),
         }
         return;
     }
@@ -540,13 +548,13 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
         app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
         return;
     };
-    let reply = match id {
+    let (command, params) = match id {
         "drawing.check.planned" => return crate::drawing_check_job::start(app),
-        "drawing.update.planned" => app.run("drawing.update", serde_json::json!({})),
-        _ => app.run("drawing.table.add", serde_json::json!({"sheet": encode(sheet), "kind": "revision"})),
+        "drawing.update.planned" => ("drawing.update", serde_json::json!({})),
+        _ => ("drawing.table.add", serde_json::json!({"sheet": encode(sheet), "kind": "revision"})),
     };
-    if let Err(why) = reply {
-        app.set_status(why, true);
+    if let Err(why) = app.run(command, params) {
+        say_refused(app, command, &why);
     }
 }
 
@@ -688,7 +696,7 @@ fn prepare_editor_with(app: &mut SolveApp, command: &str, params: &serde_json::V
             true
         }
         Err(error) => {
-            app.set_status(error, true);
+            say_refused(app, command, &error);
             false
         }
     }
@@ -706,7 +714,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
     if id == "select.all" && active(app) && app.session.open_drawing.is_some() {
         let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
         if let Err(error) = app.run("select.all", serde_json::json!({"sheet": sheet})) {
-            app.set_status(error, true);
+            say_refused(app, "select.all", &error);
         }
         return true;
     }
@@ -716,7 +724,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
         let first = crate::revision_dialog::first_row(app);
         if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet, "first": first})) {
-            app.set_status(error, true);
+            say_refused(app, id, &error);
         }
         return true;
     }
@@ -738,7 +746,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
             None => serde_json::json!({}),
         };
         if let Err(error) = app.run(id, params) {
-            app.set_status(error, true);
+            say_refused(app, id, &error);
         }
         return true;
     }
@@ -866,7 +874,7 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
     hidden.push(body);
     app.run("drawing.view.edit", serde_json::json!({"view": solidcraft_engine::doc::ids::encode(view), "set": {"hide_bodies": hidden}}))
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| crate::friendly_error("drawing.view.edit", &error))
 }
 
 /// Edit View on view `view`, its Name field ready to type in (#24734). A detail view's card has no
@@ -1341,7 +1349,7 @@ fn step_order(drawing: &solidcraft_engine::doc::drawing::Drawing, sheet: u64, st
 pub(crate) fn reorder_sheets(app: &mut SolveApp, order: &[u64]) {
     let sheets: Vec<String> = order.iter().copied().map(solidcraft_engine::doc::ids::encode).collect();
     if let Err(error) = app.run("drawing.sheet.reorder", serde_json::json!({ "sheets": sheets })) {
-        app.set_status(error, true);
+        say_refused(app, "drawing.sheet.reorder", &error);
     }
 }
 
@@ -1763,7 +1771,7 @@ fn show_delete_sheet(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
             Ok(_) => {}
-            Err(error) => app.set_status(error, true),
+            Err(error) => say_refused(app, command, &error),
         }
     } else if !closed && answer != ui_kit::Action::Cancel {
         app.drawing_workspace.delete = Some(pending);
@@ -1973,6 +1981,59 @@ mod typed_number_tests;
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+
+    /// A drawing tool's refused command goes on the status line through [`say_refused`], with the
+    /// tool's name in front and the command's own words ("invalid parameters for `...`") taken off,
+    /// never as the engine wrote it (#40129). Read from the code: after each command run, an
+    /// `Err(x)` within that statement must not reach `set_status(x` as it is.
+    #[test]
+    fn a_refused_drawing_command_is_never_shown_raw() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("drawing_workspace.rs")];
+        let mut more: Vec<_> = std::fs::read_dir(src.join("drawing_workspace")).unwrap().map(|entry| entry.unwrap().path()).collect();
+        more.sort();
+        files.extend(more.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "rs")));
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let mut raw = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            let lines: Vec<&str> = text.lines().take_while(|line| !line.starts_with("#[cfg(test)]")).collect();
+            for (at, line) in lines.iter().enumerate().filter(|(_, line)| line.contains("app.run(") || line.trim_start().starts_with(".run(")) {
+                let base = indent(line);
+                let mut statement = vec![(at, *line)];
+                for (next, text) in lines.iter().enumerate().skip(at + 1) {
+                    if text.trim().is_empty() || text.trim() == "{" || indent(text) > base {
+                        statement.push((next, text));
+                        continue;
+                    }
+                    if indent(text) == base && text.trim_start().starts_with('}') {
+                        statement.push((next, text));
+                    }
+                    break;
+                }
+                // The command's own `Err(x)`: on the line that runs it, or an arm of the match on it.
+                for (from, (_, text)) in statement.iter().enumerate() {
+                    let trimmed = text.trim_start();
+                    if !(text.contains("run(") || trimmed.starts_with("Err(")) {
+                        continue;
+                    }
+                    let Some(name) = text.split("Err(").nth(1).and_then(|rest| rest.split(')').next()).filter(|name| !name.is_empty()) else {
+                        continue;
+                    };
+                    // What that error reaches: the rest of its line and the lines inside it.
+                    let depth = indent(text).saturating_sub(if trimmed.starts_with("&&") { 4 } else { 0 });
+                    let reached = statement[from + 1..].iter().take_while(|(_, text)| text.trim() == "{" || indent(text) > depth);
+                    for (line, text) in std::iter::once(&statement[from]).chain(reached) {
+                        if text.contains(&format!("set_status({name},")) || text.contains(&format!("set_status({name}.clone(),")) {
+                            raw.push(format!("{}:{}: {}", file.display(), line + 1, text.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        raw.dedup();
+        assert!(raw.is_empty(), "refusals shown as the engine wrote them; use say_refused:\n{}", raw.join("\n"));
+    }
 
     /// A key bound to a command the sheet has runs it on the sheet, as in the model: Design
     /// Properties on a plain key, the Bill of Materials on a Ctrl chord. A model command's key
@@ -2987,6 +3048,38 @@ mod tests {
             h.app.run("edit.undo", serde_json::json!({})).unwrap();
             assert_eq!(native_break_count(&h, view), 1, "one undo removes the last pair");
         }
+    }
+
+    /// Break View on a view with a centre mark is refused: no break is made, and the status names
+    /// the tool and says what to do in plain words, not the command's own (#40129).
+    #[test]
+    fn a_refused_break_names_the_tool_in_plain_words() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.drawing_sheets_visibility = "multiple".into();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("solid.box", json!({"length":240,"width":70,"height":20,"body_name":"Bar"})).unwrap();
+        let hole = json!({"radius":6,"height":100,"base":[200,-10,10],"axis":"Y","operation":"cut","targets":["Bar"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1","position_mm":[160,160]})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.app.run("drawing.center_mark.add", json!({"view":made["view"],"edge":[206,0,10],"overshoot_mm":2.0})).unwrap();
+        let sheet = active_sheet(&h.app).unwrap();
+        h.app.ui.tab = "DRAWING LAYOUT".into();
+        native_break_ready(&mut h, sheet);
+        native_break_start(&mut h);
+        h.app.status = None;
+        native_sheet_click(&mut h, 110.0, 160.0);
+        native_sheet_click(&mut h, 160.0, 160.0);
+        assert_eq!(native_break_count(&h, view), 0, "no break is made");
+        let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        assert_eq!(
+            status,
+            "Break View: a broken view can only have linear and angle dimensions for now: remove its other annotations and sketches first"
+        );
     }
 
     /// Pointer drags on the real angle and gap tracks work at both panel sizes. Saving the

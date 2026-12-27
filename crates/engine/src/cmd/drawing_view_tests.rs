@@ -2834,7 +2834,7 @@ fn a_views_source_and_hide_choose_its_copies() {
         assert!((size.x - 10.0).abs() < 1e-6, "{p}: {v}");
     }
     let e = refused(&mut s, json!({"source": {"occurrences": [[first]]}, "hide": [[first]]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
 }
 
 /// The empty path takes the design's own bodies only: the block made at the top of the design and
@@ -8350,7 +8350,7 @@ fn a_snapshots_hide_bodies_leaves_out_one_body() {
     let e = refused(&mut s, json!({"hide_bodies": [{"path": [7], "body": "Door"}]}));
     assert!(e.contains("hide_bodies: no body `Door` at occurrence path [7]"), "{e}");
     let e = refused(&mut s, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
     for (p, why) in [
         (json!({"hide_bodies": [{"body": ""}]}), "named in 1 to 128 characters"),
         (json!({"hide_bodies": [{"body": "D".repeat(129)}]}), "named in 1 to 128 characters"),
@@ -8405,7 +8405,7 @@ fn a_saved_views_hide_bodies_follows_its_chain() {
     let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Lid"}]}));
     assert!(e.contains("hide_bodies: no body `Lid` among the design's own bodies"), "{e}");
     let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
     let e = create_refused(&mut s, BASE, json!({"sheet": sheet, "hide_bodies": [{"path": [9], "body": "Door"}]}));
     assert!(e.contains("hide_bodies: no body `Door` at occurrence path [9]"), "{e}");

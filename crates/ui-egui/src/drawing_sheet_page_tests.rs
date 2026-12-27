@@ -11102,8 +11102,9 @@ fn browser_eye_under_a_view_hides_a_body_in_that_view_only() {
     click_handle(&mut h, &carcass_eye);
     assert_eq!(hidden_bodies(&h, view), Some(vec![door]), "the refused click changes nothing");
     assert_eq!(h.app.session.undo.len(), undo, "and adds no undo step");
+    // The status names the tool and says why in plain words, not the command's own (#40129).
     let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    assert!(status.contains("no bodies to draw"), "{status}");
+    assert_eq!(status, "Edit Drawing View: a view must show at least one body");
 }
 
 /// A body left out of a view on its own stays out, and stays left out on its own, when an eye on
