@@ -1981,6 +1981,8 @@ mod tests {
         assert!(params_for(&app, &draft, pointer).is_none(), "an angle that isn't one places nothing");
         assert!(lock(&app).rotation(&app.session.doc).is_none(), "and the card says so");
         assert!(preview(&mut app, &far, pointer).is_none(), "which is no arc that stops short of its side");
+        assert!(dimensionable_either_way(&mut app, id, &draft.picks, pointer).is_some(), "a second pick is still taken");
+        assert_eq!(lock(&app).angle, "thirty", "and the typed angle stays to be put right");
 
         let chamfer = pick(&mut app, sheet, paper((72.0, 33.0)), 1.0, true).unwrap().unwrap().1;
         let Shape::Straight([a, b]) = chamfer.on_view() else { panic!("the chamfer is straight: {:?}", chamfer.shape) };
