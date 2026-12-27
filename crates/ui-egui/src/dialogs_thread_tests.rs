@@ -830,6 +830,35 @@ fn a_thread_saved_for_one_face_is_edited_as_before() {
     crate::dialogs::cancel(&mut h.app);
 }
 
+/// An add click on a flat face, which no thread goes on, leaves a Thread saved for one face as it
+/// was: with that face, still one that a plain click replaces, and with the help that says so. The
+/// help changes once a second face is in.
+#[test]
+fn a_flat_face_leaves_a_thread_saved_for_one_face_alone() {
+    let mut h = three_shafts_thread();
+    crate::dialogs::cancel(&mut h.app);
+    let Sel::Face { point, .. } = thread_face(&h.app, "First") else { panic!("face") };
+    let saved = json!({"faces":[{"body":"First","point":point}],"single_face_selection":true});
+    let id = h.app.run("solid.thread", saved).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let faces = h.app.session.model.state().body("Second").unwrap().body.face_count();
+    let flat = (0..faces)
+        .map(|index| Sel::Face { body: "Second".into(), index, point: Vec3::new(30.0, 0.0, 0.0) })
+        .find(|sel| flat_face(&h.app.session, sel))
+        .expect("a shaft's end is flat");
+    let mut d = h.app.dialog.take().unwrap();
+    d.prepare_add_pick(&h.app.session, &flat);
+    d.pick(&h.app.session, flat);
+    assert_eq!((d.inputs[0].tip, d.pick_refused), (Some(ONE_FACE_TIP), Some(ONE_FACE_TIP)));
+    h.app.dialog = Some(d);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].tip, Some(FACES_TIP));
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// A face chosen from the Select Other list adds to Thread's faces, as a click in the view does.
 #[test]
 fn a_face_added_from_select_other_joins_the_threads_faces() {

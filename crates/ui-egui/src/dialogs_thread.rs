@@ -789,6 +789,9 @@ pub(crate) fn inputs() -> Vec<SelInput> {
 /// What the faces are for: the input's tooltip, and the note a click on a flat face leaves.
 pub(crate) const FACES_TIP: &str = "thread.faces_tip";
 
+/// The same for a Thread saved to take one face, where a plain click replaces it.
+pub(crate) const ONE_FACE_TIP: &str = "thread.one_face_tip";
+
 /// Whether `sel` is a flat face, which no thread goes on: a click that misses a hole lands on the
 /// plate around it, and must not join the faces picked so far.
 pub(crate) fn flat_face(s: &Session, sel: &Sel) -> bool {
@@ -1819,6 +1822,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
     let added_at = 1 + usize::from(matches!(up_to, Some(ThreadLimit::Face(_))));
     if let Some(inp) = d.inputs.first_mut() {
         inp.multi = !additional_faces.is_empty() || (!single_face_selection && !target_bodies.is_empty());
+        inp.tip = Some(if inp.multi { FACES_TIP } else { ONE_FACE_TIP });
         inp.items = std::iter::once((0, face))
             .chain(additional_faces.iter().enumerate().map(|(index, pick)| (added_at + index, pick)))
             .filter_map(|(slot, pick)| refill(slot, pick.0))

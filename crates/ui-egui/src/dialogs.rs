@@ -3739,7 +3739,7 @@ impl Dialog {
         self.awaiting_pick = false;
         self.pick_refused = None;
         if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && crate::dialogs_thread::flat_face(s, &sel) {
-            self.pick_refused = Some(crate::dialogs_thread::FACES_TIP);
+            self.pick_refused = self.inputs.first().and_then(|i| i.tip);
             return;
         }
         if matches!(self.kind, Kind::Section { .. }) {
@@ -3982,6 +3982,7 @@ impl Dialog {
             return;
         }
         inp.multi = true;
+        inp.tip = Some(crate::dialogs_thread::FACES_TIP);
         let mut items: Vec<Sel> = Vec::new();
         for item in std::mem::take(&mut inp.items) {
             for piece in crate::viewport::picked_selection(s, &item) {
@@ -4007,10 +4008,13 @@ impl Dialog {
     /// before it is taken: a face other than the one in adds to it, so one Thread threads both
     /// (#29692). A new Thread's faces add up from the first click (#14689). There a plain pick
     /// replaces the face; so does an add pick of the first face or of the face already in, which
-    /// keeps a single-face thread, and a pick the input refuses changes nothing.
+    /// keeps a single-face thread, and a pick the input refuses, a flat face too, changes nothing.
     pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
         let Some(inp) = self.inputs.first() else { return };
         if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) || inp.multi || inp.items.is_empty() || !matches!(sel, Sel::Face { .. }) {
+            return;
+        }
+        if crate::dialogs_thread::flat_face(s, sel) {
             return;
         }
         let picked = crate::viewport::picked_selection(s, sel);
