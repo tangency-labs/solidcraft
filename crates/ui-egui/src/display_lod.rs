@@ -5,7 +5,8 @@
 //! of the chosen display quality (Preferences ▸ Graphics) in physical pixels, where the body is
 //! nearest the eye. [`refinement_for`] turns that into a refinement step (each halves the chord),
 //! with hysteresis. A step not made yet is planned off the UI thread and swapped in when it is
-//! ready; until then the body keeps the step it has. Nothing is chosen or swapped in while the
+//! ready; until then the body keeps the step it has. The web app has no threads: there a step is
+//! planned in the frame that asks for it, one a frame, and the window waits for it. Nothing is chosen or swapped in while the
 //! camera moves (each swap rebuilds and uploads the whole model scene), only once it has stood
 //! still for a moment (`viewport::REFINE_STILL_MS`). Only bodies on screen and big enough get
 //! refined, within a triangle budget (the bodies that need it most first) and a cache size.
@@ -15,7 +16,9 @@
 //! elsewhere, still one closed mesh. An 800 mm ball screw zoomed in on three turns was planned finer
 //! over all of its 148 turns, which took seconds and ran into the mesher's limits, so the thread
 //! seen came out coarse (#7961). The box has a margin and lies on a grid ([`GridBox`]): a small pan
-//! keeps the plan, and a larger one draws what is there until the next plan is ready.
+//! keeps the plan, and a larger one draws what is there until the next plan is ready. Not in the web
+//! app ([`PARTS`]), where every such pan would hold the window up: a body is refined whole there, once
+//! for each zoom step, and panning over it plans nothing.
 //!
 //! The model scene draws a refined body's faces from the refined plan (on the GPU, or its CPU
 //! mesh), and its edges and highlights from that plan's mesh, so a highlight keeps lying on the
@@ -56,6 +59,9 @@ const MOST_SEEN: f64 = 0.5;
 /// A body refined whole to at most this many triangles always is: it is planned in a moment, once
 /// for every view of it, where the part a view shows would be planned again as the view moves.
 const WHOLE_TRIANGLES: usize = 50_000;
+/// Whether the part seen of a heavy body is refined on its own: where its next part can be planned
+/// off the UI thread.
+const PARTS: bool = cfg!(not(target_arch = "wasm32"));
 /// Refinements planned at once, off the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_JOBS: usize = 2;
@@ -245,11 +251,12 @@ pub(crate) struct Candidate<'a> {
 impl Candidate<'_> {
     /// The error it is refined for and the part refined (`None`: all of it), when it is drawn `k`
     /// steps past the chosen level now: what the view shows of it, for a body that would have more
-    /// than [`WHOLE_TRIANGLES`] refined whole, from the `base` it has at the chosen level.
-    fn asked(&self, k: u8, base: impl Fn(&Self) -> usize) -> (f64, Option<Near>) {
+    /// than [`WHOLE_TRIANGLES`] refined whole, from the `base` it has at the chosen level. Without
+    /// `parts` ([`PARTS`]) all of it always.
+    fn asked(&self, parts: bool, k: u8, base: impl Fn(&Self) -> usize) -> (f64, Option<Near>) {
         let whole = (self.err_px, None);
         // Told apart before its triangles are counted, which may have to mesh it.
-        if self.seen.1.is_none() && self.seen.0 >= self.err_px {
+        if !parts || self.seen.1.is_none() && self.seen.0 >= self.err_px {
             return whole;
         }
         let k = refinement_for(self.err_px, k, MAX_REFINE);
@@ -424,7 +431,7 @@ impl Lod {
         let candidates: Vec<Candidate<'_>> =
             candidates.into_iter().filter(|c| self.shown.contains_key(&c.id) || refinement_for(c.err_px, 0, MAX_REFINE) > 0).collect();
         let base = |c: &Candidate<'_>| c.triangles.unwrap_or_else(|| c.body.mesh_in_place().0.triangles.len());
-        let asked: Vec<(f64, Option<Near>)> = candidates.iter().map(|c| c.asked(self.shown.get(&c.id).map_or(0, |s| s.k), base)).collect();
+        let asked: Vec<(f64, Option<Near>)> = candidates.iter().map(|c| c.asked(PARTS, self.shown.get(&c.id).map_or(0, |s| s.k), base)).collect();
         // The bodies that need it most first, within the triangle budget.
         let mut order: Vec<usize> = (0..candidates.len()).collect();
         order.sort_by(|&a, &b| asked[b].0.total_cmp(&asked[a].0));
@@ -1080,6 +1087,20 @@ mod tests {
         // Closer: a finer step, of the part again.
         settle(&mut lod, &b, || part(&b, 200.0, 6.0, HEAVY), |l| l.step(&b) == 3);
         assert!(lod.focus(&b).is_some());
+    }
+
+    /// Without threads (the web app) a heavy body is asked for whole wherever the view shows it, so a
+    /// pan over it plans nothing again; with them, for the part each view shows.
+    #[test]
+    fn without_threads_a_heavy_body_is_asked_for_whole() {
+        let b = rod();
+        let asked = |parts: bool, z: f64| part(&b, z, 3.0, HEAVY)[0].asked(parts, 0, |_| HEAVY);
+        for z in [200.0, 500.0] {
+            let (err_px, near) = asked(false, z);
+            assert_eq!(err_px, part(&b, z, 3.0, HEAVY)[0].err_px, "{z}");
+            assert!(near.is_none(), "{z}: the whole body");
+            assert!(asked(true, z).1.is_some(), "{z}: the part seen");
+        }
     }
 
     /// What a fresh [`Lod`] starts planning for `cands`: the steps, and whether of a part only.
