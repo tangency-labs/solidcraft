@@ -1,0 +1,227 @@
+//! Handing a body from one kernel to another, when the kernel an operation runs on does not
+//! hold it.
+//!
+//! The body crosses in scx's neutral model ([`neutral`], `scx-cadir-model`: plain data, the
+//! standard library only, STEP's topology with string ids). The kernel that holds the body
+//! writes it ([`HeldBody::to_neutral`]) and the one that needs it reads it
+//! ([`crate::HeldKernel::from_neutral`]). The giver's face and edge ids go with the model and
+//! come back against the reader's, so an operation's history names the original body's faces and
+//! edges.
+//!
+//! What a crossing could not keep is data beside the body ([`NotKept`]), never silent: a surface
+//! held by its definition that crossed as its net, a curve that crossed as a fit. The giver names
+//! what the model has no form for, the reader what it could not make again. The kernel that holds
+//! the original keeps it, so nothing is lost by a crossing that says so.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use crate::HeldBody;
+
+/// scx's neutral model: the data a kernel writes a body into ([`HeldBody::to_neutral`]).
+pub use scx_cadir_model as neutral;
+
+/// A body written in the neutral model ([`HeldBody::to_neutral`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NeutralBody {
+    /// The model: this body alone, a model body for each of its solids and one for its sheets.
+    pub model: neutral::Model,
+    /// Each face of the body, by its id in [`HeldBody::topology`], with the id of the model face
+    /// it is written as. One to one.
+    pub faces: Vec<(u64, String)>,
+    /// Each edge of the body, by its id in [`HeldBody::topology`], with the id of the model edge
+    /// it is written as. One to one.
+    pub edges: Vec<(u64, String)>,
+    /// What the model does not hold of the body, by the body's own ids.
+    pub not_kept: Vec<NotKept>,
+}
+
+/// A body one kernel took over from another ([`crate::HeldKernel::from_neutral`]).
+#[derive(Clone, Debug)]
+pub struct HandedOver<B = Arc<dyn HeldBody>> {
+    /// The body as the receiving kernel holds it.
+    pub body: B,
+    /// Each face of the original body, by its id there, with the id of the face it became in
+    /// `body`. A face the reading split is listed once for each piece ([`HandedOver::split_faces`]).
+    pub faces: Vec<(u64, u64)>,
+    /// Each edge of the original body, by its id there, with the id of the edge it became, as
+    /// `faces`.
+    pub edges: Vec<(u64, u64)>,
+    /// The faces of `body` that come from no face the giver named.
+    pub made_faces: Vec<u64>,
+    /// The edges of `body` the reading made (a seam on a closed surface), or that it cannot
+    /// follow back to an edge the giver named.
+    pub made_edges: Vec<u64>,
+    /// What the reader could not make again, by the original body's ids. What the giver already
+    /// said ([`NeutralBody::not_kept`]) is not repeated.
+    pub not_kept: Vec<NotKept>,
+}
+
+impl<B> HandedOver<B> {
+    /// The original faces that became several.
+    pub fn split_faces(&self) -> Vec<u64> {
+        repeated(&self.faces)
+    }
+
+    /// The original edges that became several.
+    pub fn split_edges(&self) -> Vec<u64> {
+        repeated(&self.edges)
+    }
+
+    /// The same crossing with its body held another way.
+    pub fn map<C>(self, hold: impl FnOnce(B) -> C) -> HandedOver<C> {
+        HandedOver {
+            body: hold(self.body),
+            faces: self.faces,
+            edges: self.edges,
+            made_faces: self.made_faces,
+            made_edges: self.made_edges,
+            not_kept: self.not_kept,
+        }
+    }
+}
+
+/// The originals listed more than once, in order.
+fn repeated(pairs: &[(u64, u64)]) -> Vec<u64> {
+    let mut count = BTreeMap::<u64, usize>::new();
+    for (from, _) in pairs {
+        *count.entry(*from).or_default() += 1;
+    }
+    count.into_iter().filter_map(|(id, n)| (n > 1).then_some(id)).collect()
+}
+
+/// A face or edge that did not cross whole: its geometry did, as a net or a curve within the
+/// tolerance the model states for it, or as itself on another parameter
+/// ([`NotKeptReason::FormParameters`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotKept {
+    /// The face or edge, by its id in the original body.
+    pub item: Item,
+    /// What it was.
+    pub kind: DefinitionKind,
+    /// Why that did not cross.
+    pub reason: NotKeptReason,
+}
+
+impl fmt::Display for NotKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} {}", self.item, self.kind, self.reason)
+    }
+}
+
+/// A face or an edge of the original body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Item {
+    /// A face, by its id.
+    Face(u64),
+    /// An edge, by its id.
+    Edge(u64),
+}
+
+impl fmt::Display for Item {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Item::Face(id) => write!(f, "face {id}"),
+            Item::Edge(id) => write!(f, "edge {id}"),
+        }
+    }
+}
+
+/// What a face or edge whose definition did not cross was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DefinitionKind {
+    /// A round or chamfer by its supports, size and spine.
+    Blend,
+    /// A surface at a distance from another.
+    Offset,
+    /// A surface at a distance from a round or chamfer.
+    BlendOffset,
+    /// A piece of a ball without a frame of its own.
+    BallPatch,
+    /// A profile carried by a screw motion (a thread's flank, a coil).
+    ScrewWall,
+    /// A curve swept along a line.
+    Extrusion,
+    /// A curve turned about an axis.
+    Revolution,
+    /// A torus.
+    Torus,
+    /// The curve two surfaces meet in.
+    IntersectionCurve,
+    /// A circle or an ellipse.
+    Conic,
+    /// A straight line.
+    Line,
+    /// Straight segments in a row.
+    Polyline,
+}
+
+impl fmt::Display for DefinitionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DefinitionKind::Blend => "a round or chamfer",
+            DefinitionKind::Offset => "an offset surface",
+            DefinitionKind::BlendOffset => "an offset of a round or chamfer",
+            DefinitionKind::BallPatch => "a ball patch",
+            DefinitionKind::ScrewWall => "a screw wall",
+            DefinitionKind::Extrusion => "an extruded surface",
+            DefinitionKind::Revolution => "a revolved surface",
+            DefinitionKind::Torus => "a torus",
+            DefinitionKind::IntersectionCurve => "an intersection curve",
+            DefinitionKind::Conic => "a circle or ellipse",
+            DefinitionKind::Line => "a line",
+            DefinitionKind::Polyline => "a polyline",
+        })
+    }
+}
+
+/// Why a definition did not cross.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotKeptReason {
+    /// The neutral model has no form for it: only its net or curve is in the model.
+    NotCarried,
+    /// It crossed as what it is, but not the NURBS form the giver runs its parameter on: the
+    /// interval and pcurves over that form are left out, and the interval is stated on the curve.
+    FormParameters,
+    /// Another reason, in words.
+    Other(String),
+}
+
+impl fmt::Display for NotKeptReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotKeptReason::NotCarried => f.write_str("whose definition is not carried"),
+            NotKeptReason::FormParameters => f.write_str("without its NURBS form, whose interval and pcurves are not carried"),
+            NotKeptReason::Other(why) => write!(f, "not kept: {why}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_face_listed_for_two_pieces_is_split_and_the_rest_are_not() {
+        let crossed = HandedOver {
+            body: (),
+            faces: vec![(7, 0), (3, 1), (7, 2)],
+            edges: vec![(1, 0)],
+            made_faces: vec![],
+            made_edges: vec![1],
+            not_kept: vec![],
+        };
+        assert_eq!(crossed.split_faces(), [7]);
+        assert!(crossed.split_edges().is_empty());
+        assert_eq!(crossed.map(|()| 5).body, 5);
+    }
+
+    #[test]
+    fn what_did_not_cross_is_said_in_words() {
+        let lost = NotKept { item: Item::Face(4), kind: DefinitionKind::Blend, reason: NotKeptReason::NotCarried };
+        assert_eq!(lost.to_string(), "face 4: a round or chamfer whose definition is not carried");
+        let lost = NotKept { item: Item::Edge(2), kind: DefinitionKind::Conic, reason: NotKeptReason::Other("no angles".into()) };
+        assert_eq!(lost.to_string(), "edge 2: a circle or ellipse not kept: no angles");
+    }
+}

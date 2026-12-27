@@ -5958,6 +5958,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scx-cadir-model"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=c882c2c036a36a2f800c13ccaf521f2cf0e03cee#c882c2c036a36a2f800c13ccaf521f2cf0e03cee"
+
+[[package]]
 name = "sec1"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7334,6 +7339,7 @@ dependencies = [
  "cad-mesh",
  "cad-refusals",
  "cad-values",
+ "scx-cadir-model",
  "serde",
  "serde_json",
  "solidcore-failure",

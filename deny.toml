@@ -67,6 +67,11 @@ allow-build-scripts = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Remove with the temporary wgpu and Naga pins for gfx-rs/wgpu#10985.
-allow-git = ["https://github.com/gfx-rs/wgpu"]
+allow-git = [
+  # Remove with the temporary wgpu and Naga pins for gfx-rs/wgpu#10985.
+  "https://github.com/gfx-rs/wgpu",
+  # scx-cadir-model alone, scx's neutral model as plain data (no dependencies, no build script):
+  # it is not on crates.io.
+  "https://github.com/tangency-labs/scx",
+]
 required-git-spec = "rev"
