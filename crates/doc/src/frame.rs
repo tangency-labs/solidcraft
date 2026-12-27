@@ -487,15 +487,36 @@ pub const MAX_TRIM_TARGETS: usize = 256;
 /// The largest weld gap (mm).
 pub const MAX_TRIM_GAP: f64 = 1000.0;
 
-/// Whether a Frame Trim to `to` with the weld gap `gap` (mm) offsets a target (#33587): only a gap
-/// above 0, and only for a body or a face's surface, which the member is coped to and which the gap
-/// moves towards it (`kernel::offset_tool`, `kernel::offset_surface`). A member, plane, point or
-/// line is met by a plane moved back by the gap, and a gap of 0 moves nothing. The evaluation
-/// copes with an offset, and a saved trim needs the offset family
-/// (`model_cache::required_family`), by this one test, so the two cannot drift apart.
+/// A weld gap on a cope needs the Offset family in saved models (#33587).
+/// Member stops use planes or an outside cylinder with the gap added to
+/// its radius. Neither uses a surface offset.
 #[must_use]
 pub fn trim_offsets(to: &[TrimTarget], gap: f64) -> bool {
     gap > 0.0 && to.iter().any(|t| matches!(t, TrimTarget::Body { .. } | TrimTarget::Surface { .. }))
+}
+
+/// A cut that must be replayed from uncut stock when the opposite end moves.
+/// The tip plane used for end selection cannot describe the missing material.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum FittedEnd {
+    Planes { stock: Plane, faces: Vec<Plane>, ridge: bool },
+    Cylinder { stock: Plane, tool: crate::frame_cope::Cylinder },
+}
+
+impl FittedEnd {
+    /// Distinct cut planes that actually left a face on this end.
+    /// Several rails can share a plane, or one can miss the section.
+    pub(crate) fn exposed_planes(&self, body: &solidcraft_kernel::Body) -> Vec<Plane> {
+        let Self::Planes { faces, .. } = self else { return Vec::new() };
+        let mut exposed = Vec::new();
+        for plane in faces {
+            let matches = |p: &Plane| plane.matches_oriented_face(p.origin, p.normal(), 1.0 - 1e-12, 1e-6);
+            if !exposed.iter().any(matches) && (0..body.face_count()).filter_map(|i| body.planar_face(i)).any(|p| matches(&p)) {
+                exposed.push(*plane);
+            }
+        }
+        exposed
+    }
 }
 
 /// A member as the model holds it after the features so far: its body, and where its ends are, so
@@ -509,6 +530,13 @@ pub struct MemberRecord {
     /// The plane each end (start, end) is cut in, its normal out of the member; none: square at
     /// its line's end.
     pub ends: [Option<Plane>; 2],
+    /// The cut at either tip that a single plane in `ends` cannot describe.
+    #[serde(default)]
+    pub(crate) fitted: [Option<FittedEnd>; 2],
+    /// A joint or notch made by Frame Member may not be reproducible
+    /// from two planes. Keep the stock just before fitting in that case.
+    #[serde(skip)]
+    pub(crate) joint_stock: Option<std::sync::Arc<crate::ModelBody>>,
     /// Shared body of the last member/trim build. Body identity detects even a symmetric
     /// rotation or a modification entirely inside the outline. Saved states preserve whether
     /// the live body still shares this shape; old caches are evaluated again.

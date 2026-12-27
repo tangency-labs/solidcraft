@@ -5240,6 +5240,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
+    // Older multi-target trims could save a successful cut against just
+    // one rail of a corner. The choice of tools changed, not the kernel.
+    if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
+        "frame-trim-explicit-stops-and-pipe-seats".hash(&mut h);
+    }
     if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
@@ -6623,6 +6628,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         name_kept_by,
         section_face_order,
+        continuous_pipe_seat,
         pattern_names_in_order,
         pattern_names_by_place,
         made_component,
@@ -6667,6 +6673,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *continuous_pipe_seat == b.continuous_pipe_seat
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
@@ -18553,20 +18560,23 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
             continue;
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        let tol = pa.tolerance().max(pb.tolerance());
-        let touching = match pa.touches_within(pb, tol)? {
-            Some(touching) => touching,
-            None => {
-                let faces_a: Vec<_> = (0..pa.face_count()).collect();
-                let faces_b: Vec<_> = (0..pb.face_count()).collect();
-                kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol)
-            }
-        };
-        if touching {
+        if bodies_touch(pa, pb)? {
             out.push([a, b]);
         }
     }
     Ok(out)
+}
+
+/// Exact contact within the bodies' record tolerances. Without face
+/// boxes the full closest-face query is needed.
+fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
+    let tol = a.tolerance().max(b.tolerance());
+    if let Some(touching) = a.touches_within(b, tol)? {
+        return Ok(touching);
+    }
+    let faces_a: Vec<_> = (0..a.face_count()).collect();
+    let faces_b: Vec<_> = (0..b.face_count()).collect();
+    Ok(kernel::faces_closest(a, &faces_a, b, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol))
 }
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
@@ -45913,6 +45923,24 @@ mod kept_refused_tests {
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
+
+    #[test]
+    fn frame_trim_rebuilds_old_multi_target_cuts_only() {
+        let mut doc = Document::new("trim fingerprints");
+        let target = |line| serde_json::json!({"type":"member","member":{"feature":1,"line":line}});
+        let steps = ImportDigests::default();
+        for to in [vec![target("flat")], vec![target("flat"), target("slope")]] {
+            let kind = serde_json::json!({"type":"frame_trim","members":[{"feature":2,"line":"post"}],"to":to});
+            let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+            let f = doc.feature(id).unwrap();
+            let mut old = std::collections::hash_map::DefaultHasher::new();
+            0u64.hash(&mut old);
+            false.hash(&mut old);
+            None::<u64>.hash(&mut old);
+            feature_json(f, &steps).hash(&mut old);
+            assert_eq!(fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps) != old.finish(), to.len() > 1);
+        }
+    }
 
     #[test]
     fn unrecorded_touches_versions_separate_joins() {
