@@ -719,11 +719,13 @@ fn moved_occurrence_set(before: &Document, after: &Document) -> std::collections
 }
 
 /// Like [`recoupled`], but skips cam links that already have a valid table and whose referenced
-/// occurrences are not in `moved_occurrences`.
+/// occurrences are not in `moved_occurrences`. A roller whose radius is an expression may read a
+/// joint's named value, which changes with no part of the cam moving: its table is worked out again.
 fn recoupled_for(doc: &Document, st: &ModelState, moved_occurrences: &std::collections::HashSet<u64>) -> Recoupled {
     if doc.assembly.links.iter().all(|l| l.coupling.is_none()) {
         return Vec::new();
     }
+    let named_values = doc.has_joint_value_params();
     doc.assembly
         .links
         .iter()
@@ -731,6 +733,7 @@ fn recoupled_for(doc: &Document, st: &ModelState, moved_occurrences: &std::colle
         .filter_map(|(i, l)| {
             if let Some(joints::Coupling::Cam(c)) = &l.coupling {
                 let needs_cam = l.lift.len() != joints::cam::CAM_SAMPLES
+                    || named_values && matches!(&c.follower, joints::cam::Follower::Roller { radius: joints::Size::Expr(_) })
                     || cam_occurrences(doc, l, c).into_iter().any(|occ| occ != 0 && moved_occurrences.contains(&occ));
                 if !needs_cam {
                     return None;

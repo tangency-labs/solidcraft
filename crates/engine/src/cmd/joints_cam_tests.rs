@@ -744,6 +744,28 @@ fn a_flexible_occurrence_of_a_linked_design_has_its_cam() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A roller whose radius reads the named value of a joint outside the cam: when a reach moves that
+/// joint, no part of the cam moves, and the follower stands where the new radius puts it.
+#[test]
+fn joint_value_cam_roller_radius_follows_a_reach() {
+    let mut s = cam_on_base();
+    part(&mut s, "Carriage", [-60.0, 60.0, 0.0]);
+    pin(&mut s, "slider", "Rail", "Base", "Carriage", Vec3::new(-60.0, 60.0, 0.0), Vec3::X);
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
+    let tip = knife(0.0, 0.0, R + 5.0);
+    tappet(&mut s, 0.0, tip);
+    run(&mut s, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": "roller", "radius": "slide"}));
+    run(&mut s, "joint.drive", json!({"joint": "Cam", "value": 60}));
+    let want = |r: f64| knife(60.0, 0.0, R + r) - tip;
+    assert!(close(shown(&mut s, "Tappet"), want(5.0), 1e-3), "{} vs {}", shown(&mut s, "Tappet"), want(5.0));
+    let carriage = occ(&s, "Carriage");
+    run(&mut s, "joint.reach", json!({"occurrence": carriage, "at": [-55, 60, 0], "point": [-52, 60, 0]}));
+    assert!(close(shown(&mut s, "Rail"), 8.0, 1e-6), "the reach moved the slider: {}", shown(&mut s, "Rail"));
+    assert!(close(shown(&mut s, "Cam"), 60.0, 1e-6), "and not the cam: {}", shown(&mut s, "Cam"));
+    assert!(close(shown(&mut s, "Tappet"), want(8.0), 1e-3), "{} vs {}", shown(&mut s, "Tappet"), want(8.0));
+}
+
 #[test]
 fn driving_or_reaching_one_cam_does_not_recouple_unrelated_cams() {
     let mut s = Session::default();
