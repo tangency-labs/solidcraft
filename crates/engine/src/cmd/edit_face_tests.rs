@@ -1721,6 +1721,987 @@ fn a_face_picked_on_a_mesh_body_is_refused_as_a_mesh() {
     }
 }
 
+/// The control-point cubic of [`cubic`] on XY, its start at (0, `y`), extruded 20 mm up: the sheet
+/// `name`, its net the cubic's points at z = 0 and 20. Its curve is 32.748039594 mm long (the
+/// integral of its speed, by Simpson's rule).
+fn wall(s: &mut Session, name: &str, y: i32) {
+    let sketch = format!("{name} sketch");
+    run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+    let r = run(s, "sketch.spline.control_point", json!({"points": [[0, y], [10, y + 10], [20, y - 10], [30, y]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": sketch, "curves": [r["curves"][0]], "distance": 20, "body_name": name}));
+}
+
+/// The length of a [`wall`]'s curve, mm.
+const WAVE: f64 = 32.748_039_594_318_76;
+
+/// `surface.trim` of `Wall` by the plane through `origin` square to `normal`, keeping the corner at
+/// (0, 0, 0), with or without a surface of its own for the face left.
+fn trim_wall(s: &mut Session, origin: [f64; 3], normal: [f64; 3], shrink: bool) -> Value {
+    let plane = json!({"origin": origin, "normal": normal});
+    run(s, "surface.trim", json!({"body": "Wall", "plane": plane, "keep": [0, 0, 0], "shrink_surface": shrink}))
+}
+
+/// Whether face `index` of `body` reads as trimmed, and the points of its net.
+fn net_of(s: &mut Session, body: &str, index: usize) -> (bool, Vec<[f64; 3]>) {
+    let r = run(s, "model.control_net", json!({"body": body, "face": {"index": index}}));
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    (r["trimmed"] == json!(true), rows.concat())
+}
+
+/// The net of a face of `Wall`, untrimmed, is the cubic's four points at each of `heights`.
+fn is_the_wall_at(points: &[[f64; 3]], heights: &[f64]) {
+    assert_eq!(points.len(), 4 * heights.len(), "{points:?}");
+    for [x, y] in [[0.0, 0.0], [10.0, 10.0], [20.0, -10.0], [30.0, 0.0]] {
+        for &z in heights {
+            assert!(points.iter().any(|&p| near(p, [x, y, z])), "no point at {:?}: {points:?}", [x, y, z]);
+        }
+    }
+}
+
+fn area(s: &mut Session, body: &str) -> f64 {
+    let r = run(s, "inspect.measure", json!({"bodies": [body]}));
+    r["bodies"][0]["area_mm2"].as_f64().unwrap_or_else(|| panic!("no area: {r}"))
+}
+
+/// #36722: a wall trimmed level at z = 15 is cut along a parameter line. With `shrink_surface` its
+/// net is the cubic's points at z = 0 and 15 (linear in z: the new row lies three quarters of the
+/// way up), which Edit Face moves; without, it is a trim of the whole wall, which Edit Face
+/// refuses, as before. The sheet is the same either way: 15 times the curve.
+#[test]
+fn a_wall_trimmed_level_with_a_surface_of_its_own_is_edited() {
+    let edit = json!({"face": [0, 0, 0], "moves": [{"at": [1, 0], "by": [0, 1, 0]}]});
+    for shrink in [false, true] {
+        let mut s = Session::default();
+        wall(&mut s, "Wall", 0);
+        let r = trim_wall(&mut s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], shrink);
+        assert_eq!(r["warning"], Value::Null, "{r}");
+        assert!((area(&mut s, "Wall") - 15.0 * WAVE).abs() < 1e-6);
+        let (trimmed, points) = net_of(&mut s, "Wall", 0);
+        assert_eq!(trimmed, !shrink);
+        if shrink {
+            is_the_wall_at(&points, &[0.0, 15.0]);
+            run(&mut s, "surface.edit_face", edit.clone());
+        } else {
+            is_the_wall_at(&points, &[0.0, 20.0]);
+            assert!(refused(&mut s, edit.clone()).contains("trimmed"));
+        }
+    }
+}
+
+/// #36722: a wall extended up to the plane z = 25 lies on a surface that runs past it. With
+/// `shrink_surface` its net ends on the plane: rows at z = 0, 20 (the old end's knot) and 25.
+#[test]
+fn a_wall_extended_up_to_a_plane_ends_its_surface_there() {
+    let up_to = json!({"origin": [0, 0, 25], "normal": [0, 0, 1]});
+    for shrink in [false, true] {
+        let mut s = Session::default();
+        wall(&mut s, "Wall", 0);
+        run(&mut s, "surface.extend", json!({"body": "Wall", "edges": [[15, 0, 20]], "up_to": up_to, "shrink_surface": shrink}));
+        assert!((area(&mut s, "Wall") - 25.0 * WAVE).abs() < 1e-6);
+        let (trimmed, points) = net_of(&mut s, "Wall", 0);
+        assert_eq!(trimmed, !shrink);
+        if shrink {
+            is_the_wall_at(&points, &[0.0, 20.0, 25.0]);
+        }
+    }
+}
+
+/// #36722: both pieces of a wall split level at z = 15 get their own nets, and keep the names the
+/// split gives them without it.
+#[test]
+fn the_pieces_of_a_split_wall_get_their_own_nets_and_keep_their_names() {
+    let mut names = Vec::new();
+    for shrink in [false, true] {
+        let mut s = Session::default();
+        wall(&mut s, "Wall", 0);
+        let plane = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+        run(&mut s, "solid.split_face", json!({"body": "Wall", "faces": [[0, 0, 0]], "plane": plane, "shrink_surface": shrink}));
+        assert!((area(&mut s, "Wall") - 20.0 * WAVE).abs() < 1e-6);
+        let r = run(&mut s, "model.faces", json!({"body": "Wall"}));
+        let faces = r[0]["faces"].as_array().or_else(|| r["faces"].as_array()).unwrap_or_else(|| panic!("no faces: {r}")).clone();
+        assert_eq!(faces.len(), 2, "{r}");
+        names.push(faces.iter().map(|f| f["name"].clone()).collect::<Vec<_>>());
+        if shrink {
+            let mut nets: Vec<Vec<[f64; 3]>> = (0..2)
+                .map(|i| {
+                    let (trimmed, points) = net_of(&mut s, "Wall", i);
+                    assert!(!trimmed);
+                    points
+                })
+                .collect();
+            let lowest = |net: &[[f64; 3]]| net.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            nets.sort_by(|a, b| lowest(a).total_cmp(&lowest(b)));
+            is_the_wall_at(&nets[0], &[0.0, 15.0]);
+            is_the_wall_at(&nets[1], &[15.0, 20.0]);
+        }
+    }
+    assert_eq!(names[0], names[1]);
+}
+
+/// #36722: a half turn of a cubic is a rational surface. Trimmed at half the cubic's height, its
+/// own net has the radii of de Casteljau's half of 10, 20, 5, 12: 10, 15, 13.75 and 12.125, at
+/// z = 0, -5, -10 and -15, along the side the turn starts on.
+#[test]
+fn a_trimmed_half_turn_gets_a_rational_net_of_its_own() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S1"}));
+    let r = run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [20, 10], [5, 20], [12, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let axis = json!({"origin": [0, 0, 0], "dir": [0, 0, 1]});
+    run(&mut s, "surface.revolve", json!({"sketch": "S1", "curves": [r["curves"][0]], "axis": axis, "angle": 180, "body_name": "Turn"}));
+    let plane = json!({"origin": [0, 0, -15], "normal": [0, 0, 1]});
+    run(&mut s, "surface.trim", json!({"body": "Turn", "plane": plane, "keep": [13, 0, -2], "shrink_surface": true}));
+    let r = run(&mut s, "model.control_net", json!({"body": "Turn", "face": {"index": 0}}));
+    assert_eq!(r["trimmed"], json!(false), "{r}");
+    assert!(r["weights"].is_array(), "rational: {r}");
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    for (x, z) in [(10.0, 0.0), (15.0, -5.0), (13.75, -10.0), (12.125, -15.0)] {
+        assert!(rows.iter().flatten().any(|&p| near(p, [x, 0.0, z])), "no point at ({x}, 0, {z}): {r}");
+    }
+}
+
+/// #36722: a solid's spline wall split level at z = 15 gets two nets of four sides, and Match Surface
+/// still refuses the solid. The help and the schema of Split Face say that, and name Edit Face and
+/// Rebuild Surface alone as taking a piece.
+#[test]
+fn match_surface_refuses_the_solid_a_split_wall_is_on_and_the_help_says_so() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8], [60, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 20, "body_name": "Lens"}));
+    let plane = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    let r = run(&mut s, "solid.split_face", json!({"body": "Lens", "faces": [[60, 0, 10]], "plane": plane, "shrink_surface": true}));
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    for z in [5, 18] {
+        let r = run(&mut s, "model.control_net", json!({"body": "Lens", "face": [60, 0, z]}));
+        assert_eq!(r["trimmed"], json!(false), "{r}");
+    }
+    let onto = json!({"body": "Lens", "faces": [[60, 0, 5]], "target": "Wall", "edges": [[15, 0, 20]]});
+    let e = s.execute("surface.match", &onto).expect_err("a solid is not matched").to_string();
+    assert!(e.contains("match rebuilds a surface body"), "{e}");
+
+    let specs = crate::cmd::command_specs();
+    let help = specs.iter().find(|c| c.id == "solid.split_face").map_or("", |c| c.params);
+    let schema = crate::schema::input_schema_for::<crate::schema::split::SplitFaceParams>();
+    // the schema's words run over the lines of the comment they come from
+    let schema = serde_json::to_string(&schema).unwrap().replace("\\n", " ").replace('`', "");
+    for words in [help, schema.as_str()] {
+        assert!(words.contains("whole surface body: it refuses a solid"), "{words}");
+        assert!(!words.contains("surface.rebuild and surface.match take"), "{words}");
+    }
+}
+
+/// #36722: a slanted cut follows no parameter line: the face keeps the whole surface, and the
+/// feature says so.
+#[test]
+fn a_slanted_trim_keeps_the_whole_surface_and_says_so() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    let r = trim_wall(&mut s, [0.0, 0.0, 15.0], [0.1, 0.0, 1.0], true);
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("the surface is not shrunk to 1 face")), "{r}");
+    let (trimmed, points) = net_of(&mut s, "Wall", 0);
+    assert!(trimmed);
+    is_the_wall_at(&points, &[0.0, 20.0]);
+}
+
+/// #36722: a cut face that still reaches as far each way as the wall did was cut all the same. A
+/// corner cut off (z = 25 - x / 2, from (10, 20) to (30, 10)), the wall split corner to corner
+/// (z = 2 x / 3), and one with a round hole trimmed level: each keeps the whole surface, and the
+/// feature says how many do.
+#[test]
+fn a_cut_face_that_stays_a_trim_is_always_said() {
+    let left = |r: &Value, faces: &str| {
+        let words = format!("the surface is not shrunk to {faces}:");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains(&words)), "{faces}: {r}");
+    };
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    left(&trim_wall(&mut s, [0.0, 0.0, 25.0], [0.5, 0.0, 1.0], true), "1 face");
+    assert!(net_of(&mut s, "Wall", 0).0);
+
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    let plane = json!({"origin": [0, 0, 0], "normal": [-2, 0, 3]});
+    let r = run(&mut s, "solid.split_face", json!({"body": "Wall", "faces": [[0, 0, 0]], "plane": plane, "shrink_surface": true}));
+    left(&r, "2 faces");
+    assert!(net_of(&mut s, "Wall", 0).0 && net_of(&mut s, "Wall", 1).0);
+
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    // the sketch's y runs down the world's z on this plane: the hole is at z = 6
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "H"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, -6], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "surface.trim", json!({"body": "Wall", "curves": {"sketch": "H"}, "keep": [0, 0, 0], "shrink_surface": true}));
+    left(&r, "1 face");
+    left(&trim_wall(&mut s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], true), "1 face");
+}
+
+/// #36722: a sheet of two walls that meet at a vertical edge, trimmed level: each face gets its own
+/// net, and the edge between them stays one. The second wall's curve has the points (30, 0),
+/// (40, 20), (50, 20) and (60, 0).
+#[test]
+fn both_walls_of_a_joined_sheet_get_their_own_nets() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let a = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    let b = run(&mut s, "sketch.spline.control_point", json!({"points": [[30, 0], [40, 20], [50, 20], [60, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curves = [a["curves"][0].clone(), b["curves"][0].clone()];
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": curves, "distance": 20, "body_name": "Wall"}));
+    let whole = area(&mut s, "Wall");
+    let r = trim_wall(&mut s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], true);
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    assert!((area(&mut s, "Wall") - 0.75 * whole).abs() < 1e-6);
+    for i in 0..2 {
+        let (trimmed, points) = net_of(&mut s, "Wall", i);
+        assert!(!trimmed && points.len() == 8, "{points:?}");
+        assert!(points.iter().all(|p| p[2].abs() < 1e-9 || (p[2] - 15.0).abs() < 1e-9), "{points:?}");
+    }
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Wall"]}));
+    let kernel = &r["bodies"][0]["kernel"];
+    assert_eq!((&kernel["faces"], &kernel["edges"]), (&json!(2), &json!(7)), "{r}");
+}
+
+/// A sheet `Wall` of the two walls of [`both_walls_of_a_joined_sheet_get_their_own_nets`], trimmed
+/// level at z = 15 with no surface of its own for either: both are trims of walls 20 mm high.
+fn joined_walls_trimmed_level(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let a = run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    let b = run(s, "sketch.spline.control_point", json!({"points": [[30, 0], [40, 20], [50, 20], [60, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    let curves = [a["curves"][0].clone(), b["curves"][0].clone()];
+    run(s, "surface.extrude", json!({"sketch": "S", "curves": curves, "distance": 20, "body_name": "Wall"}));
+    trim_wall(s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], false);
+}
+
+/// Each face of the wall `body`, in the body's own frame: whether it is a trim of its surface, and
+/// how long that surface's rulings are, shortest first.
+fn rulings(s: &Session, body: &str) -> Vec<(bool, f64)> {
+    let body = s.model.state().bodies.iter().find(|b| b.name == body).unwrap().body.clone();
+    let mut all: Vec<(bool, f64)> = (0..body.face_count())
+        .map(|face| {
+            let net = crate::kernel::nets::face_net(&body, face, usize::MAX).unwrap();
+            let next = match net.count {
+                [_, 2] => 1,
+                [2, along] => along,
+                count => panic!("no wall's net: {count:?}"),
+            };
+            let long = net.points[0].iter().zip(net.points[next]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+            (net.trimmed, long)
+        })
+        .collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    all
+}
+
+/// Whether the walls read as [`rulings`] says are `want`.
+fn walls_are(is: &[(bool, f64)], want: &[(bool, f64)]) {
+    let same = is.len() == want.len() && is.iter().zip(want).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9);
+    assert!(same, "{is:?}, not {want:?}");
+}
+
+/// #36722: only what the trim cuts gets a surface of its own. A sheet of two walls, both already
+/// trims of walls 20 mm high, is cut at x = 45 (u = 1/2 of the second wall) by a box, and by a face
+/// of it. The sheet and the box stand in a component turned 30 degrees and moved by a third of a
+/// millimetre and the like, and the trim is made at the root: the sheet is taken to where it is
+/// shown, cut and taken back, so no number of the first wall is what it was. It keeps the whole
+/// wall, 20 mm high, to be untrimmed later; the second ends at the cut and is 15 mm high.
+#[test]
+fn a_wall_the_trim_does_not_cut_keeps_its_whole_surface_in_a_moved_component() {
+    for by_face in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+        joined_walls_trimmed_level(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [45, -50, -50], "length": 100, "width": 100, "height": 100, "body_name": "Knife"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let motion = json!({"occurrence": "Part:1", "translate": [1.0 / 3.0, 0.1, 0.7], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", motion);
+        walls_are(&rulings(&s, "Wall"), &[(true, 20.0), (true, 20.0)]);
+        let frame = s.shown_component_transform(part);
+        let shown = |x: f64, y: f64, z: f64| {
+            let p = solidcraft_doc::apply_point(&frame, Vec3::new(x, y, z));
+            json!([p.x, p.y, p.z])
+        };
+        let tool = if by_face { json!({"body": "Knife", "point": shown(45.0, 0.0, 5.0)}) } else { json!({"body": "Knife"}) };
+        let r = run(&mut s, "surface.trim", json!({"body": "Wall", "tool": tool, "keep": shown(0.0, 0.0, 5.0), "shrink_surface": true}));
+        assert_eq!(r["warning"], Value::Null, "{r}");
+        walls_are(&rulings(&s, "Wall"), &[(false, 15.0), (true, 20.0)]);
+    }
+}
+
+/// #36722: a wall extended beside one that is not: the second wall of the sheet up to the plane
+/// x = 65 past its end at x = 60. It gets a surface of its own, 15 mm high; the first keeps the
+/// whole wall.
+#[test]
+fn a_wall_beside_the_extended_one_keeps_its_whole_surface() {
+    let mut s = Session::default();
+    joined_walls_trimmed_level(&mut s);
+    let up_to = json!({"origin": [65, 0, 0], "normal": [1, 0, 0]});
+    let r = run(&mut s, "surface.extend", json!({"body": "Wall", "edges": [[60, 0, 7]], "up_to": up_to, "shrink_surface": true}));
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    walls_are(&rulings(&s, "Wall"), &[(false, 15.0), (true, 20.0)]);
+}
+
+/// #36722: a wall that grows to meet the sheet extended up to it (`extend_target`) gets a surface of
+/// its own too. It is 12 mm high on a surface 20 mm high, the sheet across it 14 mm: it grows to 14,
+/// still a trim of the old surface. Its part moved or not, it ends up a whole wall 14 mm high.
+#[test]
+fn a_wall_grown_to_meet_an_extension_gets_its_own_surface_where_its_part_stands() {
+    for moved in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        wall(&mut s, "Wall", 0);
+        trim_wall(&mut s, [0.0, 0.0, 12.0], [0.0, 0.0, 1.0], false);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        if moved {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 5, 0]}));
+        }
+        walls_are(&rulings(&s, "Wall"), &[(true, 20.0)]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Across"}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[12, -40], [12, -20]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Across", "curves": [line], "distance": 14, "body_name": "Sheet"}));
+        let grow = json!({"body": "Sheet", "edges": [[12, -20, 7]], "up_to": {"body": "Wall"}, "extend_target": true, "shrink_surface": true});
+        run(&mut s, "surface.extend", grow);
+        walls_are(&rulings(&s, "Wall"), &[(false, 14.0)]);
+    }
+}
+
+/// #36722: a face is what its own body's history says, not what another body's face looks like. Two
+/// bodies on the same wall, each in its own frame: `Wall`, whole, and `Low`, a trim of it at z = 15
+/// shown 5 mm higher. One plane at z = 15 splits both. The lower piece of `Wall` then has every
+/// number `Low` had before, and was cut all the same: all four pieces get surfaces of their own,
+/// 15 and 5 mm high, and 10 and 5.
+#[test]
+fn two_bodies_on_one_wall_split_together_are_told_apart() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    wall(&mut s, "Low", 0);
+    run(&mut s, "surface.trim", json!({"body": "Low", "plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "keep": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 50, 5]}));
+    let cut = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    let r = run(
+        &mut s,
+        "solid.split_face",
+        json!({"faces": [[0, 0, 1], [0, 50, 6]], "face_bodies": ["Wall", "Low"], "plane": cut, "shrink_surface": true}),
+    );
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    walls_are(&rulings(&s, "Wall"), &[(false, 5.0), (false, 15.0)]);
+    walls_are(&rulings(&s, "Low"), &[(false, 5.0), (false, 10.0)]);
+}
+
+/// #36722: a closed wall trimmed level stays closed on its own net, its 13 points round and the
+/// seam's two ends the same.
+#[test]
+fn a_closed_wall_trimmed_level_stays_closed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let r = run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8], [60, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [r["curves"][0]], "distance": 20, "body_name": "Wall"}));
+    let whole = area(&mut s, "Wall");
+    let plane = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    let r = run(&mut s, "surface.trim", json!({"body": "Wall", "plane": plane, "keep": [60, 0, 0], "shrink_surface": true}));
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    assert!((area(&mut s, "Wall") - 0.75 * whole).abs() < 1e-6);
+    let (trimmed, points) = net_of(&mut s, "Wall", 0);
+    assert!(!trimmed && points.len() == 26, "{points:?}");
+    for z in [0.0, 15.0] {
+        assert_eq!(points.iter().filter(|p| near(**p, [60.0, 0.0, z])).count(), 2);
+    }
+}
+
+/// #36722: the same trim on a wall a hundredth and a hundred times the size: areas 15 times the
+/// curve, by the square of the scale.
+#[test]
+fn a_small_and_a_large_wall_get_their_own_nets() {
+    for k in [0.01, 100.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let points = [[0.0, 0.0], [10.0, 10.0], [20.0, -10.0], [30.0, 0.0]].map(|[x, y]| [x * k, y * k]);
+        let r = run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [r["curves"][0]], "distance": 20.0 * k, "body_name": "Wall"}));
+        let r = trim_wall(&mut s, [0.0, 0.0, 15.0 * k], [0.0, 0.0, 1.0], true);
+        assert_eq!(r["warning"], Value::Null, "{k}: {r}");
+        assert!(!net_of(&mut s, "Wall", 0).0, "{k}");
+        let want = 15.0 * WAVE * k * k;
+        let is = area(&mut s, "Wall");
+        assert!((is - want).abs() < 1e-7 * want, "{k}: {is} mm², not {want}");
+    }
+}
+
+/// #36722: a trimmed wall with a surface of its own keeps it when its features move into a turned
+/// component, and when the design is saved, opened and computed again.
+#[test]
+fn an_own_surface_is_kept_in_a_moved_component_and_through_a_save() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    trim_wall(&mut s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], true);
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [0, 50, 0], "axis": [1, 0, 0], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "every feature still builds");
+    let kept = |s: &mut Session| {
+        let body = s.model.state().bodies.first().unwrap().body.clone();
+        let net = crate::kernel::nets::face_net(&body, 0, usize::MAX).unwrap();
+        assert!(!net.trimmed && net.points.len() == 8);
+        // the ends of its rulings are 15 mm apart, wherever the component put them
+        let long = |p: &[f64; 3], q: &[f64; 3]| (p.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt() - 15.0).abs() < 1e-9;
+        assert!(net.points.iter().all(|p| net.points.iter().any(|q| long(p, q))), "{:?}", net.points);
+    };
+    kept(&mut s);
+    let dir = std::env::temp_dir().join(format!("solidcraft-own-surface-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wall.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    kept(&mut opened);
+    let r = run(&mut opened, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    kept(&mut opened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #36722: the windows have no box for it, so an edit that names no `shrink_surface` keeps it, and
+/// one that says false gives the whole surface back.
+#[test]
+fn an_edit_that_names_no_shrinking_keeps_it() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    trim_wall(&mut s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], true);
+    let feature = s.doc.features.last().map(|f| f.id);
+    let mut params = json!({"body": "Wall", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [0, 0, 0]});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.trim", "params": params}));
+    let (trimmed, points) = net_of(&mut s, "Wall", 0);
+    assert!(!trimmed);
+    is_the_wall_at(&points, &[0.0, 10.0]);
+    params["shrink_surface"] = json!(false);
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.trim", "params": params}));
+    let (trimmed, points) = net_of(&mut s, "Wall", 0);
+    assert!(trimmed);
+    is_the_wall_at(&points, &[0.0, 20.0]);
+}
+
+/// `trimmed-spline-walls-0.72.0.sc` was saved by the 0.72.0 release CLI: four of [`wall`]'s sheets,
+/// their curves starting at y = 0, 40, 80 and 120. `Kept`, `Extended` and `Untrimmed` are trimmed
+/// at z = 15; `Extended` is then extended 5 mm at its new edge, `Untrimmed` untrimmed in place;
+/// `Split` is split at z = 15. Extend and Untrim find the whole surface under the trim, as they did
+/// in 0.72.0: a design saved without the choice builds the same, areas 15, 20, 20 and 20 times the
+/// curve, and `Kept` still reads as a trim (#36722).
+#[test]
+fn trimmed_walls_saved_by_0_72_0_keep_their_whole_surfaces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trimmed-spline-walls-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for rebuilt in [false, true] {
+        if rebuilt {
+            let r = run(&mut s, "timeline.compute_all", json!({}));
+            assert_eq!(r["errors"], json!(0), "{r}");
+        }
+        for (body, height) in [("Kept", 15.0), ("Extended", 20.0), ("Untrimmed", 20.0), ("Split", 20.0)] {
+            let a = area(&mut s, body);
+            assert!((a - height * WAVE).abs() < 1e-6, "{body}: {a} mm², rebuilt: {rebuilt}");
+        }
+        assert!(net_of(&mut s, "Kept", 0).0);
+        assert!(!net_of(&mut s, "Extended", 0).0);
+        assert!(!net_of(&mut s, "Untrimmed", 0).0);
+    }
+}
+
+/// The volume of [`lens`], 20 times the area its spline goes round: Green's formula over its four
+/// Bezier spans, whose points are (60, 0), (440/7, -4), (460/7, -8), (70, -8), (520/7, -8),
+/// (80, -4), (80, 0) and the same mirrored in y back to the start, gives 1576/7.
+const LENS_VOLUME: f64 = 31520.0 / 7.0;
+
+/// A solid, `Lens`, 20 mm high: a closed cubic spline through (60, 0), (70, 8), (80, 0) and
+/// (70, -8), extruded. Its wall is one closed face of 13 by 2 points with the knots 1, 2 and 3
+/// three times each.
+fn lens(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8], [60, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "L", "distance": 20, "body_name": "Lens"}));
+}
+
+/// What `inspect.measure` says of `body`: its volume in mm³, and how many faces and edges it has in
+/// the kernel (the counts beside the volume take the pieces of a split face as one).
+fn solid(s: &mut Session, body: &str) -> (f64, Value, Value) {
+    let r = run(s, "inspect.measure", json!({"bodies": [body]}));
+    let of = &r["bodies"][0];
+    (of["volume_mm3"].as_f64().unwrap_or_else(|| panic!("no volume: {r}")), of["kernel"]["faces"].clone(), of["kernel"]["edges"].clone())
+}
+
+/// The name of the parameter `body`'s face `face` is cubic along: u, or v where the body came back
+/// with the two swapped; and the net's points in its order along it.
+fn cubic_way(s: &mut Session, body: &str, face: Value) -> (&'static str, Vec<Vec<[f64; 3]>>) {
+    let r = run(s, "model.control_net", json!({"body": body, "face": face}));
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    if r["degree"]["u"] == json!(3) {
+        return ("u", rows);
+    }
+    let cols = rows.first().map_or(0, Vec::len);
+    ("v", (0..cols).map(|j| rows.iter().map(|row| row[j]).collect()).collect())
+}
+
+/// #35415: a closed wall split at its middle knot gives two walls of 7 by 2 points, the points of
+/// the whole net's halves: nothing is fitted, so the volume and the wall's area stay. The pieces
+/// carry the wall's name with the side, `+` the one at the larger values, and Edit Face takes one.
+#[test]
+fn a_wall_split_at_its_knot_is_two_walls_with_nets_of_their_own() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let (volume, ..) = solid(&mut s, "Lens");
+    assert!((volume - LENS_VOLUME).abs() < 1e-6, "{volume}");
+    let before = area(&mut s, "Lens");
+    let (way, whole) = cubic_way(&mut s, "Lens", json!([60, 0, 10]));
+    assert_eq!(whole.len(), 13);
+    let r = run(&mut s, "surface.split_at_knot", json!({"body": "Lens", "face": [60, 0, 10], "direction": way, "value": 2}));
+    assert!(r["warning"].is_null(), "{r}");
+    let pieces = r["faces"].as_array().unwrap_or_else(|| panic!("no pieces: {r}")).clone();
+    assert_eq!(pieces.len(), 2, "{r}");
+    // two caps and two walls; the seam, the new edge, and two arcs round each cap
+    let (volume, faces, edges) = solid(&mut s, "Lens");
+    assert!((volume - LENS_VOLUME).abs() < 1e-6, "{volume}");
+    assert_eq!((faces, edges), (json!(4), json!(6)));
+    assert!((area(&mut s, "Lens") - before).abs() < 1e-6);
+    for piece in &pieces {
+        assert_eq!(piece["trimmed"], json!(false), "{piece}");
+        let name = piece["face_name"].as_str().unwrap_or_else(|| panic!("no name: {piece}"));
+        let half = match name.rsplit_once(":split:").map(|(_, side)| side) {
+            Some("+]") => &whole[6..],
+            Some("-]") => &whole[..7],
+            other => panic!("{name}: {other:?}"),
+        };
+        let (_, own) = cubic_way(&mut s, "Lens", json!({"name": name}));
+        assert_eq!(own.len(), 7, "{name}");
+        // the same points, whichever way round the piece came back
+        for p in half.iter().flatten() {
+            assert!(own.iter().flatten().any(|&q| near(q, *p)), "{name}: no point at {p:?}");
+        }
+    }
+    let name = pieces[0]["face_name"].clone();
+    let (way, _) = cubic_way(&mut s, "Lens", json!({"name": name}));
+    let point = if way == "u" { json!([3, 0]) } else { json!([0, 3]) };
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    // the bottom or top point in the middle of the piece, moved in the cap's own plane
+    run(&mut s, "surface.edit_face", json!({"body": "Lens", "face": {"name": name}, "moves": [{"at": point, "by": [0, 0.5, 0]}]}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let (_, faces, edges) = solid(&mut s, "Lens");
+    assert_eq!((faces, edges), (json!(3), json!(3)));
+}
+
+/// #35415: any value splits, not only a knot: the wall, straight in z, split at a quarter of its
+/// height is two bands that meet there, their areas a quarter and three quarters.
+#[test]
+fn a_wall_splits_at_a_value_between_knots() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    let (straight, value) = height(&mut s, 5.0);
+    let r = run(&mut s, "surface.split_at_knot", json!({"face": [0, 0, 0], "direction": straight, "value": value}));
+    assert_eq!(r["faces"].as_array().map(Vec::len), Some(2), "{r}");
+    assert!((area(&mut s, "Wall") - 20.0 * WAVE).abs() < 1e-6);
+    let mut heights: Vec<f64> = Vec::new();
+    for i in 0..2 {
+        let (trimmed, points) = net_of(&mut s, "Wall", i);
+        assert!(!trimmed);
+        assert_eq!(points.len(), 8);
+        heights.extend(points.iter().map(|p| p[2]));
+    }
+    heights.sort_by(f64::total_cmp);
+    heights.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    assert!(heights.len() == 3 && (heights[1] - 5.0).abs() < 1e-9, "{heights:?}");
+}
+
+/// The parameter [`wall`]'s sheet `Wall` is straight along, and its value at the height `z`.
+fn height(s: &mut Session, z: f64) -> (&'static str, f64) {
+    let (cubic, _) = cubic_way(s, "Wall", json!({"index": 0}));
+    let straight = if cubic == "u" { "v" } else { "u" };
+    let r = run(s, "model.control_net", json!({"body": "Wall", "face": {"index": 0}}));
+    let end = |i: usize| r["domain"][straight][i].as_f64().unwrap_or_else(|| panic!("no domain: {r}"));
+    let rising = r["control_points"][0][0][2].as_f64().is_some_and(|z| z < 10.0);
+    let share = if rising { z / 20.0 } else { 1.0 - z / 20.0 };
+    (straight, end(0) + share * (end(1) - end(0)))
+}
+
+/// The heights each of the two faces of `body` reaches from and to by its net, lower first, both
+/// their own whole surfaces.
+fn bands(s: &mut Session, body: &str) -> [[f64; 2]; 2] {
+    let mut bands = [0, 1].map(|i| {
+        let (trimmed, points) = net_of(s, body, i);
+        assert!(!trimmed, "face {i} of `{body}`");
+        let z = |pick: fn(f64, f64) -> f64, from: f64| points.iter().map(|p| p[2]).fold(from, pick);
+        [z(f64::min, f64::INFINITY), z(f64::max, f64::NEG_INFINITY)]
+    });
+    bands.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    bands
+}
+
+/// Whether the two faces of `body` meet at the height `at`, from 0 up to `top`.
+fn bands_meet_at(s: &mut Session, body: &str, at: f64, top: f64) {
+    let is = bands(s, body);
+    let want = [[0.0, at], [at, top]];
+    assert!(is.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6), "{is:?}, not {want:?}");
+}
+
+/// The sheet `Skin`, a loft between two cubics at z = 0 and z = 30: straight up, from 0 to 1 both
+/// ways, its body using the face backward.
+fn skin_straight_up(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"}));
+    let mut through = Vec::new();
+    for (plane, name, points) in [("XY", "Low", [[0, 0], [10, 10], [20, -10], [30, 0]]), ("Upper", "High", [[0, 6], [10, -4], [20, 12], [30, 2]])] {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let r = run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        through.push(json!({"sketch": name, "curves": [r["curves"][0]]}));
+    }
+    run(s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+}
+
+/// #35415: a Rebuild before the split that is edited to trade its spans, or its degrees, makes a net
+/// that reads as the old one with u and v swapped, knots included. Nothing was swapped, and the split
+/// stays level at z = 7.5, a quarter of the height, where it would run up the skin for u taken as v.
+#[test]
+fn a_split_keeps_its_direction_when_a_rebuild_before_it_trades_u_and_v() {
+    for (degree, spans) in [([3, 3], [2, 1]), ([3, 2], [2, 2])] {
+        let mut s = Session::default();
+        skin_straight_up(&mut s);
+        let rebuild = |[a, b]: [i32; 2], [m, n]: [i32; 2]| json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": a, "v": b}, "spans": {"u": m, "v": n}, "tolerance": 20});
+        run(&mut s, "surface.rebuild", rebuild(degree, spans));
+        let feature = s.doc.features.last().map(|f| f.id);
+        let net = |s: &mut Session| run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+        let r = net(&mut s);
+        let corner = |i: usize, j: usize| r["control_points"][i][j][2].as_f64().unwrap_or_else(|| panic!("no point: {r}"));
+        // the way the heights run, whatever its degree is now
+        let up = usize::from((corner(0, 0) - corner(1, 0)).abs() < 1e-9);
+        let way = ["u", "v"][up];
+        let value = if corner(0, 0) < 15.0 { 0.25 } else { 0.75 };
+        let traded = |[a, b]: [i32; 2]| [b, a];
+        let trade = json!({"feature": feature, "command": "surface.rebuild", "params": rebuild(traded(degree), traded(spans))});
+        run(&mut s, "timeline.redefine", trade.clone());
+        let now = net(&mut s);
+        for what in ["degree", "count", "knots"] {
+            assert_eq!([&now[what]["u"], &now[what]["v"]], [&r[what]["v"], &r[what]["u"]], "{what}: the net reads as swapped");
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.rebuild", "params": rebuild(degree, spans)}));
+
+        run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": [0, 0, 0], "direction": way, "value": value}));
+        bands_meet_at(&mut s, "Skin", 7.5, 30.0);
+        run(&mut s, "timeline.redefine", trade);
+        let r = run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(r["errors"], json!(0), "{r}");
+        bands_meet_at(&mut s, "Skin", 7.5, 30.0);
+    }
+}
+
+/// #35415: a loft between two cubics at z = 0 and z = 30, its body using the face backward, comes
+/// out of a Trim turned over, u and v swapped (#36719). A split made on the loft at 0.4 of the way
+/// up stays level at z = 12 when a Trim at z = 25 comes in before it.
+#[test]
+fn a_split_follows_its_face_when_a_trim_before_it_swaps_u_and_v() {
+    let mut s = Session::default();
+    skin_straight_up(&mut s);
+    let net = |s: &mut Session| run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+    let before = net(&mut s);
+    let way = if before["degree"]["u"] == json!(1) { "u" } else { "v" };
+    let trim = json!({"body": "Skin", "plane": {"origin": [0, 0, 25], "normal": [0, 0, 1]}, "keep": [0, 0, 0]});
+    run(&mut s, "surface.trim", trim);
+    let feature = s.doc.features.last().map(|f| f.id);
+    let after = net(&mut s);
+    assert_eq!([&after["degree"]["u"], &after["degree"]["v"]], [&before["degree"]["v"], &before["degree"]["u"]], "the trim turns the face over");
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+
+    let end = |i: usize| before["domain"][way][i].as_f64().unwrap_or_else(|| panic!("no domain: {before}"));
+    let share = if before["control_points"][0][0][2].as_f64().is_some_and(|z| z < 15.0) { 0.4 } else { 0.6 };
+    let value = end(0) + share * (end(1) - end(0));
+    run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": [0, 0, 0], "direction": way, "value": value}));
+    bands_meet_at(&mut s, "Skin", 12.0, 30.0);
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    bands_meet_at(&mut s, "Skin", 12.0, 25.0);
+}
+
+/// The sheet `Skin`, a loft through four cubics at z = 0, 10, 20 and 30: one face on a net of 4 x 4
+/// points, cubic with one span both ways, from 0 to 1.
+fn skin_cubic_both_ways(s: &mut Session) {
+    let sections = [
+        [[0, 0], [10, 10], [20, -10], [30, 0]],
+        [[0, 6], [10, -4], [20, 12], [30, 2]],
+        [[0, -3], [10, 9], [20, 1], [30, 8]],
+        [[0, 4], [10, 0], [20, -6], [30, -2]],
+    ];
+    let mut through = Vec::new();
+    for (i, points) in sections.iter().enumerate() {
+        let sketch = format!("S{i}");
+        let plane = if i == 0 { "XY".to_string() } else { format!("P{i}") };
+        if i > 0 {
+            run(s, "construct.plane.offset", json!({"base": "XY", "offset": 10 * i, "name": plane}));
+        }
+        run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+        let r = run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        through.push(json!({"sketch": sketch, "curves": [r["curves"][0]]}));
+    }
+    run(s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+}
+
+/// #35415: a net that is the same both ways does not say that its u and v were swapped. A Trim of
+/// this loft swaps them and turns the sense; with a Reverse Normal before it or after it the sense
+/// is as it was, and the net too. A split made without the Reverse Normal, or with it, is refused
+/// where that changes, never run across the skin instead of up it; with the Trim alone put in or
+/// taken out, or the Reverse Normal alone, it follows. Made along u and along v.
+#[test]
+fn a_split_of_a_net_the_same_both_ways_keeps_its_direction_or_is_refused() {
+    // On or not: a Reverse Normal before the Trim, the Trim, a Reverse Normal after it.
+    let cases = [
+        ([false, true, false], [true, true, false], false),
+        ([true, true, false], [false, true, false], false),
+        ([false, false, false], [false, true, true], false),
+        ([false, false, false], [false, true, false], true),
+        ([false, true, false], [false, false, false], true),
+        ([false, false, false], [true, false, false], true),
+    ];
+    for way in ["u", "v"] {
+        for (made, now, told) in cases {
+            let mut s = Session::default();
+            skin_cubic_both_ways(&mut s);
+            let trim = json!({"body": "Skin", "plane": {"origin": [0, 0, 25], "normal": [0, 0, 1]}, "keep": [0, 0, 0]});
+            let reverse = json!({"body": "Skin"});
+            let before = [("surface.reverse_normal", reverse.clone()), ("surface.trim", trim), ("surface.reverse_normal", reverse)].map(
+                |(command, params)| {
+                    run(&mut s, command, params);
+                    s.doc.features.last().map(|f| f.id)
+                },
+            );
+            let mut on = [true; 3];
+            let mut set = |s: &mut Session, want: [bool; 3]| {
+                for (feature, (on, want)) in before.iter().zip(on.iter().zip(want)) {
+                    if *on != want {
+                        run(s, "timeline.suppress", json!({"feature": feature, "suppressed": !want}));
+                    }
+                }
+                on = want;
+            };
+            // whether the two pieces lie one above the other, not side by side
+            let level = |s: &mut Session| {
+                let r = run(s, "model.faces", json!({"body": "Skin"}));
+                assert_eq!(r["faces"].as_array().map(Vec::len), Some(2), "{r}");
+                let apart = |axis: usize| {
+                    let [a, b] = [0, 1].map(|face| r["faces"][face]["centroid"][axis].as_f64().unwrap_or_else(|| panic!("no centroid: {r}")));
+                    (a - b).abs()
+                };
+                apart(2) > apart(0)
+            };
+            let what = format!("{way}: {made:?} to {now:?}");
+            set(&mut s, made);
+            run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": [0, 0, 0], "direction": way, "value": 0.37}));
+            let id = s.doc.features.last().map(|f| f.id).unwrap();
+            let was = level(&mut s);
+            set(&mut s, now);
+            let error = s.model.result(id).unwrap().error.clone();
+            if told {
+                assert!(error.is_none(), "{what}: {error:?}");
+                assert_eq!(level(&mut s), was, "{what}");
+            } else {
+                assert!(error.as_ref().is_some_and(|why| why.contains("(net_turned)")), "{what}: {error:?}");
+            }
+            set(&mut s, made);
+            let error = s.model.result(id).unwrap().error.clone();
+            assert!(error.is_none(), "{what} and back: {error:?}");
+            assert_eq!(level(&mut s), was, "{what} and back");
+        }
+    }
+}
+
+/// #35415: a loft through four cubics is cubic both ways: every parameter line on it is curved, and
+/// those across the sections lie in no plane. Split at 0.37, between knots, along u and along v, both pieces have nets of their own, and what
+/// the two nets share is the line's own four points: de Casteljau's at 0.37 of every row of the
+/// whole net across it. The area stays, and a saved design opens with the same pieces.
+#[test]
+fn a_face_cubic_both_ways_splits_along_a_line_that_is_not_flat() {
+    let at = 0.37;
+    for (axis, way) in ["u", "v"].into_iter().enumerate() {
+        let mut s = Session::default();
+        skin_cubic_both_ways(&mut s);
+        let r = run(&mut s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+        assert_eq!((&r["degree"], &r["count"]), (&json!({"u": 3, "v": 3}), &json!({"u": 4, "v": 4})), "{r}");
+        assert_eq!(r["domain"][way], json!([0.0, 1.0]), "{r}");
+        let whole: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+        let line: Vec<[f64; 3]> = (0..4)
+            .map(|k| {
+                let mut row: Vec<[f64; 3]> = (0..4).map(|i| if axis == 0 { whole[i][k] } else { whole[k][i] }).collect();
+                while row.len() > 1 {
+                    row = row.windows(2).map(|p| std::array::from_fn(|c| (1.0 - at) * p[0][c] + at * p[1][c])).collect();
+                }
+                row[0]
+            })
+            .collect();
+        let before = area(&mut s, "Skin");
+        let r = run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": whole[0][0], "direction": way, "value": at}));
+        assert!(r["warning"].is_null(), "{way}: {r}");
+        assert_eq!(r["faces"].as_array().map(Vec::len), Some(2), "{way}: {r}");
+        assert!((area(&mut s, "Skin") - before).abs() < 1e-6, "{way}");
+        // a loft's body uses its face backward, so the pieces' nets come back with u and v swapped:
+        // `+` is still the piece at the larger values of the net that was split
+        let corner = |side: &str, k: usize| match (side, axis) {
+            ("+]", 0) => whole[3][3 * k],
+            ("+]", _) => whole[3 * k][3],
+            ("-]", 0) => whole[0][3 * k],
+            ("-]", _) => whole[3 * k][0],
+            other => panic!("{way}: {other:?}"),
+        };
+        let mut sides: Vec<String> = Vec::new();
+        for piece in r["faces"].as_array().into_iter().flatten() {
+            let name = piece["face_name"].as_str().unwrap_or_else(|| panic!("no name: {piece}"));
+            let side = name.rsplit_once(":split:").map(|(_, side)| side.to_string()).unwrap_or_else(|| panic!("no side: {name}"));
+            let net = run(&mut s, "model.control_net", json!({"body": "Skin", "face": {"name": name}}));
+            let points: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {net}"));
+            for k in [0, 1] {
+                assert!(points.iter().flatten().any(|&q| near(q, corner(&side, k))), "{way}: {name}: {points:?}");
+            }
+            sides.push(side);
+        }
+        sides.sort();
+        assert_eq!(sides, ["+]", "-]"], "{way}");
+        let shared = |s: &mut Session| {
+            let nets = [0, 1].map(|i| net_of(s, "Skin", i));
+            for (trimmed, points) in &nets {
+                assert!(!trimmed && points.len() == 16, "{way}: {points:?}");
+                for p in &line {
+                    assert!(points.iter().any(|&q| near(q, *p)), "{way}: no point at {p:?}: {points:?}");
+                }
+            }
+            assert_eq!(nets[0].1.iter().filter(|p| nets[1].1.iter().any(|&q| near(q, **p))).count(), 4, "{way}");
+        };
+        shared(&mut s);
+        let dir = std::env::temp_dir().join(format!("solidcraft-split-at-knot-{way}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skin.sc");
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        shared(&mut opened);
+        let r = run(&mut opened, "timeline.compute_all", json!({}));
+        assert_eq!(r["errors"], json!(0), "{r}");
+        shared(&mut opened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// #35415: a half turn of a cubic is a rational face, quadratic round the turn. Split round the turn
+/// at the middle of the cubic, and along a meridian at 0.3 of the turn, both pieces are untrimmed
+/// rational nets and the area stays. The circle's points at half height are at the radius 12.125
+/// and z = -15 where the turn starts, de Casteljau's middle of the cubic.
+#[test]
+fn a_half_turn_splits_into_rational_pieces() {
+    for (degree, value) in [(3, 0.5), (2, 0.3)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S1"}));
+        let r = run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [20, 10], [5, 20], [12, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let axis = json!({"origin": [0, 0, 0], "dir": [0, 0, 1]});
+        run(&mut s, "surface.revolve", json!({"sketch": "S1", "curves": [r["curves"][0]], "axis": axis, "angle": 180, "body_name": "Turn"}));
+        let before = area(&mut s, "Turn");
+        let r = run(&mut s, "model.control_net", json!({"body": "Turn", "face": {"index": 0}}));
+        let way = if r["degree"]["u"] == json!(degree) { "u" } else { "v" };
+        assert_eq!(r["degree"][way], json!(degree), "{r}");
+        assert_eq!(r["domain"][way], json!([0.0, 1.0]), "{r}");
+        let r = run(&mut s, "surface.split_at_knot", json!({"body": "Turn", "face": [10, 0, 0], "direction": way, "value": value}));
+        assert!(r["warning"].is_null(), "{r}");
+        assert_eq!(r["faces"].as_array().map(Vec::len), Some(2), "{r}");
+        assert!((area(&mut s, "Turn") - before).abs() < 1e-6);
+        for i in 0..2 {
+            let r = run(&mut s, "model.control_net", json!({"body": "Turn", "face": {"index": i}}));
+            assert!(r["trimmed"] == json!(false) && r["weights"].is_array(), "{r}");
+            if degree == 3 {
+                let (_, points) = net_of(&mut s, "Turn", i);
+                assert!(points.iter().any(|&p| near(p, [12.125, 0.0, -15.0])), "{points:?}");
+            }
+        }
+    }
+}
+
+/// #35415: a wall with a round hole between z = 4 and 8 is split like any other. Above the hole, at
+/// z = 15, the piece without it gets its own net and the one with it stays a trim; through the
+/// hole, at z = 6, both stay trims. The feature says how many, and the reply which.
+#[test]
+fn a_wall_with_a_hole_is_split_and_says_what_stays_a_trim() {
+    for (z, left) in [(15.0, 1), (6.0, 2)] {
+        let mut s = Session::default();
+        wall(&mut s, "Wall", 0);
+        // the sketch's y runs down the world's z on this plane
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "H"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [15, -6], "radius": 2}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "Wall", "curves": {"sketch": "H"}, "keep": [0, 0, 0]}));
+        let before = area(&mut s, "Wall");
+        let (way, value) = height(&mut s, z);
+        let r = run(&mut s, "surface.split_at_knot", json!({"face": [0, 0, 0], "direction": way, "value": value}));
+        let words = if left == 1 { "1 piece stays a trim" } else { "2 pieces stay trims" };
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains(words) && !w.contains("shrunk")), "{r}");
+        let pieces = r["faces"].as_array().unwrap_or_else(|| panic!("no pieces: {r}"));
+        assert_eq!(pieces.len(), 2, "{r}");
+        assert_eq!(pieces.iter().filter(|p| p["trimmed"] == json!(true)).count(), left, "{r}");
+        assert!((area(&mut s, "Wall") - before).abs() < 1e-6);
+    }
+}
+
+/// #35415: a value 5e-6 mm off the wall's bottom is inside its ends, but the line there is the
+/// bottom edge within the kernel's tolerance: nothing is cut off, and the split says so.
+#[test]
+fn a_line_on_the_face_s_own_edge_cuts_nothing_off() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    let (way, value) = height(&mut s, 5e-6);
+    let features = s.doc.features.len();
+    match s.execute("surface.split_at_knot", &json!({"face": [0, 0, 0], "direction": way, "value": value})) {
+        Ok(r) => panic!("not refused: {r}"),
+        Err(e) => assert!(e.to_string().contains("no_cut"), "{e}"),
+    }
+    assert_eq!(s.doc.features.len(), features);
+}
+
+/// #35415: a value at an end or past it, a face with no net and parameters that do not read are
+/// refused, each saying why, and the design stays as it was.
+#[test]
+fn a_split_with_no_line_to_follow_is_refused() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let (way, _) = cubic_way(&mut s, "Lens", json!([60, 0, 10]));
+    let features = s.doc.features.len();
+    let mut refused = |p: Value| match s.execute("surface.split_at_knot", &p) {
+        Ok(r) => panic!("{p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    };
+    for value in [0, 4, 9] {
+        let e = refused(json!({"body": "Lens", "face": [60, 0, 10], "direction": way, "value": value}));
+        assert!(e.contains("strictly between 0 and 4") && e.contains("knot_outside"), "{e}");
+    }
+    let e = refused(json!({"body": "Lens", "face": [70, 0, 20], "direction": "u", "value": 1}));
+    assert!(e.contains("not_spline"), "{e}");
+    let e = refused(json!({"body": "Lens", "face": [60, 0, 10], "direction": "w", "value": 1}));
+    assert!(e.contains("`direction` must be"), "{e}");
+    let e = refused(json!({"body": "Lens", "face": [60, 0, 10], "direction": way, "value": "1"}));
+    assert!(e.contains("`value` must be"), "{e}");
+    assert_eq!(s.doc.features.len(), features);
+}
+
 /// A falloff on a cylinder's side, from the line round its top: the net has two points down the
 /// side, so with a linear radius of 1 the base goes half as far as the top. Pushed 4 mm over at
 /// the top and 2 at the base, every section stays the circle: the volume is pi r^2 h, and the

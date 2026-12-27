@@ -540,6 +540,7 @@ pub mod family_support {
 }
 mod socket_reach;
 mod solid_sweep;
+mod split_at_knot;
 mod split_files;
 pub mod state;
 mod surface;
@@ -1048,6 +1049,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(control_net::COMMANDS.iter());
     v.extend(net_edits::COMMANDS.iter());
     v.extend(edit_face::COMMANDS.iter());
+    v.extend(split_at_knot::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());

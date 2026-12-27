@@ -4,7 +4,8 @@
 //! a corner raised, its vertical edge following. Two lofted panels sewn along an edge: the
 //! points of the seam tied across it, moving together, and a seam whose rows have other knots
 //! refused by name. A rebuild of faces in place (`edit_faces`): each edge freed, shared, held
-//! or followed, or the rebuild refused naming the edge.
+//! or followed, or the rebuild refused naming the edge. A wall split along a parameter line: each
+//! piece on a surface of its own.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,16 +20,18 @@ use solidcore::nurbs::srf_rebuild::{knots_onto, uniform_on};
 use solidcore_ops::continuity::ContinuityTolerances;
 use solidcore_ops::stitch::{open_edges, sew};
 use solidcore_ops::surface_cvs::{
-    edit_faces, face_net, falloff_weight, move_face_cvs, move_face_net, tied_points, EdgeKind,
-    EditLimits, EditRefusal, EditReport, FacePoint, FaceRebuild, Falloff, Net, NetRefusal, Picks,
+    edit_faces, face_net, falloff_weight, move_face_cvs, move_face_net, own_surfaces,
+    parameter_line, past_parameter_line, tied_points, Direction, EdgeKind, EditLimits, EditRefusal,
+    EditReport, FacePoint, FaceRebuild, Falloff, LineRefusal, Net, NetRefusal, OwnSurfaces, Picks,
     SeamMismatch, Shape, EDIT_MAX_SAMPLES, REBUILD_MAX_SAMPLES,
 };
 use solidcore_ops::sweep::{extrude, loft, Curve as Curve3, DraftCorner};
+use solidcore_ops::trim::{split_face_along_line, split_face_by_curves};
 use solidcore_ops::{
     blend_ordered, make_box, make_cone, make_cylinder, Blend, BlendOptions, Body, CheckLevel,
     Corners, Error,
 };
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Shell, Surface};
 
 /// The record of `body`.
 fn record(body: &Body) -> Brep {
@@ -2678,4 +2681,638 @@ fn an_edit_face_on_a_changed_net_that_moves_a_shared_edge_is_refused() {
         matches!(&refused, Err(Error::Unsupported(why)) if why.contains("net changed")),
         "{refused:?}"
     );
+}
+
+/// [`wavy_wall`] with its spline wall split along the curve over the wave whose control points
+/// stand at the heights `z`: on the wall exactly, as the wall is the wave carried along z. The
+/// body, and its two spline faces.
+fn split_wall(z: [f64; 4]) -> (Brep, Vec<usize>) {
+    let whole = wavy_wall();
+    split_along(&whole, wall_face(&whole), z)
+}
+
+/// `whole` with its face `face`, the wave's wall, split as [`split_wall`] says.
+fn split_along(whole: &Brep, face: usize, z: [f64; 4]) -> (Brep, Vec<usize>) {
+    let (body, order) = Body::from_record(whole, true).unwrap();
+    let wave = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
+    let cut = Curve3::Nurbs {
+        degree: 3,
+        points: wave
+            .iter()
+            .zip(z)
+            .map(|(&[x, y], z)| [x, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let (split, regions) = split_face_by_curves(&body, &order, face, &[cut], 1e-6)
+        .expect("the curve cuts the wall in two");
+    assert_eq!(regions.len(), 2);
+    (record(&split), regions.iter().map(|r| r.face).collect())
+}
+
+/// The heights of a net's points, each once.
+fn heights(net: &Net) -> Vec<f64> {
+    let mut z: Vec<f64> = net.points.iter().map(|p| p[2]).collect();
+    z.sort_by(f64::total_cmp);
+    z.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    z
+}
+
+/// A wall split level at z = 1/2 of its 2: both pieces are trims of the whole wall, which no net
+/// edit takes, and each gets the net over its own box, 4 points by 2, its rows at z = 0 and 1/2
+/// and at 1/2 and 2. The body is the same but for the two faces' surfaces: its edges with their
+/// curves, its vertices and its volume.
+#[test]
+fn both_pieces_of_a_split_wall_get_nets_that_can_be_edited() {
+    let (split, pieces) = split_wall([0.5; 4]);
+    for &f in &pieces {
+        assert!(face_net(&split, f).is_err(), "a trim of the whole wall");
+    }
+    let whole = wavy_wall();
+    let (own, done) = own_surfaces(&split, &pieces).unwrap();
+    assert_eq!(done.made, pieces);
+    assert_eq!(done.left, Vec::<usize>::new());
+    assert_eq!(own.edges, split.edges);
+    assert_eq!(own.vertices, split.vertices);
+    let mut rows: Vec<Vec<f64>> = pieces
+        .iter()
+        .map(|&f| {
+            let net = face_net(&own, f).unwrap();
+            assert_eq!(net.points.len(), 8);
+            heights(&net)
+        })
+        .collect();
+    rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    for (row, expected) in rows.iter().flatten().zip([0.0, 0.5, 0.5, 2.0]) {
+        assert!((row - expected).abs() < 1e-6, "{rows:?}");
+    }
+    let volume = |r: &Brep| {
+        let (body, _) = Body::from_record(r, true).unwrap();
+        body.check_solid_allowing_kinks().unwrap();
+        body.volume(1e-8).unwrap()
+    };
+    assert!((volume(&own) - volume(&whole)).abs() < 1e-6);
+    // done once: nothing is left to do
+    let (again, done) = own_surfaces(&own, &pieces).unwrap();
+    assert_eq!(done, OwnSurfaces::default());
+    assert_eq!(again, own);
+}
+
+/// A slanted cut follows no parameter line: both pieces stay trims of the whole wall, the record
+/// as it was, and both are said.
+#[test]
+fn the_pieces_of_a_slanted_split_stay_trims() {
+    let (split, pieces) = split_wall([0.5, 0.8, 1.1, 1.4]);
+    let (own, done) = own_surfaces(&split, &pieces).unwrap();
+    assert_eq!(done.made, Vec::<usize>::new());
+    assert_eq!(done.left, pieces);
+    assert_eq!(own, split);
+}
+
+/// A cut that leaves a piece reaching as far each way as the wall did cuts it all the same: a
+/// corner cut off (the slanted edge from z = 1 to the wall's corner at z = 2), and the wall cut
+/// corner to corner. Every piece stays a trim, and each is said.
+#[test]
+fn a_cut_piece_that_reaches_as_far_as_the_wall_is_said() {
+    let third = 1.0 / 3.0;
+    for z in [
+        [1.0, 1.0 + third, 2.0 - third, 2.0],
+        [0.0, 2.0 * third, 4.0 * third, 2.0],
+    ] {
+        let (split, pieces) = split_wall(z);
+        let (own, done) = own_surfaces(&split, &pieces).unwrap();
+        assert_eq!(done.made, Vec::<usize>::new());
+        assert_eq!(done.left, pieces);
+        assert_eq!(own, split);
+    }
+}
+
+/// `r` with every face of its open shells used backward, as Reverse Normal leaves a sheet.
+fn used_backward(r: &Brep) -> Brep {
+    let mut loose = r.clone();
+    for shell in &mut loose.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for f in faces {
+                f.forward = false;
+            }
+        }
+    }
+    for e in &mut loose.edges {
+        e.uses.clear();
+    }
+    loose.canonical().unwrap().brep
+}
+
+/// A sheet its body uses backward comes back from the kernel with every face turned over, u and v
+/// exchanged. A wall's two pieces turned over are put on surfaces of their own all the same, where
+/// they are boxes of the wall.
+#[test]
+fn a_piece_that_comes_back_turned_over_gets_its_own_surface() {
+    let wave = Curve3::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 2.0, 0.0, 1.0],
+            [3.0, 2.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let up = [0.0, 0.0, 1.0];
+    let sheet = extrude(&[wave], up, 2.0, 0.0, DraftCorner::Curvature, false).unwrap();
+    let sheet = record(&sheet);
+    for (z, boxes) in [([0.5; 4], 2), ([0.5, 0.8, 1.1, 1.4], 0)] {
+        let (split, pieces) = split_along(&sheet, 0, z);
+        assert_eq!(pieces.len(), 2);
+        let before = used_backward(&split);
+        let after = record(&Body::from_record(&before, true).unwrap().0);
+        for (was, is) in before.faces.iter().zip(&after.faces) {
+            assert_eq!(is.domain, [was.domain[1], was.domain[0]], "turned over");
+        }
+        let (_, done) = own_surfaces(&after, &[0, 1]).unwrap();
+        assert_eq!((done.made.len(), done.left.len()), (boxes, 2 - boxes));
+    }
+}
+
+/// Only the faces named are put on surfaces of their own, however alike the others are: the two
+/// pieces of a wall split level, one named. A face named twice is one, and one the body has not is
+/// refused.
+#[test]
+fn only_the_faces_named_change() {
+    let (split, pieces) = split_wall([0.5; 4]);
+    let (own, done) = own_surfaces(&split, &[]).unwrap();
+    assert_eq!((own, done), (split.clone(), OwnSurfaces::default()));
+    let (own, done) = own_surfaces(&split, &[pieces[1], pieces[1]]).unwrap();
+    assert_eq!((done.made, done.left), (vec![pieces[1]], vec![]));
+    for (n, (was, is)) in split.faces.iter().zip(&own.faces).enumerate() {
+        assert_eq!(was == is, n != pieces[1], "face {n}");
+    }
+    let past = own_surfaces(&split, &[split.faces.len()]);
+    assert!(matches!(past, Err(Error::Argument)), "{past:?}");
+}
+
+/// A cancelled call has no answer, also where nothing it does would ask: a slanted split, whose
+/// pieces no net is cut for, and no face named at all.
+#[test]
+fn own_surfaces_stops_when_cancelled() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    let token = CancelToken::new();
+    token.cancel();
+    for z in [[0.5; 4], [0.5, 0.8, 1.1, 1.4]] {
+        let (split, pieces) = split_wall(z);
+        for named in [pieces.as_slice(), &[]] {
+            let stopped = within(&token, || own_surfaces(&split, named));
+            assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+            assert!(own_surfaces(&split, named).is_ok());
+        }
+    }
+}
+
+/// An edge for [`one_face`]: its curve, the interval of it, and its two vertices.
+type EdgeOf = (Curve, [f64; 2], [u32; 2]);
+
+/// A use for [`one_face`]: its edge, whether the loop runs along it, and the ends of its straight
+/// pcurve in the edge's own direction.
+type UseOf = (u32, bool, [[f64; 2]; 2]);
+
+/// The sheet of one face on `surface` over `domain`, its one loop the `uses` of `edges`.
+fn one_face(
+    surface: Surface,
+    domain: [[f64; 2]; 2],
+    vertices: &[[f64; 3]],
+    edges: &[EdgeOf],
+    uses: &[UseOf],
+    tolerance: f64,
+) -> Brep {
+    use solidcore_record::brep::{Face, OrientedEdge, OrientedFace, Region, Vertex};
+    let loose = Brep {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 1e-6,
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: vec![],
+        }],
+        faces: vec![Face {
+            surface,
+            nurbs: None,
+            domain,
+            loops: vec![Loop::Edges {
+                edges: uses
+                    .iter()
+                    .map(|&(edge, forward, ends)| {
+                        let [a, b] = edges[edge as usize].1;
+                        OrientedEdge {
+                            edge,
+                            forward,
+                            pcurve: Curve2::Spline {
+                                knots: vec![a, a, b, b],
+                                points: ends.to_vec(),
+                            },
+                        }
+                    })
+                    .collect(),
+            }],
+        }],
+        edges: edges
+            .iter()
+            .map(|(curve, interval, vertices)| Edge {
+                curve: curve.clone(),
+                nurbs: None,
+                interval: *interval,
+                vertices: *vertices,
+                tolerance,
+                uses: vec![],
+            })
+            .collect(),
+        vertices: vertices
+            .iter()
+            .map(|&point| Vertex { point, tolerance })
+            .collect(),
+    };
+    loose.canonical().unwrap().brep
+}
+
+/// The straight edge from `start` to `end`, between the vertices `ends`.
+fn straight(start: [f64; 3], end: [f64; 3], ends: [u32; 2]) -> EdgeOf {
+    (Curve::Line { start, end }, [0.0, 1.0], ends)
+}
+
+/// A flat sheet on S(u, v) = (1000 u, v, 0) with a knot at u = 1/4, trimmed at u = `trim`. Its edge
+/// there stands at x = `edge`, with a tolerance of 4e-6 mm.
+fn trimmed_flat_sheet(trim: f64, edge: f64) -> Brep {
+    let surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.25, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 250.0, 1000.0]
+            .iter()
+            .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect(),
+    };
+    let [a, b, c, d] = [
+        [0.0, 0.0, 0.0],
+        [edge, 0.0, 0.0],
+        [edge, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    one_face(
+        surface,
+        [[0.0, trim], [0.0, 1.0]],
+        &[a, b, c, d],
+        &[
+            straight(a, b, [0, 1]),
+            straight(b, c, [1, 2]),
+            straight(c, d, [2, 3]),
+            straight(d, a, [3, 0]),
+        ],
+        &[
+            (0, true, [[0.0, 0.0], [trim, 0.0]]),
+            (1, true, [[trim, 0.0], [trim, 1.0]]),
+            (2, true, [[trim, 1.0], [0.0, 1.0]]),
+            (3, true, [[0.0, 1.0], [0.0, 0.0]]),
+        ],
+        4e-6,
+    )
+}
+
+/// [`trimmed_flat_sheet`] trimmed at u = 0.250000001, 1e-6 mm past the knot.
+fn trimmed_beside_a_knot(edge: f64) -> Brep {
+    trimmed_flat_sheet(0.250_000_001, edge)
+}
+
+/// Putting the side on the knot moves the surface under it by 1e-6 mm, which half its edge's 4e-6
+/// allows. An edge that was 2.6e-6 off already, the other way, is then 3.6e-6 off and the face gets
+/// its own surface; one that was 3.6e-6 off would be 4.6e-6 off, past its tolerance, and its face
+/// stays the trim it was.
+#[test]
+fn a_side_is_moved_only_as_far_as_its_edge_still_lies_on_it() {
+    let trim = 250.000_001;
+    let near = trimmed_beside_a_knot(trim + 2.6e-6);
+    let (own, done) = own_surfaces(&near, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![0], vec![]));
+    assert_eq!(own.faces[0].domain, [[0.0, 0.25], [0.0, 1.0]]);
+    assert_eq!(own.edges, near.edges);
+    let far = trimmed_beside_a_knot(trim + 3.6e-6);
+    let (own, done) = own_surfaces(&far, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![], vec![0]));
+    assert_eq!(own, far);
+}
+
+/// [`wavy_wall`]'s spline wall split along its own parameter line a quarter of the way up its 2:
+/// the line is the wave at z = 1/2, the lower piece lies before it and the upper one past it, and
+/// each gets the net over its own box. The volume stays.
+#[test]
+fn a_wall_is_split_along_a_line_of_its_own_net() {
+    let whole = wavy_wall();
+    let wall = wall_face(&whole);
+    let net = face_net(&whole, wall).unwrap();
+    // the way the rulings run: degree 1
+    let (along, knots) = if net.degree[1] == 1 {
+        (Direction::V, &net.knots[1])
+    } else {
+        (Direction::U, &net.knots[0])
+    };
+    let (low, high) = (knots[0], knots[knots.len() - 1]);
+    let rising = net.points[0][2] < 1.0;
+    let share = if rising { 0.25 } else { 0.75 };
+    let value = low + share * (high - low);
+    let line = parameter_line(&whole, wall, along, value).unwrap().unwrap();
+    let Curve3::Nurbs { degree, points, .. } = &line.curve else {
+        panic!("a row of a net is a spline");
+    };
+    assert_eq!((*degree, points.len()), (3, 4));
+    assert!(points.iter().all(|p| (p[2] - 0.5).abs() < 1e-12));
+
+    let (body, order) = Body::from_record(&whole, true).unwrap();
+    let (split, regions) = split_face_along_line(&body, &order, wall, &line, 1e-6).unwrap();
+    let split = record(&split);
+    let pieces: Vec<usize> = regions.iter().map(|r| r.face).collect();
+    let past = past_parameter_line(&split, &pieces, &line).unwrap();
+    for (region, past) in regions.iter().zip(past) {
+        assert_eq!(past, Some((region.inside[2] > 0.5) == rising));
+    }
+    let (own, done) = own_surfaces(&split, &pieces).unwrap();
+    assert_eq!(done.made, pieces);
+    for &f in &pieces {
+        assert_eq!(face_net(&own, f).unwrap().points.len(), 8);
+    }
+    let volume = |r: &Brep| Body::from_record(r, true).unwrap().0.volume(1e-8).unwrap();
+    assert!((volume(&own) - volume(&whole)).abs() < 1e-6);
+}
+
+/// A panel on a square net, cubic both ways over [0, 1] by [0, 1], in a sheet its body uses backward:
+/// the pieces come back turned over, u and v exchanged, which the nets' degrees, counts and knots
+/// do not show. Split at 0.37 along u and along v, one piece is past the line and one is not, the one
+/// past it that with the whole net's last row there.
+#[test]
+fn the_pieces_of_a_sheet_used_backward_are_told_apart() {
+    let panel = loft(
+        &[
+            vec![cubic(0.0, [0.0, 0.4, -0.2, 0.1])],
+            vec![cubic(1.0, [0.3, -0.1, 0.5, 0.0])],
+            vec![cubic(2.0, [-0.2, 0.6, 0.0, 0.4])],
+            vec![cubic(3.0, [0.1, 0.0, -0.3, 0.2])],
+        ],
+        3,
+        false,
+    )
+    .unwrap();
+    let front = record(&panel);
+    for (whole, turned) in [(front.clone(), false), (used_backward(&front), true)] {
+        let net = face_net(&whole, 0).unwrap();
+        assert_eq!((net.degree, net.points.len()), ([3, 3], 16));
+        let last = net.points.len() - 1;
+        let (body, order) = Body::from_record(&whole, true).unwrap();
+        for (axis, along) in [Direction::U, Direction::V].into_iter().enumerate() {
+            let line = parameter_line(&whole, 0, along, 0.37).unwrap().unwrap();
+            let (split, regions) = split_face_along_line(&body, &order, 0, &line, 1e-6).unwrap();
+            let split = record(&split);
+            let pieces: Vec<usize> = regions.iter().map(|r| r.face).collect();
+            assert_eq!(pieces.len(), 2);
+            // turned over or not as the body used it
+            for &f in &pieces {
+                let same = split.faces[f].surface == whole.faces[0].surface;
+                assert_eq!(same, !turned);
+            }
+            let past = past_parameter_line(&split, &pieces, &line).unwrap();
+            let (own, done) = own_surfaces(&split, &pieces).unwrap();
+            assert_eq!(done.made, pieces);
+            // the whole net's corners along the line's far side, and along its near side
+            let far = [net.points[last], net.points[[12, 3][axis]]];
+            let near = [net.points[0], net.points[[3, 12][axis]]];
+            for (&f, past) in pieces.iter().zip(past) {
+                let points = face_net(&own, f).unwrap().points;
+                let has = |corners: [[f64; 3]; 2]| {
+                    corners.iter().all(|c| {
+                        points
+                            .iter()
+                            .any(|p| (0..3).all(|k| (p[k] - c[k]).abs() < 1e-9))
+                    })
+                };
+                assert_eq!(past, Some(has(far)), "{along:?}");
+                assert_eq!(past, Some(!has(near)), "{along:?}");
+            }
+        }
+    }
+}
+
+/// The four sides of a net, each as its row or column of points.
+fn sides(net: &Net) -> [Vec<[f64; 3]>; 4] {
+    let at = |i: usize, j: usize| net.points[i * net.cols + j];
+    let row = |i: usize| (0..net.cols).map(|j| at(i, j)).collect();
+    let col = |j: usize| (0..net.rows).map(|i| at(i, j)).collect();
+    [row(0), row(net.rows - 1), col(0), col(net.cols - 1)]
+}
+
+/// A panel cubic both ways, whose lines across its sections lie in no plane, split at 0.37, between
+/// its knots, along u and along v. The new edge's pcurves on both pieces hold 0.37 to the last
+/// digit, and a side of each piece's own net is the line [`parameter_line`] gives, point for point.
+#[test]
+fn both_pieces_of_a_panel_cubic_both_ways_end_on_the_line() {
+    let panel = loft(
+        &[
+            vec![cubic(0.0, [0.0, 0.4, -0.2, 0.1])],
+            vec![cubic(1.0, [0.3, -0.1, 0.5, 0.0])],
+            vec![cubic(2.0, [-0.2, 0.6, 0.0, 0.4])],
+            vec![cubic(3.0, [0.1, 0.0, -0.3, 0.2])],
+        ],
+        3,
+        false,
+    )
+    .unwrap();
+    let whole = record(&panel);
+    let net = face_net(&whole, 0).unwrap();
+    assert_eq!((net.degree, net.points.len()), ([3, 3], 16));
+    assert_eq!(net.domain, [[0.0, 1.0], [0.0, 1.0]]);
+    let (body, order) = Body::from_record(&whole, true).unwrap();
+    for (axis, along) in [Direction::U, Direction::V].into_iter().enumerate() {
+        let line = parameter_line(&whole, 0, along, 0.37).unwrap().unwrap();
+        let ends = [[[0.37, 0.0], [0.37, 1.0]], [[0.0, 0.37], [1.0, 0.37]]];
+        assert_eq!(line.uv, ends[axis]);
+        let Curve3::Nurbs { points, .. } = &line.curve else {
+            panic!("a row of a net is a spline");
+        };
+        let (split, regions) = split_face_along_line(&body, &order, 0, &line, 1e-6).unwrap();
+        let split = record(&split);
+        let pieces: Vec<usize> = regions.iter().map(|r| r.face).collect();
+        assert_eq!(pieces.len(), 2);
+        for &f in &pieces {
+            let Loop::Edges { edges } = &split.faces[f].loops[0] else {
+                panic!("a run of edges");
+            };
+            // the use whose pcurve holds 0.37 one way or the other
+            let held = edges.iter().filter(|used| {
+                let Curve2::Spline { points, .. } = &used.pcurve else {
+                    return false;
+                };
+                (0..2).any(|k| points.iter().all(|p| (p[k] - 0.37).abs() < 1e-15))
+            });
+            assert_eq!(held.count(), 1, "{edges:?}");
+        }
+        let (own, done) = own_surfaces(&split, &pieces).unwrap();
+        assert_eq!((done.made, done.left), (pieces.clone(), vec![]));
+        for &f in &pieces {
+            let net = face_net(&own, f).unwrap();
+            let on_line = |side: &Vec<[f64; 3]>| {
+                let near =
+                    |(p, q): (&[f64; 3], &[f64; 4])| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-12);
+                side.len() == points.len()
+                    && (side.iter().zip(points).all(near)
+                        || side.iter().rev().zip(points).all(near))
+            };
+            assert_eq!(
+                sides(&net).iter().filter(|s| on_line(s)).count(),
+                1,
+                "{net:?}"
+            );
+        }
+    }
+}
+
+/// A line that is not where its `uv` says is refused: the face's surface is not there.
+#[test]
+fn a_line_off_its_parameters_is_refused() {
+    let whole = wavy_wall();
+    let wall = wall_face(&whole);
+    let net = face_net(&whole, wall).unwrap();
+    let middle = net.domain[0][0].midpoint(net.domain[0][1]);
+    let mut line = parameter_line(&whole, wall, Direction::U, middle)
+        .unwrap()
+        .unwrap();
+    for end in &mut line.uv {
+        end[0] = middle.midpoint(net.domain[0][1]);
+    }
+    let (body, order) = Body::from_record(&whole, true).unwrap();
+    assert!(matches!(
+        split_face_along_line(&body, &order, wall, &line, 1e-6),
+        Err(Error::Argument)
+    ));
+}
+
+/// No line at the ends of a face, past them, or on a flat face; a face the body has not is an
+/// argument.
+#[test]
+fn a_face_has_no_parameter_line_at_its_ends() {
+    let whole = wavy_wall();
+    let wall = wall_face(&whole);
+    let net = face_net(&whole, wall).unwrap();
+    let ends = [net.knots[0][0], net.knots[0][net.knots[0].len() - 1]];
+    for value in [ends[0], ends[1], ends[1] + 1.0] {
+        assert_eq!(
+            parameter_line(&whole, wall, Direction::U, value).unwrap(),
+            Err(LineRefusal::Outside(ends))
+        );
+    }
+    let flat = (0..whole.faces.len()).find(|&f| f != wall).unwrap();
+    assert_eq!(
+        parameter_line(&whole, flat, Direction::U, 0.5).unwrap(),
+        Err(LineRefusal::NotSpline)
+    );
+    assert!(parameter_line(&whole, whole.faces.len(), Direction::U, 0.5).is_err());
+}
+
+/// The same sheet trimmed at u = 0.3, clear of the knot: every pcurve is exactly on its side of the
+/// box already, so none moves. The edge at the trim is proved on the new surface all the same: one
+/// 2.6e-6 mm off it is within its tolerance of 4e-6 mm, and one 4.4e-6 mm off it is not and its
+/// face stays the trim it was.
+#[test]
+fn an_edge_whose_pcurve_stays_is_proved_on_the_new_surface() {
+    let near = trimmed_flat_sheet(0.3, 300.0 + 2.6e-6);
+    let (own, done) = own_surfaces(&near, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![0], vec![]));
+    assert_eq!(own.faces[0].domain, near.faces[0].domain);
+    assert_eq!(own.faces[0].loops, near.faces[0].loops, "no pcurve moved");
+    let far = trimmed_flat_sheet(0.3, 300.0 + 4.4e-6);
+    let (own, done) = own_surfaces(&far, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![], vec![0]));
+    assert_eq!(own, far);
+}
+
+/// A closed wall 8 mm high on periodic knots: the uniform cubic through six points and round again
+/// (knots -3 to 9, period [0, 6]). Cut across at z = 3 it keeps a whole turn, and with it the
+/// periodic knots, which no net edit takes: it stays a trim and is said. The piece from u = 1.5 to
+/// u = 4 below the same cut is clamped where it is cut, gets its own surface, and its net can be
+/// edited.
+///
+/// The cubic at a knot is (P0 + 4 P1 + P2) / 6 and halfway between two (P0 + 23 P1 + 23 P2 + P3) /
+/// 48: (25/6, 7.5) at u = 0, (-7.1875, 4.3125) at u = 1.5 and (25/6, -7.5) at u = 4.
+#[test]
+fn a_whole_turn_on_periodic_knots_stays_a_trim() {
+    use solidcore_ops::surface_cvs::face_surface_net;
+    let ring = [
+        [10.0, 0.0],
+        [5.0, 9.0],
+        [-5.0, 9.0],
+        [-10.0, 0.0],
+        [-5.0, -9.0],
+        [5.0, -9.0],
+    ];
+    let round: Vec<[f64; 2]> = ring.iter().copied().cycle().take(9).collect();
+    let knots: Vec<f64> = (-3..=9).map(f64::from).collect();
+    let wall = Surface::Spline {
+        u_knots: knots.clone(),
+        v_knots: vec![0.0, 0.0, 8.0, 8.0],
+        points: round
+            .iter()
+            .map(|&[x, y]| vec![[x, y, 0.0], [x, y, 8.0]])
+            .collect(),
+    };
+    let level = |z: f64| Curve::Spline {
+        knots: knots.clone(),
+        points: round.iter().map(|&[x, y]| [x, y, z]).collect(),
+    };
+    let at = |[x, y]: [f64; 2], z: f64| [x, y, z];
+
+    let seam = [25.0 / 6.0, 7.5];
+    let (low, high) = (at(seam, 0.0), at(seam, 3.0));
+    let turn = one_face(
+        wall.clone(),
+        [[0.0, 6.0], [0.0, 3.0]],
+        &[low, high],
+        &[
+            (level(0.0), [0.0, 6.0], [0, 0]),
+            straight(low, high, [0, 1]),
+            (level(3.0), [0.0, 6.0], [1, 1]),
+        ],
+        &[
+            (0, true, [[0.0, 0.0], [6.0, 0.0]]),
+            (1, true, [[6.0, 0.0], [6.0, 3.0]]),
+            (2, false, [[0.0, 3.0], [6.0, 3.0]]),
+            (1, false, [[0.0, 0.0], [0.0, 3.0]]),
+        ],
+        1e-6,
+    );
+    let (own, done) = own_surfaces(&turn, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![], vec![0]));
+    assert_eq!(own, turn);
+
+    let (from, to) = ([-7.1875, 4.3125], [25.0 / 6.0, -7.5]);
+    let corners = [at(from, 0.0), at(to, 0.0), at(to, 3.0), at(from, 3.0)];
+    let piece = one_face(
+        wall,
+        [[1.5, 4.0], [0.0, 3.0]],
+        &corners,
+        &[
+            (level(0.0), [1.5, 4.0], [0, 1]),
+            straight(corners[1], corners[2], [1, 2]),
+            (level(3.0), [1.5, 4.0], [3, 2]),
+            straight(corners[0], corners[3], [0, 3]),
+        ],
+        &[
+            (0, true, [[1.5, 0.0], [4.0, 0.0]]),
+            (1, true, [[4.0, 0.0], [4.0, 3.0]]),
+            (2, false, [[1.5, 3.0], [4.0, 3.0]]),
+            (3, false, [[1.5, 0.0], [1.5, 3.0]]),
+        ],
+        1e-6,
+    );
+    let (own, done) = own_surfaces(&piece, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![0], vec![]));
+    assert_eq!(face_surface_net(&own, 0, 100).unwrap().edit_refusal(), None);
 }

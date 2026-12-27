@@ -466,11 +466,11 @@ pub fn boundary_iso(
 /// How far a pcurve's control points may stray from a side of their patch's box, as a share of
 /// 1 + the box's range, for [`near_side`]: a pcurve made for an edge that is itself a fit strays
 /// by the fits' accuracy (2 x 10⁻⁸ on a box of [0, 1], on an offset of a lofted sheet).
-const SIDE_BAND: f64 = 1e-7;
+pub(crate) const SIDE_BAND: f64 = 1e-7;
 
 /// The farthest (mm) the patch at such a pcurve may be from its boundary curve on that side: a
 /// hundredth of 0.001 mm, so a cut that close to a side stays a trim.
-const SIDE_GAP: f64 = 1e-5;
+pub(crate) const SIDE_GAP: f64 = 1e-5;
 
 /// The side of the clamped polynomial patch `surface`'s box that `pcurve` runs along to a fit's
 /// accuracy, or `None`.

@@ -6,7 +6,7 @@ use crate::ssi::Surface;
 use serde_json::json;
 
 use crate::trace;
-use crate::{Brep, Error, Result, core};
+use crate::{Brep, Error, LineOnFace, Result, core};
 
 impl Brep {
     /// `self` with faces `faces` (indices in SMLib's face order, distinct) cut where each of
@@ -27,6 +27,16 @@ impl Brep {
             |o| o.iter().map(|(b, _)| b.id).collect(),
             || json!({"faces": faces, "tools": specs.iter().map(|s| trace::surface(s)).collect::<Vec<_>>()}),
         );
+        r
+    }
+
+    /// `self` with face `face` (an index in SMLib's face order) cut along `line`, a parameter
+    /// line of the face's surface, on it within `tolerance`: the pieces share the line as
+    /// their edge. `None` when it cuts nothing off the face. A tagged operand ([`Brep::tagged`])
+    /// gives the pieces' history.
+    pub fn split_face_along(&self, face: usize, line: &LineOnFace, tolerance: f64) -> Result<Option<Brep>> {
+        let r = core::split::split_face_along(self.core(), face, line, tolerance).map(|r| r.map(Brep::made_core));
+        trace::maybe("split_face_along", &[self], &r, || json!({"face": face, "tolerance": tolerance}));
         r
     }
 

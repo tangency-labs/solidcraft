@@ -985,6 +985,38 @@ mod one_pass_lineage {
         }
     }
 
+    /// Of a box with a corner cut away, the three faces the cut does not reach are the box's own as
+    /// they were (#36722), and stay so when it is turned 30 degrees and moved, taken back, and made
+    /// a stage of the feature: the numbers are others then, the history is not. The three cut and the
+    /// three the tool left are not, and neither is any face of a copy, or of the tool, whatever the
+    /// tool is a body of.
+    #[test]
+    fn the_faces_a_feature_left_alone_are_told_by_its_history() {
+        let (a, notch) = (cube(0.0, 0.0, 0.0, 10.0), cube(6.0, 6.0, 6.0, 10.0));
+        let cut = kernel::boolean(&a, &notch, BoolOp::Cut).unwrap().unwrap();
+        let lineage = Lineage::step(&cut, &[&of(&a, "A"), &of(&notch, "N")]).unwrap();
+        let untouched = |lineage: &Lineage| lineage.untouched_faces().iter().filter(|u| **u).count();
+        assert_eq!((cut.face_count(), untouched(&lineage)), (9, 3));
+        for (face, whole) in lineage.untouched_faces().into_iter().enumerate() {
+            let area = cut.face_area(face).unwrap().unwrap();
+            assert_eq!(whole, (area - 100.0).abs() < 1e-9, "face {face}: {area}");
+        }
+
+        let (sin, cos) = cad_geom::det::sin_cos(30f64.to_radians());
+        let there = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.1, 0.7, 1.0 / 3.0, 1.0]];
+        let back = crate::mat_inverse(&there).unwrap();
+        let moved = kernel::transform_matrix(&cut, there).unwrap();
+        let on_the_way = Lineage::step(&moved, &[&lineage]).unwrap();
+        let home = kernel::transform_matrix(&moved, back).unwrap();
+        assert_eq!(untouched(&Lineage::step(&home, &[&on_the_way]).unwrap()), 3);
+        let staged = Lineage::pieces(&moved, Some(&on_the_way), std::slice::from_ref(&home)).remove(0).unwrap();
+        assert!(matches!(staged.operands[0].as_ref(), Operand::Stage(_)));
+        assert_eq!(untouched(&staged), 3);
+
+        let copy = Lineage::of(&a, Operand::Copy { body: "A".into(), instance: 1 });
+        assert_eq!((untouched(&of(&a, "A")), untouched(&copy), untouched(&Lineage::unnamed(&a))), (6, 0, 0));
+    }
+
     #[test]
     fn a_join_of_bodies_apart_composes_each_entry_once() {
         let (bodies, lineages) = plate_and_pins(10, 3.0);

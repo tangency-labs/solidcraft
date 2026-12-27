@@ -6081,6 +6081,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface_morph::COMMANDS)
         .chain(super::surface_match::COMMANDS)
         .chain(super::net_edits::COMMANDS)
+        .chain(super::split_at_knot::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(
             spec.id,
@@ -6425,6 +6426,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && parameters.get("up_to").is_some_and(|u| u.get("body").is_some() && u.get("point").is_none_or(Value::is_null))
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
+    }
+    // The Trim, Extend and Split Face windows have no box for giving the cut face a surface of its
+    // own (#36722): an edit that names none keeps it.
+    let shrinks = match &old.kind {
+        FeatureKind::SurfaceTrim { shrink_surface, .. } => *shrink_surface && cid == "surface.trim",
+        FeatureKind::SurfaceExtend { shrink_surface, .. } => *shrink_surface && cid == "surface.extend",
+        FeatureKind::SplitFace { shrink_surface, .. } => *shrink_surface && cid == "solid.split_face",
+        _ => false,
+    };
+    if shrinks && let Some(parameters) = params.as_object_mut() {
+        parameters.entry("shrink_surface").or_insert_with(|| json!(true));
     }
     // The Surface Offset window has no choice of corners (#32027): an edit that names none keeps
     // the feature's, and one saved before it keeps moving each face on its own.

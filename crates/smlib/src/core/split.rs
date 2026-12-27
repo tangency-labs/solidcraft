@@ -132,3 +132,29 @@ pub(crate) fn split_body_by_sheet(body: &Body, sheet: &Body, face: usize) -> Res
         solidcore_ops::split::split_body_by_sheet(body, sheet, &order, face)
     })
 }
+
+/// A copy of `body` with face `face` (an index in its face order) cut along `line`, a parameter
+/// line of the face's surface ([`solidcore_ops::trim::split_face_along_line`]). `None` when the line
+/// cuts nothing off the face: it leaves the face whole or ends inside it.
+pub(crate) fn split_face_along(body: &Body, face: usize, line: &solidcore_ops::trim::LineOnFace, tolerance: f64) -> Result<Option<Body>> {
+    if body.kernel_left_unfinished() {
+        return Err(Error::Internal("split_face_along: the body was left unfinished by an earlier panic".to_owned()));
+    }
+    let order = body.own_order();
+    let made = ops_as("split_face_along", &[("brep", body)], along_error, || {
+        solidcore_ops::trim::split_face_along_line(body, &order, face, line, tolerance)
+    });
+    match made {
+        Ok((cut, _)) => Ok(Some(cut)),
+        Err(Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`split_error`], a curve that does not cut kept as solidcore-ops' own refusal.
+fn along_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    match e {
+        e @ solidcore_ops::Error::CurveDoesNotCut => Error::Refused(e),
+        e => split_error(call, e, detail),
+    }
+}

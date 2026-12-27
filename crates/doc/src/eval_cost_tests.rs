@@ -3775,6 +3775,7 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             stays_surface: true,
             extend_target: false,
             picks_on_bodies: true,
+            shrink_surface: false,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));

@@ -229,6 +229,7 @@ pub mod slicers;
 pub mod socket_reach;
 pub mod solid_sweep;
 pub mod split;
+pub mod split_at_knot;
 pub mod split_files;
 pub mod surface;
 pub mod surface_analysis;

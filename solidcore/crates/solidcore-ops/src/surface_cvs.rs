@@ -57,6 +57,7 @@ use solidcore::surface::side::BoxSide;
 mod convert;
 mod edit;
 mod field;
+mod own_surface;
 pub mod relief;
 pub use convert::{convert_faces, convert_faces_unchecked, ConvertRefusal, FaceConverted};
 pub use edit::{
@@ -64,6 +65,9 @@ pub use edit::{
     NetShape, EDIT_MAX_SAMPLES,
 };
 pub use field::{field_face, field_of_moves, field_plus, offset_field, soft_points};
+pub use own_surface::{
+    own_surfaces, parameter_line, past_parameter_line, LineRefusal, OwnSurfaces,
+};
 pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).

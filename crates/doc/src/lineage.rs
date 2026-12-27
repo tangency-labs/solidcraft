@@ -271,6 +271,27 @@ impl Lineage {
         found
     }
 
+    /// Whether each face of the body this is the lineage of is a face of a body of the model before
+    /// the feature with nothing done to it: kept whole by every step, through each stage, whatever
+    /// moves came between. Read from the history alone: a face with the same numbers may be another
+    /// body's, and one moved there and back has others. A face of anything else (a tool the feature
+    /// built or copied, a body of another time) is not one of the model before.
+    pub(crate) fn untouched_faces(&self) -> Vec<bool> {
+        let untouched = |face: usize| {
+            let (mut lineage, mut face) = (self, face);
+            loop {
+                let Some(FaceProv { origins, change: Change::Kept }) = lineage.history.faces.get(face) else { return false };
+                let [FaceOrigin::Face { operand, face: was }] = origins.as_slice() else { return false };
+                match lineage.operands.get(*operand).map(Arc::as_ref) {
+                    Some(Operand::Body(_)) => return true,
+                    Some(Operand::Stage(stage)) => (lineage, face) = (&stage.lineage, *was),
+                    _ => return false,
+                }
+            }
+        };
+        (0..self.history.faces.len()).map(untouched).collect()
+    }
+
     /// `tool`, a body the feature built whose faces have no role, with its faces and its edges: a
     /// cut by it reports where its edges went, and a lineage without them could not take that in,
     /// leaving the whole result to be named from geometry (a modelled Thread, #18460).

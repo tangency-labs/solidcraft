@@ -996,6 +996,14 @@ impl FeatureKind {
                 *v = [turned.x, turned.y, turned.z];
             }
         }
+        // The directions a Split at Knot's face ran in are vectors in its body's frame too.
+        if let FeatureKind::SurfaceSplitAtKnot { made_on, .. } = self
+            && let Some(runs) = &mut made_on.runs
+        {
+            for along in [&mut runs.u, &mut runs.v] {
+                *along = apply_vector(m, *along);
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self

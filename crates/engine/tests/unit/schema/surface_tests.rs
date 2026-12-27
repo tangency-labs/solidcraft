@@ -395,13 +395,29 @@ fn surface_extend_and_trim_contracts_and_replies() {
             "name",
             "neighbours",
             "participants",
+            "shrink_surface",
             "stays_surface",
             "up_to",
         ],
     );
     assert_keys(
         input_schema_for::<SurfaceTrimParams>(),
-        &["body", "body_name", "body_names", "curves", "extend", "keep", "keep_with", "name", "participants", "plane", "stitch", "tool", "with"],
+        &[
+            "body",
+            "body_name",
+            "body_names",
+            "curves",
+            "extend",
+            "keep",
+            "keep_with",
+            "name",
+            "participants",
+            "plane",
+            "shrink_surface",
+            "stitch",
+            "tool",
+            "with",
+        ],
     );
     let trim_schema = input_schema_for::<SurfaceTrimParams>();
     let trim_schema = trim_schema.as_value();

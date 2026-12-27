@@ -39,6 +39,7 @@ use crate::eval::{Curve as Record, Curve2 as Record2, Frame};
 use crate::geom::axis2_placement::{axes_are_orthonormal, Axis2Placement};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::tol::scaled_zero2;
+use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -46,9 +47,11 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::drop_empty_basis;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near;
 #[cfg(test)]
 use crate::surface::implicit::curve_on_quadrics;
 use crate::surface::implicit::{conic_turn, curve_on_quadrics_with_constants, QuadricEquation};
+use crate::surface::surface::Surface;
 
 const OP: &str = "curve::from_parameters::from_parameters";
 const OP_TRIM: &str = "curve::from_parameters::uv_trim";
@@ -346,6 +349,42 @@ pub fn uv_trim_on_edge(
             .collect()
     };
     Ok(Curve::from(spline(&mapped, &rows, 2, rational, OP_TRIM)?))
+}
+
+/// The pcurve of `line` on `surface`: the straight run of the surface's parameters from `ends[0]` to
+/// `ends[1]`, over `line`'s own interval and in even step with it, as a parameter line of the
+/// surface runs. Its points hold the ends' values exactly. `None` unless the whole of `line` is
+/// proved to lie within `within` of the surface there, each point at its own parameter
+/// ([`trim_same_parameter_gap_bound_near`]), or where an end is off the surface's box.
+///
+/// # Errors
+///
+/// `InvalidInput` for a line of no length; the kernel's unported and cancelled statuses.
+pub fn uv_line_on(
+    k: &Kernel,
+    surface: &Surface,
+    line: &Curve,
+    ends: [[f64; 2]; 2],
+    within: f64,
+) -> Result<Option<Curve>> {
+    let domain = surface.natural_uv_domain_if_built();
+    // the box is convex, so a straight run between two points of it stays in it
+    if !ends
+        .iter()
+        .all(|&[u, v]| domain.contains_point(Point2::new(u, v), EFF_ZERO))
+    {
+        return Ok(None);
+    }
+    let interval = line.natural_interval();
+    let straight = Record2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: ends.to_vec(),
+    };
+    let uv = uv_trim(&straight, &interval, [1.0, 1.0])?;
+    let range = [interval.min(), interval.max()];
+    let near = 0.01 * within; // the proof need not be tighter than this
+    let gap = trim_same_parameter_gap_bound_near(k, surface, line, &uv, range, near, [within; 2])?;
+    Ok(gap.is_some_and(|gap| gap <= within).then_some(uv))
 }
 
 /// The intersection tolerance of an entity whose zone tolerance is `zone`: twice it, the

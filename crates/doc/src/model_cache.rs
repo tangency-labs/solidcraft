@@ -2896,9 +2896,11 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceFromNet { .. }
         // Its flat sheets are planar patches (`kernel::patch_region`), sewn.
         | FeatureKind::SurfaceMidsurface { .. } => Some(Family::Make),
-        FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
-            Some(Family::Split)
-        }
+        FeatureKind::Unstitch { .. }
+        | FeatureKind::SurfaceUntrim { .. }
+        | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceSplitAtKnot { .. }
+        | FeatureKind::Split { .. } => Some(Family::Split),
         // Its cut lines are each edge's offset along the face (`kernel::inset_face`).
         FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.

@@ -32,6 +32,7 @@ pub mod geometry;
 pub mod label;
 pub mod normal_section;
 pub mod outline;
+pub mod own_surface;
 pub mod pcurve;
 /// The plan evaluator, `solidcore-nurbs`' (it takes and gives the plain value vector,
 /// `cad_values::Vec3`; the kernel's [`crate::Vec3`] converts with `From`).

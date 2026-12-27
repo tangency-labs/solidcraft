@@ -261,6 +261,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.rebuild" | "surface.convert_to_nurbs" => &[("faces", Picks), ("body", Body)],
         // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
         "surface.edit_face" => &[("face", Pick), ("body", Body)],
+        // Split at Knot splits its face on its own net, in its body's own frame.
+        "surface.split_at_knot" => &[("face", Pick), ("body", Body)],
         // Convert to Freeform opens its face's net in that body's frame, as Edit Face reads it.
         "form.edit_face" => &[("face", Pick), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual

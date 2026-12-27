@@ -443,6 +443,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         ("surface_convert_to_nurbs", json!({"type": "surface_convert_to_nurbs", "body": "B", "faces": [o]})),
         (
+            "surface_split_at_knot",
+            json!({"type": "surface_split_at_knot", "body": "B", "face": o, "direction": "u", "value": 0.5,
+                "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
+                    "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+                    "runs": {"u": [1.0, 0.0, 0.0], "v": [0.0, 1.0, 0.0]}}}),
+        ),
+        (
             "surface_from_net",
             json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
                 "control_points": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]]}}),

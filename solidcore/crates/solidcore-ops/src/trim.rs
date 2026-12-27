@@ -48,7 +48,7 @@ use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
-use solidcore::curve::from_parameters::RecordParameters;
+use solidcore::curve::from_parameters::{uv_line_on, RecordParameters};
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Grazes;
@@ -188,12 +188,14 @@ type Merged = (Vec<FaceId>, Vec<EdgeId>);
 /// `curves` (the kernel's, each on the surface of face `f` within `tolerance`) merged into face
 /// `f` of `a`, a body being edited: [`Merged`], or [`Error::CurveDoesNotCut`] when they split
 /// nothing off the face or leave a curve hanging in it (`a` is then partly edited: the caller
-/// drops it or puts it back).
+/// drops it or puts it back). `uv`, where the caller knows them, are the curves' own pcurves on the
+/// face: the new edges take them; the merge fits them otherwise.
 fn merge_on(
     k: &mut Kernel,
     a: &mut Brep,
     f: FaceId,
     curves: &[KCurve],
+    uv: Option<&[KCurve]>,
     tolerance: f64,
 ) -> solidcore::Result<Result<Merged>> {
     // the face's own vertices: any other is one the curves made
@@ -217,7 +219,7 @@ fn merge_on(
     // the edits notify through the kernel's callbacks with the body's own attributes, so what
     // an application attached to the face follows each piece
     let merged = with_kernel_callbacks(k, a, |k, a, env| {
-        merge_curves_on_surface(k, a, env, &curve_ref, f, tol, curves, None, false)
+        merge_curves_on_surface(k, a, env, &curve_ref, f, tol, curves, uv, false)
     });
     a.set_editing_enabled(editing);
     k.context.set_doing_boolean(doing);
@@ -242,12 +244,14 @@ fn merge_on(
 type Cut = (Brep, Vec<(FaceId, [f64; 3])>);
 
 /// The face cut along `curves` in a copy of the body ([`Cut`]), the face first, then those split
-/// off it in the order the merge made them.
+/// off it in the order the merge made them. `uv`: the ends of the one curve in the surface's
+/// parameters, where it is a parameter line of it ([`LineOnFace`]).
 fn cut(
     k: &mut Kernel,
     body: &Body,
     src: FaceId,
     curves: &[Curve],
+    uv: Option<[[f64; 2]; 2]>,
     tolerance: f64,
 ) -> solidcore::Result<Result<Cut>> {
     let curves = match kernel_curves(k, curves) {
@@ -268,7 +272,16 @@ fn cut(
         };
         (a, f)
     };
-    let made = match merge_on(k, &mut a, f, &curves, tolerance)? {
+    let uv = match (uv, a.face(f)?.surface.as_ref(), curves.as_slice()) {
+        (None, ..) => None,
+        (Some(ends), Some(on), [line]) => match uv_line_on(k, on, line, ends, tolerance)? {
+            Some(uv) => Some([uv]),
+            None => return Ok(Err(Error::Argument)),
+        },
+        _ => return Ok(Err(Error::Argument)),
+    };
+    let uv = uv.as_ref().map(<[KCurve; 1]>::as_slice);
+    let made = match merge_on(k, &mut a, f, &curves, uv, tolerance)? {
         Ok((made, _)) => made,
         Err(e) => return Ok(Err(e)),
     };
@@ -305,12 +318,71 @@ pub fn split_face_by_curves(
     curves: &[Curve],
     tolerance: f64,
 ) -> Result<(Body, Vec<Region>)> {
+    split_face(
+        "split_face_by_curves",
+        body,
+        order,
+        face,
+        curves,
+        None,
+        tolerance,
+    )
+}
+
+/// A parameter line of a face's surface ([`crate::surface_cvs::parameter_line`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineOnFace {
+    /// The line in space.
+    pub curve: Curve,
+    /// Its ends in the parameters of the surface the body holds the face on: it runs straight
+    /// between them, in even step with its own parameter. The body made from a record that uses a
+    /// sheet's face backward holds it turned over, u and v exchanged
+    /// ([`crate::backward_sheet_faces`]).
+    pub uv: [[f64; 2]; 2],
+}
+
+/// [`split_face_by_curves`] along a parameter line of the face's surface: the pieces' pcurves
+/// along the cut are the line's own, so both hold its parameter exactly, where a curve given in
+/// space alone gets fitted ones.
+///
+/// # Errors
+/// Those of [`split_face_by_curves`]; [`Error::Argument`] for a line that is not proved
+/// within `tolerance` of the face's surface along its `uv`, the whole of it.
+pub fn split_face_along_line(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    line: &LineOnFace,
+    tolerance: f64,
+) -> Result<(Body, Vec<Region>)> {
+    let curves = std::slice::from_ref(&line.curve);
+    split_face(
+        "split_face_along_line",
+        body,
+        order,
+        face,
+        curves,
+        Some(line.uv),
+        tolerance,
+    )
+}
+
+/// [`split_face_by_curves`] and [`split_face_along_line`], as `call`.
+fn split_face(
+    call: &'static str,
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    uv: Option<[[f64; 2]; 2]>,
+    tolerance: f64,
+) -> Result<(Body, Vec<Region>)> {
     if curves.is_empty() || curves.len() > MAX_CURVES || !tolerance_ok(tolerance) {
         return Err(Error::Argument);
     }
     let src = order::face(order, face)?;
-    let (b, inside) = run_on("split_face_by_curves", &[("brep", body)], |k| {
-        cut(k, body, src, curves, tolerance)
+    let (b, inside) = run_on(call, &[("brep", body)], |k| {
+        cut(k, body, src, curves, uv, tolerance)
     })??;
     let b = Body::new(b);
     // the regions by their record indices, as the application names faces
@@ -960,7 +1032,7 @@ fn cut_dropped(
                 let mut cut_here = false;
                 for g in pieces.clone() {
                     let merged = a.with_rollback(
-                        |a| merge_on(k, a, g, dropped, tolerance),
+                        |a| merge_on(k, a, g, dropped, None, tolerance),
                         |r| matches!(r, Ok(Ok(_))),
                     )?;
                     match merged {
@@ -1094,7 +1166,7 @@ fn cut_faces(
                         continue;
                     }
                     let merged = a.with_rollback(
-                        |a| merge_on(k, a, g, chain, tolerance),
+                        |a| merge_on(k, a, g, chain, None, tolerance),
                         |r| matches!(r, Ok(Ok(_))),
                     )?;
                     let made = match merged {

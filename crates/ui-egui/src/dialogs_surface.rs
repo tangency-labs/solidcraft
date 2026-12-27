@@ -2879,6 +2879,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             keep_with_more,
             stitch,
             extend,
+            // no row for it: an edit that names none keeps it
+            shrink_surface: _,
         } => {
             // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
             // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),

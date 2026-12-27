@@ -482,6 +482,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             keep_with_more,
             stitch,
             extend,
+            // done after the feature ([`super::own_surface`])
+            shrink_surface: _,
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -625,7 +627,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
+        FeatureKind::SurfaceExtend {
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+            shrink_surface: _,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -723,16 +737,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
                         let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
+                            let grown = Traced::step(grown, &[&own.traced()]);
+                            // The move back is a step of its own: it records the faces against the
+                            // grown target's, not against the target's.
                             let grown = match placed {
                                 Some(m) => {
                                     let back = crate::mat_inverse(&m)
                                         .ok_or_else(|| DocError::Invalid(format!("body `{name}`'s placement cannot be inverted")))?;
-                                    kernel::transform_matrix(&grown, back)?
+                                    Traced::step(kernel::transform_matrix(&grown.body, back)?, &[&grown])
                                 }
                                 None => grown,
                             };
                             if let Some(slot) = st.bodies.get_mut(j) {
-                                *slot = own.remade(Traced::step(grown, &[&own.traced()]));
+                                *slot = own.remade(grown);
                             }
                         }
                         (out, Vec::new())

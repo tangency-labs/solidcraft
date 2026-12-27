@@ -16853,6 +16853,7 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
             | FeatureKind::Rest { .. }
             | FeatureKind::BodyTransfer { .. }
             | FeatureKind::SplitFace { .. }
+            | FeatureKind::SurfaceSplitAtKnot { .. }
             // (a cosmetic thread only marks faces, unless it chamfers its ends)
             | FeatureKind::Thread { modeled: false, tip: crate::thread_forms::ThreadTip::None, .. }
             | FeatureKind::CapturePosition { .. }
@@ -32534,10 +32535,13 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         }
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
-        // A face changed in place (Transform Face, Convert to NURBS) is found only on its own body:
-        // a name another body took over must not move the pick to a point that picks some other
-        // face of the edited body.
-        let hit = if let FeatureKind::TransformFace { body, .. } | FeatureKind::SurfaceConvertToNurbs { body, .. } = &f.kind {
+        // A face changed in place (Transform Face, Convert to NURBS) or split on its own net (Split at
+        // Knot) is found only on its own body: a name another body took over must not move the pick to
+        // a point that picks some other face of the edited body.
+        let hit = if let FeatureKind::TransformFace { body, .. }
+        | FeatureKind::SurfaceConvertToNurbs { body, .. }
+        | FeatureKind::SurfaceSplitAtKnot { body, .. } = &f.kind
+        {
             crate::name_lookup::locate_owned_face(input, body, n, from)
         } else if matches!(f.kind, FeatureKind::SurfaceOffset { .. }) {
             crate::name_lookup::locate_offset_face_on_body(doc, input, body, n, from).map(|(hit, whole_wall)| {
@@ -37282,12 +37286,16 @@ pub mod living_hinge;
 pub(crate) mod loft_shape;
 #[path = "eval_net_edit.rs"]
 mod net_edit;
+#[path = "eval_own_surface.rs"]
+mod own_surface;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
+#[path = "eval_split_at_knot.rs"]
+mod split_at_knot;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
@@ -39873,11 +39881,15 @@ fn eval_feature(
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
+    let before_shrinking = own_surface::asked(&f.kind).then(|| st.bodies.clone());
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
         eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
     };
+    if let Some(before) = before_shrinking.filter(|_| result.is_ok()) {
+        result = own_surface::eval(&f.kind, &before, st, warning);
+    }
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
@@ -40453,6 +40465,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::SurfaceConvertToNurbs { .. } => net_edit::convert(f, st, warning),
+        FeatureKind::SurfaceSplitAtKnot { .. } => split_at_knot::eval(f, st),
         FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
@@ -41231,6 +41244,8 @@ fn eval_feature_kind(
             drawn_polylines,
             whole_curves,
             swept_through,
+            // done after the feature ([`own_surface`])
+            shrink_surface: _,
         } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
@@ -48771,6 +48786,7 @@ mod blend_failing_edge_diagnostic_tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    shrink_surface: false,
                 },
                 Some("SplitFace1"),
             )

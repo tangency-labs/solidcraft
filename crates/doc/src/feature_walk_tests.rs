@@ -426,6 +426,25 @@ fn an_edit_faces_displacements_turn_with_its_frame() {
     assert!(pick.iter().zip([6.0, 3.0, 9.0]).all(|(g, w)| (g - w).abs() < 1e-12), "the pick moves with the frame: {pick:?}");
 }
 
+/// The directions a Split at Knot's face ran in turn with the frame its face pick moves with, and
+/// the frame's shift does not move them: a split moved into a turned component still finds its u.
+#[test]
+fn a_split_at_knots_directions_turn_with_its_frame() {
+    let v = serde_json::json!({"type": "surface_split_at_knot", "body": "B", "face": [1.0, 2.0, 3.0], "direction": "u", "value": 0.5,
+        "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
+            "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+            "runs": {"u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]}}});
+    let mut kind: FeatureKind = serde_json::from_value(v).unwrap();
+    // A quarter turn about Z (x to y), shifted by (5, 6, 7).
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    kind.transform_geometry(&quarter);
+    let saved = serde_json::to_value(&kind).unwrap();
+    let read = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(read(&saved["made_on"]["runs"]["u"]), [0.0, 2.0, 0.0]);
+    assert_eq!(read(&saved["made_on"]["runs"]["v"]), [0.0, 0.0, 3.0]);
+    assert_eq!(read(&saved["face"]), [3.0, 7.0, 10.0]);
+}
+
 /// A Morph's projection direction is a direction of the model: moved into a turned frame (a
 /// component placed turned, or made while one is active), it turns with the bodies it projects,
 /// and the frame's shift does not move it. A mirror reverses it across the mirror plane.

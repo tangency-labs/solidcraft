@@ -1384,16 +1384,52 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: boo
         else {
             return Ok(None);
         };
-        let (out, h) = brought_back(NAME, body, &ob, &r)?;
-        let map = h
-            .faces
-            .iter()
-            .map(|f| f.origins.iter().find_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
-        let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
+        let (out, map) = split_brought_back(NAME, body, &ob, &r)?;
         Ok(Some((out, map, made)))
     })
+}
+
+/// `body` with face `face` split along `line`, a parameter line of its surface on it within
+/// `tolerance` (mm), and the body face each face of the result came from: `None` where the line cuts
+/// nothing off the face. The history is [`split_faces_with_map`]'s, and the line is kept as a split
+/// line as there. Each piece has the paint of the face it came from.
+pub(crate) fn split_face_along(
+    name: &str,
+    body: &Body,
+    face: usize,
+    line: &solidcraft_smlib::LineOnFace,
+    tolerance: f64,
+) -> Result<Option<(Body, Vec<usize>)>> {
+    body.require_brep(name)?;
+    let (sb, ob) = tagged(name, body)?;
+    let at = if ob.faces.is_empty() { Some(face) } else { ob.faces.iter().position(|c| *c == face) }
+        .ok_or_else(|| failed(name, "the face is not in SMLib's body"))?;
+    let Some(r) = sb.split_face_along(at, line, tolerance).map_err(|e| failed(name, e))? else { return Ok(None) };
+    let (out, from) = split_brought_back(name, body, &ob, &r)?;
+    let paint = body.paint().map(|p| paint_on_pieces(p, &from));
+    Ok(Some((out.with_paint(paint), from)))
+}
+
+/// `paint`, a body's, on the body it was split into: every face painted as the face `from` says it
+/// came from, the rest as it is.
+fn paint_on_pieces(paint: &crate::Paint, from: &[usize]) -> crate::Paint {
+    let of: std::collections::BTreeMap<usize, &crate::FacePaint> = paint.faces.iter().map(|f| (f.face, f)).collect();
+    let faces = from.iter().enumerate().filter_map(|(face, was)| of.get(was).map(|f| crate::FacePaint { face, ..(*f).clone() })).collect();
+    crate::Paint { faces, ..paint.clone() }
+}
+
+/// A split `r` of `body`'s faces in SMLib as a body with its history and split lines, and the body
+/// face each of its faces came from.
+fn split_brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::history::Order, r: &solidcraft_smlib::Brep) -> Result<(Body, Vec<usize>)> {
+    let (out, h) = brought_back(name, body, ob, r)?;
+    let map = h
+        .faces
+        .iter()
+        .map(|f| f.origins.iter().find_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| failed(name, "a face of the result comes from no face of the body"))?;
+    let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
+    Ok((out, map))
 }
 
 /// The refusal for a tool that runs into the faces and ends inside them, so it cuts nothing off.

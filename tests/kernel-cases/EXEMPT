@@ -824,6 +824,7 @@ surface.midsurface_analyze        read-only analysis, no geometry made: crates/e
 surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore-deform/src/deform/brep.rs)
 surface.offset_curve              a linked 3D sketch curve: crates/engine/tests/unit/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel-solidcore/src/offset_curve_tests.rs
 surface.rebuild                   tested in the engine: crates/engine/src/cmd/net_edits_tests.rs (closed-form counts, bounds, volumes and areas) and solidcore-ops surface_cvs rebuild tests
+surface.split_at_knot             tested in the engine: crates/engine/src/cmd/edit_face_tests.rs (net counts, areas, a volume of 31520/7 mm³) and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs and solidcore-kernel eval::own_surface
 surface.tspline                   tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the cage and its sheet in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
 surface.tspline.attach            tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the attached sheet in solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs)
 surface.tspline.band              tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the bands in solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs)

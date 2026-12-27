@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.surface_split_at_knot": "Split at Knot"
+  },
+  "ar": {
+    "cmd.surface_split_at_knot": "تقسيم عند عقدة"
+  },
+  "de": {
+    "cmd.surface_split_at_knot": "Am Knoten teilen"
+  },
+  "fr": {
+    "cmd.surface_split_at_knot": "Diviser au nœud"
+  },
+  "he": {
+    "cmd.surface_split_at_knot": "פיצול בקשר"
+  },
+  "ja": {
+    "cmd.surface_split_at_knot": "ノットで分割"
+  },
+  "ko": {
+    "cmd.surface_split_at_knot": "노트에서 분할"
+  },
+  "vi": {
+    "cmd.surface_split_at_knot": "Tách tại nút"
+  },
+  "zh": {
+    "cmd.surface_split_at_knot": "在节点处分割"
+  }
+}

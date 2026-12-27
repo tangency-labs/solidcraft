@@ -8,14 +8,15 @@ use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSh
 use solidcore_ops::surface_cvs::{
     ConvertRefusal, CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild,
     Falloff as OpsFalloff, FieldLock as OpsLock, FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip,
-    NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved, Shape as OpsFalloffShape,
+    LineRefusal, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved, Shape as OpsFalloffShape,
     convert_faces_unchecked, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves,
-    field_plus as ops_field_plus, offset_field, soft_points,
+    field_plus as ops_field_plus, offset_field, own_surfaces as ops_own_surfaces, parameter_line, past_parameter_line, soft_points,
 };
 use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, Falloff,
     FalloffShape, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
-    NetEditRefused, NetEdited, NetInput, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
+    NetEditRefused, NetEdited, NetInput, NetShape, NetSheet, NetSheetRefused, OwnSurfaces, ParameterSplit, ParameterSplitRefused, PointMove,
+    RemovedKnot, RunGap, WeightedMove,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -272,6 +273,88 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     Ok((result, edited(report)))
 }
 
+/// `body` with its cut faces on surfaces of their own ([`ControlNets::own_surfaces`]): the record
+/// solidcore makes taken back as a body, its history the identity with those faces modified. The
+/// faces keep their places and their u, v, and sense ([`taken_back`]), so the body's colour and
+/// paint, its unchecked faces and the lines it was split along stay; a face on a new surface no
+/// longer has the source its old one was made from.
+fn own_surfaces(body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
+    if body.is_mesh() {
+        return Ok((None, OwnSurfaces::default()));
+    }
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
+        e => NetEditRefused::Failed(e.to_string()),
+    };
+    let made = crate::guard("own surfaces", || Ok(crate::watch::under_stop(|| ops_own_surfaces(body.record(), cut)))).map_err(failed)?;
+    let (record, done) =
+        made.map_err(|e| if crate::body::ops_stopped(&e) { NetEditRefused::Stopped(e.to_string()) } else { NetEditRefused::Failed(e.to_string()) })?;
+    let done = OwnSurfaces { made: done.made, left: done.left };
+    if done.made.is_empty() {
+        return Ok((None, done));
+    }
+    let result = taken_back(body, &record, true, "own surfaces: SMLib")?;
+    let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    for &i in &done.made {
+        if let Some(f) = history.faces.get_mut(i) {
+            f.change = crate::history::Change::Modified;
+        }
+    }
+    let result = result.with_history(history, &[body]).map_err(failed)?;
+    let sources = body.face_sources().map(|sources| {
+        let kept = sources.iter().enumerate().map(|(i, s)| if done.made.contains(&i) { None } else { s.clone() });
+        std::sync::Arc::new(kept.collect())
+    });
+    let result = result
+        .with_unchecked_faces(body.unchecked_faces())
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_face_sources(sources)
+        .inherit_regularization_protection(body)
+        .inherit_split_lines(&[body]);
+    Ok((Some(result), done))
+}
+
+/// How close (mm) the line a face is split along must lie to it: it is on the face by rounding, and
+/// the split works at the body's tolerance where that is larger.
+const LINE_TOLERANCE: f64 = 1e-6;
+
+/// `body` with face `face` split along its surface's own line at `value`
+/// ([`ControlNets::split_at_parameter`]): the line as a row of the net of the body's record, the
+/// split and its history as Split Face's.
+fn split_at_parameter(body: &Body, face: usize, along: NetDirection, value: f64) -> Result<ParameterSplit<Body>, ParameterSplitRefused> {
+    const NAME: &str = "split at a knot";
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => ParameterSplitRefused::Stopped(words),
+        e => ParameterSplitRefused::Failed(e.to_string()),
+    };
+    let ops_failed = |e: solidcore_ops::Error| failed(crate::body::ops_failure(NAME, e));
+    // a face with no net of its own is refused in the words its net is
+    crate::backend::Solidcore.face_net(body, face, usize::MAX).map_err(ParameterSplitRefused::Net)?;
+    let along = match along {
+        NetDirection::U => Direction::U,
+        NetDirection::V => Direction::V,
+    };
+    let line = crate::guard(NAME, || Ok(crate::watch::under_stop(|| parameter_line(body.record(), face, along, value))))
+        .map_err(failed)?
+        .map_err(ops_failed)?
+        .map_err(|why| match why {
+            LineRefusal::NotSpline => ParameterSplitRefused::Net(NetRefused::Unreadable),
+            LineRefusal::Outside(ends) => ParameterSplitRefused::Outside { ends },
+        })?;
+    let made = crate::guard(NAME, || crate::splitface::split_face_along(NAME, body, face, &line, LINE_TOLERANCE)).map_err(failed)?;
+    let Some((split, from)) = made else { return Err(ParameterSplitRefused::NoCut) };
+    let pieces: Vec<usize> = from.iter().enumerate().filter(|(_, f)| **f == face).map(|(i, _)| i).collect();
+    let sides = past_parameter_line(split.record(), &pieces, &line).map_err(ops_failed)?;
+    let mut past = vec![None; from.len()];
+    for (piece, side) in pieces.into_iter().zip(sides) {
+        if let Some(slot) = past.get_mut(piece) {
+            *slot = side;
+        }
+    }
+    Ok(ParameterSplit { body: split, from, past })
+}
+
 /// solidcore's refusal of a conversion as the interface's.
 fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
     match r {
@@ -502,6 +585,14 @@ impl ControlNets for Solidcore {
         moves_added(field, moves)
     }
 
+    fn split_at_parameter(&self, body: &Body, face: usize, along: NetDirection, value: f64) -> Result<ParameterSplit<Body>, ParameterSplitRefused> {
+        split_at_parameter(body, face, along, value)
+    }
+
+    fn own_surfaces(&self, body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
+        own_surfaces(body, cut)
+    }
+
     fn soft_points(
         &self,
         count: [usize; 2],
@@ -563,7 +654,7 @@ impl ControlNets for Solidcore {
 #[cfg(test)]
 mod tests {
     use solidcore_record::Vec3;
-    use solidcraft_kernel_api::nets::MAX_NET_POINTS;
+    use solidcraft_kernel_api::nets::{MAX_NET_POINTS, NetDirection};
     use solidcraft_kernel_api::{ControlNets, NetRefused};
 
     use crate::backend::Solidcore;
@@ -666,6 +757,95 @@ mod tests {
         assert_eq!(Solidcore.face_net(&b, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
         assert_eq!(Solidcore.face_net(&c, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
         assert!(Solidcore.face_net(&c, 0, MAX_NET_POINTS).is_ok());
+    }
+
+    /// A cubic wall 10 mm high split level at z = 4: a sheet of two faces, both trims of the wall.
+    fn split_wall() -> crate::Body {
+        let wave = [[0.0, 0.0], [10.0, 10.0], [20.0, -10.0], [30.0, 0.0]];
+        let net = solidcraft_kernel_api::nets::NetInput {
+            degree: [3, 1],
+            knots: None,
+            points: wave.iter().map(|&[x, y]| vec![[x, y, 0.0], [x, y, 10.0]]).collect(),
+            weights: None,
+        };
+        let (wall, _) = Solidcore.sheet_from_net(&net).unwrap();
+        let level = <solidcore_record::Plane as solidcraft_geom::PlaneGeom>::new(Vec3::new(0.0, 0.0, 4.0), Vec3::X, Vec3::Y).unwrap();
+        let split = crate::split_faces(&wall, &[0], &crate::SplitTool::Plane(level)).unwrap();
+        assert_eq!(split.face_count(), 2);
+        split
+    }
+
+    /// Giving faces surfaces of their own changes no more than the surfaces: the body's colour, its
+    /// paint (the opacity, the names and each face's own colour), its split lines and its unchecked
+    /// faces are the input's.
+    #[test]
+    fn own_surfaces_keep_the_body_s_colour_and_paint() {
+        let face = |face, color| crate::FacePaint { face, color, opacity: 0.8, name: Some("Accent".into()) };
+        let paint = crate::Paint {
+            opacity: 0.5,
+            faces: vec![face(0, [1.0, 0.0, 0.0]), face(1, [0.0, 0.0, 1.0])],
+            name: Some("Body grey".into()),
+            layer: Some("Walls".into()),
+        };
+        let b = split_wall().with_color(Some([0.25, 0.5, 0.75])).with_paint(Some(paint)).with_unchecked_faces(vec![1]);
+        let (own, done) = Solidcore.own_surfaces(&b, &[0, 1]).unwrap();
+        assert_eq!((done.made, done.left), (vec![0, 1], vec![]));
+        let own = own.unwrap();
+        assert_eq!(own.color(), Some([0.25, 0.5, 0.75]));
+        assert!(b.paint().is_some_and(|p| p.faces.len() == 2));
+        assert_eq!(own.paint(), b.paint());
+        assert_eq!(own.unchecked_faces(), vec![1]);
+        assert_eq!(own.split_lines(), b.split_lines());
+        assert!((0..2).all(|f| Solidcore.face_net(&own, f, MAX_NET_POINTS).is_ok_and(|net| !net.trimmed)));
+    }
+
+    /// A split along a parameter line keeps the body's colour and paint: both pieces of a red face are
+    /// red, the blue face beside it stays blue, and so do they once each has a surface of its own.
+    #[test]
+    fn a_split_along_a_parameter_line_keeps_the_body_s_colour_and_paint() {
+        let face = |face, color| crate::FacePaint { face, color, opacity: 0.8, name: None };
+        let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let paint = crate::Paint { opacity: 0.5, faces: vec![face(0, red), face(1, blue)], name: Some("Body grey".into()), layer: None };
+        let b = split_wall().with_color(Some([0.25, 0.5, 0.75])).with_paint(Some(paint));
+        let net = Solidcore.face_net(&b, 0, MAX_NET_POINTS).unwrap();
+        // halfway along the wall's cubic, whichever parameter that is
+        let way = usize::from(net.degree[1] == 3);
+        let along = [NetDirection::U, NetDirection::V][way];
+        let value = 0.5 * (net.knots[way][0] + net.knots[way][net.knots[way].len() - 1]);
+        let split = Solidcore.split_at_parameter(&b, 0, along, value).unwrap();
+        let mut from = split.from.clone();
+        from.sort_unstable();
+        assert_eq!(from, [0, 0, 1]);
+        let pieces: Vec<usize> = (0..3).filter(|&f| split.from[f] == 0).collect();
+        let (own, done) = Solidcore.own_surfaces(&split.body, &pieces).unwrap();
+        assert_eq!(done.made, pieces);
+        for body in [split.body, own.unwrap()] {
+            assert_eq!(body.color(), Some([0.25, 0.5, 0.75]));
+            let paint = body.paint().unwrap();
+            assert_eq!((paint.opacity, paint.name.as_deref()), (0.5, Some("Body grey")));
+            let on: Vec<(usize, [f32; 3])> = paint.faces.iter().map(|f| (f.face, f.color)).collect();
+            let want: Vec<(usize, [f32; 3])> = split.from.iter().map(|&was| if was == 0 { red } else { blue }).enumerate().collect();
+            assert_eq!(on, want);
+        }
+    }
+
+    /// A sheet's face its shell uses backward, as a loft's is, keeps its u, v, and sense on a
+    /// surface of its own, as in a net edit: the cubic runs along u (4 x 2), as the wall's does.
+    #[test]
+    fn own_surfaces_keep_a_backward_face_s_directions() {
+        let turned = crate::reverse_faces(&split_wall(), &[]).unwrap();
+        let (own, done) = Solidcore.own_surfaces(&turned, &[0, 1]).unwrap();
+        assert_eq!((done.made, done.left), (vec![0, 1], vec![]));
+        let own = own.unwrap();
+        for f in 0..2 {
+            let was = Solidcore.face_net(&turned, f, MAX_NET_POINTS).unwrap();
+            let net = Solidcore.face_net(&own, f, MAX_NET_POINTS).unwrap();
+            assert_eq!((was.same_sense, was.degree, was.count, was.trimmed), (Some(false), [3, 1], [4, 2], true));
+            assert_eq!((net.same_sense, net.degree, net.count, net.trimmed), (Some(false), [3, 1], [4, 2], false));
+            for (i, x) in [0.0_f64, 10.0, 20.0, 30.0].into_iter().enumerate() {
+                assert!((0..2).all(|j| net.point(i, j).is_some_and(|p| (p[0] - x).abs() < 1e-9)), "{:?}", net.points);
+            }
+        }
     }
 
     /// solidcraft#32946's review: a cancelled or out-of-fuel sheet is passed on as stopped work,
