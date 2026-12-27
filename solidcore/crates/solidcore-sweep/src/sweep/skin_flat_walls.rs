@@ -401,10 +401,11 @@ fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
     crosses_at(k, c1, c2, edges_meet(k, b, e1, e2)?)
 }
 
-/// The two sides of a closed profile share both ends. Exclude their vertex
-/// zones just as for built edges, with the profile tolerance at both ends.
-pub(super) fn loop_sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
+/// Only an end shared by both curves is a joint. An end of one curve
+/// can lie on the interior of another when a side is drawn in pieces.
+pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
     let ends = a.ends(k)?;
+    let other = b.ends(k)?;
     let found = a.global_curve_intersect::<ObjectHandle>(
         k,
         &a.natural_interval(),
@@ -413,7 +414,11 @@ pub(super) fn loop_sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Re
         tol,
         &CurveIntersectOptions::default(),
     )?;
-    let shared = [(ends.start, tol), (ends.end, tol)];
+    let shared: Vec<_> = [ends.start, ends.end]
+        .into_iter()
+        .filter(|p| p.distance(other.start) <= tol || p.distance(other.end) <= tol)
+        .map(|p| (p, tol))
+        .collect();
     let meetings = curve_meetings(k, a, b, &found, tol, &shared)?;
     crosses_at(k, a, b, meetings)
 }

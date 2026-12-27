@@ -96,7 +96,8 @@ use crate::curve::curve::Curve;
 use crate::error::sweep::SweepFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::tol::ZONE_TOL_3D;
+use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::{zone_tol_3d, SmallTopoType, ZONE_TOL_3D};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -117,6 +118,8 @@ use crate::topology::brep::p1::is_live_topology_member;
 use crate::topology::face::p2 as face;
 use crate::topology::{Brep, EdgeId, FaceId, RegionId, VertexId};
 
+/// A crossing between two distinct curves in the original sweep profile.
+pub const OP_PROFILE: &str = "sweep::api_brep::check_profile";
 const OP_COPY: &str = "sweep::api_brep::copy_curves_for_consuming_sweep";
 const OP_SWEEP: &str = "sweep::api_brep";
 const OP_PIPE: &str = "sweep::api_brep::create_pipe_sweep";
@@ -186,13 +189,60 @@ pub struct PlacedCurveSweep {
     pub placements: [Axis2Placement; 3],
 }
 
+/// Check all pairs, including adjacent sides and curves from different loops.
+/// Sweep certified boxes along the widest axis of the profile. A curve without
+/// a certified box must be compared with every other curve.
+fn check_profile(k: &Kernel, curves: &[Curve]) -> Result<()> {
+    if curves.len() < 2 {
+        return Ok(());
+    }
+    let tol = zone_tol_3d(k, SmallTopoType::NormalSize);
+    let mut bounds = Extent3d::new();
+    let mut sides = Vec::new();
+    for curve in curves {
+        k.check_cancelled(OP_PROFILE)?;
+        let bbox = curve.certified_bounding_box(k, &curve.natural_interval())?;
+        if let Some(b) = bbox {
+            bounds = bounds.union(&b);
+        }
+        sides.push((curve, bbox));
+    }
+    let size = bounds.size();
+    let axis = (0..3)
+        .max_by(|&i, &j| size.component(i).total_cmp(&size.component(j)))
+        .unwrap_or(0);
+    let lower = |b: Option<Extent3d>| b.map_or(f64::NEG_INFINITY, |b| b.min_at(axis));
+    sides.sort_by(|a, b| lower(a.1).total_cmp(&lower(b.1)));
+    for (i, &(a, first)) in sides.iter().enumerate() {
+        k.check_cancelled(OP_PROFILE)?;
+        for &(b, second) in sides.iter().skip(i + 1) {
+            if let (Some(x), Some(y)) = (first, second) {
+                if y.min_at(axis) > x.max_at(axis) + tol {
+                    break;
+                }
+                if x.are_disjoint(&y, tol) {
+                    continue;
+                }
+            }
+            if super::skin_flat_walls::sides_cross(k, a, b, tol)? {
+                return Err(SolidError::invalid_input(
+                    OP_PROFILE,
+                    "the profile crosses itself",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deep-copies the caller's profile curves for the consuming `SmPrimitiveCreation`
 /// sweeps, which strip or delete the curves they are given
 /// (`SmApiCopyCurvesForConsumingSweep`). The caller's curves are never changed.
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a `None` curve; the error of the first failing copy (`SM_ERR`
+/// `InvalidInput` for a `None` curve or a crossing between curves ([`OP_PROFILE`]);
+/// the intersection errors or the error of the first failing copy (`SM_ERR`
 /// for a curve kind without `Copy`). Curves after the first failure are not copied.
 fn copy_curves_for_consuming_sweep(
     k: &Kernel,
@@ -205,14 +255,17 @@ fn copy_curves_for_consuming_sweep(
         };
         curve_copies.push(input.copy(k)?);
     }
+    // Check the intact profile once, before a linear, tapered or rotational
+    // sweep splits sharp ends or introduces new vertices on the axis.
+    check_profile(k, &curve_copies)?;
     Ok(curve_copies)
 }
 
 /// The solid swept by `curves_to_sweep` along `sweep_dir` over `sweep_dist`
 /// (`SmApiCreateLinearSweep`): one repetition, capped at both ends with `cap_ends`.
 /// The caller's curves are copied, never changed.
-/// Internal construction does not check profile crossings; user-facing callers use
-/// [`CheckedLinearSweepProfile::check`] once before sweeping.
+/// Distinct profile curves are checked here. For a single curve crossing itself,
+/// user-facing callers use [`CheckedLinearSweepProfile::check`] once before sweeping.
 ///
 /// # Errors
 ///
@@ -229,7 +282,7 @@ pub fn create_linear_sweep(
     create_linear_sweep_prevalidated(k, curves_to_sweep, sweep_dir, sweep_dist, cap_ends)
 }
 
-/// A successful crossing check reusable for rigid copies of a linear sweep profile.
+/// A per-curve self-intersection check reusable for rigid copies of a linear sweep profile.
 /// Construct this once per piecewise sweep, before building any segments.
 pub struct CheckedLinearSweepProfile(());
 

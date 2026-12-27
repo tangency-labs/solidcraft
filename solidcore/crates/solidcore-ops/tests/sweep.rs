@@ -9915,3 +9915,88 @@ fn extrude_refuses_invalid_spline_slivers() {
         }
     }
 }
+
+/// De Casteljau subdivision changes only how many edges describe the profile.
+fn quarter_split([a, b, c, d]: [[f64; 2]; 4]) -> [Curve; 2] {
+    let mix = |p: [f64; 2], q: [f64; 2]| std::array::from_fn(|i| (3.0 * p[i] + q[i]) / 4.0);
+    let (ab, bc, cd) = (mix(a, b), mix(b, c), mix(c, d));
+    let (abc, bcd) = (mix(ab, bc), mix(bc, cd));
+    let joint = mix(abc, bcd);
+    [
+        sliver_cubic([a, ab, abc, joint]),
+        sliver_cubic([joint, bcd, cd, d]),
+    ]
+}
+
+const CROSSED_A: [[f64; 2]; 4] = [
+    [0., 0.],
+    [-0.0698138, 13.33333],
+    [0.0349069, 20.],
+    [0., 20.],
+];
+const CROSSED_B: [[f64; 2]; 4] = [
+    [0., 20.],
+    [-0.0349069, 20.],
+    [0.0698138, 13.33333],
+    [0., 0.],
+];
+
+#[test]
+fn revolve_refuses_crossed_spline_sides() {
+    rig_fixes();
+    let pair = [sliver_cubic(CROSSED_A), sliver_cubic(CROSSED_B)];
+    for angle in [TAU, FRAC_PI_2] {
+        assert!(matches!(
+            revolve(&pair, [-50., 0., 0.], [0., 1., 0.], angle, true),
+            Err(Error::Argument)
+        ));
+    }
+}
+
+#[test]
+fn extrude_refuses_crossed_spline_pieces_and_interleaved_hole() {
+    rig_fixes();
+    let pair = [sliver_cubic(CROSSED_A), sliver_cubic(CROSSED_B)];
+    for (draft, cap) in [(0., false), (0.5_f64.to_radians(), true)] {
+        assert!(matches!(
+            extrude(&pair, Z, 10., draft, DraftCorner::Tangent, cap),
+            Err(Error::Argument)
+        ));
+    }
+    let [a, b] = quarter_split(CROSSED_A);
+    let [c, d] = quarter_split(CROSSED_B);
+    let mut hole = square(-15., -5., 30., 0.);
+    hole.insert(1, sliver_cubic(CROSSED_A));
+    hole.insert(4, sliver_cubic(CROSSED_B));
+    for profile in [
+        vec![a.clone(), b.clone(), sliver_cubic(CROSSED_B)],
+        vec![a, b, c, d],
+        hole,
+    ] {
+        assert!(matches!(
+            extrude(&profile, Z, 10., 0., DraftCorner::Tangent, true),
+            Err(Error::Argument)
+        ));
+    }
+}
+
+#[test]
+fn extrude_and_revolve_split_spline_sliver() {
+    rig_fixes();
+    // The symmetric cubic above has area 2 a h / 15 and centroid on x = 0.
+    // Its centroid travels 50 times the angle when revolved about x = -50.
+    let (a, h) = (0.7, 20.);
+    let area = 2. * a * h / 15.;
+    let side = [[0., 0.], [a / 6., 2. * h / 3.], [a / 12., h], [0., h]];
+    let mut back = side.map(|[x, y]| [-x, y]);
+    back.reverse();
+    let [first, last] = quarter_split(side);
+    let profile = [first, last, sliver_cubic(back)];
+    check_sliver(&profile, 10. * area);
+    for angle in [TAU, FRAC_PI_2] {
+        let body = revolve(&profile, [-50., 0., 0.], [0., 1., 0.], angle, true).unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let volume = body.volume(1e-9).unwrap();
+        assert!(rel(volume, 50. * angle * area) < 1e-6, "{volume}");
+    }
+}

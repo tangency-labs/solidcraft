@@ -52,7 +52,7 @@ use solidcore::surface::surface::Surface;
 pub use solidcore::sweep::api_brep::EdgeMatching;
 use solidcore::sweep::api_brep::{
     create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
-    CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
+    CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude, OP_PROFILE,
 };
 use solidcore::sweep::api_surfaces::{
     create_loft_primitive, create_skin_primitive, create_skin_primitive_with_ends,
@@ -396,7 +396,10 @@ fn called<T>(r: solidcore::Result<T>) -> Out<T> {
 /// ends: `solidcore::sweep::directed`) as [`Error::Argument`], any other error as its status.
 fn directed_or_status(e: SolidError) -> Error {
     match e {
-        SolidError::InvalidInput { operation, .. } if operation == directed::OP => Error::Argument,
+        SolidError::InvalidInput {
+            operation: directed::OP | OP_PROFILE,
+            ..
+        } => Error::Argument,
         e => status(e),
     }
 }
@@ -1131,9 +1134,10 @@ fn extrude_matching(
         ) {
             Ok(TaperExtrude::Solid(r)) => finish_closed(k, r, expect),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
-            Err(SolidError::InvalidInput { operation, .. }) if operation == kextrude::OP => {
-                Ok(Err(Error::Argument))
-            }
+            Err(SolidError::InvalidInput {
+                operation: kextrude::OP | OP_PROFILE,
+                ..
+            }) => Ok(Err(Error::Argument)),
             Err(e) => Ok(Err(status(e))),
         }
     })
