@@ -492,17 +492,18 @@ fn over_holes<O: CarryOnOps>(
                 outer: polygon(&solidcore::blend::carried_face::all_round(c.reach, size)),
                 holes: Vec::new(),
             };
+            let [below, above] = solidcore::blend::carried_face::both_ways(c.reach);
             for notch in &raised.notches {
                 for cylinder in ops.extrude(
                     &notch.plane,
                     std::slice::from_ref(&notch.circle),
-                    -c.reach,
-                    c.reach,
+                    below,
+                    above,
                 )? {
                     let mut fill = Some(cylinder);
                     for bound in &notch.bounds {
                         for inside in
-                            ops.extrude(bound, std::slice::from_ref(&boundary), -c.reach, 0.0)?
+                            ops.extrude(bound, std::slice::from_ref(&boundary), below, 0.0)?
                         {
                             if let Some(part) = fill.take() {
                                 fill = ops.boolean(&part, &inside, CarryOnBool::Intersect)?;

@@ -338,6 +338,12 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
+/// `reach` to both sides of a plane: how far a solid built on it goes under and above it.
+#[must_use]
+pub fn both_ways(reach: f64) -> [f64; 2] {
+    [-reach, reach]
+}
+
 /// A square in the plane of a carried face, in the frame of its slab, that a blend of `reach` on a
 /// body of `size` stays inside.
 #[must_use]
