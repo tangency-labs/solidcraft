@@ -481,7 +481,7 @@ mod tests {
         let outline = [[4.0, 0.0], [2.0, 2.0], [2.0, 9.0], [0.0, 11.0]];
         let all = bands(&outline);
         assert_eq!(all.len(), 3);
-        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let half = FRAC_1_SQRT_2;
         for (band, depth, radius, down) in [
             (0, 1.0, 3.0, half),
             (1, 5.0, 2.0, 0.0),

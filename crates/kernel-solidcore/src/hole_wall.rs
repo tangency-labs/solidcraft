@@ -9,6 +9,7 @@ use crate::build::revolve_about_axis;
 use crate::{KernelError, Result};
 use cad_geom::hole_wall::{Band, Toward, bands, halfway, is_opening, opens_floor, toward, turn_of, turned_region, wall_point};
 use solidcore_record::Vec3;
+use solidcraft_geom::Vec3Geom;
 
 /// How many ways round the hole its wall is looked at where the closest points do not answer.
 const TURNS: u8 = 16;
