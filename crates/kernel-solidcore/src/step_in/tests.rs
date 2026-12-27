@@ -15439,7 +15439,7 @@ fn a_corner_off_its_edges_ends_stays_sound_in_our_own_export() {
 #[test]
 fn a_ball_with_its_seam_off_the_sphere_stays_sound_in_our_own_export() {
     let (r, accuracy) = (10.0, 1e-3);
-    for off in [2e-4, 5e-4] {
+    for off in [3e-4, 5e-4] {
         let text = seam_sphere_step(Vec3::ZERO, r + off, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
         let sphere = format!("SPHERICAL_SURFACE('',#4,{:.16})", r + off);
         assert!(text.contains(&sphere) && text.contains("(#21),$)"), "{text}");
