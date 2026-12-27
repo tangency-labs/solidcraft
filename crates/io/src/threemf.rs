@@ -37,8 +37,8 @@ const MAX_PART: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 10_000;
 /// Most vertices or triangles in one file.
 const MAX_ELEMENTS: usize = 20_000_000;
-/// The most different triangle colour attributes kept for one object: past this many, it is not
-/// said to have one colour.
+/// The most different triangle property attributes held while one object is read: past this many,
+/// its triangles are not said to show one colour.
 const MAX_PROPS: usize = 256;
 /// A placement can require an object definition, a component reference and a
 /// build item. Bound the model records across all parts before flattening.
@@ -981,16 +981,26 @@ fn parse_vertex_attrs_checked(e: &BytesStart<'_>) -> Option<(f64, f64, f64)> {
 struct Props {
     pid: Option<u32>,
     p: [Option<usize>; 3],
+    /// One of them is there and is not a number: the triangle says no colour.
+    malformed: bool,
 }
 
 impl Props {
     fn read(&mut self, name: &[u8], a: &Attribute<'_>) {
-        match name {
-            b"pid" => self.pid = parse_attr_u32(a),
-            b"p1" => self.p[0] = parse_attr_u32(a).and_then(|v| usize::try_from(v).ok()),
-            b"p2" => self.p[1] = parse_attr_u32(a).and_then(|v| usize::try_from(v).ok()),
-            b"p3" => self.p[2] = parse_attr_u32(a).and_then(|v| usize::try_from(v).ok()),
-            _ => {}
+        let corner = match name {
+            b"pid" => None,
+            b"p1" => Some(0),
+            b"p2" => Some(1),
+            b"p3" => Some(2),
+            _ => return,
+        };
+        let Some(value) = parse_attr_u32(a) else {
+            self.malformed = true;
+            return;
+        };
+        match corner.and_then(|c| self.p.get_mut(c)) {
+            Some(slot) => *slot = usize::try_from(value).ok(),
+            None => self.pid = Some(value),
         }
     }
 }
@@ -1101,10 +1111,8 @@ struct Object {
     triangles: Vec<[u32; 3]>,
     components: Vec<Ref>,
     material: Option<(u32, usize)>,
-    /// The different property attributes of the triangles, at most [`MAX_PROPS`].
-    props: BTreeSet<Props>,
-    /// There were more than `props` holds.
-    more_props: bool,
+    /// The one colour all the triangles show, as bytes ([`triangles_colour`]).
+    shown: Option<[u8; 4]>,
 }
 
 /// One model part. Positions and translations are in millimetres (converted with the part's
@@ -1180,6 +1188,10 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
     let mut depth = 0usize;
     let mut cur: Option<(u32, Object)> = None;
     let mut cur_mat: Option<u32> = None;
+    // The different property attributes of the current object's triangles, at most `MAX_PROPS`,
+    // and whether there were more.
+    let mut props = BTreeSet::new();
+    let mut more_props = false;
     let mut elements = 0usize;
     let mut seen_model = false;
     // Inside a slice stack, whose elements are not read.
@@ -1193,7 +1205,11 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                 depth = depth.saturating_sub(1);
                 match end.local_name().as_ref() {
                     b"object" => {
-                        if let Some((id, o)) = cur.take() {
+                        if let Some((id, mut o)) = cur.take() {
+                            // A part defines its materials before the objects that use them.
+                            if !more_props {
+                                o.shown = triangles_colour(&m, &o, &props);
+                            }
                             m.objects.insert(id, o);
                         }
                     }
@@ -1240,10 +1256,10 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                 }
                 let Some(tri) = parse_triangle_attrs(e) else { return bad("triangle without v1, v2, v3") };
                 o.triangles.push(tri.0);
-                if o.props.len() < MAX_PROPS || o.props.contains(&tri.1) {
-                    o.props.insert(tri.1);
+                if props.len() < MAX_PROPS || props.contains(&tri.1) {
+                    props.insert(tri.1);
                 } else {
-                    o.more_props = true;
+                    more_props = true;
                 }
             }
             b"model" => {
@@ -1302,6 +1318,8 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     m.objects.insert(oid, o);
                 } else {
                     cur = Some((oid, o));
+                    props.clear();
+                    more_props = false;
                 }
             }
             b"component" => {
@@ -1430,30 +1448,27 @@ fn slicer_names(xml: &[u8]) -> std::result::Result<HashMap<u32, String>, String>
     Ok(names)
 }
 
-/// The colour all the triangles of `o` show, as bytes, or else the object's. A triangle with a `p1`
-/// takes that entry of its `pid` group (the object's group without one), and each corner its own
-/// `p2` or `p3`; any other has the object's colour. A mesh body takes one colour, so triangles that
-/// show several leave it the object's.
-fn object_colour(m: &Model, o: &Object) -> Option<[u8; 4]> {
+/// The one colour all the triangles of `o` show, as bytes, where their attributes `props` give one.
+/// A triangle with a `p1` takes that entry of its `pid` group (the object's group without one), and
+/// each corner its own `p2` or `p3`; any other has the object's colour.
+fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> Option<[u8; 4]> {
     let entry = |group: u32, index: usize| m.materials.get(&group).and_then(|g| g.get(index).copied().flatten());
     let own = o.material.and_then(|(g, i)| entry(g, i));
-    if o.more_props {
-        return own;
-    }
     let mut colours = BTreeSet::new();
-    for props in &o.props {
+    for props in props {
         let group = props.pid.or(o.material.map(|(g, _)| g));
         for corner in props.p {
             colours.insert(match (props.p[0], group) {
+                _ if props.malformed => None,
                 (Some(first), Some(group)) => entry(group, corner.unwrap_or(first)),
                 _ => own,
             });
         }
         if colours.len() > 1 {
-            return own;
+            return None;
         }
     }
-    colours.into_iter().next().flatten().or(own)
+    colours.into_iter().next().flatten()
 }
 
 /// Append object `id` of model part `part` (and its components) placed by `xf` to `out`.
@@ -1526,7 +1541,7 @@ fn flatten<'a>(
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
     if out.color.is_none()
-        && let Some([r, g, b, a]) = object_colour(m, o)
+        && let Some([r, g, b, a]) = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())))
     {
         out.color = Some([r, g, b].map(fraction));
         out.transparency = 1.0 - fraction(a);
@@ -1954,17 +1969,21 @@ pub(crate) mod tests {
         assert_eq!(objects[0].color, red);
         assert!((objects[0].transparency - 127.0 / 255.0).abs() < 1e-6, "{}", objects[0].transparency);
         // Several colours keep the object's: two on the triangles, one triangle left to a blue
-        // object, and corners that differ. A group that isn't there colours nothing.
+        // object, and corners that differ. A group that isn't there, or a property that is not a number,
+        // colours nothing.
         let (objects, warnings) = read(
             &[
                 object(2, grey_object, [r#"p1="1""#, r#"p1="2""#, r#"p1="1""#, r#"p1="1""#]),
                 object(3, r#"pid="1" pindex="2""#, [r#"p1="1""#, "", r#"p1="1""#, r#"p1="1""#]),
                 object(4, grey_object, [r#"p1="1" p2="2" p3="1""#; 4]),
                 object(5, grey_object, [r#"pid="9" p1="1""#; 4]),
+                object(6, grey_object, [r#"pid="x" p1="1""#; 4]),
+                object(7, grey_object, [r#"p1="1" p2="x""#; 4]),
+                object(8, grey_object, [r#"p1="1" p3="-1""#; 4]),
             ],
-            &[2, 3, 4, 5],
+            &[2, 3, 4, 5, 6, 7, 8],
         );
-        assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [grey, blue, grey, grey]);
+        assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [grey, blue, grey, grey, grey, grey, grey]);
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
