@@ -559,6 +559,15 @@ pub trait IntersectorBrep<O>:
     ///
     /// Those of the topology walk.
     fn face_edges(&self, face: O) -> Result<Vec<O>>;
+    /// Not upstream: [`Self::face_edges`], for a question asked at every pair of the face:
+    /// from its kept outline where the B-rep keeps one (`query::face::outline_memo`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::face_edges`].
+    fn face_edges_kept(&self, _k: &Kernel, face: O) -> Result<Vec<O>> {
+        self.face_edges(face)
+    }
     /// `SmEdge::GetPrimaryEdgeuse()->GetOrientation()`
     /// (`topology::edgeuse::p1::primary_edgeuse`, `orientation`): `None` without a
     /// primary edge use (upstream dereferences null).
