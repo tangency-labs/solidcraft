@@ -2152,9 +2152,10 @@ fn can_be(
 /// whole, where a floor still tells of it ([`loses_a_wall`]), and one over a wall whose surface is
 /// none of those a cell can be told by.
 ///
-/// Where one of the moved faces has an edge on such a wall elsewhere, the cells do know it, but
-/// not that it stands under the hole (the round end of a rib that the hole ends in). That is asked
-/// once the cells are told, with `stand`: the surfaces of the `tools`, and which cells stand.
+/// Where one of the moved faces has an edge on such a wall elsewhere, or on another piece of its
+/// surface, the cells do know it, but not that it stands under the hole (the round end of a rib
+/// that the hole ends in, and that a slot parts). That is asked once the cells are told, with
+/// `stand`: the surfaces of the `tools`, and which cells stand.
 ///
 /// So does a hole that no moved face has an edge on ([`stumps`]).
 ///
@@ -2187,7 +2188,7 @@ fn passes_a_wall(
                 }
                 let of_deck = |s| deck_on.iter().any(|on| same_surface(s, on, m.tol));
                 let of_deck: Vec<bool> = supports.iter().map(of_deck).collect();
-                for wall in walls.iter().filter(|wall| wall.beside) {
+                for wall in &walls {
                     let on = |on: &AnalyticSupport| {
                         supports.iter().position(|s| same_surface(s, on, m.tol))
                     };
@@ -2198,6 +2199,9 @@ fn passes_a_wall(
                         of_deck: &of_deck,
                         standing,
                     });
+                    if told.is_none() && !wall.beside {
+                        continue;
+                    }
                     let known = told.as_ref();
                     if comes_back(k, b, m, (&deck, &walls), wall, tools, cells, known, depth)? {
                         return Ok(true);
@@ -2377,7 +2381,7 @@ fn comes_back(
             }
             // (there may be no layer where a post that stands out leans over, or over the end of a
             // hole that has taken the tip of a wall)
-            if here.is_empty() && !wall.beside && !deck.high {
+            if here.is_empty() && told.is_none() && !wall.beside && !deck.high {
                 continue;
             }
             // (the layer was cut to this wall, and has it there)
