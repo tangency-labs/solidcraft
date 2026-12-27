@@ -4996,7 +4996,8 @@ fn a_chamfer_copied_to_a_chamfered_sharp_corner_is_refused() {
 
 /// #41125: `chamfer-copied-onto-a-chamfered-turned-boss-0.73.0.sc`, saved by the 0.73.0 release, is
 /// the issue's first part, its chamfer mirrored to a side of the one that was there: 36182.0635 mm³. It
-/// opens as saved. Built again, the mirror fails and names the chamfer, and the part is without it.
+/// opens as saved, and is kept so. Undo shows it built again: the mirror fails and names the chamfer,
+/// and the part is without it.
 #[test]
 fn a_chamfer_copied_onto_a_chamfered_turned_boss_saved_by_0_73_0_says_so_when_built_again() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-copied-onto-a-chamfered-turned-boss-0.73.0.sc");
@@ -5005,6 +5006,7 @@ fn a_chamfer_copied_onto_a_chamfered_turned_boss_saved_by_0_73_0_says_so_when_bu
     let saved = volume(&mut s);
     assert!((saved - 36182.063450).abs() < 1e-5, "{saved}");
     s.settle_recheck(true);
+    run(&mut s, "edit.undo", json!({}));
     let built = run(&mut s, "timeline.compute_all", json!({}));
     assert_eq!(built["errors"], 1, "{built}");
     let mirror = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. })).unwrap().id;
