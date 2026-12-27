@@ -199,6 +199,8 @@ pub struct SurfaceConversion {
     /// The bend ends Recognize keeps where the body has them, set back from the corner they would
     /// close (see [`set_back_ends`]): the joint and the end, as [`SurfaceSheet::kept_ends`] has them.
     pub kept_ends: Vec<(usize, bool)>,
+    /// Where the sheet leaves the body on purpose, beside those ends.
+    pub(crate) departures: Departures,
     /// Whether walls round an opening were cut on its corners' diagonals, as a note says with the
     /// volume they gave up.
     pub diagonals: bool,
@@ -206,6 +208,48 @@ pub struct SurfaceConversion {
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
     rip_origins: Vec<Option<ConvertedEdge>>,
+}
+
+/// Where a recognized sheet leaves its body on purpose: at the body's sharp edges, which the sheet
+/// bends at the rule's radius or cuts open. And where its kept bend ends stand (see
+/// [`set_back_ends`]), where two flanges can meet though set back.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Departures {
+    /// Each sharp edge, by points along it, and whether it is an edge of a flange whose bend's end
+    /// is kept.
+    pub sharp: Vec<(Vec<Vec3>, bool)>,
+    /// Each kept end, on the bend's sharp.
+    pub kept: Vec<Vec3>,
+    /// How far from an edge or a kept end a bend, its relief or a rip's gap reaches.
+    pub reach: f64,
+}
+
+impl Departures {
+    /// Of the sheet `model` with the bend ends `kept_ends`, its `sharp` edges by their joints.
+    fn of(model: &Sheet, places: &[Rigid3], kept_ends: &[(usize, bool)], sharp: Vec<(usize, Vec<Vec3>)>, reliefs: &Reliefs) -> Departures {
+        let t = model.thickness;
+        let sides = |j: usize| model.joints.get(j).map(|x| [x.a.panel, x.b.panel]);
+        let joints: BTreeSet<usize> = kept_ends.iter().map(|(j, _)| *j).collect();
+        // The panel two such bends stand on is the plate between their flanges, no flange.
+        let mut stands: BTreeMap<usize, usize> = BTreeMap::new();
+        for panel in joints.iter().filter_map(|j| sides(*j)).flatten() {
+            *stands.entry(panel).or_insert(0) += 1;
+        }
+        let flange = |panel: usize| stands.get(&panel) == Some(&1);
+        let sharp = sharp.into_iter().map(|(j, points)| (points, sides(j).is_some_and(|s| s.into_iter().any(flange)))).collect();
+        let kept = kept_ends
+            .iter()
+            .filter_map(|&(j, at_end)| {
+                let joint = model.joints.get(j)?;
+                let JointKind::Bend(bend) = &joint.kind else { return None };
+                let along = if at_end { bend.length } else { 0.0 };
+                Some(places.get(joint.a.panel)?.point((joint.a.origin + joint.a.dir * along).extend(0.0)))
+            })
+            .collect();
+        let bend = model.joints.iter().filter_map(|x| if let JointKind::Bend(b) = &x.kind { Some(b.setback(t)) } else { None }).fold(0.0, f64::max);
+        let relief = [reliefs.width, reliefs.depth, reliefs.corner_size].into_iter().fold(0.0, f64::max);
+        Departures { sharp, kept, reach: bend + relief + reliefs.gap.max(0.0) + t }
+    }
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -2838,6 +2882,7 @@ fn read_surfaces(
     // bends' ends below.
     let (mut joints, mut edges) = (Vec::new(), Vec::new());
     let mut rip_origins = Vec::new();
+    let mut sharp: Vec<(usize, Vec<Vec3>)> = Vec::new();
     for &(e, x, y, role) in &roles {
         // A ring of smooth seams (a tube) can't lie flat: it opens where the walk closed it, at a
         // seam the walk did not cross. (A ring of bends is the user's to open: where its seam
@@ -2984,6 +3029,9 @@ fn read_surfaces(
             })
         };
         rip_origins.push(source_edge(e));
+        if role != Role::Seam {
+            sharp.push((joints.len(), points));
+        }
         joints.push(Joint { a: anchor_a, b: anchor_b, kind });
         edges.push(mid);
     }
@@ -3139,6 +3187,7 @@ fn read_surfaces(
         modelled_radii = modelled_radii.into_iter().filter(|(j, _)| kept(*j)).map(|(j, r)| (moved(j), r)).collect();
         uncovered = uncovered.into_iter().filter(|(j, ..)| kept(*j)).map(|(j, r, s0, s1)| (moved(j), r, s0, s1)).collect();
         own_bends = own_bends.into_iter().filter(|b| kept(b.joint)).map(|b| OwnBend { joint: moved(b.joint), ..b }).collect();
+        sharp = sharp.into_iter().filter(|(j, _)| kept(*j)).map(|(j, points)| (moved(j), points)).collect();
     }
     // Each corner where two bends standing on one panel meet, closed as a flanged sheet's is (see
     // `close_corners_on`): both bends run to the corner, the panels beyond them meet on the line
@@ -3338,6 +3387,7 @@ fn read_surfaces(
             "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
         ));
     }
+    let departures = Departures::of(&model, &places, &kept_ends, sharp, &reliefs);
     let mut conversion = SurfaceConversion {
         sheet: model,
         development,
@@ -3354,6 +3404,7 @@ fn read_surfaces(
         own_gap,
         cut_corners,
         kept_ends,
+        departures,
         diagonals: !opening_corners.is_empty(),
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,

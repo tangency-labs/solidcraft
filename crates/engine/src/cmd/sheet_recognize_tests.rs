@@ -1095,6 +1095,75 @@ fn flanges_that_meet_though_set_back_are_refused_or_said() {
     assert!(out["warning"].as_str().is_some_and(|w| w.contains("the sheet has 62.832 mm³ less than the body")), "{out}");
 }
 
+/// Points on the outer faces of the bend and the wall of [`set_back_plate`]'s 90° flange on side 3:
+/// the bend's cylinder, 6 mm about (4, -6) in y and z, at 45°, and the wall 2 mm off the plate.
+fn skipped_side_3() -> Value {
+    let q = 6.0 * (1.0 - SQRT_2 / 2.0);
+    json!([[50.0, q - 2.0, -q], [50.0, -2.0, -20.0]])
+}
+
+/// Review of #40299: a flange left out (`skip`) beside flanges kept set back is no sign that those
+/// meet. Three 90° flanges set back 8 mm, the one on side 3 skipped, were refused "5351.469 mm³
+/// less". It is 100 - 16 = 84 mm wide: a bend of (π / 4) (6² − 4²) 84 and a wall of 2 · 84 · (30 − 6),
+/// 420 π + 4032 = 5351.469 mm³, and the sheet is the body less just that.
+#[test]
+fn a_flange_skipped_beside_set_back_ones_is_left_out() {
+    let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 8.0), (1, 25.0, 90.0, 8.0), (3, 30.0, 90.0, 8.0)]), "skip");
+    let before = volume(&mut s);
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "skip": skipped_side_3()}));
+    let less = before - volume(&mut s);
+    assert!((less - (420.0 * std::f64::consts::PI + 4032.0)).abs() < 1e-4, "{less}");
+    assert!(out["warning"].is_null(), "{out}");
+}
+
+/// Review of #40299: a skipped flange hides nothing. The walls of
+/// [`flanges_that_meet_though_set_back_are_refused_or_said`] that touch are said to, with the volume
+/// they are refused for alone, and its bends that overlap to lack 20 π = 62.832 mm³, not the skipped
+/// flange as well.
+#[test]
+fn flanges_that_meet_are_said_beside_a_skipped_one() {
+    let touching = [(1, 30.0, 120.0, 0.0), (0, 25.0, 90.0, 6.0), (3, 30.0, 90.0, 8.0)];
+    let (mut s, body) = set_back_import(&mut set_back_plate(&touching[..2]), "touch-alone");
+    let e = s.execute("sheet.recognize", &json!({"body": body, "rule": "T"})).unwrap_err().to_string();
+    let less = e.split("would have ").nth(1).and_then(|x| x.split(" than the body").next()).unwrap_or_default();
+    assert!(less.ends_with("mm³ less"), "{e}");
+    let (mut s, body) = set_back_import(&mut set_back_plate(&touching), "touch-skip");
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "skip": skipped_side_3()}));
+    assert!(out["warning"].as_str().is_some_and(|w| w.contains(&format!("the sheet would have {less} than the body"))), "{less}: {out}");
+
+    let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 2.0), (1, 25.0, 90.0, 2.0), (3, 30.0, 90.0, 12.0)]), "overlap-skip");
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "skip": skipped_side_3()}));
+    assert!(out["warning"].as_str().is_some_and(|w| w.contains("62.832 mm³ less than the body")), "{out}");
+}
+
+/// Review of #40299: a sharp edge bent at the rule's radius beside flanges kept set back changes
+/// the volume by itself. A wall 60 wide with sharp corners stands on side 3 between x 20 and 80:
+/// bent, each mm of its corner's 2 · 6 · 2 − 2² = 20 mm² becomes (π / 4) (6² − 4²) = 5 π, and two
+/// reliefs 2 wide and 6 + 1 deep are cut from the plate: 60 (20 − 5 π) + 56 = 313.522 mm³. It was
+/// refused for them, and `main` built it with the two other bends run to their corner.
+#[test]
+fn a_sharp_bend_beside_set_back_flanges_is_rounded() {
+    let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 60.0, 6.0), (1, 25.0, 120.0, 6.0)]), "sharp");
+    let wall = json!({"corner": [20, 0, -30], "length": 60, "width": 2, "height": 30, "operation": "join", "targets": [body]});
+    run(&mut s, "solid.box", wall);
+    let before = volume(&mut s);
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "bends": [[50, 0, 0]]}));
+    let less = before - volume(&mut s);
+    let rounded = 60.0 * (20.0 - 5.0 * std::f64::consts::PI) + 56.0;
+    assert!((less - rounded).abs() < 1e-3, "{less}");
+    assert!(out["warning"].is_null(), "{out}");
+
+    // Nor does it hide that two other bends overlap: 20 π mm³ less, as without the wall.
+    let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 2.0), (1, 25.0, 90.0, 2.0)]), "sharp-overlap");
+    let wall = json!({"corner": [20, 0, -30], "length": 60, "width": 2, "height": 30, "operation": "join", "targets": [body]});
+    run(&mut s, "solid.box", wall);
+    let before = volume(&mut s);
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "bends": [[50, 0, 0]]}));
+    let less = before - volume(&mut s);
+    assert!((less - (rounded + 20.0 * std::f64::consts::PI)).abs() < 1e-3, "{less}");
+    assert!(out["warning"].as_str().is_some_and(|w| w.contains("mm³ less than the body") && w.contains("check its corners")), "{out}");
+}
+
 /// The same tube with a straight seam and its top cut by a plane tilted 0.00005 rad from square
 /// (review of #32848): the cut rim is an ellipse's arc that rises and falls 150 · 0.00005 =
 /// 0.0075 mm round the tube, inside the band a coil's seam is taken for a straight line in. A

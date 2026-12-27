@@ -1646,16 +1646,135 @@ fn more_or_less(more: f64) -> String {
     format!("{:.3} mm³ {}", more.abs(), if more > 0.0 { "more" } else { "less" })
 }
 
+/// How a recognized sheet and its body differ, piece by piece (see [`differences`]), in mm³.
+#[derive(Default)]
+struct Differences {
+    /// More in the sheet, less in it, where nothing explains it.
+    more: f64,
+    less: f64,
+    /// As much of either as is explained by a skipped face or a sharp edge, but lies where flanges
+    /// kept set back could meet too.
+    unsure: f64,
+}
+
+/// Where `made`, a sheet recognized from `body` less the faces at `skip`, has other material than
+/// `body`. Each piece of the difference is explained where a skipped face bounds it, or where it
+/// lies at one of the body's sharp edges, bent or cut open.
+fn differences(body: &Body, made: &Body, skip: &[Vec3], meant: &crate::sheet_surface_convert::Departures) -> Result<Differences> {
+    // As near as Recognize looks for a picked face.
+    let near = (body.size() * 2e-3).max(1e-3);
+    let mut out = Differences::default();
+    let mut sum = 0.0;
+    for (from, less, sign) in [(body, made, -1.0), (made, body, 1.0)] {
+        let Some(rest) = kernel::boolean(from, less, kernel::BoolOp::Cut)? else { continue };
+        for piece in rest.lumps()? {
+            let volume = kernel::measure_mass(&piece)?.volume;
+            sum += sign * volume;
+            let faces: Vec<usize> = (0..piece.face_count()).collect();
+            let within = |p: &Vec3, reach: f64| -> Result<bool> {
+                Ok(kernel::point_closest(*p, &piece, kernel::Members::Faces(&faces))?.is_some_and(|d| d.distance <= reach))
+            };
+            let mut explained = false;
+            for p in skip {
+                explained = explained || within(p, near)?;
+            }
+            let mut on_flange = false;
+            for (points, flange) in &meant.sharp {
+                for ends in points.windows(2) {
+                    let [p, q] = ends else { continue };
+                    let at = kernel::segment_closest(*p, *q, &piece, kernel::Members::Faces(&faces))?;
+                    if at.is_some_and(|d| d.distance <= meant.reach) {
+                        explained = true;
+                        on_flange |= *flange;
+                    }
+                }
+            }
+            for p in &meant.kept {
+                on_flange = on_flange || within(p, meant.reach)?;
+            }
+            match (explained, on_flange) {
+                (false, _) if sign > 0.0 => out.more += volume,
+                (false, _) => out.less += volume,
+                (true, true) => out.unsure += volume,
+                (true, false) => {}
+            }
+        }
+    }
+    // The pieces have to add up to the difference of the two bodies.
+    let whole = kernel::measure_mass(made)?.volume - kernel::measure_mass(body)?.volume;
+    if (whole - sum).abs() <= body.volume_at(0.0).unwrap_or(0.0).abs() * SAME_VOLUME {
+        Ok(out)
+    } else {
+        Err(DocError::Invalid(format!("the pieces come to {}, the bodies to {}", more_or_less(sum), more_or_less(whole))))
+    }
+}
+
+/// [`differences`] of a sheet recognized with faces left out or sharp edges bent or cut open. Where
+/// the whole body, nothing left out, comes back as it is (`whole`, how much more that sheet has),
+/// none of its flanges meet and there are none. `Err` is what to warn of where it can't be told: the
+/// kernel cuts no body whose own faces cross, as flanges that meet leave them.
+fn told_apart(
+    body: &Body,
+    made: &Body,
+    skip: &[Vec3],
+    meant: &crate::sheet_surface_convert::Departures,
+    whole: &dyn Fn() -> Result<f64>,
+) -> Result<std::result::Result<Differences, String>> {
+    let stopped = |e: &DocError| matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)));
+    let was = kernel::measure_mass(body)?.volume;
+    let whole = match (!skip.is_empty() && meant.sharp.is_empty()).then(whole) {
+        Some(Ok(more)) if more.abs() <= was.abs() * SAME_VOLUME => return Ok(Ok(Differences::default())),
+        Some(Ok(more)) => Some(more),
+        Some(Err(e)) if stopped(&e) => return Err(e),
+        _ => None,
+    };
+    match differences(body, made, skip, meant) {
+        Ok(found) => Ok(Ok(found)),
+        Err(e) if stopped(&e) => Err(e),
+        Err(_) => Ok(Err(match whole {
+            Some(more) => format!(
+                "recognised with the skipped faces, the sheet would have {} than the body: check its corners and where its walls touch",
+                more_or_less(more)
+            ),
+            None => format!(
+                "the sheet has {} than the body, and how much of it the skipped faces and sharp edges make could not be told: \
+                 check its corners and where its walls touch",
+                more_or_less(kernel::measure_mass(made)?.volume - was)
+            ),
+        })),
+    }
+}
+
 /// Refuses a recognized sheet that keeps flanges set back from a corner (`kept_ends`) and is, at
 /// the body's own sizes (`made`), another body than `body`: the flanges meet there all the same,
 /// their bends one over the other in the flat, or their walls touching, and the sheet can't have
-/// both.
-fn refuse_unlike(body: &Body, made: &Body) -> Result<()> {
+/// both. The faces at `skip` left out, and the body's sharp edges bent or cut open, are no such
+/// difference (see [`differences`]). What to warn of, where that can't be told.
+fn refuse_unlike(
+    body: &Body,
+    made: &Body,
+    skip: &[Vec3],
+    meant: &crate::sheet_surface_convert::Departures,
+    whole: &dyn Fn() -> Result<f64>,
+) -> Result<Option<String>> {
     let (was, now) = (kernel::measure(body)?, kernel::measure(made)?);
-    let more = now.volume - was.volume;
+    let mut more = now.volume - was.volume;
     let same = if now.merged.faces == was.merged.faces { SAME_VOLUME } else { SAME_BUT_FACES };
     if more.abs() <= was.volume.abs() * same {
-        return Ok(());
+        return Ok(None);
+    }
+    if !skip.is_empty() || !meant.sharp.is_empty() {
+        let found = match told_apart(body, made, skip, meant, whole)? {
+            Ok(found) => found,
+            Err(note) => return Ok(Some(note)),
+        };
+        if found.more + found.less <= was.volume.abs() * SAME_VOLUME {
+            let sure = found.more + found.less + found.unsure <= was.volume.abs() * SAME_BUT_FACES;
+            let note =
+                "a flange set back from a corner may meet its neighbour there, too near a skipped face or a sharp edge to tell: check that corner";
+            return Ok((!sure).then(|| note.to_string()));
+        }
+        more = found.more - found.less;
     }
     Err(DocError::Invalid(format!(
         "Cannot recognise sheet metal: the sheet would have {} than the body. A flange set back from a corner meets its neighbour there: \
@@ -1739,11 +1858,11 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let convert = |values: &dyn Fn(Option<f64>) -> Result<crate::ConvertRule>| {
+    let convert = |values: &dyn Fn(Option<f64>) -> Result<crate::ConvertRule>, faces: crate::SheetFaces| {
         let outward = direction == "outside";
         crate::sheet_surface_convert::convert_surfaces_checked(source, values, &picks, faces, engrave, outward, &to_world, f.require_sheet_faces)
     };
-    let conversion = convert(&values)?;
+    let conversion = convert(&values, faces)?;
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
@@ -1775,25 +1894,42 @@ fn convert_to_sheet(
     };
     // Flanges kept set back from a corner have to give the body back. Where the rule's gap cuts
     // others back, that is seen at the body's own gap.
-    let holds = |made: &Body, own: f64| match conversion.own_gap.filter(|_| !conversion.cut_corners.is_empty()) {
-        _ if conversion.kept_ends.is_empty() => Ok(()),
-        None => refuse_unlike(&source.body, made),
+    let skip = if let crate::SheetFaces::Sheet { skip, .. } = faces { skip } else { &[] };
+    // The body's own gap, for the rule's where that cuts flanges back.
+    let own_gap = |c: &crate::SurfaceConversion| c.own_gap.filter(|_| !c.cut_corners.is_empty());
+    let at_gap = |gap: f64, faces: crate::SheetFaces| convert(&|t| values(t).map(|rule| crate::ConvertRule { gap, ..rule }), faces);
+    // How much more than the body its sheet with nothing left out has, at the body's own sizes.
+    let whole = || -> Result<f64> {
+        let crate::SheetFaces::Sheet { face, .. } = faces else { return Err(DocError::Invalid("not a recognition".into())) };
+        let all = crate::SheetFaces::Sheet { face, skip: &[] };
+        let mut c = convert(&values, all)?;
+        if let Some(gap) = own_gap(&c) {
+            c = at_gap(gap, all)?;
+        }
+        let own = c.own_thickness.ok_or_else(|| DocError::Invalid("the body has no thickness of its own".into()))?;
+        let (sheet, _) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &c, f.id, &names)?;
+        Ok(kernel::measure_mass(&read_back(&sheet, &c, own)?.1)?.volume - kernel::measure_mass(&source.body)?.volume)
+    };
+    let holds = |made: &Body, own: f64| match own_gap(&conversion) {
+        _ if conversion.kept_ends.is_empty() => Ok(None),
+        None => refuse_unlike(&source.body, made, skip, &conversion.departures, &whole),
         Some(gap) => {
-            let c = convert(&|t| values(t).map(|rule| crate::ConvertRule { gap, ..rule }))?;
+            let c = at_gap(gap, faces)?;
             let (sheet, _) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &c, f.id, &names)?;
-            refuse_unlike(&source.body, &read_back(&sheet, &c, own)?.1)
+            refuse_unlike(&source.body, &read_back(&sheet, &c, own)?.1, skip, &c.departures, &whole)
         }
     };
+    let mut unsure = None;
     let (sheet, solid) = match conversion.own_thickness {
         None => (sheet, solid),
         Some(own) if as_ruled(own) => {
             let (sheet, solid) = crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?;
-            holds(&solid, own)?;
+            unsure = holds(&solid, own)?;
             (sheet, solid)
         }
         Some(own) => {
             let (read, made) = read_back(&sheet, &conversion, own)?;
-            holds(&made, own)?;
+            unsure = holds(&made, own)?;
             let mut sheet = sheet;
             sheet.recesses = read.recesses;
             sheet.countersinks = read.countersinks;
@@ -1801,6 +1937,9 @@ fn convert_to_sheet(
             (sheet, solid)
         }
     };
+    if let Some(note) = unsure {
+        append_warning(warning, note);
+    }
     // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
     // and by how much.
     if keep_body.is_none()
@@ -1809,7 +1948,9 @@ fn convert_to_sheet(
         let n = conversion.cut_corners.len();
         let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
         // Another thickness or radius changes the volume too: only what is less is the cut's then.
-        let more = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| now - was).filter(|d| *d < -1e-6 || own_rule && *d > 1e-6);
+        // With faces left out, the volume tells nothing of the cut.
+        let more = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| now - was);
+        let more = more.filter(|d| skip.is_empty() && (*d < -1e-6 || own_rule && *d > 1e-6));
         let less = more.map_or(String::new(), |d| format!(": {}", more_or_less(d)));
         append_warning(
             warning,
@@ -1820,20 +1961,43 @@ fn convert_to_sheet(
         );
     }
     // Under a rule with the body's own thickness and bends, the sheet is the body: where neither
-    // the corners cut above nor those cut on a diagonal tell of another volume, say so. A corner the
-    // body has sharp is rounded by its bend, another volume by itself.
-    let sharp = |(j, joint): (usize, &solidcraft_feature_sheet_metal::Joint)| {
-        matches!(joint.kind, solidcraft_feature_sheet_metal::JointKind::Bend(_)) && !conversion.modelled_radii.iter().any(|(m, _)| *m == j)
-    };
+    // the corners cut above nor those cut on a diagonal tell of another volume, say so (with ends
+    // kept, that was seen above). A corner the body has sharp is rounded by its bend, or mitred where
+    // it is cut open, another volume by itself: beside bends the body has rounded, what lies
+    // elsewhere is told.
+    let sharp = !conversion.departures.sharp.is_empty();
     if keep_body.is_none()
-        && !conversion.sheet.joints.iter().enumerate().any(sharp)
+        && conversion.kept_ends.is_empty()
+        && (!sharp || !conversion.modelled_radii.is_empty())
         && !conversion.diagonals
         && conversion.cut_corners.is_empty()
         && own_rule
         && let (Some(was), Some(now)) = (source.body.volume_at(0.0), solid.volume_at(0.0))
         && (now - was).abs() > was.abs() * SAME_VOLUME
     {
-        append_warning(warning, format!("the sheet has {} than the body: check its corners and where its walls touch", more_or_less(now - was)));
+        // The faces left out are no such difference, nor is what goes with them.
+        let left = if skip.is_empty() && !sharp {
+            Ok((true, now - was))
+        } else {
+            let found = told_apart(&source.body, &solid, skip, &conversion.departures, &whole)?;
+            found.map(|d| (d.more + d.less > was.abs() * SAME_VOLUME, d.more - d.less))
+        };
+        match left {
+            Ok((true, more)) => {
+                let but = match (skip.is_empty(), sharp) {
+                    (true, false) => "",
+                    (false, false) => ", the skipped faces apart",
+                    (true, true) => ", its sharp edges apart",
+                    (false, true) => ", the skipped faces and its sharp edges apart",
+                };
+                append_warning(
+                    warning,
+                    format!("the sheet has {} than the body{but}: check its corners and where its walls touch", more_or_less(more)),
+                );
+            }
+            Ok(_) => {}
+            Err(note) => append_warning(warning, note),
+        }
     }
     // Its faces named from the faces of the body its panels were (see `PanelMade::Converted`).
     let none = vec![None; source.body.face_count()];
@@ -5209,5 +5373,55 @@ mod tests {
         );
         assert!(emboss_placement(regions.clone(), Vec2::new(f64::NAN, 0.0), 0.0).is_err());
         assert!(emboss_placement(regions, Vec2::ZERO, f64::INFINITY).is_err());
+    }
+
+    /// #40025: what a recognized sheet lacks of its body is put down to a skipped face or a sharp
+    /// edge only where it lies there. The body is a 100 x 80 plate 2 thick with a 2 x 100 x 30 wall
+    /// (6000 mm³) and a 2 x 2 x 2 block (8 mm³) on it, 70 mm from the wall; the sheet is the plate
+    /// with either or neither.
+    #[test]
+    fn a_recognized_sheet_is_refused_only_for_what_no_skip_or_sharp_edge_explains() {
+        use crate::sheet_surface_convert::Departures;
+        let bar = |x: f64, y: f64, w: f64, d: f64, z0: f64, z1: f64| {
+            let outer = Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + d), Vec2::new(x, y + d)]);
+            let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+            kernel::extrude_planar_regions(&plane, &[Region2 { outer, holes: vec![] }], z0, z1).unwrap()
+        };
+        let join = |a: &Body, b: &Body| kernel::boolean(a, b, kernel::BoolOp::Union).unwrap().unwrap();
+        let plate = bar(0.0, 0.0, 100.0, 80.0, 0.0, 2.0);
+        let (walled, blocked) = (join(&plate, &bar(0.0, 0.0, 100.0, 2.0, 2.0, 32.0)), join(&plate, &bar(98.0, 72.0, 2.0, 2.0, 2.0, 4.0)));
+        let body = join(&walled, &blocked);
+        let none = Departures { reach: 5.0, ..Departures::default() };
+        let on_wall = [Vec3::new(50.0, 0.0, 20.0)];
+        let refused = |r: Result<Option<String>>| r.unwrap_err().to_string();
+        // Recognized with nothing left out, the body is refused.
+        let check = |body: &Body, made: &Body, skip: &[Vec3], meant: &Departures| {
+            refuse_unlike(body, made, skip, meant, &|| Err(DocError::Invalid("no sheet".into())))
+        };
+        assert_eq!(check(&body, &body, &[], &none).unwrap(), None);
+        // The wall left out: its own face explains it, no other face does.
+        assert_eq!(check(&body, &blocked, &on_wall, &none).unwrap(), None);
+        assert!(refused(check(&body, &blocked, &[], &none)).contains("6000.000 mm³ less"));
+        assert!(refused(check(&body, &blocked, &[Vec3::new(50.0, 80.0, 1.0)], &none)).contains("6000.000 mm³ less"));
+        // The block gone as well: it alone is refused.
+        let e = refused(check(&body, &plate, &on_wall, &none));
+        assert!(e.contains(" 8.000 mm³ less"), "{e}");
+        // Nor does the whole body as a sheet, 8 mm³ less, excuse it; coming back as it is, it does.
+        let whole = |more: f64| refuse_unlike(&body, &plate, &on_wall, &none, &|| Ok(more));
+        assert!(refused(whole(-8.0)).contains(" 8.000 mm³ less"));
+        assert_eq!(whole(0.0).unwrap(), None);
+        // More than the body is told as such.
+        let e = refused(check(&walled, &blocked, &on_wall, &none));
+        assert!(e.contains(" 8.000 mm³ more"), "{e}");
+        // The block at a sharp edge is what bending it takes; on a kept flange, or by a kept end,
+        // that can't be told.
+        let edge = vec![Vec3::new(100.0, 60.0, 2.0), Vec3::new(100.0, 80.0, 2.0)];
+        let sharp = |flange: bool, kept: Vec<Vec3>| Departures { sharp: vec![(edge.clone(), flange)], kept, reach: 5.0 };
+        let corner = vec![Vec3::new(100.0, 78.0, 2.0)];
+        assert_eq!(check(&body, &walled, &[], &sharp(false, Vec::new())).unwrap(), None);
+        for near in [sharp(true, Vec::new()), sharp(false, corner)] {
+            assert!(check(&body, &walled, &[], &near).unwrap().is_some_and(|w| w.contains("may meet its neighbour")));
+        }
+        assert!(refused(check(&body, &blocked, &[], &sharp(false, Vec::new()))).contains("6000.000 mm³ less"));
     }
 }
