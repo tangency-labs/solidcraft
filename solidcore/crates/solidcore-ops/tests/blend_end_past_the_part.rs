@@ -3,7 +3,9 @@
 //! cylinder a little past the part's end. The search for the chamfer's end started one ball
 //! radius along the end edge instead, which on a narrow flat is past the flat's other edge, and
 //! found the mirror image of the end there: the chamfer ran along both edges, and only the
-//! cut-off chip was left, or far too much was taken off.
+//! cut-off chip was left, or far too much was taken off. These are parts on which the attempts before
+//! the one that ends at the edge are refused; where one of those builds the mirror image, it stays
+//! (#41907 is open for that).
 //!
 //! The volumes are worked out apart from the kernel. At each height the chamfer runs straight
 //! from the flat to the cylinder, between the contacts of the ball that touches both from inside,
@@ -83,7 +85,7 @@ impl Shaft {
 /// at 3.513 mm a solve from the edge's end finds the one at the flat's other edge, which must not
 /// be taken.
 #[test]
-fn a_chamfer_beside_a_leaning_flat_stays_on_its_own_edge() {
+fn chamfers_of_five_sizes_beside_a_leaning_flat() {
     for (d, want) in [
         (1.0, 21_017.552_910),
         (1.5, 21_013.894_309),
@@ -102,7 +104,7 @@ fn a_chamfer_beside_a_leaning_flat_stays_on_its_own_edge() {
 /// The same chamfers on the flat's other edge and with the part turned, and one whose border
 /// crosses the cylinder's seam.
 #[test]
-fn a_chamfer_beside_a_leaning_flat_is_the_same_on_either_edge_and_turned() {
+fn chamfers_on_the_leaning_flats_other_edge_and_turned() {
     for (side, turn, seam, d, want) in [
         (-1.0, 0.0, 0.0, 1.9, 21_009.535_470),
         (1.0, 90.0, 0.0, 1.9, 21_009.535_470),
@@ -127,7 +129,7 @@ fn a_chamfer_beside_a_leaning_flat_is_the_same_on_either_edge_and_turned() {
 /// Three more parts whose chamfer took too much off, with no message: 339.8047, 264316.5 and
 /// 52663.75 were left.
 #[test]
-fn a_chamfer_beside_a_leaning_flat_takes_no_more_than_its_size() {
+fn chamfers_beside_a_leaning_flat_that_were_too_wide() {
     for (radius, height, off, lean, d, want) in [
         (5.0, 4.41, 4.5725, 0.02, 0.524, 340.124_169),
         (45.0, 66.65, 28.9235, 0.003_04, 16.891, 364_420.221_765),
