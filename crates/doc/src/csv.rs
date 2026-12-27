@@ -51,7 +51,11 @@ pub fn line_feeds(text: &str) -> Cow<'_, str> {
 /// A text field, quoted only when it needs quotes.
 pub fn field(text: &str) -> String {
     let text = guard(text);
-    if text.contains(NEEDS_QUOTES) { quote(&text) } else { text.into_owned() }
+    if text.contains(NEEDS_QUOTES) || text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
+        quote(&text)
+    } else {
+        text.into_owned()
+    }
 }
 
 /// A text field, always in quotes.

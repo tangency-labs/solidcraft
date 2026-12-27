@@ -40,7 +40,7 @@ fn a_whole_plain_number_stays_a_number() {
 
 #[test]
 fn other_fields_are_left_as_they_are() {
-    for text in ["", "Plate", "PL-100", "a=b", "x+1", "'quoted' word", "'", "''", "5 mm", " 5", "é=", "μ-5"] {
+    for text in ["", "Plate", "PL-100", "a=b", "x+1", "'quoted' word", "'", "''", "5 mm", "é=", "μ-5"] {
         assert_eq!(field(text), text, "{text:?}");
         assert_eq!(unguard(text), text, "{text:?}");
     }
@@ -53,6 +53,10 @@ fn a_field_with_a_separator_a_quote_or_a_break_is_quoted() {
     assert_eq!(field("Pin \"short\""), "\"Pin \"\"short\"\"\"");
     assert_eq!(field("a\tb"), "\"a\tb\"");
     assert_eq!(field("line one\r\nline two"), "\"line one\r\nline two\"");
+    assert_eq!(field(" 5"), "\" 5\"");
+    assert_eq!(field("  indented "), "\"  indented \"");
+    assert_eq!(field("   "), "\"   \"");
+    assert_eq!(field("\u{00A0}x\u{00A0}"), "\"\u{00A0}x\u{00A0}\"");
     assert_eq!(quoted("Plate"), "\"Plate\"");
     assert_eq!(quoted("=A1"), "\"'=A1\"");
     assert_eq!(quoted("-5"), "\"-5\"");
