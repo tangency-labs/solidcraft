@@ -69,6 +69,7 @@ use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::kernel::Kernel;
 use crate::math::{max2, max4, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::offset::construction::bernstein::Binomials;
 use crate::query::brep::BrepFaceServices;
 use crate::query::face::p3::{surface_bounding_box, surface_is_planar};
 use crate::surface::plane::Plane;
@@ -433,6 +434,7 @@ pub fn radial_profile(
 
     let mut runs = Vec::new();
     let mut run = Vec::new();
+    let bi = Binomials::default();
     for window in levels.windows(2) {
         let &[lo, hi] = window else { continue };
         let faces = spans
@@ -462,7 +464,7 @@ pub fn radial_profile(
             .chain(std::iter::once(hi))
         {
             k.check_cancelled(OP)?;
-            if let Some(radius) = radius_of_section(k, b, z, &opts)? {
+            if let Some(radius) = radius_of_section(k, b, z, &opts, &bi)? {
                 run.push([z, radius]);
             } else if lo < z && z < hi && !run.is_empty() {
                 runs.push(std::mem::take(&mut run));
@@ -480,6 +482,7 @@ fn radius_of_section(
     b: &mut Brep,
     z: f64,
     opts: &PlanarSectionOptions,
+    bi: &Binomials,
 ) -> Result<Option<f64>> {
     let p = Point3::new(0.0, 0.0, z);
     let section = create_planar_section_curves(k, b, p, Vec3::Z, opts)?;
@@ -490,7 +493,13 @@ fn radius_of_section(
         .flatten()
         .zip(section.faces.into_iter().flatten())
     {
-        let r = crate::query::farthest_point::farthest_on_section(k, &curve, face, p)?;
+        let r = crate::query::farthest_point::farthest_radius_on_section(
+            k,
+            &curve,
+            &curve.natural_interval(),
+            face,
+            bi,
+        )?;
         radius = Some(radius.map_or(r, |previous: f64| previous.max(r)));
     }
     Ok(radius)
