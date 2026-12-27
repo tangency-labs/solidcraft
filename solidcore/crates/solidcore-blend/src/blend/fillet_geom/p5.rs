@@ -4593,7 +4593,9 @@ fn at_point_rail_closes(
 ) -> Result<bool> {
     let at = rail.evaluate_point(k, t)?;
     for end in [ivl.min(), ivl.max()] {
-        if rail.evaluate_point(k, end)?.distance(at) > tol {
+        let gap = rail.evaluate_point(k, end)?.distance(at);
+        // (a gap that is not a number is no closing)
+        if !gap.is_finite() || gap > tol {
             return Ok(false);
         }
     }
