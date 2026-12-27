@@ -25626,12 +25626,9 @@ fn a_round_on_a_sewn_sheet_keeps_the_sheets_it_does_not_touch() {
             continue;
         }
         assert_eq!(tube_faces(&sewn), 5, "{order:?}");
-        if !sewn.check(CheckLevel::All).unwrap().is_valid() {
-            continue;
-        }
         let area = sewn.area(1e-8).unwrap();
         assert!(rel(area, want) < 1e-9, "{order:?}: {area}, not {want}");
-        built += 1;
+        built += usize::from(sewn.check(CheckLevel::All).unwrap().is_valid());
     }
     assert!(built >= 2, "{built} orders built");
 }
