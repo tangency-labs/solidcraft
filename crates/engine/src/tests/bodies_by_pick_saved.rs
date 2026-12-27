@@ -95,6 +95,43 @@ fn a_design_with_a_body_missing_since_0_74_0_keeps_its_names() {
     assert_eq!(posts, are(&[("Post", -3.0), ("Post (3)", 44.0)]));
 }
 
+/// The same design, where the first edit is made in the edit window, also with a parameter added while
+/// it is open: OK takes it, and undo gives back the design without the mark.
+#[test]
+fn the_first_edit_of_a_design_of_0_74_0_may_be_in_the_edit_window() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    for feature in ["PinPad", "PostPad"] {
+        for parameter in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+            let saved = at(&mut s);
+            // As the window opens: a copy, and a roll back to before the feature without an undo step.
+            let original = s.scratch();
+            let undo = std::mem::take(&mut s.undo);
+            let position = s.doc.feature_index(s.doc.find_feature(feature).unwrap().id).unwrap();
+            run(&mut s, "timeline.roll_to", json!({"position": position}));
+            s.undo = undo;
+            let source = s.scratch();
+            if parameter {
+                run(&mut s, "parameters.add", json!({"name": "spare", "expression": "1 mm"}));
+            }
+            let edit = ("timeline.edit".to_string(), json!({"feature": feature, "set": {"extent.distance": "9 mm"}}));
+            let done = s.scratch().compute_editor_commands(&[edit], &source, original).unwrap();
+            s.accept_commands(done).unwrap();
+            assert_eq!(s.doc.marker, None);
+            assert_eq!(marked(&s), ["PostPad"], "{feature}");
+            assert_eq!(failing(&s), []);
+            assert_eq!(at(&mut s), saved, "{feature}");
+            for _ in 0..=usize::from(parameter) {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(marked(&s), Vec::<&str>::new(), "{feature}");
+            assert_eq!(at(&mut s), saved, "{feature}");
+        }
+    }
+}
+
 /// The same design, where the first command is the one that drops a body: the set with nothing missing
 /// keeps its names, the others count theirs, and undo takes the mark back.
 #[test]
