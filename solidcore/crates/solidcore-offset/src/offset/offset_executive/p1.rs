@@ -331,8 +331,8 @@ pub struct OffsetExecutive {
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
-    /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
-    /// convex round thinner than the wall), mated across instead of offset
+    /// Not upstream (WR-346): the original faces whose offset collapses (a convex round
+    /// on an inset, a concave round on an outset), mated across instead of offset
     /// (`m_sCollapsedFaces`).
     pub(super) collapsed_faces: Vec<FaceId>,
     /// Not upstream (WR-346): for each of [`Self::collapsed_faces`], the signed distance its
@@ -1054,8 +1054,8 @@ impl OffsetExecutive {
         self.faceuse_to_faces.seconds(original)
     }
 
-    /// Not upstream (WR-346, `IsCollapsedFace`): whether original face `face` is an
-    /// inset face whose offset collapsed.
+    /// Not upstream (WR-346, `IsCollapsedFace`): whether original face `face` is a
+    /// face whose offset collapsed.
     pub fn is_collapsed_face(&self, face: FaceId) -> bool {
         self.collapsed_faces.contains(&face)
     }

@@ -14661,6 +14661,44 @@ fn combine_cut_offset_leaves_a_clearance() {
     assert!(rel(vol(&s, "Block"), 32000.0 - 8.0f64.det_powi(3)) < 1e-9, "{}", vol(&s, "Block"));
 }
 
+/// #42250: a sharp Combine clearance consumes the r3 inside round of an L-shaped tool.
+/// The 60 x 60 x 30 tool has a 35 x 35 corner notch. Grown by d, its sharp volume is
+/// ((60 + 2d)^2 - 35^2)(30 + 2d); until d = 3 the round adds
+/// (1 - pi/4)(3 - d)^2(30 + 2d). Subtract from the enclosing block's 700000 mm^3:
+/// 602378.7035 at d = 2, 587284 at d = 3, and 570838 at d = 4.
+#[cfg(feature = "solidcore")]
+#[test]
+fn combine_cut_sharp_offset_consumes_inside_round() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 70, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [15, 15, 20], "length": 60, "width": 60, "height": 30, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.box", json!({"corner": [40, 40, 19], "length": 40, "width": 40, "height": 32, "operation": "cut", "targets": ["Tool"]}));
+    run(&mut s, "solid.fillet", json!({"body": "Tool", "edges": [[40, 40, 35]], "radius": 3}));
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": "gap", "offset_edges": "sharp", "keep_tools": true}),
+    );
+    for d in [2.0_f64, 2.99, 3.0, 3.0001, 4.0] {
+        if d != 2.0 {
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": format!("{d} mm")}));
+        }
+        let side = 60.0 + 2.0 * d;
+        let radius = (3.0 - d).max(0.0);
+        let grown = (side * side - 35.0 * 35.0 + (1.0 - PI / 4.0) * radius * radius) * (30.0 + 2.0 * d);
+        let expected = 700_000.0 - grown;
+        let state = s.model.state();
+        let block = &state.body("Block").unwrap().body;
+        let volume = solidcraft_kernel::measure(block).unwrap().volume;
+        assert!((volume - expected).abs() <= 1e-9 * expected, "d {d}: {volume} vs {expected}");
+        assert!(block.is_manifold_solid().unwrap(), "d {d}");
+        let tool = solidcraft_kernel::measure(&state.body("Tool").unwrap().body).unwrap().volume;
+        let original = (60.0 * 60.0 - 35.0 * 35.0 + (1.0 - PI / 4.0) * 9.0) * 30.0;
+        assert!((tool - original).abs() <= 1e-9 * original, "d {d}: the tool stays as made: {tool}");
+    }
+}
+
 /// solidcore#3690: a tool with a side extruded from a control-point spline cuts with its clearance.
 /// The side's offset has a joint where the kernel extends the side along its end tangents, and no
 /// fit across that joint came within the written face's tolerance, so the cut was refused at each
