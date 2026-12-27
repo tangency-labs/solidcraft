@@ -569,10 +569,10 @@ pub(crate) fn from_point(
 /// included, it turns nowhere the surface does not.
 ///
 /// The rate of the other parameter by `across` is integrated by the classical Runge-Kutta rule, cut at
-/// the knot lines of `across`, in twice as many steps until the end settles as a geodesic's does;
-/// the curve is fitted as a geodesic is ([`from_point`]), on how far `across` has changed, from 0.
-/// The knot lines of the other parameter are no cuts: where the surface's second derivatives jump at
-/// one, more steps may be needed to settle than there are, and the curve is refused.
+/// the knot lines of both, in twice as many steps until the end settles as a geodesic's does; the
+/// curve is fitted as a geodesic is ([`from_point`]), on how far `across` has changed, from 0. (Where
+/// a knot line of `across` lies is known; where the curve comes to one of the other parameter, as to
+/// a joint of a cylinder's circle, is searched for within the step that crosses it: [`meets`].)
 ///
 /// # Errors
 /// `InvalidInput` for a point with no foot, a direction that does not run towards `to` or lies
@@ -595,10 +595,16 @@ pub(crate) fn at_constant_angle(
         return Err(invalid("a start with no foot on the surface"));
     }
     let on_u = across == SurfParamType::U;
-    let (start, other, knots) = if on_u {
-        (foot.result_uv.x, foot.result_uv.y, &shoot.knots.0)
+    let (start, other) = if on_u {
+        (foot.result_uv.x, foot.result_uv.y)
     } else {
-        (foot.result_uv.y, foot.result_uv.x, &shoot.knots.1)
+        (foot.result_uv.y, foot.result_uv.x)
+    };
+    // the knots of `across`, and those of the other parameter with its period
+    let (knots, (others, period)) = if on_u {
+        (&shoot.knots.0, (&shoot.knots.1, shoot.periods.1))
+    } else {
+        (&shoot.knots.1, (&shoot.knots.0, shoot.periods.0))
     };
     let length = (to - start).abs();
     if !(length.is_finite() && length > 0.0) {
@@ -606,13 +612,14 @@ pub(crate) fn at_constant_angle(
     }
     let sign = if to > start { 1.0 } else { -1.0 };
     // the unit direction of the lines crossed, towards `to`, and the one square to it, at `x` of
-    // `across` and `y` of the other, read on the span ahead or the one behind
-    let frame = |x: f64, y: f64, ahead: bool| -> Result<(Derivs, Vec3, Vec3)> {
+    // `across` and `y` of the other, read on the span ahead or the one behind, and on the span `y`
+    // runs into moving by `toward`
+    let frame = |x: f64, y: f64, ahead: bool, toward: f64| -> Result<(Derivs, Vec3, Vec3)> {
         let way = if ahead { sign } else { -sign };
         let (uv, way) = if on_u {
-            (Point2::new(x, y), (way, 0.0))
+            (Point2::new(x, y), (way, toward))
         } else {
-            (Point2::new(y, x), (0.0, way))
+            (Point2::new(y, x), (toward, way))
         };
         let d = shoot.derivs(shoot.inside(uv).ok_or_else(leaves)?, way)?;
         let singular = |_| invalid("a surface singular on the way");
@@ -621,14 +628,14 @@ pub(crate) fn at_constant_angle(
         let e = (e * sign).unitize().map_err(singular)?;
         Ok((d, e, n.cross(e)))
     };
-    let (first, e, f) = frame(start, other, true)?;
+    let (first, e, f) = frame(start, other, true, 0.0)?;
     let (with, square) = (direction.dot(e), direction.dot(f));
     if !(with.is_finite() && square.is_finite() && with > 0.0) {
         return Err(invalid("a direction that does not run towards the line"));
     }
     // how fast the other parameter changes by the length run in `across`
-    let rate = |t: f64, y: f64, ahead: bool| -> Result<f64> {
-        let (d, e, f) = frame(start + sign * t, y, ahead)?;
+    let rate = |t: f64, y: f64, ahead: bool, toward: f64| -> Result<f64> {
+        let (d, e, f) = frame(start + sign * t, y, ahead, toward)?;
         let (a, b) = Shoot::parameter_direction(&d, e * with + f * square)?;
         let (along, beside) = if on_u { (a, b) } else { (b, a) };
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
@@ -645,8 +652,26 @@ pub(crate) fn at_constant_angle(
         .filter(|t| *t > CUT_MARGIN * length && *t < length)
         .collect();
     cuts.sort_by(f64::total_cmp);
+    // one step of `h` from `y` at `t`, `y` moving by `toward`: its end and the rate there. A stage
+    // past `line`, the knot line of `y` the step is cut at, is read on it, on the step's side.
+    let step = |t: f64, y: f64, h: f64, toward: f64, line: Option<f64>| -> Result<(f64, f64)> {
+        let read = |t: f64, at: f64, ahead: bool| match line {
+            Some(line) if (at - line) * toward >= 0.0 => rate(t, line, ahead, -toward),
+            _ => rate(t, at, ahead, toward),
+        };
+        let k1 = rate(t, y, true, toward)?;
+        let k2 = read(t + 0.5 * h, y + 0.5 * h * k1, true)?;
+        let k3 = read(t + 0.5 * h, y + 0.5 * h * k2, true)?;
+        // (the last step's end is the knot line, read from this side of it)
+        let k4 = read(t + h, y + h * k3, false)?;
+        Ok((y + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4), k4))
+    };
+    let setting_out = rate(0.0, other, true, 0.0)?;
     let run = |t: f64, steps: usize| -> Result<f64> {
-        let mut y = other;
+        let (mut y, mut toward) = (other, setting_out);
+        // past so many cuts a step is taken whole: it then differs from the finer steps, and the
+        // doubling goes on
+        let mut most = steps.saturating_mul(MAX_CUTS);
         let mut at = 0.0;
         for end in cuts
             .iter()
@@ -658,13 +683,44 @@ pub(crate) fn at_constant_angle(
             let h = (end - at) / steps as f64;
             for i in 0..steps {
                 #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
-                let x = at + h * i as f64;
-                let k1 = rate(x, y, true)?;
-                let k2 = rate(x + 0.5 * h, y + 0.5 * h * k1, true)?;
-                let k3 = rate(x + 0.5 * h, y + 0.5 * h * k2, true)?;
-                // (the last step's end is the knot line, read from this side of it)
-                let k4 = rate(x + h, y + h * k3, false)?;
-                y += h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+                let mut x = at + h * i as f64;
+                let mut left = h;
+                while left > CUT_MARGIN * h {
+                    y = onto_line(y, toward, others, period);
+                    let (end, turned) = step(x, y, left, toward, None)?;
+                    let same = rounding(y, others, period);
+                    let knot = if most == 0 {
+                        None
+                    } else {
+                        knot_ahead(y, end, 1.0, (0.0, same), others, period)?
+                    };
+                    let met = match knot {
+                        Some((f, line)) => {
+                            let way = line - y;
+                            let to = |cut: f64| -> Result<Option<[f64; 4]>> {
+                                let (y, rate) = step(x, y, cut, way, Some(line))?;
+                                Ok(Some([y, x + cut, rate, 1.0]))
+                            };
+                            let line = Line {
+                                axis: 0,
+                                from: y,
+                                at: line,
+                                same,
+                            };
+                            meets(to, line, f * left, left, false)?.map(|(cut, _)| (cut, line.at))
+                        }
+                        None => None,
+                    };
+                    let Some((cut, line)) = met else {
+                        (y, toward) = (end, turned);
+                        break;
+                    };
+                    most -= 1;
+                    toward = line - y;
+                    y = line;
+                    x += cut;
+                    left -= cut;
+                }
             }
             at = end;
         }
@@ -675,10 +731,10 @@ pub(crate) fn at_constant_angle(
             return Ok(first.p);
         }
         let mut steps = FIRST_STEPS;
-        let mut last = frame(start + sign * t, run(t, steps)?, false)?.0.p;
+        let mut last = frame(start + sign * t, run(t, steps)?, false, 0.0)?.0.p;
         while steps < MAX_STEPS {
             steps *= 2;
-            let next = frame(start + sign * t, run(t, steps)?, false)?.0.p;
+            let next = frame(start + sign * t, run(t, steps)?, false, 0.0)?.0.p;
             if next.distance(last) <= shoot.settle {
                 return Ok(next);
             }
