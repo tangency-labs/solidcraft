@@ -6323,7 +6323,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // with every pick, in the same way: its places are shown where the picks are.
     let mut offset_box_kept = false;
     let mut offset_picks = None;
-    if let FeatureKind::SurfaceOffset { distance, face_distances, varying, faces, body, shown_pick, .. } = &old.kind
+    if let FeatureKind::SurfaceOffset { distance, face_distances, varying, faces, body, shown_pick, picks_on_bodies, .. } = &old.kind
         && !(face_distances.is_empty() && varying.is_empty())
         && cid == "surface.offset"
         && let Some(parameters) = params.as_object_mut()
@@ -6332,14 +6332,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // the points as `surface.offset` reads them
         let given: Vec<cad_values::Vec3> = picks.iter().filter_map(crate::params::vec3).collect();
         let saved: Vec<cad_values::Vec3> = faces.iter().map(|p| p.0).collect();
-        // without `shown_pick` the picks are where the sheet is modelled
+        // without `shown_pick`, and with `picks_on_bodies`, the picks are where the sheet is modelled
+        let on_body = !shown_pick || *picks_on_bodies;
         let named = parameters.get("body").and_then(Value::as_str).and_then(|sheet| edited_placement(s, &old, sheet));
         // the picks just as saved (`timeline.inspect` has them so) stay as saved
-        // (`surface::pick_frame`), unless the part's own frame moves them
-        let frames = if given == saved && solidcraft_doc::is_identity(&crate::frames::component_frame(s, old.component)) {
+        // (`surface::pick_frame`), unless the part's own frame moves them; those kept on the sheet are
+        // read where it is shown, as any new pick is
+        let frames = if given == saved && !picks_on_bodies && solidcraft_doc::is_identity(&crate::frames::component_frame(s, old.component)) {
             vec![solidcraft_doc::IDENTITY]
         } else {
-            crate::frames::saved_pick_frames(s, &old, body.as_ref().map(|b| &**b), saved.first().copied(), named.as_deref(), !shown_pick)
+            crate::frames::saved_pick_frames(s, &old, body.as_ref().map(|b| &**b), saved.first().copied(), named.as_deref(), on_body)
         };
         let kept = crate::frames::match_saved_picks(&given, &saved, &frames);
         offset_box_kept = super::varying_size::is_stored_length(s, parameters.get("distance"), distance);

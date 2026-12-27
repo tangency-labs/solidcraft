@@ -1761,7 +1761,7 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 /// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
 /// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, false)
+    thicken_sheet(body, thickness, symmetric, false, false)
 }
 
 /// [`thicken`] with the sheet's rim edges first cut at their joints ([`has_rim_joints`]), so each
@@ -1773,7 +1773,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
 /// # Errors
 /// Those of [`thicken`]; [`Error::NoEffect`] where no rim edge has a joint to cut at.
 pub fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, true)
+    thicken_sheet(body, thickness, symmetric, true, false)
 }
 
 /// Whether a rim edge (one face only) of `body` is a B-spline of degree two or more with a
@@ -1816,12 +1816,29 @@ fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore:
     Ok(joints)
 }
 
-/// [`thicken`], or (`by_joints`) [`thicken_by_joints`].
-fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) -> Result<()> {
+/// [`thicken`] with the sheet's trims lifted onto its planes exactly
+/// ([`Kernel::with_exact_plane_lift`]), for a sheet that [`thicken`] or a check of its result
+/// refuses: on a flat sheet tens of metres wide the fitted lift can leave a gap (#34865). The
+/// walls can come out in fewer faces than [`thicken`]'s, so it is no replacement for it.
+///
+/// # Errors
+/// Those of [`thicken`].
+pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    thicken_sheet(body, thickness, symmetric, false, true)
+}
+
+/// [`thicken`], or (`by_joints`) [`thicken_by_joints`], or (`exact`) [`thicken_lifting_exactly`].
+fn thicken_sheet(
+    body: &Body,
+    thickness: f64,
+    symmetric: bool,
+    by_joints: bool,
+    exact: bool,
+) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_body("SmApiShellBrepFull", body, |k, b| {
+    let run = |k: &mut Kernel, b: &mut Brep| {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
@@ -1892,6 +1909,13 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
                 }
             }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
+        }
+    };
+    with_body("SmApiShellBrepFull", body, |k, b| {
+        if exact {
+            k.with_exact_plane_lift(|k| run(k, b))
+        } else {
+            run(k, b)
         }
     })?
 }

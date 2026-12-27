@@ -2361,6 +2361,8 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
+    // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
+    let edge_on = |body: &str, p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel_on(s, Some(body), p.0);
     // Stored values the dialog shows no box for, sent back unchanged on OK.
     let mut kept = Map::new();
     // A stored point is in the feature's component; the command takes it where it is shown.
@@ -2373,7 +2375,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, .. } => {
             let (pick, stored) = match axis {
-                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }), None),
+                AxisRef::World { axis: name } => match crate::dialogs::placed_world_axis(frame, axis) {
+                    Some(line) => (None, Some(line)),
+                    None => (Some(Sel::Axis { name: name.to_ascii_uppercase(), feature: None }), None),
+                },
                 AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
@@ -2646,10 +2651,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceOffset { faces, body, shown_pick, .. } => {
+        FeatureKind::SurfaceOffset { faces, body, shown_pick, picks_on_bodies, .. } => {
             let on = body.as_ref().map(|b| b.as_ref());
             let pick = |p: Vec3| {
-                if *shown_pick {
+                if *shown_pick && !*picks_on_bodies {
                     crate::dialogs::shown_face_sel(s, on, solidcraft_engine::doc::apply_point(frame, p))
                 } else {
                     crate::dialogs::saved_face_sel(s, on, p)
@@ -2657,7 +2662,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| pick(p.0)).collect()])
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, .. } => {
+        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, picks_on_bodies, .. } => {
             let k = Surf::Ruled {
                 distance: distance.to_string(),
                 mode: match mode {
@@ -2672,7 +2677,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             let mut ins = inputs(&k);
             let fill = [
-                edges.iter().filter_map(edge).collect(),
+                edges.iter().filter_map(|p| if *picks_on_bodies { edge_on(body, p) } else { edge(p) }).collect(),
                 face.and_then(|p| crate::dialogs::saved_face_sel(s, Some(body.as_ref()), p.0)).into_iter().collect(),
             ];
             for (inp, items) in ins.iter_mut().zip(fill) {
@@ -2972,11 +2977,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, picks_on_bodies, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
-                Some(points) => (1, points.iter().filter_map(edge).collect()),
+                Some(points) => (1, points.iter().filter_map(|p| if *picks_on_bodies { edge_on(&face.body, p) } else { edge(p) }).collect()),
             };
             (
                 Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },

@@ -1666,6 +1666,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             tolerance,
             stays_surface,
             shown_pick,
+            picks_on_bodies,
             corners,
         } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -1681,6 +1682,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 face_distances.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<_>>()?
             };
+            // the picks, and the places a distance varies between, where the body is shown
+            let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
             // one that changes across the face (#34045): the pick's own at `from`, the next at `to`
             let mut next = Vec::with_capacity(varying.len());
             for v in varying {
@@ -1692,7 +1695,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     )));
                 }
                 let (places, size) = v.places.two(crate::VaryingFaceDistance::PLACES).map_err(|e| DocError::Invalid(format!("Offset: {e}")))?;
-                next.push((v.face, places, val(vals, size, Kind::Length)?));
+                next.push((v.face, places.map(|at| where_shown(placed.as_ref(), at)), val(vals, size, Kind::Length)?));
             }
             let every_pick = next.iter().find(|(face, ..)| face.is_none());
             let of_pick: std::collections::BTreeMap<usize, _> = next.iter().filter_map(|v| Some((v.0?, v))).collect();
@@ -1712,11 +1715,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
             let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
-                let i = body_at(st, body, &crate::plain(faces))?;
+                let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let points = crate::plain(faces);
-                let picks = if *chain { smooth_chain(mb, &points) } else { points.clone() };
+                let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
                 let face_at = |p: Vec3| {
                     crate::appearance::face_index_at(mb, p).ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))
                 };
@@ -1733,7 +1736,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Some(every) => vec![every; picked.len()],
                     None => {
                         let mut of: std::collections::BTreeMap<usize, kernel::FaceDistance> = std::collections::BTreeMap::new();
-                        for (p, dist) in points.iter().zip(&each) {
+                        for (p, dist) in faces.iter().zip(&each) {
                             let reach = if *chain { smooth_chain(mb, std::slice::from_ref(p)) } else { vec![*p] };
                             for q in reach {
                                 let fi = face_at(q)?;
@@ -1856,7 +1859,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, far, stays_surface, shown_pick } => {
+        FeatureKind::SurfaceRuled {
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            direction,
+            flip,
+            corners,
+            face,
+            far,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
             let mode = match mode {
                 RuledMode::Normal => kernel::RuledMode::Normal,
@@ -1873,29 +1890,34 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 RuledCorners::Mitre => kernel::RuledCorners::Mitre,
                 RuledCorners::Round => kernel::RuledCorners::Round,
             };
-            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
-            let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
+            let placed = if *picks_on_bodies { Some(source_shown(doc, st, f, body)?) } else { None };
+            let shown = |points: &[crate::Position]| -> Vec<Vec3> { points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect() };
+            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)) };
+            let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| shown(pts))).collect();
+            let edges = shown(edges);
             let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]))
+                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &edges, &r, &handles)?, &[&mb.traced()]))
             })?;
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let hole_points = holes.as_ref().map(|points| crate::plain(points));
             // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
             let replace = *in_place && mb.body.is_surface();
+            let placed = if *picks_on_bodies && !replace { Some(source_shown(doc, st, f, &face.body)?) } else { None };
+            let face_point = where_shown(placed.as_ref(), face.point.0);
+            let hole_points: Option<Vec<Vec3>> = holes.as_ref().map(|points| points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect());
             // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
             // said so (#34053).
             let span_only = std::cell::Cell::new(false);
             let build = |mb: &ModelBody| -> Result<Traced> {
-                let fi = crate::appearance::face_index_at(mb, face.point.0)
-                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
+                let fi = crate::appearance::face_index_at(mb, face_point)
+                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {face_point}", mb.name)))?;
                 if *outer && *full {
                     // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
                     // torus, not a spline found to be one
@@ -2831,15 +2853,7 @@ fn round_to_solid_face(
         Some(m) => Traced::step(kernel::transform_matrix(&solid_body.body, m)?, &[&solid_body.traced()]),
         None => solid_body.traced(),
     };
-    // Unstitch reads the pick by exact distance; `copy_faces` keeps the reading surfacing welds are
-    // saved with. A body of one face has no other to take.
-    let face = if solid_shown.body.face_count() > 1 {
-        let (mut picked, _) = kernel::unstitch(&solid_shown.body, &[solid.point.0])?;
-        picked.pop().ok_or_else(|| DocError::Invalid("no face there".into()))?
-    } else {
-        kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
-    };
-    let face = Traced::step(face, &[&solid_shown]);
+    let face = Traced::step(kernel::copy_faces(&solid_shown.body, &[solid.point.0])?, &[&solid_shown]);
     let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
         Ok(true) => return Ok(()),
         Ok(false) => None,
@@ -3195,6 +3209,22 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
 /// else each where it is modelled.
 fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
     if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
+}
+
+/// Where body `name`, or a piece split from it, is shown from `f`'s component: what takes a pick kept
+/// in the body's own frame (`picks_on_bodies`, #41126) to the model [`from_shown`] builds from.
+fn source_shown(doc: &Document, st: &ModelState, f: &Feature, name: &str) -> Result<crate::Mat> {
+    let Some(body) = st.body(name).or_else(|| st.bodies.iter().find(|b| b.split_from.as_deref() == Some(name))) else {
+        return Err(DocError::Unknown(format!("body `{name}`")));
+    };
+    let frame = doc.component_transform(f.component);
+    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    Ok(crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], body))
+}
+
+/// The pick `p` where [`source_shown`] shows it; as it is kept without a placement.
+fn where_shown(placed: Option<&crate::Mat>, p: Vec3) -> Vec3 {
+    placed.map_or(p, |m| crate::apply_point(m, p))
 }
 
 /// How near the points a hold line is read at keep to its curves, in mm: its law is then held to
