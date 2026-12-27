@@ -1041,13 +1041,13 @@ and may report an unsupported coincident-surface operation atomically.
 
 ## Amalgam Tag
 
-`solid.amalgam_tag` makes the current design a reusable tool by labelling its bodies
-`remove`, `add` or `new`. A body has one role. Remove and Add bodies must be closed
+`solid.amalgam_tag` prepares the current design as a reusable tool by labelling its bodies
+`remove`, `add` or `new`. This version cannot place the tool in other designs yet. A body has one role. Remove and Add bodies must be closed
 solids; mesh bodies are refused. Remove runs before Add whenever the tool is placed.
 The tag changes no geometry. Its `name` distinguishes it from other tags in the design.
 A Remove body is drawn see-through in magenta at 20 % opacity, so the Add and New bodies
-inside it show. It keeps its own appearance, which comes back when the tag is suppressed,
-deleted or edited to stop removing it. Its faces and edges remain selectable, and selection
+inside it show. It keeps its own appearance, which comes back when no active tag removes
+the body any more: each such tag is suppressed, deleted or edited. Its faces and edges remain selectable, and selection
 and hover still highlight it. A theme file can set the colour as `amalgam_remove`; a solid
 colour in a two-colour theme is also drawn at 20 % opacity.
 

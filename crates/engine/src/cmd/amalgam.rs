@@ -8,7 +8,7 @@ use crate::schema::features::FeatureResult;
 use crate::schema::{Contract, StringList, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
-use solidcraft_doc::{BodyName, FeatureKind};
+use solidcraft_doc::{AlignFrame, BodyName, FeatureKind};
 
 const TAG_CONTRACT: TypedContract<AmalgamTagParams> = TypedContract::new();
 
@@ -33,16 +33,26 @@ fn amalgam_tag(s: &mut Session, p: &Value) -> Result<Value> {
     let seat = match args.seat {
         None => None,
         Some(v) => {
-            let (frame, on) = super::features_more::frame_param(s, &v, cmd, "seat")?;
-            if on != s.active_component {
-                return Err(bad(cmd, "not supported yet: a `seat` on another component than the tag's"));
-            }
+            let (frame, _) = super::features_more::frame_param(s, &v, cmd, "seat")?;
+            seat_on_component(s, &frame, s.active_component, cmd)?;
             frame.resolve(&s.doc, &s.model.state()).map_err(|e| bad(cmd, format!("`seat`: {e}")))?;
             Some(frame)
         }
     };
     solidcraft_doc::amalgam::check_tag(&s.doc, &s.model.state(), &remove, &add, &new, seat.as_ref()).map_err(|e| bad(cmd, e.to_string()))?;
     super::features::add_feature(s, p, FeatureKind::AmalgamTag { remove, add, new, seat })
+}
+
+/// Refuses a seat that lies on another component than the tag's own, `component`.
+pub(super) fn seat_on_component(s: &Session, seat: &AlignFrame, component: u64, cmd: &str) -> Result<()> {
+    let on = match seat {
+        AlignFrame::Origin { origin } => super::joints::component_of(s, origin.occurrence),
+        AlignFrame::SketchPoint { sketch, .. } | AlignFrame::SketchCurve { sketch, .. } => s.doc.feature(sketch.0).map_or(0, |f| f.component),
+    };
+    if on != component {
+        return Err(bad(cmd, "not supported yet: a `seat` on another component than the tag's"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -222,7 +222,8 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 ## Reusable tool designs
 
 `solid.amalgam_tag {remove?, add?, new?, seat?, name?}` labels at least one body of
-this design, with one role per body. Remove and Add require closed solids; mesh bodies
+this design, with one role per body, so it can later be placed as a tool. Placing a tool in
+other designs is not there yet. Remove and Add require closed solids; mesh bodies
 are refused. The optional seat is an Align frame (`{sketch, point|curve}` or a joint
 origin); otherwise the design origin is used. A tag changes no geometry. Several named
 tags can describe different tools in one design. Placement always cuts Remove before

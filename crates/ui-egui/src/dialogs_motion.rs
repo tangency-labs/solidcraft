@@ -482,6 +482,8 @@ struct StudyFrame {
     doc: Arc<Document>,
     world: Arc<ModelState>,
     routes: Vec<(String, Vec<Vec3>)>,
+    /// The bodies this design's active Amalgam Tags label Remove.
+    removed: std::collections::HashSet<String>,
 }
 
 fn shown_study_frame(app: &SolveApp) -> Option<&StudyFrame> {
@@ -574,6 +576,12 @@ pub(crate) fn playing(app: &SolveApp) -> bool {
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
     shown_study_frame(app).map(|frame| frame.doc.clone())
+}
+
+/// The bodies the design of this same frame labels Remove, `None` when the viewport draws the live
+/// session.
+pub(crate) fn preview_removed(app: &SolveApp) -> Option<&std::collections::HashSet<String>> {
+    shown_study_frame(app).map(|frame| &frame.removed)
 }
 
 /// The routes of this same frame, including an empty set when an anchor cannot resolve.
@@ -1199,7 +1207,8 @@ fn study_model_preview(
         sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
     }
     let world = sc.world_state().map_err(|e| e.to_string())?;
-    Ok(StudyFrame { doc: sc.doc.clone(), world, routes: sc.shown_routes() })
+    let removed = solidcraft_engine::doc::amalgam::removed_bodies(&sc.doc, |id| sc.model.result(id).is_some_and(|r| !r.skipped));
+    Ok(StudyFrame { doc: sc.doc.clone(), world, routes: sc.shown_routes(), removed })
 }
 
 /// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
@@ -3331,5 +3340,72 @@ mod tests {
         let (restored_count, restored_max_x) = world_bounds(&h.app);
         assert_eq!(restored_count, 3);
         assert!((restored_max_x - 50.0).abs() < 1e-6);
+    }
+
+    /// A study's frame draws a Remove body as the configuration of that step tags it, not as the
+    /// live design does.
+    #[test]
+    fn motion_study_preview_follows_the_amalgam_tags_of_its_configuration() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Frame"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Pocket"})).unwrap();
+        h.app.run("solid.amalgam_tag", json!({"remove": "Pocket", "name": "Tool"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let frame_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("Frame:")).unwrap().id;
+        h.app.run("occurrence.ground", json!({"occurrence": frame_id, "grounded": true})).unwrap();
+        h.app
+            .run(
+                "joint.create",
+                json!({
+                    "type": "revolute",
+                    "name": "Hinge",
+                    "a": {"occurrence": "Frame:1", "face": [5, 5, 10]},
+                    "b": {"occurrence": "Arm:1", "face": [5, 5, 10]}
+                }),
+            )
+            .unwrap();
+        h.app.run("config.configure", json!({"features": ["Tool"]})).unwrap();
+        h.app.run("config.row", json!({"name": "Tagged", "values": {"suppress:Tool": false}})).unwrap();
+        h.app.run("config.row", json!({"name": "Plain", "values": {"suppress:Tool": true}})).unwrap();
+        h.app.run("config.activate", json!({"row": "Tagged"})).unwrap();
+        h.app
+            .run(
+                "motion.study",
+                json!({
+                    "name": "Swap",
+                    "steps": 50,
+                    "keys": [{"joint": "Hinge", "points": [[0, 0], [50, 90]]}],
+                    "configs": [{"step": 0, "config": "Plain"}, {"step": 50, "config": "Tagged"}]
+                }),
+            )
+            .unwrap();
+        let ghosted = |app: &SolveApp| {
+            let world = crate::open_meshing::shown_world(app);
+            let pocket = world.bodies.iter().find(|b| b.definition_name() == "Pocket").unwrap();
+            crate::viewport::tool_ghosted(app, pocket)
+        };
+        assert!(ghosted(&h.app), "the live design tags the body");
+
+        h.app.start("motion.study");
+        {
+            let Kind::Motion(mo) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("no Motion Study dialog") };
+            preset(&h.app.session, mo, &json!({"study": "Swap"})).unwrap();
+        }
+        h.frame();
+        assert!(preview_doc(&h.app).is_some(), "step 0 shows a frame of its own");
+        assert!(!ghosted(&h.app), "Plain suppresses the tag");
+        {
+            let Kind::Motion(Mo::MotionStudy { step, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else {
+                panic!("no Motion Study dialog");
+            };
+            *step = 50.0;
+        }
+        h.frame();
+        assert!(ghosted(&h.app), "Tagged has it");
+        crate::dialogs::cancel(&mut h.app);
+        assert!(ghosted(&h.app));
     }
 }
