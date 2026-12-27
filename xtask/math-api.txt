@@ -423,6 +423,8 @@ crates/geom/src/inertia.rs:from_gyration seeded 2026-12-18 (c13)
 crates/geom/src/inertia.rs:principal seeded 2026-12-18 (c13)
 crates/geom/src/inertia.rs:shifted seeded 2026-12-18 (c13)
 crates/geom/src/inertia.rs:transformed seeded 2026-12-18 (c13)
+crates/geom/src/knot_gather.rs:gather_knots scx has no equivalent: PF7808
+crates/geom/src/knot_gather.rs:one_point_within scx has no equivalent: PF7808
 crates/geom/src/lib.rs:LINEAR_TOL seeded 2026-12-18 (c13)
 crates/geom/src/lib.rs:finite_or seeded 2026-12-18 (c13)
 crates/geom/src/lib.rs:form_services seeded 2026-12-18 (c13)
@@ -890,11 +892,24 @@ crates/math/src/arc_bands.rs:WallCurve::of_spline scx has no equivalent: PF10008
 crates/math/src/arc_bands.rs:WallCurve::pieces_held scx has no equivalent: PF10008
 crates/math/src/arc_bands.rs:lies_within_angle scx has no equivalent: PF10008
 crates/math/src/axis_geom.rs:segment_past_box app-only, no scx row: #37766 is app-only (scx ruling, 2026-12-25): an axis drawn past a box at both ends, for Measure
+crates/math/src/bands.rs:Circle scx has no equivalent: PF7808
+crates/math/src/bands.rs:Run scx has no equivalent: PF7808
+crates/math/src/bands.rs:Run::circles scx has no equivalent: PF7808
+crates/math/src/bands.rs:RunKind scx has no equivalent: PF7808
+crates/math/src/bands.rs:Stack scx has no equivalent: PF7808
+crates/math/src/bands.rs:chord scx has no equivalent: PF7808
 crates/math/src/bands.rs:half_step scx has no equivalent: PF10007
 crates/math/src/bands.rs:half_turn scx has no equivalent: PF10007
 crates/math/src/bands.rs:middle_off scx has no equivalent: PF10007
+crates/math/src/bands.rs:rise scx has no equivalent: PF7808
+crates/math/src/bands.rs:round_surfaces scx has no equivalent: PF7808
+crates/math/src/bands.rs:runs scx has no equivalent: PF7808
+crates/math/src/bands.rs:stack scx has no equivalent: PF7808
+crates/math/src/bands.rs:straight_surface scx has no equivalent: PF7808
+crates/math/src/bands.rs:turn_rising_alike scx has no equivalent: PF7808
 crates/math/src/bands.rs:turns_on_alike scx has no equivalent: PF10007
 crates/math/src/bands.rs:two_circles scx has no equivalent: PF10007
+crates/math/src/bands.rs:two_rows scx has no equivalent: PF7808
 crates/math/src/bend_side.rs:ahead_of_side scx has no equivalent: PF7808
 crates/math/src/chain.rs:Chain seeded 2026-12-18 (c13)
 crates/math/src/chain.rs:Chain::bounds seeded 2026-12-18 (c13)
@@ -932,6 +947,9 @@ crates/math/src/circle_points.rs:on_line app-only, no scx row: #35017 is app-onl
 crates/math/src/circle_points.rs:projected_arc_radii app-only, no scx row: #35593 is app-only (scx ruling, 2026-12-25): the radii a drawing's centre cross takes from an arc seen at an angle
 crates/math/src/circle_points.rs:radial_through seeded 2026-12-18 (c13)
 crates/math/src/circle_points.rs:spread_three seeded 2026-12-18 (c13)
+crates/math/src/close_points.rs:around scx has no equivalent: PF7808
+crates/math/src/close_points.rs:cell scx has no equivalent: PF7808
+crates/math/src/close_points.rs:groups_within scx has no equivalent: PF7808
 crates/math/src/cover.rs:Cover scx has no equivalent: PF7808
 crates/math/src/cover.rs:Cover::hides scx has no equivalent: PF7808
 crates/math/src/cover.rs:Cover::new scx has no equivalent: PF7808
@@ -1074,6 +1092,8 @@ crates/math/src/label_place.rs:segment_meets_box_xy app-only, no scx row: #29997
 crates/math/src/label_place.rs:segments_meet app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
 crates/math/src/label_place.rs:span_along app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
 crates/math/src/label_place.rs:within_radius app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
+crates/math/src/lay_against.rs:LayRefusal scx has no equivalent: PF7808
+crates/math/src/lay_against.rs:laid_against scx has no equivalent: PF7808
 crates/math/src/lib.rs:EPS seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:Refused seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:prelude seeded 2026-12-18 (c13)
@@ -1085,6 +1105,7 @@ crates/math/src/loop_close.rs:OrientRefused scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:close_chains scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:orient_open_chain scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:unhook_ends app-only, no scx row: #36867 is app-only (scx ruling, 2026-12-26): the ends of an unfolded cut's outline
+crates/math/src/loop_close.rs:without_runs_along scx has no equivalent: PF7808
 crates/math/src/loop_corner.rs:OpenCorner seeded 2026-12-18 (c13)
 crates/math/src/loop_corner.rs:arc_between seeded 2026-12-18 (c13)
 crates/math/src/loop_corner.rs:circles_cross seeded 2026-12-18 (c13)
@@ -1122,6 +1143,7 @@ crates/math/src/path.rs:DashPhase seeded 2026-12-18 (c13)
 crates/math/src/path.rs:DashPhase::advance seeded 2026-12-18 (c13)
 crates/math/src/path.rs:DashPhase::end seeded 2026-12-18 (c13)
 crates/math/src/path.rs:DashPhase::reset seeded 2026-12-18 (c13)
+crates/math/src/path.rs:rotate_about scx has no equivalent: PF7808
 crates/math/src/placed_copy.rs:PLACED_COPY_NORMAL_TOLERANCE seeded 2026-12-18 (c13)
 crates/math/src/placed_copy.rs:PLACED_COPY_TOLERANCE seeded 2026-12-18 (c13)
 crates/math/src/placed_copy.rs:mesh_is_placed_copy seeded 2026-12-18 (c13)
