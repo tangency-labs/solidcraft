@@ -5,7 +5,7 @@
 //! cut at their crossings and never refitted. Also the test of whether a record surface is a wall
 //! swept along a direction.
 
-use solidcore_record::{Plane, Region2, Seg2, Vec2};
+use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 pub use solidcore_record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -135,6 +135,42 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     let (ops, _) = &*form;
     crate::guard("plane section", || {
         solidcore_ops::prism::plane_section_regions(ops, plane, tolerance).map_err(|e| plane_read_error("plane section", e))
+    })
+}
+
+/// [`plane_section_regions`], kept to what every one of `half_spaces` (a point of its plane and the
+/// normal pointing away from what is kept) keeps. solidcore's
+/// ([`solidcore_ops::prism::plane_section_regions_within`]).
+pub fn plane_section_regions_within(body: &Body, plane: &Plane, half_spaces: &[(Vec3, Vec3)], tolerance: f64) -> Result<Vec<Region2>> {
+    let form = body.ops_body_result("plane section", || KernelError::Invalid("a plane section needs an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("plane section", || {
+        solidcore_ops::prism::plane_section_regions_within(ops, plane, half_spaces, tolerance).map_err(|e| match e {
+            solidcore_ops::Error::Argument => KernelError::Invalid("plane section: a tolerance or a half-space that is not finite".into()),
+            e => plane_read_error("plane section", e),
+        })
+    })
+}
+
+/// `body`'s section by `plane`, each region's area, perimeter and centroid measured on its exact
+/// boundary. solidcore's ([`solidcore_ops::prism::section_measure`]).
+pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    let form = body.ops_body_result("section measure", || KernelError::Invalid("measuring a section needs an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("section measure", || {
+        let regions = solidcore_ops::prism::section_measure(ops, plane, tolerance).map_err(|e| plane_read_error("section measure", e))?;
+        Ok(regions
+            .into_iter()
+            .map(|r| solidcraft_kernel_api::SectionRegion {
+                area: r.area,
+                area_bound: r.area_bound,
+                perimeter: r.perimeter,
+                perimeter_bound: r.perimeter_bound,
+                centroid: r.centroid,
+                centroid_bound: r.centroid_bound,
+                holes: r.holes,
+            })
+            .collect())
     })
 }
 
