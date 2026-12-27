@@ -3427,18 +3427,18 @@ mod tests {
         let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
         let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 30.0).unwrap();
         let n = 256;
-        let length =
-            (0..n).map(|i| (1.0 + 0.09 * (2.0 * PI * f64::from(i) / f64::from(n)).cos().powi(2)).sqrt()).sum::<f64>() * 20.0 * PI / f64::from(n);
+        let length = (0..n).map(|i| (1.0 + 0.09 * (2.0 * PI * f64::from(i) / f64::from(n)).det_cos().det_powi(2)).sqrt()).sum::<f64>() * 20.0 * PI
+            / f64::from(n);
         let want = 400.0 * PI + 2.0 * length;
         assert!((want - 1385.08).abs() < 5e-3, "{want}");
         for lean in [0.0f64, 90.0, 180.0, 270.0, 37.0] {
-            let (sin, cos) = lean.to_radians().sin_cos();
+            let (sin, cos) = lean.to_radians().det_sin_cos();
             let l = 1.09f64.sqrt();
             let slant = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(-sin, cos, 0.0), y: Vec3::new(-cos / l, -sin / l, 0.3 / l) };
             let trimmed = crate::trim_keep(&tube, &SplitTool::Plane(slant), TrimKeep::Regions(&[Vec3::new(0.0, 10.0, 2.0)])).unwrap();
             assert!(rel(area(&trimmed), 400.0 * PI) < 1e-9);
             let on_rim = |turn: f64| {
-                let (y, x) = turn.to_radians().sin_cos();
+                let (y, x) = turn.to_radians().det_sin_cos();
                 Vec3::new(10.0 * x, 10.0 * y, 20.0 - 3.0 * (x * cos + y * sin))
             };
             for picks in [vec![on_rim(30.0)], vec![on_rim(200.0)], vec![on_rim(100.0), on_rim(280.0)]] {
