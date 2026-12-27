@@ -1361,8 +1361,13 @@ pub fn canonical_dir(d: Vec3) -> Vec3 {
 /// sketch line, a world, construction or component origin axis. Not a round edge or face (whose
 /// axis [`model_axis`] would give).
 pub fn straight_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, g: &GeoRef) -> Result<Vec3> {
+    straight_line(doc, vals, st, g).map(|(_, d)| d)
+}
+
+/// [`straight_direction`], with a point on the line.
+pub fn straight_line(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
-    let (_, d) = match g {
+    let (p, d) = match g {
         GeoRef::Edge { at, name } => {
             let (b, i, _) = edge_pick(st, *at, name)?;
             kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))?
@@ -1370,7 +1375,7 @@ pub fn straight_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         GeoRef::Face { .. } => return Err(bad("pick a straight edge, line or axis")),
         _ => line(&ctx, g)?,
     };
-    d.normalized().filter(|d| d.is_finite()).ok_or_else(|| bad("the line has no direction"))
+    d.normalized().filter(|d| d.is_finite() && p.is_finite()).map(|d| (p, d)).ok_or_else(|| bad("the line has no direction"))
 }
 
 /// A reference as a line (origin, unit direction).
@@ -2316,10 +2321,18 @@ pub(crate) fn midway(a: (Vec3, Vec3), b: (Vec3, Vec3), at: Vec3) -> Option<Vec3>
 pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
     let degenerate = || bad("degenerate plane");
     match p {
-        PlaneRef::Midplane { a, b, old_frame } => {
+        PlaneRef::Midplane { a, b, old_frame, other_bisector } => {
             let (pa, pb) = (plane(ctx, a)?, plane(ctx, b)?);
             let m = kernel::datum::midplane(&pa, &pb)?;
             let parallel = matches!(kernel::datum::planes_meet(&pa, &pb), Err(kernel::KernelError::Datum(DatumRefusal::ParallelPlanes)));
+            if *other_bisector {
+                if parallel {
+                    return Err(bad("the planes are parallel and have only one midplane: turn Other bisector off"));
+                }
+                // Through the line the planes meet along (the bisector's own x), square to the first bisector.
+                let meet = (m.origin, m.x);
+                return Ok(kernel::datum::plane_perpendicular_through_line(&m, meet)?);
+            }
             // Planes that meet take the kernel's bisector; parallel planes keep the frame they were saved with (#18260).
             if !parallel || *old_frame {
                 return Ok(m);

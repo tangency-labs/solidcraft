@@ -482,14 +482,14 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
 /// [`Error::Unsupported`] where no two front faces go together, and for parts that do not join;
 /// those of [`parts_from_cut`].
 fn with_fronts_together(cut: &Body, motion: &Motion) -> Result<Body> {
-    let sorted = sort(cut, motion)?;
+    let sorted = sort(cut, motion, true)?;
     let groups = fronts_together(&sorted, motion);
     if groups.iter().all(|g| g.len() == 1) {
         return Err(Error::Unsupported(NOT_JOINED));
     }
     // a slide folds no wall, so none lies on a sphere
     let bodies = parts_from_cut(cut, &sorted, motion, &groups, false)?;
-    joined(bodies, cut, motion)
+    joined(&bodies, cut, motion)
 }
 
 /// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
@@ -647,7 +647,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let read = rounds_read(body)?;
     let body = read.as_ref().unwrap_or(body);
     let (cut, _) = cut_at_characteristics(body, &motion)?;
-    let sorted = sort(&cut, &motion)?;
+    let sorted = sort(&cut, &motion, true)?;
     // a wall that folds at an end closes its own part as it is: only the joined shell needs the
     // sphere it lies on
     parts_from_cut(&cut, &sorted, &motion, &one_each(&sorted), false)
@@ -656,7 +656,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
 /// [`swept_volume`] of `body`, given as `cut` at its characteristics, under the checked `motion`;
 /// `spheres` as [`assemble`]'s.
 fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Result<Body> {
-    let sorted = sort(cut, motion)?;
+    let sorted = sort(cut, motion, true)?;
     if !sorted.front.contains(&true) {
         // only of a solid: a sheet that runs along itself still sweeps the sheet beyond it
         // and only where no face moves in either: as much of a solid moves out through its
@@ -678,7 +678,7 @@ fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Re
     }
     // otherwise the solid united with the prism of each front face
     let bodies = parts_from_cut(cut, &sorted, motion, &one_each(&sorted), spheres)?;
-    joined(bodies, cut, motion)
+    joined(&bodies, cut, motion)
 }
 
 /// The front faces of `s`, each a group of its own.
@@ -687,12 +687,30 @@ fn one_each(s: &Sorted) -> Vec<Vec<usize>> {
     front.map(|(f, _)| vec![f]).collect()
 }
 
-/// `bodies`, the parts `cut` sweeps under `motion`, united and checked.
-fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
+/// `bodies`, the parts `cut` sweeps under `motion`, united and checked ([`united_parts`]).
+fn joined(bodies: &[Body], cut: &Body, motion: &Motion) -> Result<Body> {
+    // near a corner of a part the union may build by one reading of a curve's end and not by the
+    // other (#38274)
+    crate::session::settling_corners(
+        || united_parts(bodies, cut, motion),
+        |swept| swept.as_ref().err().is_none_or(stops),
+    )
+}
+
+/// The union of `bodies`, [`parts_from_cut`]'s of `cut`, in their order or else backwards: the
+/// first that bounds what `cut` sweeps and that the kernel can read back.
+///
+/// # Errors
+/// [`Error::Unsupported`] ([`NOT_JOINED`]); those of [`crate::boolean::union_all`] and of the
+/// tests of its result.
+fn united_parts(bodies: &[Body], cut: &Body, motion: &Motion) -> Result<Body> {
     // a union can lose a piece that lies along another within its tolerance and say nothing
     let mut why = Error::Unsupported(NOT_JOINED);
-    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
-    for order in [bodies, backwards] {
+    for backwards in [false, true] {
+        let mut order = bodies.iter().map(Body::copy).collect::<Result<Vec<_>>>()?;
+        if backwards {
+            order.reverse();
+        }
         match crate::boolean::union_all(order).and_then(|swept| {
             let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
             Ok(whole.then_some(swept))
@@ -1229,8 +1247,9 @@ fn segment(t: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
 struct Sorted {
     /// The cut body's record.
     record: Record,
-    /// The same body moved to the motion's end, in the same order.
-    moved: Record,
+    /// The same body moved to the motion's end, in the same order, where it was asked for
+    /// (only [`assemble`] reads it).
+    moved: Option<Record>,
     /// Whether each face leaves the solid.
     front: Vec<bool>,
     /// Whether any face enters it.
@@ -1243,18 +1262,26 @@ struct Sorted {
     order: solidcore_convert::brep::Order,
 }
 
-/// `cut` (every face moving one way) sorted under `motion`.
-fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
+/// `cut` (every face moving one way) sorted under `motion`; with the body moved to the
+/// motion's end when `with_moved` (what [`assemble`] builds from). Moving a body proves its
+/// trims again after the move, so a caller that never assembles (the screw cut by the
+/// shadow) does not ask for it.
+fn sort(cut: &Body, motion: &Motion, with_moved: bool) -> Result<Sorted> {
     let (record, order) = cut.to_record()?;
-    let moved_body = cut.copy()?;
-    moved_body.transform(&motion.end_matrix())?;
-    let (moved, _) = moved_body.to_record()?;
-    if moved.faces.len() != record.faces.len()
-        || moved.edges.len() != record.edges.len()
-        || moved.vertices.len() != record.vertices.len()
-    {
-        return Err(Error::Exception);
-    }
+    let moved = if with_moved {
+        let moved_body = cut.copy()?;
+        moved_body.transform(&motion.end_matrix())?;
+        let (moved, _) = moved_body.to_record()?;
+        if moved.faces.len() != record.faces.len()
+            || moved.edges.len() != record.edges.len()
+            || moved.vertices.len() != record.vertices.len()
+        {
+            return Err(Error::Exception);
+        }
+        Some(moved)
+    } else {
+        None
+    };
     // each face's side, at an interior point by its outward normal
     let points = cut.face_internal_points(&order)?;
     let shell_side = face_sides(&record);
@@ -1459,7 +1486,7 @@ fn assemble(
     spheres: bool,
 ) -> Result<Body> {
     let record = &s.record;
-    let moved = &s.moved;
+    let moved = s.moved.as_ref().ok_or(Error::Exception)?;
     let ne = record.edges.len();
     let nv = record.vertices.len();
     let (mut edge_kept, mut edge_carried) = (vec![false; ne], vec![false; ne]);
@@ -2788,7 +2815,7 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let read = rounds_read(tool)?;
     let tool = read.as_ref().unwrap_or(tool);
     let (cut, _) = cut_at_characteristics(tool, motion)?;
-    let sorted = sort(&cut, motion)?;
+    let sorted = sort(&cut, motion, false)?;
     let record = &sorted.record;
     // the angles the tool spans, from one of its points on
     let Some(first) = record

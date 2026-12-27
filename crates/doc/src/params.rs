@@ -2032,6 +2032,8 @@ pub enum ParamUser {
     Occurrence { occurrence: u64, name: String, input: String },
     /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
     Weld { weld: u64, name: String, field: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
 }
 
 impl ParamUser {
@@ -2051,6 +2053,7 @@ impl ParamUser {
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
+            ParamUser::Section { name, plane, .. } => format!("section {name} (plane {plane})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
             ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
@@ -2125,8 +2128,8 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             n += 1;
         }
     }
-    // An equation curve's variable hides a parameter of its name: such a parameter is not what
-    // its formulas refer to.
+    // An equation curve's variable hides a parameter of its name from its x, y and z: such a
+    // parameter is not what those formulas refer to.
     for (variable, e) in sketch.equation_exprs_mut() {
         if variable == old {
             continue;
@@ -2410,6 +2413,13 @@ impl Document {
     /// expressions refer to it, and the sketch dimensions it drives.
     pub fn param_users(&self, name: &str) -> Vec<ParamUser> {
         let mut out = Vec::new();
+        for section in &self.saved_sections {
+            for plane in &section.planes {
+                if plane.attachment.as_ref().is_some_and(|a| expr::references(&a.offset).iter().any(|r| r == name)) {
+                    out.push(ParamUser::Section { section: section.id, name: section.name.clone(), plane: plane.id });
+                }
+            }
+        }
         for rule in &self.configs.rules {
             if rule.parameter_references().iter().any(|reference| reference == name) {
                 out.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
@@ -2481,9 +2491,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
+                let formulas = sketch.equations.iter().flat_map(|q| q.list().into_iter().filter(move |(what, _)| !q.hides(what, name)));
                 for (what, e) in sketch
                     .text_exprs()
                     .into_iter()
+                    .filter(|(what, _)| !what.starts_with("Curve "))
+                    .chain(formulas)
                     .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {
@@ -2779,6 +2792,16 @@ impl Document {
                 expr::rename_references(input, &|name| if renamed_texts.contains(name) { None } else { lookup(name) })
             }
         };
+        for section in &mut next.saved_sections {
+            for a in section.planes.iter_mut().filter_map(|p| p.attachment.as_mut()) {
+                let r = numeric_override(&a.offset);
+                check_rewritten_len(old, new, &a.offset, &r, &format!("section `{}`", section.name))?;
+                if r != a.offset {
+                    a.offset = r;
+                    n += 1;
+                }
+            }
+        }
         for p in &mut next.text_params {
             if let Some(to) = lookup(&p.name) {
                 p.name = to.to_owned();

@@ -4165,7 +4165,7 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+        let grid_row = |wk: &Kernel, i: usize| -> Result<Vec<Vec3>> {
             wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
@@ -4190,7 +4190,14 @@ fn offset_net(
                 row.push(pt);
             }
             Ok(row)
-        })?;
+        };
+        // A small interpolation grid needs less work than dispatching rows
+        // to worker kernels. Keep the same row and error order on both paths.
+        let grid: Vec<Vec<Vec3>> = if nu_g.saturating_mul(nv_g) <= 256 {
+            (0..nu_g).map(|i| grid_row(k, i)).collect::<Result<_>>()?
+        } else {
+            each_beside(k, nu_g, grid_row)?
+        };
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;

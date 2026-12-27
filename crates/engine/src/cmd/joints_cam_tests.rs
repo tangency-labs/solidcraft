@@ -743,3 +743,212 @@ fn a_flexible_occurrence_of_a_linked_design_has_its_cam() {
     assert!(close(shown(&mut back, "Tappet"), there, 1e-3), "{} vs {there}", shown(&mut back, "Tappet"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn driving_or_reaching_one_cam_does_not_recouple_unrelated_cams() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "rc", "expression": "40 mm"}));
+    for i in 0..5 {
+        let x = 1000.0 * f64::from(i);
+        let side = format!("Side {i}");
+        let door = format!("Door {i}");
+        let carrier = format!("Carrier {i}");
+        for (name, len, cx) in [(&side, 100.0, x - 120.0), (&door, 100.0, x), (&carrier, 20.0, x - 60.0)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": len, "width": 100, "height": 100, "corner": [cx, -50, 0], "operation": "new", "body_name": name}),
+            );
+            run(&mut s, "component.create", json!({"name": name, "parent": "root", "activate": false}));
+            run(&mut s, "component.move_bodies", json!({"bodies": [name], "component": name}));
+        }
+        run(&mut s, "occurrence.ground", json!({"occurrence": format!("{side}:1"), "grounded": true}));
+        let pts: Vec<[f64; 2]> = (0..36)
+            .map(|k| {
+                let a = f64::from(k) * std::f64::consts::PI / 18.0;
+                let r = 40.0 + 10.0 * a.det_cos();
+                [x + r * a.det_cos(), r * a.det_sin()]
+            })
+            .collect();
+        run(&mut s, "component.activate", json!({"component": door}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("Cam {i}"), "offset": "50"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": pts, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "slider",
+                "name": format!("Slide {i}"),
+                "a": {"occurrence": format!("{side}:1"), "point": [x, 0, 50], "z": [1, 0, 0]},
+                "b": {"occurrence": format!("{carrier}:1"), "point": [x, 0, 50], "z": [1, 0, 0]},
+            }),
+        );
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "name": format!("Hinge {i}"),
+                "a": {"occurrence": format!("{carrier}:1"), "point": [x, 0, 50], "z": [0, 0, 1]},
+                "b": {"occurrence": format!("{door}:1"), "point": [x, 0, 50], "z": [0, 0, 1]},
+            }),
+        );
+        run(&mut s, "joint.cam", json!({"a": format!("Hinge {i}"), "b": format!("Slide {i}"), "profile": {"sketch": format!("Cam {i}")}}));
+    }
+
+    // Settle initial placements, then clear the counter.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge 0", "value": 0}));
+    let _ = crate::cmd::joints::solve_counts::take_cam_couplings();
+
+    // Driving Hinge 0 must not re-evaluate any cam table.
+    let slide0_before = shown(&mut s, "Slide 0");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge 0", "value": 90}));
+    assert_eq!(crate::cmd::joints::solve_counts::take_cam_couplings(), 0, "joint.drive should not re-sample cam tables");
+    assert!(close(shown(&mut s, "Hinge 0"), 90.0, 1e-3));
+    assert!((shown(&mut s, "Slide 0") - slide0_before).abs() > 1.0, "Slide 0 should follow Hinge 0");
+    assert!(close(shown(&mut s, "Hinge 1"), 0.0, 1e-6), "unrelated Hinge 1 should stay at 0");
+
+    // Reaching Door 0:1 may refresh at most the 1 moved cam (from the prior drive), never the 4 unrelated cams.
+    run(&mut s, "joint.reach", json!({"occurrence": "Door 0:1", "point": [50, 50, 50]}));
+    let reach_evals = crate::cmd::joints::solve_counts::take_cam_couplings();
+    assert!(reach_evals <= 2, "expected only the moved cam to be re-evaluated (pre/post reach), got {reach_evals}");
+    assert!(close(shown(&mut s, "Hinge 1"), 0.0, 1e-6), "unrelated Hinge 1 should still stay at 0");
+
+    // Changing a parameter triggers a model/design refresh, which still re-evaluates cam tables.
+    run(&mut s, "parameters.change", json!({"name": "rc", "expression": "45 mm"}));
+    assert!(crate::cmd::joints::solve_counts::take_cam_couplings() > 0, "parameter change should re-evaluate cam tables");
+}
+
+#[test]
+fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
+    let mut s = Session::default();
+    let tip = knife(0.0, 0.0, R);
+    part(&mut s, "Base", [-90.0, -90.0, -20.0]);
+    let base_occ = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base_occ, "grounded": true}));
+
+    // Mechanism 1: a bearing slides along +X on Base, a cam turns on the bearing, and a tappet slides on Base.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Bearing"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-5, -5, -5]}));
+    pin(&mut s, "slider", "Slide", "Base", "Bearing", Vec3::new(0.0, 0.0, 2.5), Vec3::X);
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Cam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "CamSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [E, 0], "radius": R, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    pin(&mut s, "revolute", "Cam", "Bearing", "Cam", Vec3::ZERO, Vec3::Z);
+
+    tappet(&mut s, 0.0, tip);
+    run(&mut s, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}}));
+
+    // Mechanism 2: an unrelated cam on Base at x = 1000.
+    let ox = 1000.0;
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "OtherCam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "OtherCamSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [ox + E, 0], "radius": R, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    pin(&mut s, "revolute", "OtherCam", "Base", "OtherCam", Vec3::new(ox, 0.0, 0.0), Vec3::Z);
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "OtherTappet"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 4, "height": 5, "corner": [ox + tip, -2.0, 0]}));
+    pin(&mut s, "slider", "OtherTappet", "Base", "OtherTappet", Vec3::new(ox, 0.0, 2.5), Vec3::X);
+    run(&mut s, "joint.cam", json!({"a": "OtherCam", "b": "OtherTappet", "profile": {"sketch": "OtherCamSketch"}}));
+
+    let bearing_occ = occ(&s, "Bearing");
+    let cam_occ = occ(&s, "Cam");
+    let tappet_occ = occ(&s, "Tappet");
+    let tappet_end = |doc: &solidcraft_doc::Document| -> f64 {
+        let world = solidcraft_doc::joints::occurrence_world(doc, tappet_occ);
+        solidcraft_doc::apply_point(&world, Vec3::new(tip, 0.0, 2.5)).x
+    };
+
+    // Case 1: drag the bearing 12 mm across 5 frames; tappet follows one frame behind (40 -> 44 -> 48 -> 52 -> 52).
+    let st = s.model.state();
+    let mut pose = (*s.doc).clone();
+    let mut carry = solidcraft_doc::joints::FrameCarry::default();
+    let _ = crate::cmd::joints::solve_counts::take_cam_couplings();
+    let mut ends = Vec::new();
+    for x in [4.0, 8.0, 12.0, 12.0, 12.0] {
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: bearing_occ,
+            point: Vec3::ZERO,
+            to: Vec3::new(x, 0.0, 0.0),
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: solidcraft_doc::joints::ReachScope::Chain,
+        };
+        crate::cmd::joints::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        ends.push(tappet_end(&pose));
+    }
+    let evals_case1 = crate::cmd::joints::solve_counts::take_cam_couplings();
+    let want_case1 = [40.0, 44.0, 48.0, 52.0, 52.0];
+    for (got, want) in ends.iter().zip(want_case1) {
+        assert!(close(*got, want, 1e-2), "case 1 tappet ends {ends:?}, expected {want_case1:?}");
+    }
+    assert!(evals_case1 <= 4, "expected only the moved cam (never OtherCam) to be refreshed across 5 frames, got {evals_case1}");
+
+    // Steady frame where nothing moves evaluates no cam tables.
+    let steady = solidcraft_doc::joints::Reach {
+        occurrence: bearing_occ,
+        point: Vec3::ZERO,
+        to: Vec3::new(12.0, 0.0, 0.0),
+        axis: None,
+        joints: None,
+        path: Vec::new(),
+        scope: solidcraft_doc::joints::ReachScope::Chain,
+    };
+    crate::cmd::joints::reach_preview(&mut pose, &st, &steady, &mut carry).unwrap();
+    assert_eq!(crate::cmd::joints::solve_counts::take_cam_couplings(), 0, "steady preview frame should not re-evaluate cams");
+
+    // Case 2: drive the bearing 12 mm first, then drag the cam to 20 deg and release; last preview frame matches release.
+    run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 12}));
+    let cam_jid = joint_id(&s, "Cam");
+    let st = s.model.state();
+    let mut pose = (*s.doc).clone();
+    let mut carry = solidcraft_doc::joints::FrameCarry::default();
+    let _ = crate::cmd::joints::solve_counts::take_cam_couplings();
+    for deg in [5.0_f64, 10.0, 15.0, 20.0, 20.0] {
+        let a = deg.to_radians();
+        let target = Vec3::new(12.0 + 20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0);
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: cam_occ,
+            point: Vec3::new(20.0, 0.0, 0.0),
+            to: target,
+            axis: None,
+            joints: Some(std::collections::BTreeSet::from([cam_jid])),
+            path: Vec::new(),
+            scope: solidcraft_doc::joints::ReachScope::Joint,
+        };
+        crate::cmd::joints::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+    }
+    let evals_case2 = crate::cmd::joints::solve_counts::take_cam_couplings();
+    let last_frame_end = tappet_end(&pose);
+    let want_end = 12.0 + knife(20.0, 0.0, R);
+    assert!(close(last_frame_end, want_end, 1e-2), "case 2 last preview frame {last_frame_end} vs {want_end}");
+    assert!(evals_case2 <= 5, "expected only the moved cam (never OtherCam) to be refreshed across 5 frames, got {evals_case2}");
+
+    let a = 20.0_f64.to_radians();
+    run(
+        &mut s,
+        "joint.reach",
+        json!({
+            "occurrence": cam_occ,
+            "at": [12.0 + 20.0, 0.0, 0.0],
+            "point": [12.0 + 20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0],
+            "joints": ["Cam"],
+            "scope": "joint"
+        }),
+    );
+    let release_end = tappet_end(&s.doc);
+    assert!(close(release_end, want_end, 1e-2), "case 2 release {release_end} vs {want_end}");
+    assert!(close(last_frame_end, release_end, 1e-2), "case 2 preview {last_frame_end} should match release {release_end}");
+}
