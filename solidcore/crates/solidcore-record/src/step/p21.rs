@@ -1468,12 +1468,12 @@ ENDSEC;END-ISO-10303-21;",
     fn one_entity_budget_spans_sections_and_damaged_members() {
         let mut left = 3;
         let broken = "ISO-10303-21;DATA;#1=A();#2=B(";
-        assert!(super::parse_counted(broken, None, super::MAX_BYTES, &mut left).is_err());
+        assert!(parse_counted(broken, None, MAX_BYTES, &mut left).is_err());
         assert_eq!(left, 1);
         let next = "ISO-10303-21;DATA;#1=A();ENDSEC;DATA;#2=B();ENDSEC;END-ISO-10303-21;";
         assert!(matches!(
-            super::parse_counted(next, None, super::MAX_BYTES, &mut left),
-            Err(super::Error::TooManyEntities { limit: 1 })
+            parse_counted(next, None, MAX_BYTES, &mut left),
+            Err(Error::TooManyEntities { limit: 1 })
         ));
         assert_eq!(left, 0);
     }
