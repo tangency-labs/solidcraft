@@ -1055,8 +1055,30 @@ fn a_turned_step_shelled_outward_keeps_the_wall_beside_its_opening() {
         run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10}));
         run(&mut s, "solid.cylinder", json!({"base": [0, 0, 10], "radius": 10, "height": 10, "operation": "join"}));
         run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[10, 0, 15]], "thickness": 2, "direction": direction}));
-        let got: f64 = s.execute("inspect.measure", &json!({})).unwrap()["volume_mm3"].as_f64().unwrap();
+        let got = volume(&s);
         assert!((got - want).abs() < 1e-6 * want, "{direction}: volume {got}, want {want}");
+    }
+}
+
+/// #42475, as bherbruck found it: a 60 x 40 x 30 block with a 12 mm round along one edge of its top, open at
+/// the top. Nothing of the grown body lies past the flat, but the flat runs into the round, so pushed out it
+/// takes the round along and cut 830 mm³ out of its wall at 2 mm.
+///
+/// By hand: the top stays where it is and the round stays tangent to it, so the grown round has the
+/// radius `r - t`. What is left is the grown block less the block.
+#[test]
+fn a_shell_grown_outward_keeps_the_wall_of_a_round_beside_an_open_flat() {
+    let (l, w, h, r) = (60.0, 40.0, 30.0, 12.0);
+    let corner = |r: f64| (1.0 - std::f64::consts::PI / 4.0) * r * r;
+    for t in [1.0, 2.0, 4.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
+        run(&mut s, "solid.fillet", json!({"edges": [[l, w / 2.0, h]], "radius": r}));
+        run(&mut s, "solid.shell", json!({"faces": [[10, w / 2.0, h]], "thickness": t, "direction": "outside"}));
+        sound(&s);
+        let want = ((l + 2.0 * t) * (h + t) - corner(r - t)) * (w + 2.0 * t) - (l * h - corner(r)) * w;
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{t} mm: volume {got}, want {want}");
     }
 }
 
@@ -1078,8 +1100,12 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
     ];
     for ([l, w, h], [x, y, z, l2, w2, h2], pick, t, direction, want) in blocks {
         let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
-        run(&mut s, "solid.box", json!({"corner": [x, y, z], "length": l2, "width": w2, "height": h2, "operation": "new"}));
+        // The block whose face is opened comes first: the last pair is refused the other way round, on
+        // `main` too, as a face can't be offset across a gap of exactly the wall there.
+        let (one, two) = ([0.0, 0.0, 0.0, l, w, h], [x, y, z, l2, w2, h2]);
+        for [x, y, z, l, w, h] in if pick[0] < x { [one, two] } else { [two, one] } {
+            run(&mut s, "solid.box", json!({"corner": [x, y, z], "length": l, "width": w, "height": h, "operation": "new"}));
+        }
         run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join"}));
         run(&mut s, "solid.shell", json!({"faces": [pick], "thickness": t, "direction": direction}));
         let got = volume(&s);

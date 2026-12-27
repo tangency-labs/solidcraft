@@ -40246,7 +40246,7 @@ struct Openings<'a> {
     at: &'a [Vec3],
     faces: &'a [usize],
     /// The body shelled, whose faces these are.
-    of: &'a kernel::Body,
+    of: &'a ModelBody,
     /// Whether every pick lies on a face of the body. The flush cut reads no pick, so one on no
     /// face is the push's to refuse, naming it (#29460); the shell would leave it out unsaid.
     picked: bool,
@@ -40255,12 +40255,15 @@ struct Openings<'a> {
 impl Openings<'_> {
     /// Whether nothing of `outer`, the body with its walls moved out, lies past an open face, so that
     /// a face pushed out of the way has no wall to hit. True for a box open at a side, which is then
-    /// shelled without measuring what the cut left. Only flat faces are told so; any doubt is `false`.
+    /// shelled without measuring what the cut left. A face that joins another one smoothly takes it along
+    /// when it is pushed, and cuts its wall below the flat too, so that is measured (pinned by
+    /// `a_shell_grown_outward_keeps_the_wall_of_a_round_beside_an_open_flat`). Only flat faces are told so;
+    /// any doubt is `false`.
     fn nothing_past(&self, outer: &kernel::Body) -> bool {
         let clear = |face: &usize| {
-            self.of.planar_face(*face).is_some_and(|plane| matches!(kernel::reaches_past_plane(outer, &plane, outer.tolerance()), Ok(false)))
+            self.of.body.planar_face(*face).is_some_and(|plane| matches!(kernel::reaches_past_plane(outer, &plane, outer.tolerance()), Ok(false)))
         };
-        self.picked && self.faces.iter().all(clear)
+        self.picked && self.faces.iter().all(clear) && tangent_face_chain(self.of, self.at).len() == self.faces.len()
     }
 
     /// The faces of `cavity` that stay closed in `made`, a body less it, where the shell was to
@@ -40949,7 +40952,7 @@ fn eval_feature_kind(
                             };
                             // One solid, or solids that stay clear of each other: cut flush with the opening.
                             if apart.is_none() {
-                                let opening = Openings { at: &open, faces: &open_named, of: &mb.body, picked: !open_faces.contains(&None) };
+                                let opening = Openings { at: &open, faces: &open_named, of: &mb, picked: !open_faces.contains(&None) };
                                 let (cut, cavity) = cut_cavity(&outer, cavity, &opening, out + inn, 2.0 * t + 1.0)?;
                                 return Ok((cut, outer, cavity));
                             }
@@ -46955,20 +46958,21 @@ mod cut_cavity_tests {
     /// - Open at the top, no wall stands beside the pushed part, and the shell is whole.
     #[test]
     fn a_pushed_cavity_that_takes_wall_beside_the_opening_is_refused() {
-        let traced = |body| ModelBody::new("Body1".into(), body, 1).traced();
-        let part = || traced(joined([[[0.0, 0.0, 0.0], [40.0, 30.0, 10.0]], [[0.0, 0.0, 10.0], [20.0, 30.0, 20.0]]]));
+        let model = |body| ModelBody::new("Body1".into(), body, 1);
+        let traced = |body| model(body).traced();
+        let part = || model(joined([[[0.0, 0.0, 0.0], [40.0, 30.0, 10.0]], [[0.0, 0.0, 10.0], [20.0, 30.0, 20.0]]]));
         let whole = part();
-        let pushed = |at| Openings { at, faces: &[], of: &whole.body, picked: false };
+        let pushed = |at| Openings { at, faces: &[], of: &whole, picked: false };
         // the open face stays where it is, every other one stands 2 mm out
         let beside = traced(joined([[[-2.0, -2.0, -2.0], [42.0, 32.0, 12.0]], [[-2.0, -2.0, 12.0], [20.0, 32.0, 22.0]]]));
         let side = [Vec3::new(20.0, 15.0, 15.0)];
-        let refused = cut_cavity(&beside, part(), &pushed(&side), 2.0, 5.0);
+        let refused = cut_cavity(&beside, part().traced(), &pushed(&side), 2.0, 5.0);
         let refused = refused.map(|(made, _)| kernel::measure(&made).unwrap().volume).unwrap_err().to_string();
         assert!(refused.contains("the wall beside it"), "{refused}");
 
         let above = traced(joined([[[-2.0, -2.0, -2.0], [42.0, 32.0, 12.0]], [[-2.0, -2.0, 12.0], [22.0, 32.0, 20.0]]]));
         let top = [Vec3::new(10.0, 15.0, 20.0)];
-        let (made, _) = cut_cavity(&above, part(), &pushed(&top), 2.0, 5.0).unwrap();
+        let (made, _) = cut_cavity(&above, part().traced(), &pushed(&top), 2.0, 5.0).unwrap();
         let (got, want) = (kernel::measure(&made).unwrap().volume, (44.0 * 14.0 + 24.0 * 8.0) * 34.0 - 18000.0);
         assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
     }
