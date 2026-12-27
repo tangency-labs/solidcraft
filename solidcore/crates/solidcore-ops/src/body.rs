@@ -1674,7 +1674,7 @@ fn judged_apart(
         std::thread::Builder::new()
             .spawn_scoped(s, move || {
                 let run = || {
-                    crate::session::with_thread_fixes(fixes, || {
+                    crate::session::with_thread_fixes(Some(fixes), || {
                         crate::session::certifying(certify, || {
                             crate::fuel::within(fuel, || (judge.0)(copy))
                         })
