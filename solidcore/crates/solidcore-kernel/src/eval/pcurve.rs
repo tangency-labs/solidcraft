@@ -2309,19 +2309,33 @@ impl On {
                 // that starts on the range's start, its lowest point a writer's rounding below
                 // it, stays on the range rather than moving a whole period on; one farther below
                 // stays where its lowest point puts it.
+                // The overrun is that of the curves (`curve_extent`), not of their control
+                // points: those of a fitted trim that starts on the range's start can lie a
+                // hundred times farther below it than the trim does.
                 let spill = |by: f64| (lo - (low - by)).max(0.0) + ((high - by) - hi).max(0.0);
                 let lower = base + period;
                 if spill(lower) < spill(base) {
+                    let extent = |e: usize, moves: &[f64], fine: f64| -> [f64; 2] {
+                        uses.iter()
+                            .zip(moves)
+                            .map(|((c, _), by)| curve_extent(c, e, fine).map(|x| x + by))
+                            .fold(EMPTY, |[a, b], [x, y]| [a.min(x), b.max(y)])
+                    };
+                    let [low, high] = extent(d, &shift, 1e-9 * period);
                     let (below, above) = (
                         (lo - (low - lower)).max(0.0),
                         ((high - lower) - hi).max(0.0),
                     );
-                    let across = uses
-                        .iter()
-                        .flat_map(|(c, _)| points(c).into_iter().map(|q| at(q, 1 - d)))
-                        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], x| {
-                            [a.min(x), b.max(x)]
-                        });
+                    // Across, the bound takes only the surface's range. A direction the surface
+                    // closes in repeats, so what a loop past the range there meets is within the
+                    // whole of it.
+                    let range = self.dom.range.get(1 - d).copied().flatten();
+                    let [from, to] = range.map_or(EMPTY, |(a, b)| [a.min(b), a.max(b)]);
+                    let mut across = extent(1 - d, &vec![0.0; n], 1e-9 * (to - from).abs());
+                    let closes = self.dom.period.get(1 - d).copied().flatten().is_some();
+                    if closes && from < to && (across[0] < from || across[1] > to) {
+                        across = [from, to];
+                    }
                     let shift = |along: [f64; 2], o: f64| -> Option<f64> {
                         if o > 0.0 {
                             self.surface.strip_shift_bound(d, along, across, o).ok()
@@ -2423,12 +2437,9 @@ pub fn trim_overhang_within(
     overhang_bound(trim, surface, first, at).is_some_and(|b| b.is_finite() && b <= reach)
 }
 
-fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
-    use crate::blend::fillet_section::interval::Ivl;
-    use crate::blend::fillet_section::station::Nurbs as Net;
-    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
-    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred, NurbsCurve};
-
+/// `trim` as a space curve in the plane z = 0, for the enclosures; `None` for one whose knots
+/// do not fit its control points or with a weight that is not positive.
+fn trim_curve(trim: &Curve2) -> Option<crate::nurbs::curve_enclosure::NurbsCurve> {
     let (u, pw): (_, Vec<f64>) = match trim {
         Curve2::Spline { knots, points } => (
             knots,
@@ -2452,17 +2463,72 @@ fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Opt
     };
     let n = pw.len() / 4;
     let p = u.len().checked_sub(n.checked_add(1)?)?;
-    let (&lo, &hi) = (u.get(p)?, u.get(n)?);
-    if !at.is_finite() || at < lo || at > hi {
-        return None;
-    }
-    let end = if first { lo } else { hi };
-    let curve = NurbsCurve {
+    (p < n).then(|| crate::nurbs::curve_enclosure::NurbsCurve {
         p,
         n,
         u: u.clone(),
         pw,
-    };
+    })
+}
+
+/// The interval that holds no point yet.
+const EMPTY: [f64; 2] = [f64::INFINITY, f64::NEG_INFINITY];
+
+/// An interval that holds coordinate `d` of every point of `trim`, never wider than its control
+/// points', which can lie much farther out than the curve does.
+fn curve_extent(trim: &Curve2, d: usize, fine: f64) -> [f64; 2] {
+    let [lo, hi] = points(trim)
+        .into_iter()
+        .map(|q| at(q, d))
+        .fold(EMPTY, |[a, b], x| [a.min(x), b.max(x)]);
+    // (the enclosures round outwards, so they can pass the control points by a rounding)
+    enclosed_extent(trim, d, fine).map_or([lo, hi], |[a, b]| [a.max(lo), b.min(hi)])
+}
+
+/// [`curve_extent`] by enclosures of the curve's pieces: at each end within `fine` of a point the
+/// curve reaches, unless the halvings run out first (then it is wider, but still holds the
+/// curve). `None` where no enclosure is decided.
+fn enclosed_extent(trim: &Curve2, d: usize, fine: f64) -> Option<[f64; 2]> {
+    use crate::blend::fillet_section::interval::Ivl;
+
+    let curve = trim_curve(trim)?;
+    let (&a, &b) = (curve.u.get(curve.p)?, curve.u.get(curve.n)?);
+    let widen = |[lo, hi]: [f64; 2], x: [f64; 2]| [lo.min(x[0]), hi.max(x[1])];
+    let mut reached = widen([at(eval(trim, a)?, d); 2], [at(eval(trim, b)?, d); 2]);
+    let mut extent = reached;
+    // The curve's pieces still to enclose. One that may leave what the curve is known to reach
+    // is halved, up to this many times in all: the enclosures close in on the curve with the
+    // square of a piece's length, so few are needed.
+    let mut halvings = 256_u32;
+    let mut pieces = vec![[a, b]];
+    while let Some([a, b]) = pieces.pop() {
+        let within = crate::nurbs::curve_enclosure::curve_control_box(&curve, Ivl::new(a, b))?;
+        let x = if d == 0 { within.x } else { within.y };
+        let middle = 0.5 * a + 0.5 * b;
+        let settled = x.lo >= reached[0] - fine && x.hi <= reached[1] + fine;
+        if settled || halvings == 0 || middle <= a || middle >= b {
+            extent = widen(extent, [x.lo, x.hi]);
+            continue;
+        }
+        halvings -= 1;
+        reached = widen(reached, [at(eval(trim, middle)?, d); 2]);
+        pieces.extend([[a, middle], [middle, b]]);
+    }
+    (extent[0].is_finite() && extent[1].is_finite()).then_some(extent)
+}
+
+fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::station::Nurbs as Net;
+    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
+    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred};
+
+    let curve = trim_curve(trim)?;
+    let (&lo, &hi) = (curve.u.get(curve.p)?, curve.u.get(curve.n)?);
+    if !at.is_finite() || at < lo || at > hi {
+        return None;
+    }
+    let end = if first { lo } else { hi };
     // Restricted positive-weight controls enclose excursions between coincident ends.
     let span = curve_control_box(&curve, Ivl::new(end.min(at), end.max(at)))?;
     let anchor = curve_derivs_over_centred(&curve, Ivl::from(at), 0, None).ok()?;
