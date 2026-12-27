@@ -2217,6 +2217,167 @@ fn long_connected_chain_solves() {
     assert!(ms < 10_000, "{ms} ms");
 }
 
+/// A clamped, single-span DXF spline, starting at the origin.
+fn add_corner_cubic(sk: &mut Sketch, p: Vec2, q: Vec2, end: Vec2, backwards: bool) {
+    let origin = sk.add_point(Vec2::ZERO, None).unwrap();
+    let p = sk.add_point(p, None).unwrap();
+    let q = sk.add_point(q, None).unwrap();
+    let end = if end == Vec2::ZERO { origin } else { sk.add_point(end, None).unwrap() };
+    let mut pts = vec![origin, p, q, end];
+    if backwards {
+        pts.reverse();
+    }
+    let nurbs = Some(Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: Vec::new() });
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
+}
+
+/// The cubic of #41767. Integrating (x dy - y dx)/2 over a cubic O,P,Q,O gives 3/20
+/// of the cross product of P and Q, here 18 mm² in absolute value.
+fn add_closed_cubic(sk: &mut Sketch, scale: f64, backwards: bool) {
+    add_corner_cubic(sk, v(5.0, -8.0) * scale, v(15.0, 0.0) * scale, Vec2::ZERO, backwards);
+}
+
+/// Each loop has a corner at the origin, where the two meet. Either way round, each bounds
+/// its own profile, preserving the exact segment and the identity of its boundary.
+#[test]
+fn two_closed_cubics_touching_at_their_ends_bound_separate_profiles() {
+    for (back_a, back_b) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut sk = Sketch::new();
+        add_closed_cubic(&mut sk, 1.0, back_a);
+        add_closed_cubic(&mut sk, -1.0, back_b);
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 2, "directions {back_a}, {back_b}");
+        for curve in &sk.curves {
+            let profile = profiles.iter().find(|p| p.whole_outer_curves() == Some(std::slice::from_ref(&curve.id))).unwrap();
+            assert!(profile.region.holes.is_empty());
+            assert!(matches!(profile.region.outer.segs.as_slice(), [Seg2::Cubic { .. }]));
+            assert!((profile.area - 18.0).abs() < 1e-10, "{}", profile.area);
+        }
+    }
+}
+
+/// The second report in #41767 lost the cubic without a warning. The other profile
+/// is a triangle of base 6 mm and height 10 mm.
+#[test]
+fn a_closed_cubic_and_a_triangle_touching_at_the_corner_keep_both_areas() {
+    let mut sk = Sketch::new();
+    add_closed_cubic(&mut sk, 1.0, false);
+    let t = [Vec2::ZERO, v(-10.0, 3.0), v(-10.0, -3.0), Vec2::ZERO];
+    for pair in t.windows(2) {
+        sk.add_line(pair[0], pair[1], None, None, None).unwrap();
+    }
+    let profiles = find_profiles(&sk);
+    assert_eq!(profiles.len(), 2);
+    assert!(profiles.iter().any(|p| (p.area - 18.0).abs() < 1e-10 && matches!(p.region.outer.segs.as_slice(), [Seg2::Cubic { .. }])));
+    assert!(profiles.iter().any(|p| (p.area - 30.0).abs() < 1e-10 && p.region.outer.segs.len() == 3));
+}
+
+/// The graph joins the ends but they are distinct points. Moving the last control
+/// to (d,0) adds 3/20 cross((5,-8),(d,0)) = 6d/5 to the area integral.
+#[test]
+fn a_closed_cubic_with_joined_ends_stays_exact_in_either_direction() {
+    let d = 3e-7;
+    for backwards in [false, true] {
+        let mut sk = Sketch::new();
+        add_corner_cubic(&mut sk, v(5.0, -8.0), v(15.0, 0.0), v(d, 0.0), backwards);
+        add_closed_cubic(&mut sk, -1.0, false);
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles.iter().all(|p| matches!(p.region.outer.segs.as_slice(), [Seg2::Cubic { .. }])));
+        assert!(profiles.iter().any(|p| (p.area - (18.0 + 6.0 * d / 5.0)).abs() < 1e-10));
+        assert!(profiles.iter().any(|p| (p.area - 18.0).abs() < 1e-10));
+    }
+}
+
+/// The side loops leave in the opposite order to their first chords. All three
+/// have x = 30t(1-t). Up to t=1/4 the middle and either side overlap vertically
+/// by 3t(1-t)(5+d)(1-4t). The two sides overlap by 6t(1-t)(d-(10+4d)t)
+/// up to t=z. Integrate each against dx. At d=0.0005 the shared tip is
+/// under 4e-8 mm wide with area under 4e-11 mm². At d=0.02 it is a region.
+#[test]
+fn overlapping_closed_cubics_keep_the_regions_at_their_shared_corner() {
+    for (d, separate_tip) in [(0.0005, false), (0.02, true)] {
+        let overlap = (5.0 + d) * 159.0 / 256.0;
+        let side = 1.5 * (10.0 + 4.0 * d);
+        let z = d / (10.0 + 4.0 * d);
+        let tip = 180.0 * d * z * z * (1.0 / 6.0 - z / 4.0 + z * z / 10.0);
+        let mut expected = vec![overlap - tip, overlap - tip, 15.0 - 2.0 * overlap + tip, side - overlap, side - overlap];
+        if separate_tip {
+            expected.insert(0, tip);
+        }
+        for mask in 0..8 {
+            let mut sk = Sketch::new();
+            add_corner_cubic(&mut sk, v(10.0, -5.0), v(10.0, 5.0), Vec2::ZERO, mask & 1 != 0);
+            for (sign, bit) in [(-1.0, 2), (1.0, 4)] {
+                add_corner_cubic(&mut sk, v(10.0, -sign * d), v(10.0, sign * (10.0 + 3.0 * d)), Vec2::ZERO, mask & bit != 0);
+            }
+            let profiles = find_profiles(&sk);
+            let mut areas: Vec<_> = profiles.iter().map(|p| p.area).collect();
+            areas.sort_by(f64::total_cmp);
+            assert_eq!(areas.len(), expected.len(), "d={d} mask={mask} {areas:?}");
+            for (got, want) in areas.into_iter().zip(&expected) {
+                assert!((got - want).abs() < 1e-10, "{got} instead of {want}");
+            }
+            assert!(profiles.iter().flat_map(|p| &p.region.outer.segs).all(|s| matches!(s, Seg2::Cubic { .. })));
+        }
+    }
+}
+
+/// The line from the corner to B(1/2) bisects the area (its integrand is proportional to
+/// t²(1-t)²). The half returning to the corner must also be an exact cubic.
+#[test]
+fn a_closed_cubic_split_at_its_corner_keeps_both_halves_exact() {
+    for backwards in [false, true] {
+        let mut sk = Sketch::new();
+        add_closed_cubic(&mut sk, 1.0, backwards);
+        sk.add_line(Vec2::ZERO, v(7.5, -3.0), None, None, None).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 2);
+        for profile in profiles {
+            let segs = &profile.region.outer.segs;
+            assert_eq!(segs.len(), 2);
+            assert!(segs.iter().any(|s| matches!(s, Seg2::Cubic { .. })));
+            assert!((profile.area - 9.0).abs() < 1e-10, "{}", profile.area);
+        }
+    }
+}
+
+/// A vertical cut meets both sides. One profile follows the tail back to the corner,
+/// then the head away from it. At x = 0.1 the cut splits the very first and last chords.
+#[test]
+fn a_cut_across_a_closed_cubic_keeps_both_sides_of_its_corner() {
+    for backwards in [false, true] {
+        for x in [0.1, 4.0] {
+            let mut sk = Sketch::new();
+            add_closed_cubic(&mut sk, 1.0, backwards);
+            sk.add_line(v(x, -10.0), v(x, 5.0), None, None, None).unwrap();
+            let profiles = find_profiles(&sk);
+            assert_eq!(profiles.len(), 2);
+            let cubics = profiles.iter().flat_map(|p| &p.region.outer.segs).filter(|s| matches!(s, Seg2::Cubic { .. })).count();
+            assert_eq!(cubics, 3, "x = {x}, backwards {backwards}");
+            let area: f64 = profiles.iter().map(|p| p.area).sum();
+            assert!((area - 18.0).abs() < 1e-10, "{area}");
+        }
+    }
+}
+
+/// The last chord cuts across this tangent arc near the corner, but the cubic does not.
+/// The circle has one other intersection with the cubic, between x = 1 and x = 12.
+#[test]
+fn a_tangent_arc_splits_a_closed_cubic_only_at_a_real_crossing() {
+    for backwards in [false, true] {
+        for (tip, count) in [(v(1.0, 399.0_f64.sqrt() - 20.0), 1), (v(12.0, -4.0), 2)] {
+            let mut sk = Sketch::new();
+            add_closed_cubic(&mut sk, 1.0, backwards);
+            sk.add_arc(v(0.0, -20.0), tip, Vec2::ZERO, [None; 3], None).unwrap();
+            let profiles = find_profiles(&sk);
+            assert_eq!(profiles.len(), count, "{tip:?}, backwards {backwards}");
+            let area: f64 = profiles.iter().map(|p| p.area).sum();
+            assert!((area - 18.0).abs() < 1e-10, "{area}");
+        }
+    }
+}
+
 /// Free-form curves stay exact in profiles: a degree-5 spline closed by a line, and a fit spline
 /// cut in two by a line through it (each side gets an exact sub-curve ending on the line).
 #[test]

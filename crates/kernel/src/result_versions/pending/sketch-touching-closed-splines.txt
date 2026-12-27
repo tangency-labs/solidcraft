@@ -1,0 +1,1 @@
+sketch: closed splines meeting at their ends keep separate exact profiles (#41767)

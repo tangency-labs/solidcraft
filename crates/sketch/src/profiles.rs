@@ -645,27 +645,40 @@ fn restore_exact(
     if n == 0 || tags.len() != n || tags.iter().all(Option::is_none) {
         return (segs, Vec::new());
     }
-    let key = |i: usize| tags.get(i % n).copied().flatten().map(|((ci, k, _, _), fwd)| (ci, k, fwd));
-    // Start where a run begins so no run wraps around.
-    let r = (0..n).find(|i| key(*i) != key(*i + n - 1)).unwrap_or(0);
+    let tag = |i: usize| tags.get(i % n).copied().flatten();
+    // A run ends at the corner of a closed segment even when the walk stays on that
+    // segment. This starts a backward walk on the last piece and keeps the tail and
+    // head of a cut loop as two exact parts, each in increasing parameter order.
+    let starts_run = |i: usize| match (tag(i + n - 1), tag(i)) {
+        (None, None) => false,
+        (Some(((ci, k, a, count), fwd)), Some(((cj, l, b, _), dir))) if (ci, k, fwd) == (cj, l, dir) => {
+            let (last, first) = if fwd { (a, b) } else { (b, a) };
+            count > 1
+                && last + 1 == count
+                && first == 0
+                && exact.get(&ci).and_then(|s| s.get(k)).is_some_and(|s| s.start().dist(s.end()) <= MERGE_TOL)
+        }
+        _ => true,
+    };
+    let r = (0..n).find(|&i| starts_run(i)).unwrap_or(0);
     let mut runs: Vec<Run> = Vec::new();
     // The node each run ends at.
     let mut ends_at: Vec<Option<usize>> = Vec::new();
     let mut i = 0;
     while i < n {
-        let k0 = key(r + i);
+        let first = tag(r + i);
         let mut j = i + 1;
-        while j < n && key(r + j) == k0 && k0.is_some() {
+        while j < n && first.is_some() && !starts_run(r + j) {
             j += 1;
         }
         let run: Vec<usize> = (i..j).map(|x| (r + x) % n).collect();
         let plain: Vec<Seg2> = run.iter().filter_map(|x| segs.get(*x).copied()).collect();
         ends_at.push(run.last().and_then(|x| nodes.get(*x)).map(|e| e.1));
-        let full = k0.and_then(|(ci, k, fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
+        let full = first.and_then(|((ci, k, _, _), fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
         // A run over every piece in order is the whole segment only from end to end: one that
         // starts or stops at a crossing inside its first or last piece (a split piece keeps its
         // tag) has as many pieces but is a part of it (#17462).
-        let whole = match (full, tags.get(run[0]).copied().flatten()) {
+        let whole = match (full, first) {
             (Some(seg), Some(((_, _, _, cnt), fwd))) if run.len() == cnt => {
                 let order: Vec<usize> = run.iter().filter_map(|x| tags.get(*x).copied().flatten().map(|((_, _, p, _), _)| p)).collect();
                 let want: Vec<usize> = if fwd { (0..cnt).collect() } else { (0..cnt).rev().collect() };
@@ -681,7 +694,9 @@ fn restore_exact(
             Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false) },
             Some(seg) => {
                 let (a, b) = (plain.first().map(Seg2::start).unwrap_or_default(), plain.last().map(Seg2::end).unwrap_or_default());
-                let (t0, t1) = (seg.closest_param(a), seg.closest_param(b));
+                let last = run.last().and_then(|&x| tags.get(x).copied().flatten());
+                let at_end = last.is_some_and(|((_, _, p, count), fwd)| if fwd { p + 1 == count } else { p == 0 });
+                let (t0, t1) = sample_params(&seg, a, b, at_end);
                 // Ends that are the segment's own ends need no search.
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
@@ -2165,13 +2180,26 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
 }
 
 /// How the walk round the regions turns where pieces of several free-form curves meet.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Turns {
     /// By the curves the pieces stand for.
     ByCurves,
     /// By the pieces as they are, where all of them are straight: two curves a hair apart cross at
     /// angles too shallow to tell a chord of one from the other (#38165).
     ByPieces,
+    /// Turn by the curves after sampling both cubics at their second meeting near a shared end.
+    AtCorner { curves: [usize; 2], end: Vec2, point: Vec2 },
+}
+
+impl Turns {
+    /// A thin lens between the common end and a verified crossing is a real region.
+    /// Only that pair of restored cubics is exempt from the sampling sliver check.
+    fn closes_lens(self, lp: &Loop2) -> bool {
+        let Self::AtCorner { end, point, .. } = self else { return false };
+        let [a @ Seg2::Cubic { .. }, b @ Seg2::Cubic { .. }] = lp.segs.as_slice() else { return false };
+        let spans = |p: Vec2, q: Vec2| p.dist(end) <= MERGE_TOL && q.dist(point) <= MERGE_TOL;
+        spans(a.start(), b.start()) || spans(b.start(), a.start())
+    }
 }
 
 /// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back (#38165),
@@ -2287,11 +2315,21 @@ fn side_of(shape: &Shape, q: Vec2) -> f64 {
     }
 }
 
-/// The part of the free-form segment `seg` from `from` to `to` (two points on it), in that
-/// direction; `None` when either point lies further than `tol` from the segment or the two are
-/// one point of it.
-fn exact_between(seg: &Seg2, from: Vec2, to: Vec2, tol: f64) -> Option<Seg2> {
-    let (t0, t1) = (seg.closest_param(from), seg.closest_param(to));
+/// Parameters of a chord or run in sampling order. At a closed segment's corner,
+/// `closest_param` gives 0 for either end. Taking the last chord back to 0 gives the
+/// tangent of the other side of the corner (#41767). Check both the piece number and
+/// the point because a crossing can split the last piece and both parts keep its number.
+fn sample_params(seg: &Seg2, from: Vec2, to: Vec2, last: bool) -> (f64, f64) {
+    let end =
+        if last && from != to && to.dist(seg.end()) <= MERGE_TOL && seg.start().dist(seg.end()) <= MERGE_TOL { 1.0 } else { seg.closest_param(to) };
+    (seg.closest_param(from), end)
+}
+
+/// The part of the free-form segment `seg` from `from` to `to` (in sampling order for a
+/// closed segment), or `None` when either point lies further than `tol` from the segment or
+/// the two are one point of it.
+fn exact_between(seg: &Seg2, from: Vec2, to: Vec2, last: bool, tol: f64) -> Option<Seg2> {
+    let (t0, t1) = sample_params(seg, from, to, last);
     if seg.point_at(t0).dist(from) > tol || seg.point_at(t1).dist(to) > tol || (t1 - t0).abs() < 1e-12 {
         return None;
     }
@@ -2309,18 +2347,19 @@ const CHORD_SIDE_SAMPLES: usize = 16;
 /// to the far side of `other`. The chord then cuts across a bulge of `other` the curve only
 /// touches (a spline tangent to an arc where both end). Gives the chord's end on `other`: a
 /// crossing there is the touch itself, one further along the chord is sampling.
-fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f64) -> Option<Vec2> {
+fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, last: bool, other: &Shape, tol: f64) -> Option<Vec2> {
     let Shape::Line { a, b } = *chord else { return None };
     let (sa, sb) = (side_of(other, a), side_of(other, b));
-    let (on, off, s_off) = match (sa.abs() <= tol, sb.abs() <= tol) {
-        (true, false) => (a, b, sb),
-        (false, true) => (b, a, sa),
+    let (on, s_off) = match (sa.abs() <= tol, sb.abs() <= tol) {
+        (true, false) => (a, sb),
+        (false, true) => (b, sa),
         _ => return None,
     };
     if !s_off.is_finite() {
         return None;
     }
-    let (t0, t1) = (seg.closest_param(on), seg.closest_param(off));
+    let (ta, tb) = sample_params(seg, a, b, last);
+    let (t0, t1) = if on == a { (ta, tb) } else { (tb, ta) };
     (1..CHORD_SIDE_SAMPLES)
         .all(|n| {
             let t = t0 + (t1 - t0) * n as f64 / CHORD_SIDE_SAMPLES as f64;
@@ -2731,6 +2770,66 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
+/// Two closed cubics can cross back before the first sample on one of them.
+/// Their chords then leave the common end in the opposite order to the curves.
+/// Turning by the tangents on a graph missing that crossing joins regions (#41767).
+/// Only try the two sides of a turn the walk actually took, on uncut end pieces.
+fn crossed_corner(walks: &[Vec<usize>], edges: &[Edge], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Option<Turns> {
+    use cad_geom::polyline::segment_side;
+    use cad_geom::sketch::along;
+
+    // Ask which side one direction lies on relative to the other. SolidCore
+    // counts a tie as left, so require opposite answers in the two directions.
+    let order = |a, b| {
+        let side = segment_side(a, Vec2::ZERO, b);
+        (side != segment_side(b, Vec2::ZERO, a)).then_some(side)
+    };
+    // The cubic and its first chord, directed out from the common end.
+    let out = |h: usize| {
+        let e = edges.get(h / 2)?;
+        let (ci, _, p, count) = e.tag?;
+        let [seg @ Seg2::Cubic { .. }] = exact.get(&ci)?.as_slice() else { return None };
+        let (s, chord) = if h.is_multiple_of(2) && p == 0 {
+            (*seg, e.seg)
+        } else if !h.is_multiple_of(2) && p + 1 == count {
+            (seg.reversed(), e.seg.reversed())
+        } else {
+            return None;
+        };
+        (!e.cut && s.start().dist(s.end()) <= MERGE_TOL && s.start().dist(chord.start()) <= MERGE_TOL).then_some((ci, s, chord))
+    };
+    walks.iter().flat_map(|w| w.iter().zip(w.iter().cycle().skip(1))).find_map(|(&h, &g)| {
+        let (i, a, x) = out(h ^ 1)?;
+        let (j, b, y) = out(g)?;
+        if i == j || a.start().dist(b.start()) > MERGE_TOL {
+            return None;
+        }
+        let (u, v) = (a.start_tangent(), b.start_tangent());
+        let tangents = order(u, v)?;
+        if along(v, u) <= 0.0 || order(x.start_tangent(), y.start_tangent())? == tangents {
+            return None;
+        }
+        // Start at the nearer sample. There must be a distinct second crossing
+        // before at least one first sample, beyond the distance the graph merges
+        // short parallel pieces, with the opposite order of the tangents.
+        let seed = if chord(&x) < chord(&y) { x.end() } else { y.end() };
+        // refine_crossing meets the end of one run with the start of the other.
+        let (point, ta, tb) = refine_crossing(&Run::Plain(vec![a.reversed()]), &Run::Plain(vec![b]), seed)?;
+        let ta = 1.0 - ta;
+        let end = a.start();
+        let d = point.dist(end);
+        (d > ENDPOINT_JOIN_TOL
+            && d < chord(&x).max(chord(&y))
+            && ta > 0.0
+            && ta < 1.0
+            && tb > 0.0
+            && tb < 1.0
+            && (ta < a.closest_param(x.end()) || tb < b.closest_param(y.end()))
+            && order(a.derivative(ta), b.derivative(tb))? != tangents)
+            .then_some(Turns::AtCorner { curves: [i, j], end, point })
+    })
+}
+
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
@@ -2818,7 +2917,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 Some(ex) => {
                     let mut spans = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.iter().enumerate() {
-                        let poly = polyline_through(seg, &curve_ends, tol);
+                        let mut poly = polyline_through(seg, &curve_ends, tol);
+                        if let Turns::AtCorner { curves, point, .. } = turns
+                            && curves.contains(&ci)
+                            && poly.len() >= 2
+                        {
+                            // The common end occurs at both 0 and 1. Only the interior
+                            // samples have a unique parameter on a closed cubic.
+                            let t = seg.closest_param(point);
+                            let i = poly[1..poly.len() - 1].partition_point(|q| seg.closest_param(*q) < t);
+                            poly.insert(i + 1, point);
+                        }
                         let n = poly.len().saturating_sub(1);
                         spans.push(n);
                         for (j, w) in poly.windows(2).enumerate() {
@@ -3047,14 +3156,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 // further on, where the curve itself only touches it (a spline tangent to an arc at
                 // their shared end), crosses it from sampling alone: no cut.
                 let sampled = |c: usize, other: &Shape| {
-                    let chord = shapes.get(c).map(|s| s.1);
-                    let tag = tags.get(c).copied().flatten();
-                    match (chord, tag) {
-                        (Some(chord), Some((ci, k, _, _))) => {
-                            exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|seg| chord_crossing_from_sampling(&chord, seg, other, tol))
-                        }
-                        _ => None,
-                    }
+                    let (ci, k, p, count) = tags.get(c).copied().flatten()?;
+                    chord_crossing_from_sampling(&shapes.get(c)?.1, exact.get(&ci)?.get(k)?, p + 1 == count, other, tol)
                 };
                 let unsampled = |c: usize| tags.get(c).copied().flatten().is_none();
                 let touch = if unsampled(gj) { sampled(i, gy) } else { None }.or_else(|| if unsampled(gi) { sampled(j, gx) } else { None });
@@ -3364,12 +3467,19 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // curve by the part of the exact curve it stands for, so that the turn at a corner sees the
     // curve's own tangent and bend (a chord of a spline that leaves a corner along an arc, on
     // the arc's outside, starts off on its inside).
+    // Recover the part in sampling order before reversing it for a backward half-edge.
+    let part = |e: &Edge| {
+        let (ci, k, p, count) = e.tag?;
+        exact_between(exact.get(&ci)?.get(k)?, e.seg.start(), e.seg.end(), p + 1 == count, tol)
+    };
     let course_of = |h: usize| -> Option<Seg2> {
-        let (seg, _, _) = half_edge(&edges, h)?;
-        let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
+        let e = edges.get(h / 2)?;
         #[cfg(test)]
-        tests::island_course::SPLITS.with(|n| n.set(n.get() + 1));
-        Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
+        if e.tag.is_some() {
+            tests::island_course::SPLITS.with(|n| n.set(n.get() + 1));
+        }
+        let seg = part(e).unwrap_or(e.seg);
+        Some(if h.is_multiple_of(2) { seg } else { seg.reversed() })
     };
     // The walk asks for a half-edge's course when it takes it, at its twin, and at each corner
     // it turns past it. It depends only on the edge, which no pass changes: worked out once.
@@ -3391,10 +3501,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         // they turn one way at one end and the other way at the other (#38165). So are two whose
         // curves stay within the tolerance of each other all the way, as near the ends of a side
         // drawn twice.
-        let part = |e: &Edge| {
-            let (ci, k, _, _) = e.tag?;
-            exact_between(exact.get(&ci)?.get(k)?, e.seg.start(), e.seg.end(), tol)
-        };
         let one_course = |a: &Edge, b: &Edge| {
             turns == Turns::ByPieces
                 && (a.cut
@@ -3460,6 +3566,21 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         let joints = node_joints(n, &edges, &alive);
         let walks = closed_walks(n, &edges, &alive, corners, &course);
         let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
+        // Retry once, only if Euler found a missing region and the curves
+        // confirm a crossing. The new walk must cover the whole graph.
+        if pass == 0
+            && !whole
+            && !incomplete
+            && !loose
+            && turns == Turns::ByCurves
+            && exact.len() >= 2
+            && let Some(at) = crossed_corner(&walks, &edges, &exact)
+        {
+            let retry = island_loops(sk, curves, max_edges, at);
+            if retry.whole && !retry.incomplete && !retry.loose {
+                return retry;
+            }
+        }
         let mut traces: Vec<Walk> = Vec::new();
         for mut hs in walks {
             let Some(&start) = hs.first() else { continue };
@@ -3536,6 +3657,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 && area < SLIVER_AREA
                 && 2.0 * area / perimeter.max(1e-12) < SLIVER_WIDTH
                 && !lp.segs.iter().any(|s| curve_end_index.contains(s.start()))
+                && !turns.closes_lens(&lp)
             {
                 let chord = hs
                     .iter()
@@ -5190,9 +5312,9 @@ mod tests {
     fn exact_between_ends_a_conic_part_at_its_given_point() {
         let conic = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(1.0, 1.0), b: Vec2::new(2.0, 0.0), w: 0.5 };
         let (from, to) = (conic.point_at(0.5), conic.point_at(0.75));
-        let part = exact_between(&conic, from, to, 1e-9).expect("both points lie on the conic");
+        let part = exact_between(&conic, from, to, false, 1e-9).expect("both points lie on the conic");
         assert!(part.start().dist(from) < 1e-9 && part.end().dist(to) < 1e-9, "{part:?}");
-        let back = exact_between(&conic, to, from, 1e-9).expect("both points lie on the conic");
+        let back = exact_between(&conic, to, from, false, 1e-9).expect("both points lie on the conic");
         assert!(back.start().dist(to) < 1e-9 && back.end().dist(from) < 1e-9, "{back:?}");
     }
 
