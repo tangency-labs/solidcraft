@@ -12814,6 +12814,119 @@ fn a_cylinder_touching_both_equators_of_a_torus_seamed_at_one_meets_it() {
     }
 }
 
+/// Two flat rings that cross (#41230): radii 10 and 3 about the origin, radii 15 and 5 about
+/// (5, y, -5). The top circle of the second lies in the plane z = 0 of the first one's outer
+/// equator, which is the seam of its face, so the intersection touches that seam where the two
+/// circles meet. Cutting and joining leave a crescent of the first ring's face between the seam
+/// and the intersection, whose two edges leave each tip in one direction. At y = 8.75, 9.25 and
+/// 9.5 the last digits of those directions made the tip read as all the turn round the vertex,
+/// the seam as running on inside the face, and the results failed the model check with
+/// "Face crosses Seam". Far from the origin and at a hundredth of the size other positions failed.
+///
+/// Each slice z of the common is what two annuli share (radii 10 ∓ √(9 - z²) and
+/// 15 ∓ √(25 - (z + 5)²), centres hypot(5, y) apart), four lenses of circles; the volume is
+/// their integral over z from -3 to 0, by the midpoint rule in z = -1.5 - 1.5 cos t. The rings
+/// are 2π² · 10 · 9 and 2π² · 15 · 25; the other results follow.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn rings_crossing_where_one_touches_the_others_seam_combine() {
+    use solidcore_ops::{affine::rotation, make_torus};
+    session::set_thread_certify(false);
+    // the area of the lens of two circles of radii a and b, d apart
+    let lens = |a: f64, b: f64, d: f64| -> f64 {
+        if d >= a + b {
+            return 0.0;
+        }
+        if d <= (a - b).abs() {
+            return PI * a.min(b) * a.min(b);
+        }
+        let ca = ((d * d + a * a - b * b) / (2.0 * d * a)).clamp(-1.0, 1.0);
+        let cb = ((d * d + b * b - a * a) / (2.0 * d * b)).clamp(-1.0, 1.0);
+        let k = ((-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b)).max(0.0);
+        a * a * det::acos(ca) + b * b * det::acos(cb) - 0.5 * k.sqrt()
+    };
+    let shared = |y: f64| -> f64 {
+        let (n, d) = (20_000, 5.0_f64.hypot(y));
+        let step = PI / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) * step;
+                let z = -1.5 - 1.5 * t.cos();
+                let p = (9.0 - z * z).max(0.0).sqrt();
+                let q = (25.0 - (z + 5.0) * (z + 5.0)).max(0.0).sqrt();
+                let slice = lens(10.0 + p, 15.0 + q, d)
+                    - lens(10.0 - p, 15.0 + q, d)
+                    - lens(10.0 + p, 15.0 - q, d)
+                    + lens(10.0 - p, 15.0 - q, d);
+                slice * 1.5 * t.sin() * step
+            })
+            .sum()
+    };
+    let (first, second) = (180.0 * PI * PI, 750.0 * PI * PI);
+    let mut failures = Vec::new();
+    for (place, scale, turned, to) in [
+        ("as drawn", 1.0, None, [0.0; 3]),
+        ("turned", 1.0, Some([0.3, -0.5, 0.8]), [0.0; 3]),
+        ("far away", 1.0, Some([0.3, 0.5, 0.8]), [1e4, -2e4, 3e4]),
+        ("small", 0.01, None, [0.0; 3]),
+    ] {
+        for y in [8.75, 9.0, 9.25, 9.5] {
+            let common = shared(y);
+            let rings = || {
+                let a = make_torus([0.0; 3], 10.0 * scale, 3.0 * scale).unwrap();
+                let at = [5.0 * scale, y * scale, -5.0 * scale];
+                let b = make_torus(at, 15.0 * scale, 5.0 * scale).unwrap();
+                if let Some(axis) = turned {
+                    let mut pose = rotation([0.0; 3], axis, 0.7).unwrap();
+                    pose[3][..3].copy_from_slice(&to);
+                    a.transform(&pose).unwrap();
+                    b.transform(&pose).unwrap();
+                }
+                (a, b)
+            };
+            for (name, op, swapped, want) in [
+                ("common", BooleanOp::Intersect, false, common),
+                (
+                    "first less second",
+                    BooleanOp::Subtract,
+                    false,
+                    first - common,
+                ),
+                (
+                    "second less first",
+                    BooleanOp::Subtract,
+                    true,
+                    second - common,
+                ),
+                ("both", BooleanOp::Union, false, first + second - common),
+            ] {
+                let case = format!("{place}, y {y}, {name}");
+                let (a, b) = rings();
+                let (a, b) = if swapped { (b, a) } else { (a, b) };
+                let made = match boolean(a, b, op) {
+                    Ok(Some(made)) => made,
+                    other => {
+                        failures.push(format!("{case}: {other:?}"));
+                        continue;
+                    }
+                };
+                let report = made.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("{case}: {}", report.text));
+                    continue;
+                }
+                let v = made.volume(1e-9).unwrap() / (scale * scale * scale);
+                // The trims lie within the trace's tolerance of the intersection: 5e-6, over
+                // the rings' area 4π² · (30 + 75), at the smallest scale a hundred times that.
+                if (v - want).abs() > 4.0 * PI * PI * 105.0 * 1e-5 / scale.min(1.0) {
+                    failures.push(format!("{case}: volume {v}, closed form {want}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
 /// hair, is one body. The two seams lie along each other over the overlap; at 0.001 to
 /// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were

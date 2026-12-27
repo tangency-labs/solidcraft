@@ -1070,6 +1070,14 @@ put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The ru
 the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the
 proved gap as its tolerance where its own is smaller.
 
+Where a seam ends on a vertex of the face, the check asks whether it runs on inside the face, from
+the turn between the directions the face's two edges leave the vertex in. The two edges of a
+crescent's tip leave in one direction, so that turn is nothing or everything by its last digits. One
+that comes out as everything is checked a little way along the edges, where they have parted
+(`cusp_is_sliver`, `intersect/curve_class/p4.rs`): joining or cutting two rings, one touching the
+other's seam, was refused with "Face crosses Seam" at some positions and not at others
+(tangency-labs/solidcraft#41230).
+
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
 can take in two points on one face of an operand, one just after its seam and one just before it,
