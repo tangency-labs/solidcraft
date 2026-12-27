@@ -87,7 +87,7 @@ fn made(b: &Body, open: &[usize], wall: f64) -> Result<Option<(Body, History)>> 
             return Ok(None);
         }
         for end in &ends {
-            if crate::prism::planar_faces_on(&hollow, &end.plane, b.tolerance())?.is_empty() {
+            if flats_on(&hollow, &end.plane, b.tolerance()).is_empty() {
                 return Ok(None);
             }
         }
@@ -107,10 +107,10 @@ fn ends(b: &Body, open: &[usize]) -> Result<Option<[End; 2]>> {
     let mut found = Vec::new();
     while let Some(&first) = left.first() {
         let Some(plane) = b.planar_face(first) else { return Ok(None) };
-        let on = crate::prism::planar_faces_on(b, &plane, b.tolerance())?;
-        let faces: Vec<usize> = on.iter().map(|f| f.face).collect();
-        let Some(out) = on.iter().find(|f| f.face == first).map(|f| f.outward) else { return Ok(None) };
-        let all_open = on.iter().all(|f| left.contains(&f.face) && cosine_between(f.outward.into(), out.into()) >= ONE_WAY);
+        let on = flats_on(b, &plane, b.tolerance());
+        let faces: Vec<usize> = on.iter().map(|(f, _)| *f).collect();
+        let out = plane.normal();
+        let all_open = on.iter().all(|(f, outward)| left.contains(f) && cosine_between((*outward).into(), out.into()) >= ONE_WAY);
         if !all_open || found.len() == 2 {
             return Ok(None);
         }
@@ -150,6 +150,18 @@ fn ends(b: &Body, open: &[usize]) -> Result<Option<[End; 2]>> {
     Ok((shared && of_the_bars).then_some(ends))
 }
 
+/// The flat faces of `body` in the plane `plane`, each with its normal out of the material. Told by
+/// their own planes: the corners of an end's outer bit all lie on the edge the two ends share, so they
+/// are in the other end's plane too.
+fn flats_on(body: &Body, plane: &Plane, tolerance: f64) -> Vec<(usize, Vec3)> {
+    let on = |f: usize| {
+        let own = body.planar_face(f)?;
+        let level = distance_along(plane.origin.into(), plane.normal().into(), own.origin.into());
+        (cosine_between(own.normal().into(), plane.normal().into()).abs() >= ONE_WAY && level.abs() <= tolerance).then(|| (f, own.normal()))
+    };
+    (0..body.face_count()).filter_map(on).collect()
+}
+
 /// Whether face `f` of `body` lies on the bar of `end`, moved in by `wall`.
 fn on_bar(body: &Body, f: usize, end: &End, wall: f64) -> bool {
     let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(body, f) else { return false };
@@ -176,12 +188,16 @@ fn corners(least: Vec3, most: Vec3) -> [[f64; 3]; 8] {
 }
 
 /// The history of `shell`, `b` less its hollow, over `b` alone: a face of the hollow is a piece of the
-/// face of `b` it was moved in from, as SMLib's shell reports it. `None` where that face is not told.
+/// face of `b` it was moved in from, as SMLib's shell reports it. A flat of the hollow in the plane of an
+/// open end, where the other bar's wall closes a bit of the opening, is that end's inner side and no
+/// piece of it, and its edges are none of the end's: as a piece its edge had the name of the opening's
+/// rim, and a fillet of the rim went to it. `None` where that face is not told.
 fn over_the_part(shell: &Body, b: &Body, ends: &[End; 2], wall: f64) -> Result<Option<History>> {
     let Some(cut) = shell.history() else { return Ok(None) };
     let bounds = shell.exact_bounds()?;
     let Some(centre) = point_bounds_center([bounds.min, bounds.max].map(Into::into)) else { return Ok(None) };
     let mut faces = Vec::with_capacity(cut.faces.len());
+    let mut closing = BTreeSet::new();
     for (f, made) in cut.faces.iter().enumerate() {
         let of_part: Vec<FaceOrigin> = made.origins.iter().copied().filter(|o| matches!(o, FaceOrigin::Face { operand: 0, .. })).collect();
         if !of_part.is_empty() {
@@ -194,6 +210,11 @@ fn over_the_part(shell: &Body, b: &Body, ends: &[End; 2], wall: f64) -> Result<O
         let away = b.closest_on_faces(&asked)?;
         let nearest = from.iter().zip(away).filter_map(|(&g, c)| Some((g, c?.distance))).min_by(|a, c| a.1.total_cmp(&c.1));
         let Some((face, _)) = nearest else { return Ok(None) };
+        if ends.iter().any(|e| e.faces.contains(&face)) {
+            closing.insert(f);
+            faces.push(record::generated(vec![FaceOrigin::Offset { operand: 0, face }]));
+            continue;
+        }
         faces.push(FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Split });
     }
     let edges = cut
@@ -201,7 +222,8 @@ fn over_the_part(shell: &Body, b: &Body, ends: &[End; 2], wall: f64) -> Result<O
         .iter()
         .map(|e| {
             let mut e = e.clone();
-            e.origins.retain(|o| matches!(o, crate::history::EdgeOrigin::Edge { operand: 0, .. }));
+            let closes = e.faces.iter().any(|f| closing.contains(f));
+            e.origins.retain(|o| !closes && matches!(o, crate::history::EdgeOrigin::Edge { operand: 0, .. }));
             if e.origins.is_empty() {
                 e.origins = record::meeting(&e.faces, &faces);
             }
@@ -280,16 +302,20 @@ mod tests {
             assert!((got - want).abs() < 1e-3, "{degrees} degrees: {got} against {want}");
             assert!(made.validity().is_empty(), "{degrees} degrees: {:?}", made.validity());
             assert_eq!((made.shell_count(), made.material_region_count()), (1, 1), "{degrees} degrees");
-            // Every face is one of the part's, or a wall inside one.
+            // Every face is one of the part's (the two bits of an end can be one face), or a wall inside one.
             let history = made.history().unwrap_or_else(|| panic!("{degrees} degrees: no history"));
             assert_eq!(history.operands, 1);
+            let ends = faces_at(&b, &flats(degrees, sizes));
             let mut inside = BTreeSet::new();
             for f in &history.faces {
                 match f.origins[..] {
                     [FaceOrigin::Face { operand: 0, face }] => assert!(face < b.face_count()),
+                    // The inner side of an end, where the other bar's wall closes a bit of the opening.
+                    [FaceOrigin::Offset { operand: 0, face }] if ends.contains(&face) => {}
                     [FaceOrigin::Offset { operand: 0, face }] => {
                         inside.insert(face);
                     }
+                    [_, _, ..] if f.origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if ends.contains(face))) => {}
                     _ => panic!("{degrees} degrees: {f:?}"),
                 }
             }
