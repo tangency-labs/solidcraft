@@ -302,7 +302,8 @@ fn settle_with(s: &mut Session, couple: fn(&mut Session), mut solve: impl FnMut(
         // value it reads. (Not in a drag's frames: the release looks at it.)
         if passes > cap + SLOW_SETTLE_PASSES {
             if s.joint_value_hold.is_none() {
-                s.joint_param_cycle = Some(unsettled_message(&s.doc, &before, &after));
+                // Expressions that read each other in a circle: the message names the circle.
+                s.joint_param_cycle = Some(s.doc.joint_value_cycle().unwrap_or_else(|| unsettled_message(&s.doc, &before, &after)));
             }
             // A design opened so stays where it was, instead of moving on with each refresh.
             *s.doc_mut() = (*start).clone();

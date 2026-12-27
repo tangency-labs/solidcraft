@@ -3262,7 +3262,7 @@ fn joint_value_param_is_not_cleared_while_an_uncaptured_move_reads_it() {
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.capture_position", json!({}));
-    run(&mut s, "occurrence.move", json!({"occurrence": peg["occurrence"], "translate": ["x", 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": peg["occurrence"], "translate": ["x", 0, 0], "capture": false}));
     assert!(!s.pending_move_records.is_empty(), "the move is not captured yet");
     let e = err(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": null}));
     assert!(e.contains("`x` is used by"), "{e}");
