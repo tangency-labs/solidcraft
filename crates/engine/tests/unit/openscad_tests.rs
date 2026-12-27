@@ -474,12 +474,12 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 /// The design written out: the text and the reply. Each body the world shows is one statement, in
 /// order, and holds the points of a grid through its box that the body holds.
 fn written(s: &mut Session, name: &str) -> (String, Value) {
-    let folder = std::env::temp_dir().join(format!("solidcraft-openscad-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("solidcraft-openscad-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join(format!("{name}.scad"));
     let reply = run(s, "file.export", json!({"path": path.to_string_lossy()}));
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
     let (shapes, _) = Reader::read(&text);
     let world = s.world_state().unwrap();
     assert_eq!(shapes.len(), world.bodies.len(), "{text}");
