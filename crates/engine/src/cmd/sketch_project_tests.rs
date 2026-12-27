@@ -9964,7 +9964,8 @@ fn a_3d_dimension_to_a_refined_projection_saved_by_0_74_0_takes_the_ids_it_is_sh
                 run(&mut s, "sketch.finish", json!({}));
             }
             has_areas(&s, &[2141.473827], &what);
-            let now = &s.model.state().sketch(lower).unwrap().sketch;
+            let state = s.model.state();
+            let now = &state.sketch(lower).unwrap().sketch;
             assert_eq!(now.wire_constraints.len(), 1, "{what}");
             assert!(now.curve_index("s2").is_some(), "{what}");
         }
@@ -11033,7 +11034,8 @@ fn a_post_on_the_second_of_two_refined_projections_saved_by_0_74_0_still_stands_
         let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
         let ends = [b.min.x - (x - 5.0), b.max.x - (x + 5.0), b.min.y - (y - 5.0), b.max.y - (y + 5.0)];
         assert!(ends.iter().all(|d| d.abs() < 1e-6), "{what}: {b:?}");
-        let now = &s.model.state().sketch(lower).unwrap().sketch;
+        let state = s.model.state();
+        let now = &state.sketch(lower).unwrap().sketch;
         assert!(now.curve_index("s1").is_some() && now.point_index("p15").is_some(), "{what}");
     };
     has_areas(&opened, &[150.0 * std::f64::consts::PI], "opened");
