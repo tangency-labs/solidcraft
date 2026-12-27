@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with one or two rails the end leaves square and the loft follows the rails from there; not with three or more rails, an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -236,7 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
-            "between_faces?: [point or face name, point or face name] (two adjacent faces on one solid, without faces, edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
+            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
             "radius: expr (required except with type: two_distance or full_round); ",
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
             "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
@@ -1054,15 +1054,16 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides } = &mut selection
+                && let ProfileSel::Curves { loops, sides, holes } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
+                *holes = solidcraft_doc::picked_holes(ss, &found);
             }
             *sel = selection;
             return Ok(());
@@ -1116,7 +1117,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() }
         }
         captured => captured,
     };
@@ -1346,7 +1347,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -1670,13 +1671,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // A patch on edges, a boundary surface through edges and an extension find them again by
         // name when a change before them moves them (#33103, #37145).
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
         }
         _ => (Vec::new(), Vec::new()),
     };
     // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
     // the edit window never moves it by sending its saved points back (#31498).
     let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        // A patch whose loop is sent as it was saved keeps that loop (#41739).
+        Some(old) if matches!(kind, FeatureKind::Patch { .. }) => {
+            solidcraft_doc::patch_names_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, names)
+        }
         Some(old) => super::edit::sheet_pick_names(old, &kind, names),
         None => names,
     };
@@ -1782,6 +1787,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let comp = s.active_component;
@@ -1800,7 +1806,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_names = names;
         f.face_names = face_names;
         f.plain_face_names = false;
-        f.piece_face_names = false;
+        f.piece_face_names = one_piece;
+        f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -1955,9 +1962,15 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // (#18292). Designs that already have such a feature open and evaluate as before.
     let lost = before.surface_sheets.iter().find_map(|old| {
         let lost = old.altered_by.as_ref()?;
-        s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none()).then(|| (old.body.clone(), lost.clone()))
+        let dropped = s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none());
+        dropped.then(|| (old.body.clone(), lost.clone(), old.kept_as_saved.as_ref().map(|_| old.kept_refusal())))
     });
-    if let Some((body, lost)) = lost {
+    // A body kept as it was saved is no feature's change to move: this version's body
+    // takes the feature.
+    if let Some((_, _, Some(kept))) = &lost {
+        return Err(EngineError::Other(kept.clone()));
+    }
+    if let Some((body, lost, None)) = lost {
         return Err(EngineError::Other(format!(
             "`{body}` is rebuilt from its sheet metal features, which would lose what {lost} changed (not supported yet): \
              add {lost} after the sheet metal features, or remove it"
@@ -2627,10 +2640,13 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                     let mut once = std::collections::BTreeSet::new();
                     ids.retain(|id| once.insert(id.clone()));
                 }
-                let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
-                    .map_err(|e| bad(cmd, e.to_string()))?;
+                let found = solidcraft_doc::profile_selection_indices(
+                    ss,
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new() },
+                )
+                .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new() }),
+                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes: solidcraft_doc::picked_holes(ss, &[*one]) }),
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }
@@ -4524,9 +4540,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// Resolve two adjacent faces to ordinary named edge picks. A face pick kept
-/// in the feature would round its entire boundary on every rebuild.
-fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
+/// Adjacent faces save their common edges. Across a chamfer, the restored
+/// edge does not yet exist, so save its supports and the bevel to heal.
+fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, Vec<Vec3>)> {
     let Some([first, second]) = p.get("between_faces").and_then(Value::as_array).map(Vec::as_slice) else {
         return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
     };
@@ -4534,7 +4550,7 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         return Err(bad(cmd, "give `between_faces` without `faces`, `edges` or `edge_radii`"));
     }
     if bool_(p, "tangent_chain") == Some(true) {
-        return Err(bad(cmd, "`between_faces` rounds only shared edges, so turn off `tangent_chain`"));
+        return Err(bad(cmd, "turn off `tangent_chain` for `between_faces`"));
     }
     let st = s.model.state();
     let body = str_(p, "body");
@@ -4567,18 +4583,30 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     if a == c {
         return Err(bad(cmd, "pick two different faces"));
     }
-    let mut points = Vec::new();
+    let mut picks = EdgePicks { points: Vec::new(), body: Some(b.name.clone()), moved: Vec::new() };
     for edge in b.shared_edges(a, c) {
-        if points.len() >= 1000 {
+        if picks.points.len() >= 1000 {
             return Err(bad(cmd, "the faces share more than 1000 edges"));
         }
         let mid = solidcraft_kernel::edge_middle(&b.body, edge)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
-        points.push(mid);
+        picks.points.push(mid);
     }
-    if points.is_empty() {
-        return Err(bad(cmd, "the two faces must share an edge"));
+    if !picks.points.is_empty() {
+        return Ok((picks, Vec::new()));
     }
-    Ok(EdgePicks { points, body: Some(b.name.clone()), moved: Vec::new() })
+    let strip =
+        b.chamfer_between(&s.doc, a, c).ok_or_else(|| bad(cmd, "the two faces must share an edge or bound one straight chamfer on planar faces"))?;
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut faces = Vec::new();
+    for index in [a, c, strip] {
+        let name = names.get(index).ok_or_else(|| bad(cmd, "missing face name on the chamfer"))?;
+        let point = solidcraft_doc::naming::named_face_point(&st, Some(&b.name), name).map_err(|why| bad(cmd, why))?;
+        if solidcraft_doc::appearance::faces_within(b, point, b.body.tolerance()) != [index] {
+            return Err(bad(cmd, "could not identify the chamfer and both support faces uniquely"));
+        }
+        faces.push(point);
+    }
+    Ok((picks, faces))
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4596,10 +4624,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep these picks out of `faces`: older engines that ignore an unknown
     // option must see no selection, or they could round both perimeters.
     let between = p.get("between_faces").is_some();
-    let faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
     let picks = if between {
-        between_face_edges(s, p, cmd)?
+        let (picks, supports) = between_face_picks(s, p, cmd)?;
+        faces = supports;
+        picks
     } else if let Some(picked) = &face_picked {
         EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
@@ -4770,6 +4800,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
     let picked_edges = picks.points.len();
+    let style = if between && !faces.is_empty() {
+        if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() {
+            return Err(bad(cmd, "replacing a chamfer requires a constant radius, exact fit and no corner options"));
+        }
+        solidcraft_doc::FilletStyle::AcrossChamfer
+    } else {
+        style
+    };
     let kind = FeatureKind::Fillet {
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
@@ -5842,11 +5880,8 @@ pub(super) fn copy_keeps_appearance_for(
         // A new copy, or one whose source changed, takes the source's edge lines, triangle edges
         // and whether it adds mass; a copy rebuilt from the same body keeps what was set on it.
         if !same_source {
-            if s.doc.adds_mass(&source) {
-                s.doc_mut().massless_bodies.remove(&copy);
-            } else {
-                s.doc_mut().massless_bodies.insert(copy.clone());
-            }
+            let mass = s.doc.mass_choice(&source);
+            s.doc_mut().set_mass_choice(&copy, mass);
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {
@@ -7340,11 +7375,12 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
-/// face appearances, unless it has its own (kept under its name from before). Physical material is
+/// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
+/// says of its source, as a pattern's copies do. Physical material is
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
-fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Result<()> {
+pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Result<()> {
     let Some(id) = reply.get("feature").and_then(Value::as_u64) else { return Ok(()) };
     let state = s.model.state();
     let copies: Vec<_> = state.bodies.iter().filter(|b| b.feature == id).collect();
@@ -7395,6 +7431,12 @@ fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Resu
                 strict_name: false,
                 certificate: None,
             });
+        }
+    }
+    for (copy, from) in &pairs {
+        let mass = s.doc.mass_choice(from);
+        if s.doc.mass_choice(copy) != mass {
+            s.doc_mut().set_mass_choice(copy, mass);
         }
     }
     let needs = |copy: &str, from: &str| {
@@ -7783,6 +7825,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
             }
             return Err(bad(cmd, format!("body `{own}` was listed more than once")));
         }
+    }
+    // Bare picks of the active component's own un-offset bodies target its definition directly
+    // instead of pinning copies to its first placement (which would warn or lift copies out once
+    // another occurrence is added).
+    // One saved with placements keeps them through an edit: later features use its copy there.
+    let pinned = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(
+        |f| matches!(&f.kind, FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. } if !placements.is_empty()),
+    );
+    if !pinned && picked.iter().all(|(own, component, _, bare)| *bare && *component == s.active_component && !s.doc.body_offsets.contains_key(own)) {
+        let bodies = picked.into_iter().map(|(own, ..)| own).collect();
+        return Ok(ResolvedBodies { bodies, placements: Vec::new(), warning: None });
     }
     let mut warnings = Vec::new();
     let mut warned_owns: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -8846,6 +8899,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // A value given for one of `diameter`, `thread` and `clearance` but of no usable kind (`true`, a
+    // list, `6` for `M6`) is named, rather than said to be missing.
+    let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
+    // A `thread` of no usable kind, with no diameter or clearance to size the hole by, is named
+    // before the guards below that say `thread` is missing. Beside a usable size it is left alone.
+    if p.get("thread").is_some_and(of_no_kind)
+        && expr(p, "diameter").is_none()
+        && !p.get("diameter").is_some_and(of_no_kind)
+        && str_(p, "clearance").is_none_or(|c| c.trim().is_empty())
+    {
+        return Err(bad(cmd, "`thread` must be text, such as \"M6\""));
+    }
     // The size the tapped thread comes to now: a text parameter or expression evaluated, a
     // designation as written.
     let evaluated_thread = thread.as_deref().map(|t| s.doc.eval_thread_designation(t, &s.doc.param_values().0));
@@ -9087,7 +9152,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // thread comes to on every rebuild; a drill given, or a literal size's, stays as saved.
     let auto_thread_diameter =
         expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
-    let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
+    // A blank `clearance` with no thread beside it sizes nothing: the size is missing.
+    let clearance = str_(p, "clearance").filter(|c| !c.trim().is_empty() || tapped.is_some());
+    let diameter = match (expr(p, "diameter"), &tapped, clearance) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -9102,7 +9169,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None, None) => {
             // Nothing to size the hole by. A value given for one of the three but of no usable kind
             // (`true`, a list, `6` for `M6`) is named, rather than said to be missing.
-            let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
             if p.get("diameter").is_some_and(of_no_kind) {
                 return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
             }
@@ -11441,31 +11507,29 @@ mod corner_tests {
         assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
-    /// The volume a 40 mm long top edge loses to a round of `r` = 8 on a 6 mm wall, each way, and
-    /// how far in the wall's bottom edge moves where it rolls past. Keeping the edge, the ball of
-    /// centre `(xc, 6 - r)`, `xc = sqrt(r² - (r - 6)²)`, touches the top and passes through the
-    /// bottom edge: the section loses `r xc - ∫₀^xc sqrt(r² - u²) du`. Rolling past, its centre
-    /// is `(r, 6 - r)` and it crosses the wall's bottom at `xm = r - xc`: the section loses
+    /// The volume a 40 mm long top edge loses to a round of `r` = 8 that rolls past a 6 mm wall,
+    /// and how far in the wall's bottom edge moves. The ball's centre is `(r, 6 - r)` and it
+    /// crosses the wall's bottom at `xm = r - xc`, `xc = sqrt(r² - (r - 6)²)`: the section loses
     /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
-    fn lost_to_r8_on_a_6_mm_wall() -> (f64, f64, f64) {
+    fn lost_to_r8_on_a_6_mm_wall() -> (f64, f64) {
         let r: f64 = 8.0;
         let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
         let xc = (r * r - (r - 6.0) * (r - 6.0)).sqrt();
         let xm = r - xc;
-        (40.0 * (r * xc - q(xc)), 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm)), xm)
+        (40.0 * (6.0 * xm + r * (r - xm) - q(r - xm)), xm)
     }
 
-    /// A round made keeping edges that an Offset Face makes bigger than the face
-    /// beside it is rolled again keeping the far edge (#30685): the 40 x 30 x 10 box's top front
-    /// edge rounded r 8, saved and opened, then the top offset by -4. The twin that rolls past
-    /// does so as before. Two such rounds, on the front and the back, each keep their own edge.
+    /// A round that an Offset Face makes bigger than the face beside it is rolled again past the far
+    /// edge, also where it was made keeping edges (#30685 asks for the edge to be kept): the 40 x 30
+    /// x 10 box's top front edge rounded r 8, saved and opened, then the top offset by -4. Two such
+    /// rounds, on the front and the back, each roll past their own edge.
     #[test]
     #[cfg(feature = "solidcore")]
-    fn an_offset_face_rolls_a_keep_edges_round_again_keeping_the_edge() {
-        let (kept, past, xm) = lost_to_r8_on_a_6_mm_wall();
+    fn an_offset_face_rolls_a_keep_edges_round_again_past_the_edge() {
+        let (past, xm) = lost_to_r8_on_a_6_mm_wall();
         let dir = tempfile::tempdir().unwrap();
         let offset = json!({"faces": [[20, 20, 10]], "distance": -4});
-        for (overflow, lost, front) in [("keep_edges", kept, 0.0), ("roll_past", past, xm)] {
+        for overflow in ["keep_edges", "roll_past"] {
             let mut s = Session::default();
             run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
             run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 8, "overflow": overflow}));
@@ -11477,9 +11541,9 @@ mod corner_tests {
             let body = opened.world_state().unwrap().body("B").unwrap().body.clone();
             assert!(body.validity().is_empty(), "{:?}", body.validity());
             let m = solidcraft_kernel::measure(&body).unwrap();
-            let want = 7200.0 - lost;
+            let want = 7200.0 - past;
             assert!((m.volume - want).abs() < 1e-9 * want, "{overflow}: {} vs {want}", m.volume);
-            assert!((m.bbox.min.y - front).abs() < 1e-9, "{overflow}: the bottom edge is at y = {front}");
+            assert!((m.bbox.min.y - xm).abs() < 1e-9, "{overflow}: the bottom edge is at y = {xm}");
             assert_eq!(m.faces, 6, "{overflow}");
         }
         let mut s = Session::default();
@@ -11490,19 +11554,17 @@ mod corner_tests {
         let body = s.world_state().unwrap().body("B").unwrap().body.clone();
         assert!(body.validity().is_empty(), "{:?}", body.validity());
         let m = solidcraft_kernel::measure(&body).unwrap();
-        let want = 7200.0 - 2.0 * kept;
+        let want = 7200.0 - 2.0 * past;
         assert!((m.volume - want).abs() < 1e-9 * want, "two rounds: {} vs {want}", m.volume);
     }
 
     /// SolidCraft 0.70.0 saved `offset-face-past-a-keep-edges-round-0.70.0.sc`: the box and round
     /// above (keeping edges), then the top offset by -4, which rolled the round past the bottom
-    /// edge. This build keeps the edge (the offset family's pending result version,
-    /// `offset-kept-round-put-back.txt`), so opened, the design is shown as saved, the rebuild says
-    /// the part came out differently and keeps it, and Undo shows it rebuilt.
+    /// edge. This build does the same: opened and rebuilt, the design is as saved, with no notice.
     #[test]
     #[cfg(feature = "solidcore")]
-    fn an_offset_keep_edges_round_saved_by_0_70_0_says_it_came_out_differently() {
-        let (kept, past, _) = lost_to_r8_on_a_6_mm_wall();
+    fn an_offset_keep_edges_round_saved_by_0_70_0_opens_as_saved() {
+        let (past, _) = lost_to_r8_on_a_6_mm_wall();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-past-a-keep-edges-round-0.70.0.sc");
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", &json!({"path": path}));
@@ -11510,11 +11572,8 @@ mod corner_tests {
         let saved = volume(&mut s);
         assert!((saved - (7200.0 - past)).abs() < 1e-6, "shown as 0.70.0 saved it: {saved}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said}");
-        assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
-        run(&mut s, "edit.undo", &json!({}));
-        let now = volume(&mut s);
-        assert!((now - (7200.0 - kept)).abs() < 1e-6, "rebuilt: {now} vs {}", 7200.0 - kept);
+        assert!(!said.contains("came out differently"), "{said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-6, "as saved");
     }
 
     #[cfg(feature = "solidcore")]

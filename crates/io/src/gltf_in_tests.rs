@@ -35,18 +35,31 @@ impl Fixture {
 
     /// A mesh of one primitive per (positions, indices, material).
     pub fn mesh(&mut self, name: &str, prims: &[(&[[f32; 3]], &[u16], Option<usize>)]) -> usize {
+        let prims: Vec<_> = prims.iter().map(|&(p, i, m)| (p, None, i, m)).collect();
+        self.mesh_with_normals(name, &prims)
+    }
+
+    /// A mesh of one primitive per (positions, optional normals, indices, material).
+    pub fn mesh_with_normals(&mut self, name: &str, prims: &[(&[[f32; 3]], Option<&[[f32; 3]]>, &[u16], Option<usize>)]) -> usize {
         let mut out = Vec::new();
-        for (positions, indices, material) in prims {
+        for (positions, normals, indices, material) in prims {
             let bytes: Vec<u8> = positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
             let v = self.view(&bytes);
             let lo = (0..3).map(|k| positions.iter().map(|p| p[k]).fold(f32::INFINITY, f32::min)).collect::<Vec<_>>();
             let hi = (0..3).map(|k| positions.iter().map(|p| p[k]).fold(f32::NEG_INFINITY, f32::max)).collect::<Vec<_>>();
             self.accessors.push(json!({"bufferView": v, "componentType": 5126, "count": positions.len(), "type": "VEC3", "min": lo, "max": hi}));
             let pa = self.accessors.len() - 1;
+            let mut attrs = json!({"POSITION": pa});
+            if let Some(norms) = normals {
+                let bytes: Vec<u8> = norms.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                let nv = self.view(&bytes);
+                self.accessors.push(json!({"bufferView": nv, "componentType": 5126, "count": norms.len(), "type": "VEC3"}));
+                attrs["NORMAL"] = json!(self.accessors.len() - 1);
+            }
             let bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
             let v = self.view(&bytes);
             self.accessors.push(json!({"bufferView": v, "componentType": 5123, "count": indices.len(), "type": "SCALAR"}));
-            let mut p = json!({"attributes": {"POSITION": pa}, "indices": self.accessors.len() - 1});
+            let mut p = json!({"attributes": attrs, "indices": self.accessors.len() - 1});
             if let Some(m) = material {
                 p["material"] = json!(m);
             }
@@ -616,6 +629,257 @@ fn component_key_budget_refuses_incomplete_keys() {
     let error = reader.key(root, &scale(1.0), 0).unwrap_err();
     assert!(error.to_string().contains("component key work limit"));
     assert_eq!(reader.key_work, MAX_KEY_WORK);
+}
+
+fn corner_normals(m: &MeshData) -> Vec<Vec3> {
+    m.corner_normals.as_chunks::<3>().0.iter().map(|n| Vec3::new(n[0], n[1], n[2])).collect()
+}
+
+fn vec_close(a: Vec3, b: Vec3) -> bool {
+    (a.x - b.x).abs() < 1e-5 && (a.y - b.y).abs() < 1e-5 && (a.z - b.z).abs() < 1e-5
+}
+
+fn unit_f32(x: f32, y: f32, z: f32) -> [f32; 3] {
+    let len = (x * x + y * y + z * z).sqrt();
+    [x / len, y / len, z / len]
+}
+
+fn assert_normals_valid(m: &MeshData) {
+    assert_eq!(m.corner_normals.len(), m.triangles.len() * 3);
+    for n in corner_normals(m) {
+        assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite(), "non-finite normal {n:?}");
+        let len = n.dot(n).sqrt();
+        assert!((len - 1.0).abs() < 1e-9, "non-unit normal {n:?} (len {len})");
+    }
+}
+
+#[test]
+fn authored_normals_are_preserved_and_unannotated_meshes_stay_empty() {
+    // Null control: without NORMAL, corner_normals stays empty.
+    let mut plain = Fixture::default();
+    let m = plain.cube_mesh("Cube", 0.01);
+    let n = plain.node(json!({"mesh": m}));
+    plain.roots = vec![n];
+    let g = read(&plain.glb()).unwrap();
+    assert!(meshes(&g)[0].corner_normals.is_empty());
+
+    // With NORMAL (and an unused leading vertex to verify compaction keeps normals aligned):
+    let mut f = Fixture::default();
+    let positions = [[9.0, 9.0, 9.0], [0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]];
+    let n0 = unit_f32(0.2, 0.1, 1.0);
+    let n1 = unit_f32(-0.3, 0.2, 1.0);
+    let n2 = unit_f32(0.1, -0.4, 1.0);
+    let normals = [[1.0, 0.0, 0.0], n0, n1, n2];
+    let m = f.mesh_with_normals("Smooth", &[(&positions, Some(&normals), &[1, 2, 3], None)]);
+    let node = f.node(json!({"mesh": m}));
+    f.roots = vec![node];
+    let g = read(&f.glb()).unwrap();
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+    let mesh = &meshes(&g)[0];
+    assert_normals_valid(mesh);
+    let got = corner_normals(mesh);
+    let want = [n0, n1, n2].map(|v| Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2])));
+    for (a, b) in got.iter().zip(want) {
+        assert!(vec_close(*a, b), "got {a:?}, want {b:?}");
+    }
+}
+
+#[test]
+fn authored_normals_transform_by_cofactor_under_non_uniform_scale() {
+    let mut f = Fixture::default();
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let positions = [[0.0, 0.01, 0.0], [0.01, 0.0, 0.0], [0.01, 0.0, 0.01], [0.0, 0.01, 0.01]];
+    let normals = [[inv_sqrt2, inv_sqrt2, 0.0]; 4];
+    let m = f.mesh_with_normals("Slanted", &[(&positions, Some(&normals), &[0, 1, 2, 0, 2, 3], None)]);
+    let node = f.node(json!({"mesh": m, "scale": [2.0, 1.0, 1.0]}));
+    f.roots = vec![node];
+    let g = read(&f.glb()).unwrap();
+    let mesh = &meshes(&g)[0];
+    assert_normals_valid(mesh);
+    let baked_tangent = Vec3::new(20.0, -10.0, 0.0);
+    let expected = Vec3::new(1.0 / 5.0_f64.sqrt(), 2.0 / 5.0_f64.sqrt(), 0.0);
+    for n in corner_normals(mesh) {
+        assert!(n.dot(baked_tangent).abs() < 1e-6, "normal {n:?} not orthogonal to tangent");
+        assert!(vec_close(n, expected), "got {n:?}, want {expected:?}");
+    }
+}
+
+#[test]
+fn authored_normals_flip_corners_and_orientation_under_mirror() {
+    let positions = [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]];
+    let n0 = unit_f32(0.2, 0.1, 1.0);
+    let n1 = unit_f32(-0.3, 0.2, 1.0);
+    let n2 = unit_f32(0.1, -0.4, 1.0);
+    let normals = [n0, n1, n2];
+    let to_vec = |v: [f32; 3]| Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+
+    let cases: [([f32; 3], fn(Vec3) -> Vec3); 2] =
+        [([-1.0, 1.0, 1.0], |v| Vec3::new(-v.x, v.y, v.z)), ([1.0, 1.0, -1.0], |v| Vec3::new(v.x, v.y, -v.z))];
+    for (mirror, flip_vec) in cases {
+        let mut f = Fixture::default();
+        let m = f.mesh_with_normals("Mirrored", &[(&positions, Some(&normals), &[0, 1, 2], None)]);
+        let node = f.node(json!({"mesh": m, "scale": mirror}));
+        f.roots = vec![node];
+        let g = read(&f.glb()).unwrap();
+        let mesh = &meshes(&g)[0];
+        assert_normals_valid(mesh);
+        let got = corner_normals(mesh);
+        // Under a mirror, triangle indices swap [t[0], t[2], t[1]], so corner normals must match
+        // vertices [0, 2, 1] in that swapped order.
+        let want = [flip_vec(to_vec(n0)), flip_vec(to_vec(n2)), flip_vec(to_vec(n1))];
+        for (a, b) in got.iter().zip(want) {
+            assert!(vec_close(*a, b), "mirror {mirror:?}: got {a:?}, want {b:?}");
+        }
+        let p = |k: usize| {
+            let i = mesh.triangles[k] as usize * 3;
+            Vec3::new(mesh.positions[i], mesh.positions[i + 1], mesh.positions[i + 2])
+        };
+        let geom_normal = (p(1) - p(0)).cross(p(2) - p(0));
+        for n in got {
+            assert!(n.dot(geom_normal) > 0.0, "mirror {mirror:?}: normal {n:?} opposes geometric normal {geom_normal:?}");
+        }
+    }
+}
+
+#[test]
+fn normal_matrix_handles_extreme_scales_and_invalid_inputs() {
+    let normal_matrix =
+        |m: &Mat| cad_geom::affine::normal_matrix([[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]]);
+    let diag = |sx: f64, sy: f64, sz: f64| [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, sz, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+    // Extreme aspect ratio: per-column scaling avoids underflow on the large-scale axis.
+    let nm_aspect = normal_matrix(&diag(1e200, 1.0, 1.0));
+    assert!(vec_close(transform_normal(&nm_aspect, Vec3::X).unwrap(), Vec3::X));
+    assert!(vec_close(transform_normal(&nm_aspect, Vec3::Y).unwrap(), Vec3::Y));
+
+    // Rotated huge scale: per-column scaling avoids inf - inf = NaN in determinant/cofactors.
+    let rot_huge = [[0.0, 1e200, 0.0, 0.0], [-1e200, 0.0, 0.0, 0.0], [0.0, 0.0, 1e200, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let nm_rot = normal_matrix(&rot_huge);
+    assert!(vec_close(transform_normal(&nm_rot, Vec3::X).unwrap(), Vec3::Y));
+
+    // Tiny mirrored scale: avoids det3 underflow to 0.0.
+    let nm_tiny_mirror = normal_matrix(&diag(-1e-110, 1e-110, 1e-110));
+    assert!(vec_close(transform_normal(&nm_tiny_mirror, Vec3::X).unwrap(), Vec3::new(-1.0, 0.0, 0.0)));
+    assert!(vec_close(transform_normal(&nm_tiny_mirror, Vec3::Z).unwrap(), Vec3::Z));
+
+    // Singular and non-finite transforms or normals return None.
+    let nm_singular = normal_matrix(&diag(0.0, 1.0, 1.0));
+    assert!(transform_normal(&nm_singular, Vec3::Z).is_none());
+    let nm_nan = normal_matrix(&diag(f64::NAN, 1.0, 1.0));
+    assert!(transform_normal(&nm_nan, Vec3::Z).is_none());
+    let nm_id = normal_matrix(&diag(1.0, 1.0, 1.0));
+    assert!(transform_normal(&nm_id, Vec3::ZERO).is_none());
+    assert!(transform_normal(&nm_id, Vec3::new(f64::NAN, 1.0, 0.0)).is_none());
+    assert!(transform_normal(&nm_id, Vec3::new(f64::INFINITY, 0.0, 0.0)).is_none());
+}
+
+#[test]
+fn mixed_normal_and_unannotated_primitives_backfill_and_recover_zero_normals() {
+    let p_a = [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]];
+    let tilted = unit_f32(0.0, 0.3, 1.0);
+    // Vertex 0 intentionally has a zero normal to verify face-normal fallback.
+    let n_a = [[0.0, 0.0, 0.0], tilted, tilted];
+    let p_b = [[0.02, 0.0, 0.0], [0.03, 0.0, 0.0], [0.02, 0.01, 0.0]];
+    let tilted_v = Vec3::new(f64::from(tilted[0]), f64::from(tilted[1]), f64::from(tilted[2]));
+
+    // Both orders: annotated first then plain, and plain first then annotated.
+    for plain_first in [false, true] {
+        let mut f = Fixture::default();
+        let prims = if plain_first {
+            vec![(&p_b[..], None, &[0u16, 1, 2][..], None), (&p_a[..], Some(&n_a[..]), &[0u16, 1, 2][..], None)]
+        } else {
+            vec![(&p_a[..], Some(&n_a[..]), &[0u16, 1, 2][..], None), (&p_b[..], None, &[0u16, 1, 2][..], None)]
+        };
+        let m = f.mesh_with_normals("Mixed", &prims);
+        let node = f.node(json!({"mesh": m}));
+        f.roots = vec![node];
+        let g = read(&f.glb()).unwrap();
+        assert!(g.feature.warnings.is_empty(), "plain_first={plain_first}: {:?}", g.feature.warnings);
+        let mesh = &meshes(&g)[0];
+        assert_normals_valid(mesh);
+        let got = corner_normals(mesh);
+        let (a_slice, b_slice) = if plain_first { (&got[3..6], &got[0..3]) } else { (&got[0..3], &got[3..6]) };
+        // Zero normal on vertex 0 of prim A falls back to +Z face normal; vertices 1 and 2 keep authored normal.
+        assert!(vec_close(a_slice[0], Vec3::Z), "plain_first={plain_first}: {:?}", a_slice[0]);
+        assert!(vec_close(a_slice[1], tilted_v), "plain_first={plain_first}: {:?}", a_slice[1]);
+        assert!(vec_close(a_slice[2], tilted_v), "plain_first={plain_first}: {:?}", a_slice[2]);
+        // Unannotated prim B receives +Z face normal on all 3 corners.
+        for n in b_slice {
+            assert!(vec_close(*n, Vec3::Z), "plain_first={plain_first}: {n:?}");
+        }
+    }
+}
+
+#[test]
+fn flatten_rotates_authored_normals_to_world_frame() {
+    let mut f = Fixture::default();
+    let positions = [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]];
+    let normals = [[1.0, 0.0, 0.0]; 3];
+    let m = f.mesh_with_normals("Tri", &[(&positions, Some(&normals), &[0, 1, 2], None)]);
+    let q = std::f32::consts::FRAC_1_SQRT_2;
+    let rot_node = f.node(json!({"name": "Rot", "mesh": m, "rotation": [0.0, 0.0, q, q]}));
+    let other_node = f.node(json!({"name": "Other", "mesh": m, "translation": [0.05, 0.0, 0.0]}));
+    f.roots = vec![rot_node, other_node];
+    let mut g = read(&f.glb()).unwrap();
+    g.flatten();
+    let mesh = &meshes(&g)[0];
+    assert_normals_valid(mesh);
+    for n in corner_normals(mesh) {
+        assert!(vec_close(n, Vec3::Y), "got {n:?}, want +Y");
+    }
+}
+
+#[test]
+fn invalid_and_mismatched_normals_fall_back_without_panicking() {
+    let positions = [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]];
+
+    // Mismatched NORMAL count (2 normals for 3 vertices): falls back to flat shading instead of dropping the mesh.
+    let mut f = Fixture::default();
+    let normals = [[0.0, 0.0, 1.0]; 2];
+    let m = f.mesh_with_normals("BadCount", &[(&positions, Some(&normals), &[0, 1, 2], None)]);
+    f.roots = vec![f.node(json!({"mesh": m}))];
+    let glb = f.glb();
+    assert_no_panic(&glb, "mismatched NORMAL count");
+    let mut g = read(&glb).unwrap();
+    g.flatten();
+    assert_eq!(meshes(&g).len(), 1);
+    assert!(meshes(&g)[0].corner_normals.is_empty());
+
+    // Huge mismatched NORMAL count on a 3-vertex mesh: skipped before decoding and imported flat.
+    let mut j = f.json(None);
+    j["accessors"][1]["count"] = json!(20_000_000);
+    let huge_glb = glb_container(j.to_string().as_bytes(), &f.bin);
+    assert_no_panic(&huge_glb, "huge mismatched NORMAL count");
+    let mut g_huge = read(&huge_glb).unwrap();
+    g_huge.flatten();
+    assert_eq!(meshes(&g_huge).len(), 1);
+    assert!(meshes(&g_huge)[0].corner_normals.is_empty());
+
+    // Non-finite NORMAL value (NaN): falls back to face normals cleanly without dropping the mesh.
+    let mut f_nan = Fixture::default();
+    let nan_normals = [[f32::NAN, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+    let m = f_nan.mesh_with_normals("NanNormals", &[(&positions, Some(&nan_normals), &[0, 1, 2], None)]);
+    f_nan.roots = vec![f_nan.node(json!({"mesh": m}))];
+    let nan_glb = f_nan.glb();
+    assert_no_panic(&nan_glb, "NaN NORMAL");
+    let mut g_nan = read(&nan_glb).unwrap();
+    g_nan.flatten();
+    assert_eq!(meshes(&g_nan).len(), 1);
+    assert!(meshes(&g_nan)[0].corner_normals.is_empty());
+
+    // Unreadable NORMAL accessor (wrong shape: SCALAR instead of VEC3): falls back to face normals instead of dropping geometry.
+    let mut f_scalar = Fixture::default();
+    let valid_normals = [[0.0, 0.0, 1.0]; 3];
+    let m = f_scalar.mesh_with_normals("ScalarNormals", &[(&positions, Some(&valid_normals), &[0, 1, 2], None)]);
+    f_scalar.roots = vec![f_scalar.node(json!({"mesh": m}))];
+    let mut j_scalar = f_scalar.json(None);
+    j_scalar["accessors"][1]["type"] = json!("SCALAR");
+    let scalar_glb = glb_container(j_scalar.to_string().as_bytes(), &f_scalar.bin);
+    assert_no_panic(&scalar_glb, "SCALAR NORMAL fallback");
+    let mut g_scalar = read(&scalar_glb).unwrap();
+    g_scalar.flatten();
+    assert_eq!(meshes(&g_scalar).len(), 1);
+    assert!(meshes(&g_scalar)[0].corner_normals.is_empty());
 }
 
 #[test]
