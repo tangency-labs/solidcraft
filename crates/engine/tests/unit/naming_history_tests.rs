@@ -3975,3 +3975,28 @@ fn a_round_two_storeys_above_a_projected_rim_keeps_its_edge_when_the_rim_moves()
         assert!((is - want).abs() < 1e-6 * want, "{from} mm to {to} mm: {is} mm³, {want} mm³ when built at {to} mm");
     }
 }
+
+/// #26530: designs the 0.74.0 release CLI saved (without their caches). In one the round was picked on
+/// the outline's first pieces, and it keeps its edge when the rim moves now. In the other the rim had
+/// moved from 4 to 3.9 mm, the round was lost and picked again on the new pieces, which only the
+/// rebuild knows: those keep the ids they had there, so it still opens as it was saved.
+#[test]
+fn a_design_saved_by_0_74_0_keeps_a_round_picked_before_or_after_its_projected_rim_moved() {
+    let open = |file: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        s
+    };
+    let mut s = open("round-over-projected-rim-0.74.0.sc");
+    assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s1|F5:top"]);
+    assert_boss_as_built_at(&s, 4.0, "opened");
+    for rim in [3.9, 3.0, 4.0] {
+        run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": rim}}));
+        assert_boss_as_built_at(&s, rim, &format!("opened, then {rim} mm"));
+    }
+    let s = open("round-over-moved-projected-rim-0.74.0.sc");
+    assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s3|F5:top"], "premise: a piece the saved sketch does not hold");
+    assert_boss_as_built_at(&s, 3.9, "picked again, opened");
+}
