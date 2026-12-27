@@ -401,6 +401,29 @@ impl SpaceBezier {
         r
     }
 
+    /// The span carried on past its ends by `before` mm at its start and `after` mm at its end,
+    /// along its own curve: the same rational polynomial over a wider parameter range (the length
+    /// added is that to first order). `None` where either end would take more than the span's
+    /// own parameter range again (but for rounding), or the longer span has no positive weights.
+    pub fn extended(&self, before: f64, after: f64) -> Option<SpaceBezier> {
+        let range = |mm: f64, at: f64| {
+            if mm <= 0.0 {
+                return Some(0.0);
+            }
+            let t = mm / len(self.derivative(at)?);
+            (t <= 1.0 + 1e-9).then_some(t)
+        };
+        let (a, b) = (range(before, 0.0)?, range(after, 1.0)?);
+        let mut ctrl = self.ctrl().to_vec();
+        if b > 0.0 {
+            ctrl = split(&ctrl, 1.0 + b).0;
+        }
+        if a > 0.0 {
+            ctrl = split(&ctrl, -a / (1.0 + b)).1;
+        }
+        SpaceBezier::new(&ctrl)
+    }
+
     /// The span carried by the affine map `f` of points (weights kept: an affine image of a
     /// rational Bézier is the Bézier of the images of its control points).
     pub fn mapped(&self, f: impl Fn(Vec3) -> Vec3) -> Option<SpaceBezier> {
@@ -472,10 +495,8 @@ impl SpaceBezier {
         Some((self.point(x)?, normalized(self.derivative(x)?)?))
     }
 
-    /// Points along the span, without its start, every chord within `tol` of it (by the bound
-    /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
-    /// span's homogeneous bound over its smallest weight).
-    pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
+    /// Number of uniform chord steps along the span that keep every chord within `tol` of it.
+    pub fn polyline_steps(&self, tol: f64) -> usize {
         let c = self.ctrl();
         let n = self.degree() as f64;
         let wmin = c
@@ -496,7 +517,14 @@ impl SpaceBezier {
             * n
             * (n - 1.0).max(1.0)
             / wmin;
-        let k = ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512);
+        ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512)
+    }
+
+    /// Points along the span, without its start, every chord within `tol` of it (by the bound
+    /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
+    /// span's homogeneous bound over its smallest weight).
+    pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
+        let k = self.polyline_steps(tol);
         (1..=k)
             .filter_map(|i| self.point(i as f64 / k as f64))
             .collect()
