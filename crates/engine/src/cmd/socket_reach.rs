@@ -139,7 +139,8 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         let from = match solidcraft_kernel::levels_along_direction(&shared, origin, direction) {
             Ok([near, _]) => near.clamp(0.0, length),
             Err(e) => {
-                unchecked.push(Unchecked { body: b.name.clone(), reason: format!("it blocks the socket, but how far along could not be measured: {e}") });
+                unchecked
+                    .push(Unchecked { body: b.name.clone(), reason: format!("it blocks the socket, but how far along could not be measured: {e}") });
                 continue;
             }
         };
