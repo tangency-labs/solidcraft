@@ -207,7 +207,7 @@ fn shells(
                 .collect()
         })
         .collect();
-    join_the_rest(k, &mut sets, &round_edges)?;
+    join_the_rest(k, &mut sets, &round_edges, &twins)?;
     let whole = twins.iter().all(|&[x, y]| sets.root(x) != sets.root(y))
         && round_edges
             .iter()
@@ -861,8 +861,14 @@ fn lacking(sets: &Sets, round: &[usize]) -> BTreeSet<usize> {
 
 /// Joins what the material round the edges left open, given the faces round each place where free
 /// edges lie on each other: where two sets lack a face at one place, they are one shell; where
-/// more do, as where walls of different sizes lie on each other, [`join_what_is_lacking`].
-fn join_the_rest(k: &Kernel, sets: &mut Sets, round_edges: &[Vec<usize>]) -> Result<()> {
+/// more do, as where walls of different sizes lie on each other, [`join_what_is_lacking`], and
+/// where that finds nothing, [`share_a_pair`] of `twins`.
+fn join_the_rest(
+    k: &Kernel,
+    sets: &mut Sets,
+    round_edges: &[Vec<usize>],
+    twins: &[[usize; 2]],
+) -> Result<()> {
     loop {
         let mut moved = true;
         while moved {
@@ -876,7 +882,7 @@ fn join_the_rest(k: &Kernel, sets: &mut Sets, round_edges: &[Vec<usize>]) -> Res
                 }
             }
         }
-        if !join_what_is_lacking(sets, round_edges) {
+        if !join_what_is_lacking(sets, round_edges) && !share_a_pair(sets, twins, round_edges) {
             return Ok(());
         }
     }
@@ -907,6 +913,40 @@ fn join_what_is_lacking(sets: &mut Sets, round_edges: &[Vec<usize>]) -> bool {
         sets.join(solid, other);
     }
     found.is_some()
+}
+
+/// Gives one face of a pair of `twins` to one of the two sets that lack a face where the two lie, and
+/// says whether it found such a pair. The other face is then the other set's.
+///
+/// So it is round a box on the floor of a cavity: the floor and the box's underside are one wall, but
+/// the walls beside them are of different heights, and nothing at the edge says which goes where.
+/// Which face of a pair a set gets changes nothing while neither is joined to another face yet: the
+/// two are the same wall. Of a pair with one face joined already, the faces decide alone.
+fn share_a_pair(sets: &mut Sets, twins: &[[usize; 2]], round_edges: &[Vec<usize>]) -> bool {
+    let mut size: BTreeMap<usize, usize> = BTreeMap::new();
+    for face in 0..sets.0.len() {
+        *size.entry(sets.root(face)).or_default() += 1;
+    }
+    let alone = |sets: &Sets, face: usize| size.get(&sets.root(face)) == Some(&1);
+    let mut free: BTreeMap<usize, usize> = BTreeMap::new();
+    for &[x, y] in twins {
+        if alone(sets, x) && alone(sets, y) {
+            free.insert(x, y);
+        }
+    }
+    for round in round_edges {
+        let lack = lacking(sets, round);
+        for x in lack.iter().filter(|_| lack.len() == 4) {
+            let Some(y) = free.get(x).filter(|y| lack.contains(y)) else {
+                continue;
+            };
+            if let Some(&other) = lack.iter().find(|o| *o != x && *o != y) {
+                sets.join(*x, other);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1028,13 +1068,18 @@ mod tests {
         assert!(!piece(300.0, 60.0).overlaps(&piece(0.0, 90.0)));
     }
 
-    /// The parts `join_the_rest` gives `n` faces with the pairs `linked` joined before, by the
-    /// faces of each.
-    fn parts(n: usize, round: &[&[usize]], linked: &[[usize; 2]]) -> Vec<Vec<usize>> {
+    /// The parts `join_the_rest` gives `n` faces with the pairs `linked` joined before and the
+    /// pairs `twins` on each other, by the faces of each.
+    fn parts(
+        n: usize,
+        round: &[&[usize]],
+        linked: &[[usize; 2]],
+        twins: &[[usize; 2]],
+    ) -> Vec<Vec<usize>> {
         let mut sets = Sets::new(n);
         linked.iter().for_each(|&[x, y]| sets.join(x, y));
         let round: Vec<Vec<usize>> = round.iter().map(|r| r.to_vec()).collect();
-        join_the_rest(&Kernel::default(), &mut sets, &round).unwrap();
+        join_the_rest(&Kernel::default(), &mut sets, &round, twins).unwrap();
         let mut lists: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for i in 0..n {
             lists.entry(sets.root(i)).or_default().push(i);
@@ -1077,7 +1122,7 @@ mod tests {
             &[7, 10, 16, 13],
             &[8, 10, 16, 14],
         ];
-        let parts = parts(18, &round, &[[7, 10], [13, 16]]);
+        let parts = parts(18, &round, &[[7, 10], [13, 16]], &[]);
         let boxes = [
             (0..6).collect(),
             (6..12).collect(),
@@ -1090,8 +1135,35 @@ mod tests {
     /// so nothing is guessed.
     #[test]
     fn faces_that_fit_more_than_one_other_are_not_guessed() {
-        let parts = parts(4, &[&[0, 1, 2, 3]], &[]);
+        let parts = parts(4, &[&[0, 1, 2, 3]], &[], &[]);
         assert_eq!(parts.len(), 4, "{parts:?}");
+    }
+
+    /// A box on the floor of a cavity and lower than it: the cavity's walls 0 to 3, its floor 4 and
+    /// its ceiling 5, the box's sides 6 to 9, its underside 10 and its top 11. The floor and the
+    /// underside are one wall. Each of the two solids gets one of them, and the same one at every
+    /// edge (#40899). Fails without the choice: the floor and the underside stay alone.
+    #[test]
+    fn a_box_on_the_floor_of_a_cavity_shares_the_pair_with_it() {
+        let mut round: Vec<Vec<usize>> = Vec::new();
+        for i in 0..4 {
+            let next = (i + 1) % 4;
+            round.extend([
+                vec![i, 4, 6 + i, 10],
+                vec![i, next],
+                vec![i, 5],
+                vec![6 + i, 6 + next],
+                vec![6 + i, 11],
+            ]);
+        }
+        let round: Vec<&[usize]> = round.iter().map(Vec::as_slice).collect();
+        assert_eq!(parts(12, &round, &[], &[]).len(), 4);
+        let shared = parts(12, &round, &[], &[[4, 10]]);
+        let sizes: Vec<usize> = shared.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [6, 6], "{shared:?}");
+        for part in &shared {
+            assert_ne!(part.contains(&4), part.contains(&10), "{shared:?}");
+        }
     }
 
     /// Edges far apart whose centres are all at one place along the line they are sorted on, as
