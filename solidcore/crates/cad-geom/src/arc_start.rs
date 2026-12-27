@@ -6,7 +6,7 @@ use cad_values::Vec2;
 use crate::vec_geom::Vec2Geom;
 
 /// How far to the side a way off the end may go, for each unit ahead, and still mean the tangent
-/// start: the tangent of the largest angle that does. 1 is 45 degrees; 60 would be 3f64.sqrt().
+/// start: the tangent of the largest angle that does. 1 is 45 degrees; 60 would be `3f64.sqrt()`.
 const SIDE_PER_AHEAD: f64 = 1.0;
 
 /// How an arc starts at the end of a curve, against the direction the curve arrives there in.

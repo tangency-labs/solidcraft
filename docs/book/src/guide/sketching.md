@@ -187,16 +187,16 @@ right-click or Esc ends the chain as usual.
 To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
 Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
 a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
-Moving on straight ahead makes the arc tangent to the line; moving off to one side makes it leave
-the line square, on that side, with a Perpendicular constraint. The choice holds however far you
-go on. To choose again, move back onto the point and leave it another way. If the pointer has not
+Moving on straight ahead, or up to 45 degrees to either side of that, makes the arc tangent to the
+line. Moving off further to one side, or backwards, makes it leave the line square, on that side,
+with a Perpendicular constraint. The choice holds however far you go on. To choose again, move back onto the point and leave it another way. If the pointer has not
 been on the point since you chose Arc, the preview changes with the side the pointer is on, and a
 click draws the arc it shows. Click where the arc ends.
 
 The tool then goes on with arcs until you choose **Line** in the Draw row. An arc that follows an
 arc is always tangent to it. Turning the option off also goes back to lines. Undo takes back one arc
 and stays on arcs. Esc, a right-click or a click on the chain's first point ends the chain, and the
-next chain starts with lines. To switch without the palette, give **Switch Line and Arc** a key in
+next chain starts with lines. While you drag an arc, Esc only drops that arc, and the chain goes on. To switch without the palette, give **Switch Line and Arc** a key in
 File › Keyboard Shortcuts: a function key, or a combination with Ctrl/Cmd or Alt/Option. A single
 character is typed into the value box beside the pointer instead.
 

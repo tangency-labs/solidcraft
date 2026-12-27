@@ -229,15 +229,16 @@ fn choose_next(app: &mut SolveApp, arc: Option<bool>) -> bool {
         return false;
     }
     let arcs = app.tool.as_ref().is_some_and(in_arc_mode);
-    if arc == Some(arcs) {
-        return false;
+    let switched = arc != Some(arcs);
+    if switched {
+        switch(app);
     }
-    switch(app);
+    // Arcs a rest or a drag began stay too, once asked for.
     if let Some(t) = app.tool.as_mut() {
         t.chain.back_to_lines = false;
-        t.chain.asked = !arcs;
+        t.chain.asked = arc.unwrap_or(!arcs);
     }
-    true
+    switched
 }
 
 /// The pointer is at `p`: going from the last point to off it chooses how the next arc starts,

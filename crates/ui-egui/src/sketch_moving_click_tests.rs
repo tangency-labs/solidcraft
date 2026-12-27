@@ -1258,6 +1258,24 @@ fn the_segment_kind_reply_says_whether_it_switched() {
     assert_eq!(h.app.run("sketch.line.segment_kind", json!({})).unwrap(), json!({"switched": false}));
 }
 
+/// Arcs that a rest on the point began are kept once the command asks for arcs, though it switches
+/// nothing: the next rest doesn't go back to lines.
+#[test]
+fn arcs_a_rest_began_stay_once_the_command_asks_for_them() {
+    for ask in [false, true] {
+        let mut h = chain_with_a_line(true);
+        h.app.preferences.line_arc_by_direction = true;
+        leave_and_rest(&mut h, [0.0, 0.0], REST);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+        if ask {
+            let reply = h.app.run("sketch.line.segment_kind", json!({"kind": "arc"})).unwrap();
+            assert_eq!(reply, json!({"kind": "arc", "switched": false}));
+        }
+        leave_and_rest(&mut h, [0.0, 0.0], REST);
+        assert_eq!(tool(&h), Some(if ask { "sketch.arc.tangent" } else { "sketch.line" }), "asked: {ask}");
+    }
+}
+
 /// With the option off, or no segment to go on from, the command says so and switches nothing.
 #[test]
 fn the_segment_kind_command_needs_the_option_and_a_segment() {
