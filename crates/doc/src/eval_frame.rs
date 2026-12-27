@@ -174,11 +174,12 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let stand_off = |m: usize, x: usize, own: Option<f64>| if in_line(&segments, &boxes, x, m) { own.unwrap_or(gap) } else { 0.0 };
     let passing: Passing =
         cutting.into_iter().flat_map(|p| &p.passing).filter_map(|&(m, x, own)| Some(((line_id(m)?, line_id(x)?), stand_off(m, x, own)))).collect();
-    // The members a copy keeps a name for: every piece crossings may make, those of a tube left whole too.
-    let every: Vec<String> = if f.body_names.is_empty() || passing.is_empty() {
+    // The members a copy keeps a name for, each with its line: every piece crossings may make, those of a tube left
+    // whole too.
+    let every: Vec<(String, String)> = if f.body_names.is_empty() || passing.is_empty() {
         Vec::new()
     } else {
-        frame_layout::pieces(&segments, &planes, &drawn, corners).into_iter().map(|p| p.id).collect()
+        frame_layout::pieces(&segments, &planes, &drawn, corners).into_iter().filter_map(|p| Some((line_id(p.parent)?, p.id))).collect()
     };
     let (segments, planes, drawn) = pieced(segments, planes, drawn, cutting)?;
     let crossed = cutting.map(cut_pieces).unwrap_or_default();
@@ -405,8 +406,15 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             };
             let later =
                 later.into_iter().map(|(by, t)| (piece_id(member, by, &lines, &earlier_ids), t, pieces.next().unwrap_or([EndCut::Square; 2])));
-            for (id, t, ends) in first.into_iter().chain(later) {
-                if let Some(skip) = every.get(passed..).and_then(|e| e.iter().position(|e| *e == id)) {
+            let pieces: Vec<_> = first.into_iter().chain(later).collect();
+            let ids: Vec<String> = pieces.iter().map(|p| p.0.clone()).collect();
+            let line = lines.get(m).map_or("", String::as_str);
+            for (n, (id, t, ends)) in pieces.into_iter().enumerate() {
+                // Its own name, or, cut by another tube than the lines say, the next free one of its line.
+                let rest = every.get(passed..).unwrap_or_default();
+                let still = ids.get(n + 1..).unwrap_or_default();
+                let free = || rest.iter().position(|(l, e)| l == line && !still.contains(e));
+                if let Some(skip) = rest.iter().position(|(_, e)| *e == id).or_else(free) {
                     left_out.extend(copy_offset + k..copy_offset + k + skip);
                     k += skip;
                     passed += skip + 1;
@@ -892,18 +900,12 @@ fn corner_ends(
         add_corner(&mut out, c, kind.flips(), cuts, segments, regions, placed, gap)?;
     }
     // None leaves every point as it is. No override names a point of three or more ends (Auto's alone).
-    let (crowded, fits) = if finish.0.is_none() { (Vec::new(), Vec::new()) } else { stage_fits(segments, planes, drawn, crossing) };
+    let (crowded, mut fits) = if finish.0.is_none() { (Vec::new(), Vec::new()) } else { stage_fits(segments, planes, drawn, crossing) };
     for c in &crowded {
         let cuts = frame_corners::corner_cuts(finish.0, finish.1, finish.2, c, segments, &length, placed, regions, sketch_x, drawn)?;
         add_corner(&mut out, c, finish.0.flips(), cuts, segments, regions, placed, finish.2)?;
     }
-    for f in &fits {
-        if let Some(e) = out.0.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start)))
-            && e.is_none()
-        {
-            *e = Some((None, fit_reach(segments, regions, placed, f), false, true));
-        }
-    }
+    build_fitted_ends(segments, regions, placed, &mut fits, &mut out.0);
     Ok((out, fits))
 }
 
@@ -1831,8 +1833,15 @@ fn along(plane: Plane, regions: &[Region2], d: Vec3) -> (Plane, Cow<'_, [Region2
 /// leaves the end reaching across their open side to the face beyond, not stopping at their lines. A tube's or a bar's
 /// fit fills its whole side, so their ends (and their faces' names) stay as they were, built to the line's end, unless
 /// the middle of a member they fit against is offset past it (#42185): then out to its far side too, or where it covers
-/// only part of theirs, to its near side, as a butt ends.
-fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dyn Fn(usize, Vec3) -> Plane, f: &Fit) -> f64 {
+/// only part of theirs, or they pass its end in part, to its near side, as a butt ends; not at all where they miss it.
+/// `ends`: how far the others are built past their lines so far.
+fn fit_reach(
+    segments: &[(String, Vec3, Vec3)],
+    regions: &[Region2],
+    placed: &dyn Fn(usize, Vec3) -> Plane,
+    f: &Fit,
+    ends: &[[Option<CutEnd>; 2]],
+) -> f64 {
     let open = frame_multi_trim::is_open(regions);
     let Some((_, a, b)) = segments.get(f.member) else { return 0.0 };
     let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
@@ -1859,13 +1868,18 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
                     let out = |p: Vec3, t: Vec3| solidcraft_kernel::planar::reach_through_box(p, t, &[], r);
                     // Whether it covers the member's whole side; none where they pass beside each other.
                     let covered = cad_geom::passing::covers_side((toward, sections.as_flattened()), (*d - *c, &r), tol);
-                    // How far back from the end its near side lies: less than none where it lies past the end.
-                    let back = out(end, -toward);
-                    if !open && out(end, toward)? - back? <= tol {
+                    // Whether its middle lies past the end, and whether the end, built on, runs into it there.
+                    let past = out(end, toward).zip(out(end, -toward)).is_some_and(|(on, back)| on - back > tol);
+                    let built = |k: usize| ends.get(t).and_then(|e| e.get(k)).copied().flatten().map_or(0.0, |e| e.1);
+                    let met = cad_geom::passing::runs_into((sections.as_flattened(), toward), (*c, *d), &r, (built(0), built(1)), tol);
+                    if !open && (!past || met.is_none()) {
                         return None;
                     }
-                    if open || covered? {
-                        solidcraft_kernel::planar::reach_through_box(end, toward, &sections, r)
+                    if open || (covered? && met == Some(true)) {
+                        let through = solidcraft_kernel::planar::reach_through_box(end, toward, &sections, r)?;
+                        // Never more than the member's own length, but to one offset from its line: a far side that far
+                        // off is no joint this end makes.
+                        Some(if past && met == Some(true) { through } else { through.min(length) })
                     } else {
                         sections.as_flattened().iter().filter_map(|&p| out(p, -toward)).map(|back| -back).reduce(f64::max)
                     }
@@ -1873,16 +1887,72 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
                 .reduce(f64::max)
         })
         .fold(0.0, f64::max);
-    // Never more than the member's own length, or how far a member it fits against stands off its line: a far side
-    // farther off is no joint this end makes.
-    let off = |k: &usize| {
-        let (_, c, d) = segments.get(*k)?;
-        let plane = placed(*k, *c);
-        let section: Vec<Vec3> = corners.iter().map(|q| plane.to_world(*q)).collect();
-        Some(cad_geom::passing::stands_off((*c, *d - *c), &section))
+    if reach.is_finite() { reach.max(0.0) } else { 0.0 }
+}
+
+/// Builds each end of `fits` out as far as its fit reaches ([`fit_reach`]), into `ends`; then an end at a tube offset
+/// from its line fits only to what lies on its own side of that tube ([`fit_near_side`]).
+fn build_fitted_ends(
+    segments: &[(String, Vec3, Vec3)],
+    regions: &[Region2],
+    placed: &dyn Fn(usize, Vec3) -> Plane,
+    fits: &mut [Fit],
+    ends: &mut [[Option<CutEnd>; 2]],
+) {
+    // The points an end is built on past.
+    let mut offset = Vec::new();
+    for f in fits.iter() {
+        let reach = fit_reach(segments, regions, placed, f, ends);
+        if reach > 0.0 {
+            offset.extend(segments.get(f.member).map(|(_, a, b)| if f.at_start { *a } else { *b }));
+        }
+        if let Some(e) = ends.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start)))
+            && e.is_none()
+        {
+            *e = Some((None, reach, false, true));
+        }
+    }
+    if offset.is_empty() || frame_multi_trim::is_open(regions) {
+        return;
+    }
+    for f in fits {
+        fit_near_side(segments, regions, placed, f, &offset);
+    }
+}
+
+/// Takes out of fit `f`, where it ends at one of `offset` (the points an end is built on past, to a tube offset from
+/// it), the members on the other side of the tube running through there: the two ends stop at its two sides, so what
+/// they are before they are cut there is nothing for each other to stop at (#42600).
+fn fit_near_side(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dyn Fn(usize, Vec3) -> Plane, f: &mut Fit, offset: &[Vec3]) {
+    let tol = frame_corners::CORNER_TOL;
+    let Some((_, a, b)) = segments.get(f.member) else { return };
+    let (end, own) = if f.at_start { (*a, *b - *a) } else { (*b, *a - *b) };
+    if !offset.iter().any(|p| p.dist(end) <= tol) {
+        return;
+    }
+    // Which way member k leaves this point; `None` for one that runs through it.
+    let away = |k: usize| match segments.get(k) {
+        Some((_, c, d)) if c.dist(end) <= tol => Some(*d - *c),
+        Some((_, c, d)) if d.dist(end) <= tol => Some(*c - *d),
+        _ => None,
     };
-    let cap = f.against.iter().filter_map(off).fold(length, f64::max);
-    if reach.is_finite() { reach.clamp(0.0, cap) } else { 0.0 }
+    let corners = frame_multi_trim::box_corners(regions);
+    let section = |k: usize| -> Vec<Vec3> {
+        let plane = placed(k, end);
+        corners.iter().map(|q| plane.to_world(*q)).collect()
+    };
+    let through: Vec<(usize, Vec3)> =
+        f.against.iter().filter(|&&t| away(t).is_none()).filter_map(|&t| segments.get(t).map(|(_, c, d)| (t, *d - *c))).collect();
+    let beyond = |k: usize, dir: Vec3| {
+        through.iter().any(|&(t, run)| {
+            cad_geom::passing::either_side(own, dir, run)
+                && [(f.member, own), (k, dir)]
+                    .into_iter()
+                    .all(|(m, d)| cad_geom::passing::covers_side((d, &section(m)), (run, &section(t)), tol) == Some(true))
+        })
+    };
+    let kept = f.against.iter().copied().filter(|&k| !away(k).is_some_and(|dir| beyond(k, dir))).collect();
+    f.against = kept;
 }
 
 /// Whether two fits of one end ([`fit_to_earlier`]) are taken for the same solid: the same box and volume. That proves
@@ -1986,13 +2056,7 @@ fn auto_ends(
         }
     }
     fits.sort_by_key(|f| place.get(f.member).copied().unwrap_or(usize::MAX));
-    for f in &fits {
-        if let Some(e) = out.0.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start)))
-            && e.is_none()
-        {
-            *e = Some((None, fit_reach(segments, regions, placed, f), false, true));
-        }
-    }
+    build_fitted_ends(segments, regions, placed, &mut fits, &mut out.0);
     Ok((out, fits))
 }
 
@@ -3173,9 +3237,17 @@ pub fn member_line_ids(st: &ModelState, kind: &FeatureKind) -> Result<Vec<String
     member_parts(st, kind).map(|(ids, _)| ids)
 }
 
-/// The members of the copy `f` (its bodies named by position) in the order of its bodies in `st`: [`member_line_ids`]
-/// without those it left out, a tube having passed a crossing whole. `None` when they don't pair up one to one.
+/// The members of the copy `f` (its bodies named by position) in the order of its bodies in `st`: as its build recorded
+/// them ([`ModelState::member_ends`]), else (a model saved before it did) [`member_line_ids`] without those it left out,
+/// `None` when they don't pair up one to one.
 pub fn copy_line_ids(st: &ModelState, f: &Feature) -> Result<Option<Vec<String>>> {
+    let ends = st.member_ends(f.id);
+    let recorded = |b: &ModelBody| ends.iter().find(|e| e.body == b.name.as_str()).map(|e| e.member.clone());
+    if let Some(ids) = st.bodies.iter().filter(|b| b.feature == f.id).map(recorded).collect::<Option<Vec<_>>>()
+        && !ids.is_empty()
+    {
+        return Ok(Some(ids));
+    }
     let ids = member_line_ids(st, &f.kind)?;
     // A grouped frame's are its lines alone.
     let grouped = matches!(&f.kind, FeatureKind::FrameMember { groups, .. } if !groups.is_empty());

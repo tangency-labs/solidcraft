@@ -3007,6 +3007,75 @@ fn a_crossing_cuts_a_tube_where_the_offset_tube_is() {
     }
 }
 
+/// An end reaches an offset tube only where that one is, however short or slanted its own tube is, and past the tube on
+/// the other side of it. Lengths of wall per line, in order; the offset tube lies on the far side of the others' ends.
+#[test]
+fn an_end_reaches_the_offset_tube_where_that_one_is() {
+    let a = ("a", [0.0, 0.0], [600.0, 0.0]);
+    let up = ("b", [300.0, 0.0], [300.0, 200.0]);
+    let down = ("c", [300.0, 0.0], [300.0, -300.0]);
+    type Case<'a> = (&'a str, f64, Vec<(&'a str, [f64; 2], [f64; 2])>, Vec<f64>);
+    let cases: [Case; 10] = [
+        ("past the end of the offset tube", -100.0, vec![a, ("c", [230.0, 200.0], [30.0, 0.0])], vec![600.0, 282.8]),
+        ("partly past its end", -100.0, vec![a, ("b", [10.0, 0.0], [10.0, 200.0])], vec![600.0, 280.0]),
+        ("short and slanted", -100.0, vec![a, ("b", [300.0, 0.0], [351.9615, 30.0])], vec![600.0, 220.0]),
+        ("long and slanted", -100.0, vec![a, ("b", [300.0, 0.0], [646.4102, 200.0])], vec![600.0, 560.0]),
+        ("a post on each side", -60.0, vec![a, up, down], vec![600.0, 240.0, 220.0]),
+        ("the other side first", -60.0, vec![a, down, up], vec![600.0, 240.0, 220.0]),
+        ("the long post on the near side", -60.0, vec![a, ("b", [300.0, 0.0], [300.0, 400.0]), down], vec![600.0, 440.0, 220.0]),
+        ("offset the other way", 60.0, vec![a, up, down], vec![600.0, 340.0, 120.0]),
+        ("a slanted post on the near side", -10.0, vec![a, ("b", [300.0, 0.0], [17.1573, 282.8427]), down], vec![600.0, 385.8579, 270.0]),
+        ("a post on each side, no offset", 0.0, vec![a, up, down], vec![600.0, 280.0, 180.0]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, off, lines, lengths) in &cases {
+        for corner in ["auto", "butt"] {
+            let (tubes, over) = offset_corner(corner, 40.0, [*off, 0.0], lines);
+            let mut got: Vec<f64> = tubes.iter().map(|t| t.2 / 444.0).collect();
+            got.sort_by(|p, q| q.total_cmp(p));
+            if got.len() != lengths.len() || got.iter().zip(lengths).any(|(g, l)| (g - l).abs() > 0.1) || over.abs() > 1e-3 {
+                wrong.push(format!("{name} {corner}: {got:?}, not {lengths:?}, overlap {over}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A pasted frame knows each of its tubes where several cross, the tube that cuts one being another than its lines say:
+/// removing any one leaves the others their names, but for the pieces of a tube that is whole again.
+#[test]
+fn a_pasted_frame_with_several_crossings_keeps_its_names() {
+    for gone in ["a", "c"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (id, a, b) in [
+            ("a", [0, 0], [600, 0]),
+            ("b", [300, -200], [300, 200]),
+            ("c", [800, 0], [800, 300]),
+            ("d", [100, -200], [500, 200]),
+            ("e", [900, 0], [900, 250]),
+        ] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 60, "wall": 3});
+        let fid = run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": "auto", "turns": {"a": 90}}))["feature"].clone();
+        run(&mut s, "timeline.copy", json!({"features": [fid]}));
+        let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+        let before = feature_boxes(&mut s, copy);
+        assert_eq!(before.len(), 6, "{before:?}");
+        remove(&mut s, json!([{"feature": copy, "line": gone}]));
+        let after = feature_boxes(&mut s, copy);
+        assert_eq!(after.len(), 5, "{after:?}");
+        for (name, bb) in &after {
+            assert!(
+                before.get(name).is_some_and(|b| near3(b.0, bb.0) && near3(b.1, bb.1)),
+                "without {gone}, {name} moved or was renamed: {before:#?} → {after:#?}"
+            );
+        }
+    }
+}
+
 /// #42185: two in line stand off by the weld gap wherever they cross.
 #[test]
 fn a_crossing_with_an_offset_tube_keeps_its_gap() {

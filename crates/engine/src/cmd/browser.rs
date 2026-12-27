@@ -3354,7 +3354,12 @@ pub(super) fn member_pins(s: &Session, fid: u64) -> Option<BTreeMap<String, Stri
             return None;
         }
     }
-    Some(lines.into_iter().zip(made).collect())
+    // A tube cut in three by one other gives two pieces one id: the first of them keeps its name.
+    let mut pins = BTreeMap::new();
+    for (line, name) in lines.into_iter().zip(made) {
+        pins.entry(line).or_insert(name);
+    }
+    Some(pins)
 }
 
 /// Whether the `i`-th new body of `f` is numbered by the body counter (`BodyN`): it has no stored
