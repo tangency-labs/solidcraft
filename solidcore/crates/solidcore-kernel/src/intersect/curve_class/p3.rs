@@ -6788,7 +6788,12 @@ mod tests {
                 run_along_gap_bound_up_to(&k, &curve, &whole, &side, &whole, tol, past)
                     .expect("bound")
             };
-            assert_eq!(bound(1.0e-4), bound(f64::INFINITY), "bow {bow:e}");
+            let (read, whole_bound) = (bound(1.0e-4), bound(f64::INFINITY));
+            assert_eq!(read, whole_bound, "bow {bow:e}");
+            if runs {
+                let within = |g: f64| 0.99 * bow <= g && g <= tol;
+                assert!(read.is_some_and(within), "bow {bow:e}: {read:?}");
+            }
             let k = Kernel::default();
             let (curve, side) = bow_off_a_line(&k, bow);
             assert_eq!(
