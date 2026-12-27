@@ -660,6 +660,22 @@ fn a_threads_fixes_do_not_reach_other_threads() {
     assert!(beside_is_the_process);
 }
 
+/// Work run under a thread's settings ([`ThreadSettings`]) runs with the process's fixes where
+/// that thread named none, also on a thread that named its own, which has them back after it.
+#[test]
+fn settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own() {
+    let process = FIXES.lock().unwrap().unwrap_or_default();
+    let none = std::thread::spawn(ThreadSettings::here).join().unwrap();
+    std::thread::spawn(move || {
+        all_fixes();
+        let reads = || run("reads its fixes", |k| Ok(k.fixes == process)).unwrap();
+        assert!(none.within(reads));
+        assert_eq!(fixes(), UpstreamFixes::NAMES);
+    })
+    .join()
+    .unwrap();
+}
+
 /// Setting the fixes from inside a kernel call (an application's provenance rule runs in one)
 /// is refused, not a wait on the kernel the call holds.
 #[test]
@@ -1538,4 +1554,48 @@ fn balls_are_not_read_again_where_that_changes_nothing() {
         assert_eq!(stood, stands_by.is_some());
         assert_eq!(own.any(), !short.is_empty());
     }
+}
+
+/// #37299: an operation that is refused with an edge's two crossings of a face kept apart, or whose
+/// answer is disproved, is done once more with one vertex for both, on this thread and on the ones it
+/// works on. The first answer is given where none were kept apart, where it stands and is not
+/// disproved, and where it is refused and the second does not stand or does not hold; the refusal of
+/// a disproved one (9) in its place.
+#[test]
+fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
+    let run = |kept: bool, good: &[u8], wrong: bool, holds: bool| {
+        let mut ran = 0_u8;
+        let answer = settling_grazes(
+            || {
+                ran += 1;
+                let seen = map_parallel(vec![(); 4], |()| Ok(grazes().are_shared())).unwrap();
+                assert_eq!(seen, [ran == 2; 4]);
+                if kept {
+                    grazes().note_kept_apart();
+                }
+                ran
+            },
+            |r| good.contains(r),
+            |r| {
+                assert!(kept && *r == 1, "only a first answer with two kept apart");
+                wrong.then_some(9)
+            },
+            |r| {
+                assert_eq!(*r, 2, "only the second answer is asked");
+                holds
+            },
+        );
+        assert!(!grazes().are_shared());
+        (answer, ran)
+    };
+    assert_eq!(run(true, &[2], false, true), (2, 2));
+    assert_eq!(run(true, &[2], false, false), (1, 2));
+    assert_eq!(run(true, &[], false, true), (1, 2));
+    assert_eq!(run(true, &[1, 2], false, true), (1, 1));
+    assert_eq!(run(false, &[2], false, true), (1, 1));
+    assert_eq!(run(true, &[1, 2], true, true), (2, 2));
+    assert_eq!(run(true, &[1, 2], true, false), (9, 2));
+    assert_eq!(run(true, &[1], true, true), (9, 2));
+    assert_eq!(run(false, &[1, 2], true, true), (1, 1));
+    assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
 }
