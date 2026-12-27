@@ -2539,32 +2539,109 @@ fn divided_along(body: &Body, cuts: &[(usize, Vec<Line>)], whole: &Body, tol: f6
 /// Split Face divides one by a 3D curve with no direction given, by the one cut that divides it
 /// along the line and nowhere else ([`crate::splitface::dividing_tool`]). With the face of `body`
 /// each face is a piece of. `None` where there is no such cut, or the cut it makes is not that one:
-/// it divides nothing, or a piece of the face has none of the line on it.
+/// it divides nothing, or a piece of the face is not cut along the line anywhere ([`Foot::runs_along`]).
 fn divided_face(body: &Body, face: usize, (foot, line): &Line, whole: &Body, tol: f64) -> Result<Option<(Body, Vec<usize>)>> {
     use crate::splitface as cut;
-    /// Points of each segment looked for on each piece.
-    const POINTS: u32 = 16;
     let Some(swept) = cut::unless_stopped(cut::curves3d_tool(body, &[face], vec![line.clone()], None))? else { return Ok(None) };
     let Some(tool) = cut::dividing_tool(body, face, &swept, whole, foot, tol)? else { return Ok(None) };
     let Some((made, pieces)) = cut::unless_stopped(cut::split_faces_with_map(body, &[face], &tool))? else { return Ok(None) };
-    let points: Vec<Vec3> =
-        line.iter().flat_map(|s| (0..=POINTS).filter_map(|i| s.along(f64::from(i) / f64::from(POINTS)).map(|(p, _)| p))).collect();
-    let lies = (body.size() * 1e-4).max(1e-6);
-    let mut count = 0;
-    for (piece, _) in pieces.iter().enumerate().filter(|(_, from)| **from == face) {
-        count += 1;
-        let mut beside = false;
-        for p in &points {
-            if made.point_lies_on_face(piece, *p, lies)?.is_some() {
-                beside = true;
-                break;
-            }
-        }
-        if !beside {
-            return Ok(None);
+    let is_piece = |f: &usize| pieces.get(*f) == Some(&face);
+    let count = pieces.iter().filter(|from| **from == face).count();
+    // The edges the cut made, or that were the face's seam: each between two pieces, or on one twice.
+    let edge_faces = |e: usize| made.topology().edge_faces(e);
+    let cuts: Vec<(usize, Vec<usize>)> = (0..made.record().edges.len())
+        .filter(|e| made.record().edges.get(*e).is_some_and(|e| e.uses.len() > 1))
+        .map(|e| (e, edge_faces(e)))
+        .filter(|(_, faces)| faces.iter().all(is_piece))
+        .collect();
+    let Some(on) = Foot::new(whole, foot, line, body.size(), tol) else { return Ok(None) };
+    let mut along: BTreeSet<usize> = BTreeSet::new();
+    for (e, faces) in &cuts {
+        if !faces.iter().all(|f| along.contains(f)) && on.runs_along(&made, *e)? {
+            along.extend(faces);
         }
     }
-    Ok((count > 1).then_some((made, pieces)))
+    Ok((count > 1 && along.len() == count).then_some((made, pieces)))
+}
+
+/// The line a face is divided along, to ask which edges of the pieces run on it ([`divided_face`]).
+struct Foot<'a> {
+    whole: &'a Body,
+    /// Its edges in `whole`.
+    edges: &'a [(usize, bool)],
+    /// Its two ends; none where it closes.
+    ends: Vec<Vec3>,
+    /// The middle of each of its segments.
+    middles: Vec<Vec3>,
+    /// How near two things are taken for one.
+    near: f64,
+}
+
+impl<'a> Foot<'a> {
+    fn new(whole: &'a Body, foot: &'a solidcore_ops::stitch::FootLine, line: &[crate::PathSeg], size: f64, tol: f64) -> Option<Self> {
+        let at = |s: &crate::PathSeg, part: f64| s.along(part).map(|(p, _)| p);
+        let ends = [at(line.first()?, 0.0)?, at(line.last()?, 1.0)?];
+        let middles: Vec<Vec3> = line.iter().map(|s| at(s, 0.5)).collect::<Option<_>>()?;
+        // At least so long: a line much shorter than the body is not all taken for its own ends.
+        let long = middles.iter().map(|m| ends[0].dist(*m) + m.dist(ends[1])).fold(0.0, f64::max);
+        let near = (size * 1e-4).min(0.125 * long).max(2.0 * tol).max(1e-6);
+        let ends = if ends[0].dist(ends[1]) <= near { Vec::new() } else { ends.to_vec() };
+        Some(Self { whole, edges: &foot.edges, ends, middles, near })
+    }
+
+    /// Whether edge `e` of `made`, one the cut along the line and its run-on made, has a stretch in
+    /// common with the line, not only an end.
+    ///
+    /// Both are parts of one curve, so a stretch they share is all of the edge, all of the line, or
+    /// ends at an end of each: the middle of the edge is on the line, or a middle of the line on the
+    /// edge, or an end of each is inside the other. Exact distances to the two curves at those few
+    /// points decide, however short the edge is; nothing is looked for by points along the line. A
+    /// stretch at an end of the line shorter than `near` counts as that end.
+    fn runs_along(&self, made: &Body, e: usize) -> Result<bool> {
+        let Some([start, middle, end]) = crate::curvature_comb::edge_start_middle_end(made, e)? else { return Ok(false) };
+        if self.holds(middle)? {
+            return Ok(true);
+        }
+        let own = if start.dist(end) <= self.near { Vec::new() } else { vec![start, end] };
+        let in_edge = |p: &Vec3| -> Result<bool> { Ok(own.iter().all(|end| end.dist(*p) > self.near) && self.lies(made, e, *p)?) };
+        for p in &self.middles {
+            if in_edge(p)? {
+                return Ok(true);
+            }
+        }
+        let mut meets = false;
+        for p in &own {
+            meets = meets || self.holds(*p)?;
+        }
+        for p in &self.ends {
+            if meets && in_edge(p)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `p` is on the line, clear of its ends.
+    fn holds(&self, p: Vec3) -> Result<bool> {
+        if self.ends.iter().any(|end| end.dist(p) <= self.near) {
+            return Ok(false);
+        }
+        for (e, _) in self.edges {
+            if self.lies(self.whole, *e, p)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `p` is on edge `e` of `body`, by the kernel's nearest point of the edge.
+    fn lies(&self, body: &Body, e: usize, p: Vec3) -> Result<bool> {
+        const WHAT: &str = "a point on a dividing line";
+        let form = body.ops_body_result(WHAT, || failed(format!("{WHAT}: a mesh body has none")))?;
+        let (ops, order) = &*form;
+        let found = crate::watch::under_stop(|| ops.edge_closest_point(order, e, [p.x, p.y, p.z]));
+        Ok(found.map_err(|e| crate::body::ops_failure(WHAT, e))?.is_some_and(|c| c.distance <= self.near))
+    }
 }
 
 /// The lines free edges of `body` stand on inside its faces `faces`, those of one face longest first

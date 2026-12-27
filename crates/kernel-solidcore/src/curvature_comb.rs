@@ -149,6 +149,20 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
     })
 }
 
+/// The first point of edge `edge` of `body`, the one at the middle of its parameter interval, and
+/// the last. `None` for an edge that is not there or whose curve does not evaluate.
+pub(crate) fn edge_start_middle_end(body: &Body, edge: usize) -> Result<Option<[Vec3; 3]>> {
+    body.brep_query("an edge's ends", || {
+        crate::guard("edge ends", || {
+            let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+            let [t0, t1] = curve.interval();
+            let at = |t: f64| curve.point(t).filter(|p| p.is_finite());
+            let (Some(a), Some(b), Some(c)) = (at(t0), at(0.5 * (t0 + t1)), at(t1)) else { return Ok(None) };
+            Ok(Some([a, b, c]))
+        })
+    })
+}
+
 /// The points of edge `edge` of `body` a quarter, a half and three quarters along its parameter
 /// interval: three points of its own, also on a closed edge. `None` for an edge that is not there or
 /// whose curve does not evaluate.

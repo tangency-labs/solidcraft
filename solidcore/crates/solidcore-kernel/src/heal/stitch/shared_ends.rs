@@ -46,7 +46,7 @@ pub fn share_ends_on_shared_edges(k: &mut Kernel, b: &mut Brep, reach: f64) -> R
     if beside.is_empty() {
         return Ok(0);
     }
-    with_kernel_callbacks(k, b, |k, b, env| {
+    let glued = with_kernel_callbacks(k, b, |k, b, env| {
         let mut glued = 0;
         for &(edge, shared) in &beside {
             for end in [false, true] {
@@ -60,7 +60,10 @@ pub fn share_ends_on_shared_edges(k: &mut Kernel, b: &mut Brep, reach: f64) -> R
             }
         }
         Ok(glued)
-    })
+    })?;
+    // The gluing changes the use links only.
+    b.refresh_cached_topology();
+    Ok(glued)
 }
 
 /// The end of `shared` that `edge`'s start (or its end) lies at, with that end of `edge`; `None`
@@ -92,4 +95,46 @@ fn meeting_ends(
     };
     let joined = !vertex::common_edges(b, own, Some(v), None)?.is_empty();
     Ok((!joined).then_some((v, own)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_primitives::{create_box, create_plane};
+    use crate::query::api_queries::{face_bounding_box, get_faces};
+    use crate::topology::brep::p7::copy_faces_carrying;
+    use crate::topology::integrity;
+    use crate::Point3;
+
+    /// Two faces of a block 10 on a side, its bottom and its side in y = 0, share the edge from
+    /// (0, 0, 0) to (10, 0, 0), and a square from y = -10 has a side of its own there: 10 vertices,
+    /// 8 once both its ends are shared. The body the caller gets back is whole: no edge still names
+    /// a vertex that is gone.
+    #[test]
+    fn the_ends_glued_are_the_ends_the_edges_name() {
+        let mut k = Kernel::default();
+        let k = &mut k;
+        let mut b = create_plane(k, Point3::new(0.0, -10.0, 0.0), 10.0, 10.0).unwrap();
+        let mut block = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut two = get_faces(&block).unwrap();
+        two.retain(|f| {
+            let holds = face_bounding_box(k, &block, *f, true).unwrap();
+            holds.max.y < 1.0 || holds.max.z < 1.0
+        });
+        assert_eq!(two.len(), 2);
+        copy_faces_carrying(k, &mut block, &two, &mut b).unwrap();
+        b.refresh_cached_topology();
+        integrity::check(&b).unwrap();
+        assert_eq!(bp1::regions(&b, None).unwrap().len(), 1);
+        assert_eq!(bp1::vertices(&b, None).unwrap().len(), 10);
+        assert_eq!(share_ends_on_shared_edges(k, &mut b, 1e-6).unwrap(), 2);
+        integrity::check(&b).unwrap();
+        assert_eq!(bp1::vertices(&b, None).unwrap().len(), 8);
+        for e in bp1::edges(&b, None).unwrap() {
+            let (start, end) = edge::start_end_vertices(&b, e).unwrap();
+            let named = b.edge(e).unwrap().vertices.map(Some);
+            assert_eq!(named, [start, end], "{e:?}");
+        }
+        assert_eq!(share_ends_on_shared_edges(k, &mut b, 1e-6).unwrap(), 0);
+    }
 }

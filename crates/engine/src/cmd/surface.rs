@@ -8263,6 +8263,37 @@ mod tests {
         }
     }
 
+    /// A floor like a comb: a back 100 x 20 with three teeth 40 long, `gap` between the first two and 3
+    /// to the last, from x 0 to 21, the narrow one `thin` wide after it, and to x 100. A wall 30 high at
+    /// y 10 from x 20 to 80 stands on all three, 1 on the first: each is cut in two however thin the
+    /// middle one is. 5 faces in one shell. The floor's 12 sides are 18, six being cut. On the line are
+    /// 2 edges on the first tooth, 1 on the thin one and 2 on the last, and of the wall's own its foot
+    /// in 5 parts and 3 more: 31. The vertices are the floor's 12, 8 on the line and the wall's upper
+    /// 2; free are the 18 and the wall's 8.
+    #[test]
+    fn a_wall_across_a_narrow_tooth_of_a_floor_divides_it() {
+        for (gap, thin) in [(0.5, 0.5), (0.05, 0.02)] {
+            let (a, b) = (21.0 + gap, 21.0 + gap + thin);
+            for bodies in [["Floor", "Wall"], ["Wall", "Floor"]] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "Comb", "plane": "XY"}));
+                let last = b + 3.0;
+                let comb =
+                    json!([[0, -20], [100, -20], [100, 40], [last, 40], [last, 0], [b, 0], [b, 40], [a, 40], [a, 0], [21, 0], [21, 40], [0, 40]]);
+                run(&mut s, "sketch.line", json!({"points": comb, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Comb", "body_name": "Floor"}));
+                rectangle(&mut s, "Wall", [[20.0, 10.0, 0.0], X, Z], 60.0, 30.0);
+                let reply = run(&mut s, "surface.stitch", json!({"bodies": bodies, "divide_faces": true}));
+                let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+                assert!(said.starts_with("Stitch divided 1 face of `Floor` into 4, "), "{thin}: {said}");
+                assert_eq!(topology(&s, bodies[0]), [5, 31, 22, 1, 26], "{thin}, {bodies:?}: {said}");
+                let mm2 = 2000.0 + 40.0 * (21.0 + thin + 100.0 - last) + 1800.0;
+                assert!((area(&s, bodies[0]) - mm2).abs() < 1e-6, "{thin}: {} for {mm2}", area(&s, bodies[0]));
+            }
+        }
+    }
+
     /// `stitch-wall-over-a-gap-0.73.0.sc`, written by the 0.73.0 release CLI: the U-shaped floor above and
     /// the wall that hangs over its gap, stitched. It opens as it was saved, two shells of 5200 + 40 x 30
     /// with all 12 edges free, and is the same rebuilt and computed anew. Edited to divide faces, which a

@@ -89,10 +89,10 @@ use solidcore_ops::blend::{
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
+use solidcore_ops::stitch::{gather, merge_faces, stitch, stitch_imported, stitch_sharing_ends};
 use solidcore_ops::sweep::{
-    extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
-    DraftCorner, Ends, LoftOptions, SweepFrame,
+    extrude, loft_with, planar_faces, revolve, screw_sweep, sweep_placed, sweep_stations, Affine,
+    Curve, DraftCorner, Ends, LoftOptions, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
@@ -134,6 +134,7 @@ const PORTED: &[&str] = &[
     "fillet_variable",
     "chamfer_sides",
     "stitch",
+    "stitch_sharing_ends",
     "split_body_by_sheet",
     "split_body",
     "merge_faces",
@@ -1222,17 +1223,19 @@ fn call_with_copy(
             })?;
             made(merge_faces(body, &order, &keep))
         }
-        "stitch" => {
+        "stitch" | "stitch_sharing_ends" => {
             let s = copy_for_edit(&first()?)?;
             let t = p["tolerance"].as_f64().ok_or_else(|| bad("tolerance"))?;
             let body = Arc::try_unwrap(s.body)
-                .map_err(|_| Stop::Fail("copy before stitch: the copy is shared".to_owned()))?;
+                .map_err(|_| Stop::Fail(format!("copy before {op}: the copy is shared")))?;
             // a file import's sewing, whose very long edges are held to their trims another way
             let imported = match &p["imported"] {
                 Value::Null => false,
                 given => given.as_bool().ok_or_else(|| bad("imported"))?,
             };
-            let sewn = if imported {
+            let sewn = if op == "stitch_sharing_ends" {
+                stitch_sharing_ends(body, t)
+            } else if imported {
                 stitch_imported(body, t)
             } else {
                 stitch(body, t)
@@ -3955,6 +3958,7 @@ fn a_pre_edit_copy_failure_cannot_count_as_the_edits_refusal() {
         "thicken",
         "chamfer_sides",
         "stitch",
+        "stitch_sharing_ends",
         "merge_faces",
         "extend_sheet",
         "fillet_variable",
@@ -4204,6 +4208,49 @@ fn a_stitch_sews_a_copy_at_the_traced_tolerance() {
     assert_eq!(out.body.counts().unwrap(), [2, 7, 6]);
     assert_eq!(input.body.counts().unwrap(), [2, 8, 8]);
     run_case(&entry, &e).unwrap();
+}
+
+/// The stitch that shares ends replays as itself, not as the plain one. A floor's halves are sewn
+/// along y 30, with vertices at x 20 and 80 there: 2 faces, 9 edges, 8 vertices. A wall on that part
+/// of the line adds a face and 4 edges, and 4 vertices with the plain stitch; sharing ends, 2 of the
+/// 4 are the floor's.
+#[test]
+fn a_stitch_that_shares_ends_is_replayed_as_one() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let sheet = |corners: &[[f64; 3]]| {
+        let next = corners.iter().cycle().skip(1);
+        let sides: Vec<Curve> = corners
+            .iter()
+            .zip(next)
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        planar_faces(&sides).unwrap()
+    };
+    let half = |y: f64| {
+        let line = [0.0, 20.0, 80.0, 100.0].map(|x| [x, 30.0, 0.0]);
+        sheet(&[line.as_slice(), &[[100.0, y, 0.0], [0.0, y, 0.0]]].concat())
+    };
+    let wall = sheet(&[
+        [20.0, 30.0, 0.0],
+        [80.0, 30.0, 0.0],
+        [80.0, 30.0, 30.0],
+        [20.0, 30.0, 30.0],
+    ]);
+    let sewn = |op: &str, bodies: &[&Body]| {
+        let input = Slot {
+            body: Arc::new(gather(bodies).unwrap()),
+            order: None,
+        };
+        let step = serde_json::json!({"op": op, "params": {"tolerance": 1e-6}});
+        call(&step, &mut [input]).unwrap().unwrap().body
+    };
+    let floor = sewn("stitch", &[&half(0.0), &half(60.0)]);
+    assert_eq!(floor.counts().unwrap(), [2, 9, 8]);
+    for (op, vertices) in [("stitch", 12), ("stitch_sharing_ends", 10)] {
+        assert!(PORTED.contains(&op));
+        let all = sewn(op, &[&floor, &wall]);
+        assert_eq!(all.counts().unwrap(), [3, 13, vertices], "{op}");
+    }
 }
 
 /// A file import's sewing says so in its trace. It replays, and an `imported` that is neither true
