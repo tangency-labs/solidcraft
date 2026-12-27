@@ -1362,7 +1362,7 @@ fn hole_axis(
 
 /// What the surface of `wall` is, where it is a plane, a cylinder or a cone: as the face says, or as
 /// the net of one that says nothing shows (a boolean may leave a drilled wall as its exact net alone).
-fn wall_support(k: &Kernel, b: &Brep, wall: FaceId) -> Result<Option<AnalyticSupport>> {
+pub(crate) fn wall_support(k: &Kernel, b: &Brep, wall: FaceId) -> Result<Option<AnalyticSupport>> {
     let Some(surface) = b.face(wall)?.surface.as_ref() else {
         return Ok(None);
     };
