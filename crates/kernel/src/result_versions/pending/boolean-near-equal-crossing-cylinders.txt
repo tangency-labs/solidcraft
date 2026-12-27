@@ -1,0 +1,1 @@
+boolean: crossing cylinders a hair from equal are cut and intersected wherever the seam is, instead of an intersection giving back the whole first one (#40994)

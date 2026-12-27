@@ -7,7 +7,8 @@
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
 use cad_geom::det::DetMath;
-use std::collections::{HashMap, HashSet};
+use cad_geom::edge_ends::same_place;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -20,10 +21,15 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_kept.rs"]
+mod kept;
 #[path = "link_loops.rs"]
 mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
+
+pub use kept::NameNow;
+
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
@@ -186,7 +192,9 @@ pub enum LinkSource {
     /// goes on along the face's surface continued until the curve ends (#34823); without, it
     /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
     /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
-    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it. `fitted_turns`: where the curve
+    /// turns behind the face is told on the fitted projection alone, which can lose a part of it
+    /// (a design saved by 0.70.0, whose curves stay as they were made).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -198,6 +206,8 @@ pub enum LinkSource {
         past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fitted_turns: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
@@ -431,6 +441,27 @@ pub struct SketchPlacement {
     pub placement: [[f64; 4]; 4],
 }
 
+/// How the curves of a section link (an `Intersect` of a body or a face) are read from the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionReading {
+    /// From the exact faces, as every link made since 0.69.0.
+    #[default]
+    Exact,
+    /// As up to 0.68.0: lines, arcs and circles fitted to the cut display mesh, where a face has no
+    /// section by its axis. The link keeps the curves later features name (#40999).
+    Sampled,
+    /// Saved by a release that did not say which: its next reading tells, and the session stores the
+    /// answer before the design's first edit.
+    Unsettled,
+}
+
+impl SectionReading {
+    fn is_exact(&self) -> bool {
+        *self == Self::Exact
+    }
+}
+
 /// One link and its state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Link {
@@ -505,6 +536,9 @@ pub struct Link {
     /// follow edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scan_fit: bool,
+    /// How the link's section is read.
+    #[serde(default, skip_serializing_if = "SectionReading::is_exact")]
+    pub section: SectionReading,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -578,6 +612,7 @@ impl Link {
             hidden: false,
             omit_edges: Vec::new(),
             scan_fit: false,
+            section: SectionReading::Exact,
             read_planes: None,
         }
     }
@@ -995,7 +1030,7 @@ fn same_shape(a: &LCurve, b: &LCurve) -> bool {
 
 /// Whether two readings of a linked point are the same point: within [`same_geometry`]'s tolerance.
 fn near_point(p: Vec2, q: Vec2) -> bool {
-    p.dist(q) <= SAME_TOL * (1.0 + p.len().max(q.len()))
+    same_place(p, q, SAME_TOL)
 }
 
 /// How far (relative) a re-read link may move and still be the same geometry.
@@ -1684,6 +1719,13 @@ impl Sketch {
         })
     }
 
+    /// The ids of the curves the sketch's offsets are made from.
+    pub fn offset_sources(&self) -> BTreeSet<String> {
+        let analytic = self.offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        let chains = self.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(source, _)| source);
+        analytic.chain(chains).chain(self.freeform_offsets.iter().map(|o| &o.source)).cloned().collect()
+    }
+
     /// The ids of the curves of link `id` that read differently in `fresh`, the same sketch read
     /// again (where the link's source is now, say): a curve `fresh` no longer has, or one whose
     /// geometry differs by more than a link read again tolerates (the tolerance that keeps its
@@ -1804,12 +1846,14 @@ impl Sketch {
     }
 
     /// The index of the first linked curve lying on `c` of `lay`: lines with either end first,
-    /// circles by centre and radius, arcs by centre and ends; other curves never match.
+    /// circles by centre and radius, arcs by centre and ends; other curves never match. What is only
+    /// kept for a dimension ([`Link::kept_from`]) shows nothing.
     fn linked_curve_on(&self, lay: &Layout, c: &LCurve) -> Option<usize> {
         let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
+        let kept: Vec<&str> = self.links.iter().filter(|l| l.kept_from().is_some()).map(|l| l.id.as_str()).collect();
         self.curves.iter().position(|k| {
-            k.link.is_some()
+            k.link.as_deref().is_some_and(|link| !kept.contains(&link))
                 && match (c, &k.kind) {
                     (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
                         (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))
