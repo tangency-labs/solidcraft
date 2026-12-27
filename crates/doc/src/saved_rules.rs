@@ -15,7 +15,19 @@ use crate::{Document, Feature, FeatureKind};
 /// missing here is built as before the rule, also when new.
 type Row = (Rule, fn(&FeatureKind) -> bool);
 
-const TABLE: &[Row] = &[];
+const TABLE: &[Row] = &[(Rule::ExtendAlongLines, extends_sheets)];
+
+/// The features that extend a sheet, or may: whether one does is up to its own fields and the shape.
+fn extends_sheets(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::SurfaceTrim { .. }
+            | FeatureKind::SurfaceFillet { .. }
+            | FeatureKind::SurfaceChamfer { .. }
+            | FeatureKind::SurfaceMidsurface { .. }
+    )
+}
 
 /// The rules a new feature of `kind` saves.
 #[must_use]

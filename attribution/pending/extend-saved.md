@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-extend-along-lines-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a quarter cone and two lofts with sides extended, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |

@@ -1930,8 +1930,7 @@ fn refusal(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> Refusal {
 /// Whether what is worked on was made by a release up to 0.75.0, whose extensions on curved sheets it
 /// keeps wherever those built. The one place this adapter reads it.
 fn as_first_built() -> bool {
-    // (nothing says so yet: every extension grows as a new one)
-    false
+    !solidcraft_kernel_api::result_rules::has(solidcraft_kernel_api::result_rules::Rule::ExtendAlongLines)
 }
 
 /// The one face of `body` continued `distance` past each picked edge, as `mode` says, the

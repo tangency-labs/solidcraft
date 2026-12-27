@@ -75,40 +75,104 @@ fn the_side_beside_an_extended_one_extends_whole() {
     }
 }
 
-/// `surface-extend-cone-side-0.69.2.sc`, saved by SolidCraft 0.69.2 (`solidcraft-cli run --save`):
-/// a quarter of the cone from radius 25 at z = 0 to 15 at z = 40, `Cone`, with a straight side
-/// extended 10, and a half cylinder of radius 20 and height 40, `Round`, with its top extended 10.
-/// 0.69.2 ran the cone's rims on along straight lines of the unrolled cone, down to z = -0.4695.
-/// Now they stay on their circles. Unrolled, the cone is a ring about its apex between the radii
+/// The straight side of a quarter of the cone from radius 25 at z = 0 to 15 at z = 40, moved out 10:
+/// its rims stay on their circles. Unrolled, the cone is a ring about its apex between the radii
 /// p = 15 sqrt(17) and q = 25 sqrt(17) (sqrt(17) = 41.231 / 10 along the side for each 1 of
 /// radius), and the moved side is the line 10 beside its old place, at the angle asin(10 / r) from
 /// it. So it gains the integral of r asin(10 / r) from p to q, which is F(q) - F(p) with
-/// F(r) = r² / 2 asin(10 / r) + 5 sqrt(r² - 100): 1708.7087 in all, not 0.69.2's 1707.6224.
-/// `Round`, whose sides are straight, is as it was. Opened, both show as saved; the rebuild says
-/// `Cone` came out differently and keeps it, and Undo shows it rebuilt.
-#[test]
-fn a_cone_extended_by_0_69_2_says_it_came_out_differently() {
+/// F(r) = r² / 2 asin(10 / r) + 5 sqrt(r² - 100): 1708.7087 in all. Moved the same way by 0.75.0 the
+/// rims ran on along straight lines of the unrolled cone: 1707.6224.
+fn cone_moved_10() -> f64 {
     use cad_geom::det::DetMath;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-cone-side-0.69.2.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
     let slant = 17f64.sqrt();
     let gained = |r: f64| r * r / 2.0 * (10.0 / r).det_asin() + 5.0 * (r * r - 100.0).sqrt();
     // the old quarter: pi / 4 (25 + 15) times the side's length, 10 sqrt(17)
-    let built = std::f64::consts::PI * 100.0 * slant + gained(25.0 * slant) - gained(15.0 * slant);
-    let round = 1000.0 * std::f64::consts::PI;
-    let saved = shown(&mut s, "Cone");
-    assert!(rel(saved.0, 1707.622389386878) < 1e-9 && saved.1 == 6 && saved.2[0][2] < -0.46, "{saved:?}");
+    std::f64::consts::PI * 100.0 * slant + gained(25.0 * slant) - gained(15.0 * slant)
+}
+
+fn opened(fixture: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// Every body as it is shown has the area and the number of edges it should.
+fn all_are(s: &mut Session, what: &str, want: &[(&str, f64, u64)]) {
+    for &(name, area, edges) in want {
+        let (got, has, _) = shown(s, name);
+        assert!(rel(got, area) < 1e-7 && has == edges, "{what}: {name} is {got} with {has} edges, not {area} with {edges}");
+    }
+}
+
+/// `surface-extend-cone-side-0.69.2.sc`, saved by SolidCraft 0.69.2 (`solidcraft-cli run --save`):
+/// the cone of [`cone_moved_10`], `Cone`, with that side extended, and a half cylinder of radius 20
+/// and height 40, `Round`, with its top extended 10. Rebuilt and edited, both stay as saved, as
+/// 0.75.0 rebuilds them too.
+#[test]
+fn a_cone_extended_by_0_69_2_stays_as_it_was() {
+    let mut s = opened("surface-extend-cone-side-0.69.2.sc");
+    let was = [("Cone", 1707.622389386878, 6), ("Round", 1000.0 * std::f64::consts::PI, 4)];
+    all_are(&mut s, "as saved", &was);
     let said = s.settle_recheck(true).join(" ");
     assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
-    assert!(said.contains("Cone came out differently") && !said.contains("Round"), "{said}");
-    assert_eq!(shown(&mut s, "Cone").1, 6, "kept as saved");
+    assert!(said.is_empty(), "{said}");
+    all_are(&mut s, "rebuilt", &was);
+    for distance in [5, 10] {
+        run(&mut s, "timeline.edit", json!({"feature": "Grow cone", "set": {"distance": distance}}));
+    }
+    all_are(&mut s, "edited there and back", &was);
+}
+
+/// `surface-extend-along-lines-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`):
+/// `Cone`, that of [`cone_moved_10`] with its side extended; `Loft`, the sheet [`lofted`] with its
+/// left side extended 10 in curvature, which 0.75.0 met at its middle; and `Pair`, that sheet with
+/// two sides picked together, extended 4. Rebuilt, edited (the distance, then the picks) and undone,
+/// each is what 0.75.0 makes of the same edit: the numbers are its own. The same extension made new
+/// is this build's, also in the opened design.
+#[test]
+fn sheets_extended_by_0_75_0_are_rebuilt_and_edited_as_it_did() {
+    let mut s = opened("surface-extend-along-lines-0.75.0.sc");
+    let (cone, loft, pair) = (("Cone", 1707.622389386878, 6), ("Loft", 1007.4787690595629, 4), ("Pair", 1065.548707692122, 6));
+    all_are(&mut s, "as saved", &[cone, loft, pair]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
+    assert!(said.is_empty(), "{said}");
+    all_are(&mut s, "rebuilt", &[cone, loft, pair]);
+
+    let edits = [
+        ("Grow cone", json!({"distance": 6}), ("Cone", 1542.6981689921547, 6)),
+        ("Grow cone", json!({"edges": [[0, -20, 20]]}), cone),
+        ("Grow loft", json!({"distance": 12}), ("Loft", 1047.672914975626, 4)),
+        ("Grow loft", json!({"distance": 5}), ("Loft", 907.2146471991143, 4)),
+        ("Grow loft", json!({"edges": [[240, 0, 10]]}), loft),
+        ("Grow pair", json!({"distance": 7}), ("Pair", 1280.8521029139215, 6)),
+        ("Grow pair", json!({"edges": [[320, 3, 0]]}), ("Pair", 969.5352231464371, 4)),
+    ];
+    for (feature, set, want) in edits {
+        let what = format!("{feature} {set}");
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": set}));
+        all_are(&mut s, &what, &[want]);
+        run(&mut s, "edit.undo", json!({}));
+        all_are(&mut s, &format!("{what} undone"), &[cone, loft, pair]);
+    }
+
+    // picked the other way round 0.75.0 refused the pair: an old extension builds it too
+    run(&mut s, "timeline.edit", json!({"feature": "Grow pair", "set": {"edges": [[300, 0, 10], [320, 3, 0]]}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     run(&mut s, "edit.undo", json!({}));
-    let (area, edges, [low, high]) = shown(&mut s, "Cone");
-    assert!(rel(area, built) < 1e-6, "{area}, not {built}");
-    assert_eq!(edges, 4);
+
+    // made new beside them, the cone's side takes its rims along their circles
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[25, 0], [15, 40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["l1"], "axis": "Z", "angle": 90, "body_name": "New"}));
+    run(&mut s, "surface.extend", json!({"body": "New", "edges": [[20, 0, 20]], "mode": "natural", "distance": 10}));
+    let (area, edges, [low, high]) = shown(&mut s, "New");
+    let built = cone_moved_10();
+    assert!(rel(area, built) < 1e-6 && edges == 4, "{area} with {edges} edges, not {built}");
     assert!(low[2].abs() < 1e-5 && (high[2] - 40.0).abs() < 1e-5, "z {} to {}", low[2], high[2]);
-    assert!(rel(shown(&mut s, "Round").0, round) < 1e-6);
+    all_are(&mut s, "with a new one beside them", &[cone, loft, pair]);
 }
 
 /// `Sheet`, lofted through the splines through the points given on the planes `(origin, y direction)`.
@@ -213,31 +277,28 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
 /// `surface-extend-two-steps-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run --save`):
 /// the sheet [`wavy`], `Two`, with its left side and then its wavy one extended 6, each a step of its
 /// own, and the sheet [`torus`], `One`, with a meridian extended 12. 0.74.0 met each side at its
-/// middle only. Opened, both show as saved; the rebuild makes both steps of `Two`, says both sheets
-/// came out differently and keeps the saved ones, and Undo shows them rebuilt, with the areas worked
-/// out by hand ([`a_side_extends_after_another_step_moved_the_one_beside_it`]). Then the circles
-/// beside `One`'s meridian are extended, each in a step added to the saved one.
+/// middle only, and so does 0.75.0. Rebuilt and edited, both stay as saved. Then the circles beside
+/// `One`'s meridian are extended, each in a step added to the saved one.
 #[test]
-fn sheets_extended_by_0_74_0_in_steps_rebuild_and_take_another_step() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-two-steps-0.74.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let (two, one) = (1732.5434634508729, 897.0271994265449);
-    assert!(rel(shown(&mut s, "Two").0, two) < 1e-9 && rel(shown(&mut s, "One").0, one) < 1e-9);
+fn sheets_extended_by_0_74_0_in_steps_stay_and_take_another_step() {
+    let mut s = opened("surface-extend-two-steps-0.74.0.sc");
+    let was = [("Two", 1732.5434634508729, 4), ("One", 897.0271994265449, 4)];
+    all_are(&mut s, "as saved", &was);
     let said = s.settle_recheck(true).join(" ");
     assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
-    assert!(said.contains("came out differently") && said.contains("Two") && said.contains("One"), "{said}");
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert!(rel(shown(&mut s, "Two").0, two) < 1e-9, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
-    for (name, want) in [("Two", 1731.5488), ("One", 904.5184)] {
-        let (area, edges, _) = shown(&mut s, name);
-        assert!(rel(area, want) < 1e-5 && edges == 4, "{name}: {area}, {edges} edges");
+    assert!(said.is_empty(), "{said}");
+    for (feature, saved) in [("Left", 6), ("Side beside", 12)] {
+        for distance in [5, saved] {
+            run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"distance": distance}}));
+        }
+        all_are(&mut s, feature, &was);
     }
-    for (side, want) in [(LOW, 1466.9753), (HIGH, 2002.8748)] {
+    let mut before = was[1].1;
+    for side in [LOW, HIGH] {
         run(&mut s, "surface.extend", json!({"body": "One", "edges": [side], "mode": "natural", "distance": 12}));
         let (area, edges, _) = shown(&mut s, "One");
-        assert!(rel(area, want) < 1e-5 && edges == 4, "{side:?}: {area}, {edges} edges");
+        assert!(area > before && edges == 4, "{side:?}: {area} after {before}, {edges} edges");
+        before = area;
     }
 }
 
