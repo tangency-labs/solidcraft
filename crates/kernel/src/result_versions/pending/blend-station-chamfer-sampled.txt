@@ -1,0 +1,1 @@
+blend: a chamfer held at every station is sampled where certifying is off (#41567)
