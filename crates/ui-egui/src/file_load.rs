@@ -1680,7 +1680,9 @@ fn start(app: &mut SolveApp) {
     // requests answer with every feature checked (`control::agent_background_checks`); the
     // window's own shows at the speed of the read.
     if insert || request.kind == Kind::Open {
-        scratch.set_answers_import_checks(request.reply.is_some() && !crate::control::agent_background_checks());
+        let answers = request.reply.is_some() && !crate::control::agent_background_checks();
+        scratch.set_answers_import_checks(answers);
+        scratch.set_import_check_wait_limit(answers.then_some(IMPORT_CHECK_WAIT_TIMEOUT));
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
@@ -2760,6 +2762,10 @@ const MAX_TRIES: u8 = 3;
 /// How long a control-channel file operation waits in `waiting` to land before timing out with
 /// the blocking cause. User-initiated operations (`reply.is_none()`) keep waiting indefinitely.
 const WAITING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long an interactive/control import in the window waits for SMLib's part check before
+/// returning with a background-check warning (#35921).
+const IMPORT_CHECK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn agent_background_open(app: &SolveApp, r: &Running) -> bool {
     r.request.kind == Kind::Open

@@ -1765,16 +1765,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
-/// Maximum time `file.insert_step` waits for SMLib's check of the imported parts before returning
-/// the import with a warning while the check continues in the background (#35921).
-const IMPORT_CHECK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-#[cfg(test)]
-thread_local! {
-    static IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
-}
-
-/// Tests: override [`IMPORT_CHECK_WAIT_TIMEOUT`] on the current thread for the duration of `f`.
+/// Tests: override the import-check wait deadline on the current thread for the duration of `f`.
 #[cfg(test)]
 #[cfg_attr(not(feature = "solidcore"), allow(dead_code))]
 pub(super) fn with_import_check_wait_timeout_for_tests<R>(timeout: std::time::Duration, f: impl FnOnce() -> R) -> R {
@@ -1789,12 +1780,12 @@ pub(super) fn with_import_check_wait_timeout_for_tests<R>(timeout: std::time::Du
     f()
 }
 
-fn import_check_wait_timeout() -> std::time::Duration {
+fn import_check_wait_timeout(limit: Option<std::time::Duration>) -> Option<std::time::Duration> {
     #[cfg(test)]
     if let Some(timeout) = IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(std::cell::Cell::get) {
-        return timeout;
+        return Some(timeout);
     }
-    IMPORT_CHECK_WAIT_TIMEOUT
+    limit
 }
 
 pub(super) fn import_check_timeout_warning(timeout: std::time::Duration) -> String {
@@ -1814,15 +1805,15 @@ pub(super) fn import_check_timeout_warning(timeout: std::time::Duration) -> Stri
 /// fault showed first where the design was linked. For a caller whose session answers with the
 /// check ([`Session::answers_import_checks`]).
 ///
-/// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
-/// evaluation progress watch) and is bounded by [`IMPORT_CHECK_WAIT_TIMEOUT`]: on a stop it returns
-/// the import without the check's warnings, with [`IMPORT_CHECK_WAIT_STOPPED`]; on a timeout it
-/// returns with a warning naming the limit while leaving any shared check running (#35921).
+/// The wait polls the caller's stop (`stop`, this thread's kernel stop token and evaluation
+/// progress watch) and is unlimited by default; a caller with a deadline
+/// ([`Session::import_check_wait_limit`], set by the window's file loader) bounds it (#35921).
 fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
-    add_import_check_warnings_with_timeout(s, stop, out, import_check_wait_timeout());
+    let timeout = import_check_wait_timeout(s.import_check_wait_limit());
+    add_import_check_warnings_with_timeout(s, stop, out, timeout);
 }
 
-fn add_import_check_warnings_with_timeout(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value, timeout: std::time::Duration) {
+fn add_import_check_warnings_with_timeout(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value, timeout: Option<std::time::Duration>) {
     let Some(feature) = out["feature"].as_u64() else { return };
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
     let started = web_time::Instant::now();
@@ -1831,7 +1822,9 @@ fn add_import_check_warnings_with_timeout(s: &mut Session, stop: &solidcraft_ker
         if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
             return true;
         }
-        if started.elapsed() >= timeout {
+        if let Some(limit) = timeout
+            && started.elapsed() >= limit
+        {
             timed_out.set(true);
             return true;
         }
@@ -1843,8 +1836,13 @@ fn add_import_check_warnings_with_timeout(s: &mut Session, stop: &solidcraft_ker
         solidcraft_kernel::ImportCheckWait::Cancelled => return,
         solidcraft_kernel::ImportCheckWait::Stopped => {
             if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) {
-                if timed_out.get() && !stop.is_stopped() && !solidcraft_doc::progress::cancelled() && !solidcraft_kernel::watch::cancelled() {
-                    warnings.push(Value::from(import_check_timeout_warning(timeout)));
+                if let Some(limit) = timeout
+                    && timed_out.get()
+                    && !stop.is_stopped()
+                    && !solidcraft_doc::progress::cancelled()
+                    && !solidcraft_kernel::watch::cancelled()
+                {
+                    warnings.push(Value::from(import_check_timeout_warning(limit)));
                 } else {
                     warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
                 }

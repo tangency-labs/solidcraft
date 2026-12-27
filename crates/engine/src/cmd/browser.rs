@@ -5007,6 +5007,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A standalone session (the default outside window callers with a deadline) has no timeout
+    /// on waiting for SMLib's import check, so scripts / CLI behave deterministically on slow runs (#35921).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_standalone_session_waits_for_a_held_check_without_timing_out() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-unlimited-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_unlimited.step");
+        let step = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoUnlimited'");
+        std::fs::write(&path, step).unwrap();
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut other = Session::default();
+        other.set_answers_import_checks(false);
+        let other_reply = run(&mut other, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let other_id = other_reply["feature"].as_u64().unwrap_or_else(|| panic!("{other_reply}"));
+        let shared_checks = other.model.result(other_id).and_then(|r| r.import_report.as_ref()).expect("shared report").checks.clone();
+        assert!(shared_checks.is_running());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path_for_thread = path.to_string_lossy().into_owned();
+        let worker = std::thread::spawn(move || {
+            let mut s = Session::default();
+            assert!(s.import_check_wait_limit().is_none(), "default session has no deadline");
+            let reply = run(&mut s, "file.insert_step", json!({"path": path_for_thread}));
+            done_tx.send(reply).unwrap();
+        });
+
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "standalone session must keep waiting while the check is held"
+        );
+        drop(open);
+        let reply = done_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("wait finishes once released");
+        worker.join().unwrap();
+        let warnings = reply["warnings"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        assert!(
+            !warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("did not finish within"))),
+            "{reply}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("needs repair"))),
+            "{reply}"
+        );
+        other.settle_import_checks();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "solidcore")]
     /// #38276: `doc.open` answers with the parts of a STEP file as their check healed them, so a
     /// join right after the first open of a file builds as it does once the checked import is kept.
@@ -5100,6 +5148,7 @@ mod tests {
     /// Timing out while `file.insert_step` waits for SMLib's check returns the import with a
     /// timeout warning while leaving the shared check running; an explicit stop still reports the
     /// stopped warning instead (#35921).
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_step_insert_returns_on_timeout_during_a_held_check() {
         let dir = std::env::temp_dir().join(format!("solidcraft-insert-timeout-wait-{}", std::process::id()));
@@ -5163,6 +5212,54 @@ mod tests {
         assert!(other.model.result(other_id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
         assert!(s.model.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
         assert!(!s.model.checking_imports());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A standalone session (the default outside window callers with a deadline) has no timeout
+    /// on waiting for SMLib's import check, so scripts / CLI behave deterministically on slow runs (#35921).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_standalone_session_waits_for_a_held_check_without_timing_out() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-unlimited-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_unlimited.step");
+        let step = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoUnlimited'");
+        std::fs::write(&path, step).unwrap();
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut other = Session::default();
+        other.set_answers_import_checks(false);
+        let other_reply = run(&mut other, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let other_id = other_reply["feature"].as_u64().unwrap_or_else(|| panic!("{other_reply}"));
+        let shared_checks = other.model.result(other_id).and_then(|r| r.import_report.as_ref()).expect("shared report").checks.clone();
+        assert!(shared_checks.is_running());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path_for_thread = path.to_string_lossy().into_owned();
+        let worker = std::thread::spawn(move || {
+            let mut s = Session::default();
+            assert!(s.import_check_wait_limit().is_none(), "default session has no deadline");
+            let reply = run(&mut s, "file.insert_step", json!({"path": path_for_thread}));
+            done_tx.send(reply).unwrap();
+        });
+
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "standalone session must keep waiting while the check is held"
+        );
+        drop(open);
+        let reply = done_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("wait finishes once released");
+        worker.join().unwrap();
+        let warnings = reply["warnings"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        assert!(
+            !warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("did not finish within"))),
+            "{reply}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("needs repair"))),
+            "{reply}"
+        );
+        other.settle_import_checks();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
