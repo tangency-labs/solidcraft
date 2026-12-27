@@ -439,7 +439,7 @@ fn a_fillet_wider_than_a_chamfered_floor_s_flat_ends_on_the_chamfer_s_edge() {
         let (before, had) = (volume(&mut s), faces(&mut s).unwrap());
         run(&mut s, "solid.fillet", json!({"edges": [[length / 3.0, deep, high]], "radius": r}));
         let (after, a, n) = (volume(&mut s), deep - cut, 200_000);
-        let centre = (r * r - (r - a) * (r - a)).sqrt();
+        let centre = f64::sqrt(r * r - (r - a) * (r - a));
         let section: f64 = (0..n)
             .map(|i| {
                 let x = a * (f64::from(i) + 0.5) / f64::from(n);
