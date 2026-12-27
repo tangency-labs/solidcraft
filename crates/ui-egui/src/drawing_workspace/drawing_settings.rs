@@ -244,7 +244,10 @@ fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Opt
         options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
     }
     let loading = families.is_none().then(|| tr!("sketch_text.loading_fonts"));
-    let chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, "drawing_settings_font", &current, filter, &options, None, loading));
+    let chosen = ui_kit::row(ui, label, |ui| {
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch);
+        ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", &current, filter, &options, None, loading, &mut preview)
+    });
     if let Some(note) = note {
         let note = crate::i18n::tr_diagnostic(note);
         ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
