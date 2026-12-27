@@ -7209,6 +7209,7 @@ fn step_from(
     let (uu, uv, vv) = (du.dot(du), du.dot(dv), dv.dot(dv));
     let (ou, ov) = (off.dot(du), off.dot(dv));
     let det = uu * vv - uv * uv;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(det > 0.0) {
         return None;
     }
