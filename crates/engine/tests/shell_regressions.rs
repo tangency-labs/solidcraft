@@ -1075,7 +1075,7 @@ fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
                     straight * 2.0 * (r + d) + ends
                 };
                 let (big, c) = (r + o, r - i);
-                let through = c * (big * big - c * c).sqrt() + big * big * (c / big).asin() - PI / 2.0 * c * c;
+                let through = c * (big * big - c * c).sqrt() + big * big * cad_geom::det::asin(c / big) - PI / 2.0 * c * c;
                 let (outer_height, hollow_height) = if top { (h + o, h - i) } else { (h + 2.0 * o, h - 2.0 * i) };
                 let want = plan(o) * outer_height - (plan(-i) + through) * hollow_height;
                 let got = volume(&s);
