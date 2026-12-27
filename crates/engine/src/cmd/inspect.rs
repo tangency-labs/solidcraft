@@ -24,7 +24,7 @@ use crate::schema::inspect::{
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
+    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult, SketchConstraint, SketchCurve,
     SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
     SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
@@ -510,7 +510,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             let rho = s.doc.density(source);
             b.density_g_cm3 = Some(rho);
             // A body left out of the mass (`body.mass`) keeps its material and weighs nothing.
-            b.mass_g = Some(if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 });
+            // A body given a mass weighs that.
+            b.mass_g = Some(if s.doc.adds_mass(source) { s.doc.body_mass(source).map_or(v * rho / 1000.0, |kg| kg * 1000.0) } else { 0.0 });
         }
         // A sheet made from surfaces (#6748) is sheet metal: its perforation fields' holes are
         // taken off its volume, area and centre where each body is measured (`measure_body`);
@@ -708,6 +709,12 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             }
         })
         .collect();
+    let piece_reply = |piece: solidcraft_sketch::ProfilePiece| ProfilePiece {
+        curve: piece.curve,
+        start: at2(piece.start),
+        end: at2(piece.end),
+        params: piece.params,
+    };
     let profiles: Vec<SketchProfile> = ss
         .profiles
         .iter()
@@ -720,6 +727,8 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             centroid_sketch: at2(p.centroid),
             curves: solidcraft_sketch::distinct_curves(&p.outer_curves),
             holes: p.hole_curves.iter().map(|h| solidcraft_sketch::distinct_curves(h)).collect(),
+            outer_pieces: p.outer_pieces(sk).unwrap_or_default().into_iter().map(piece_reply).collect(),
+            hole_pieces: p.hole_pieces(sk).unwrap_or_default().into_iter().map(|h| h.into_iter().map(piece_reply).collect()).collect(),
         })
         .collect();
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given

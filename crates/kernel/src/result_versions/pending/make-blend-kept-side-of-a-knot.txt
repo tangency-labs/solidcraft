@@ -1,0 +1,1 @@
+make: a Surface Blend from a sheet whose edge runs along a knot of its spline takes its tangent, curvature and change of curvature from the side of the knot the sheet kept, not from a mix of both sides (#36839)
