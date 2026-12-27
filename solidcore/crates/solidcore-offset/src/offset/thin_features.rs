@@ -37,6 +37,13 @@
 //! whose inset collapses come off together, first, before one shell of what is left
 //! (solidcore#3353).
 //!
+//! A shell with open faces takes them off the same way where the feature has no part in the
+//! opening: none of its faces is open, and it stands on no open face ([`clear_of`]). An open
+//! face only takes the wall behind itself away: every point of the feature is still within the
+//! wall of the feature's own sides, all kept, and the face it stands on is kept, so its offset
+//! runs on across the footprint as in a closed shell. A feature on an open face would be left
+//! standing on nothing, so that refusal stands.
+//!
 //! The cap lies on the plane of the face the feature stands on, so the body with the feature
 //! taken off is that face run on across the footprint: the cap's rim, an edge between two
 //! faces on one plane, is taken out before the shell ([`remove_cap_rims`]). Left in, it
@@ -351,7 +358,11 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
 /// Face `f`'s cylinder, as its origin, unit axis and radius, where `f` lies on a cylinder with
 /// the material inside it (a boss's side: its outward normal points away from the axis);
 /// `None` for any other face, a hole's side among them.
-fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+pub(super) fn boss_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64)>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -470,6 +481,16 @@ fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached
 /// feature's foot is a hole in that face). `None` when the edges reach two faces of the
 /// rest, any outer loop, or none at all.
 fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
+    footprint(b, faces, None)
+}
+
+/// On a periodic wall a closed footprint can interrupt the seam, making
+/// its edges part of the outer loop. The caller must check the rim closes.
+fn footprint(
+    b: &Brep,
+    faces: &[FaceId],
+    periodic: Option<FaceId>,
+) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
     let mut on = None;
     let mut edges = Vec::new();
     for &f in faces {
@@ -492,7 +513,7 @@ fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
                 else {
                     return Ok(None);
                 };
-                if loopuse::is_outer_loop(b, l)? {
+                if periodic != Some(g) && loopuse::is_outer_loop(b, l)? {
                     return Ok(None);
                 }
                 if !edges.contains(&e) {
@@ -644,6 +665,26 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     Ok(steps)
 }
 
+/// A cylinder consumed by the wall with a closed attachment on its side.
+/// The rim may be split at the seam. The two planes it crosses must extend to their shared
+/// edge. No single planar cap can fill that footprint.
+fn across_edge(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    for &f in faces {
+        if !boss_cylinder(k, b, f)?.is_some_and(|(_, _, r)| r <= wall) {
+            continue;
+        }
+        let rest: Vec<_> = b.faces().ids().filter(|g| !faces.contains(g)).collect();
+        let Some((support, rim)) = footprint(b, &rest, Some(f))? else {
+            continue;
+        };
+        if support != f {
+            continue;
+        }
+        return Ok(super::shell_seams::rim_planes(b, f, rim)?.is_some());
+    }
+    Ok(false)
+}
+
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
@@ -659,15 +700,13 @@ fn take_off(
     wall: f64,
     void: bool,
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
-    // the footprint capped with its plane (the module's claim holds over a planar one only):
-    // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
-    // hole's edges can lie too far off the face for the cap's rim to come out; over any other
-    // footprint there is no one face to take it from, and the plane is fitted
+    // Extend the supporting planes over a hole in a plane or a cylinder across
+    // an edge. A fitted cap can miss the plane or cut across the edge.
     let on_one_plane = match foot(b, faces)? {
         Some((on, _)) => plane(b, on)?.is_some(),
         None => false,
     };
-    let [for_base, for_feature] = if on_one_plane {
+    let [for_base, for_feature] = if on_one_plane || across_edge(k, b, faces, wall)? {
         [
             RebuildBrepType::ExtendSurface,
             RebuildBrepType::FromOtherBrep,
@@ -744,12 +783,33 @@ fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) 
     Ok(())
 }
 
-/// The shell of `b` (`options`, inward: a negative distance, no faces opened) whose offset
-/// was refused for a feature narrower than twice the wall
+/// Whether the feature `faces` of `b` has no part in the opening of a shell that leaves `open`
+/// open: none of its faces is open, and none of them shares an edge with an open face (module
+/// docs).
+fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bool> {
+    if open.is_empty() {
+        return Ok(true);
+    }
+    for &f in faces {
+        if open.contains(&f) {
+            return Ok(false);
+        }
+        for e in face_edges(b, f)? {
+            if edge::faces(b, e, None)?.iter().any(|g| open.contains(g)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The shell of `b` (`options`, inward: a negative distance) with its faces `open` left open,
+/// whose offset was refused for a feature narrower than twice the wall
 /// ([`refused_for_a_thin_feature`]): each such feature taken off, what is left shelled, and
 /// the features joined back on, solid (module docs). `None` when a feature cannot be taken
-/// off or has room for a cavity, one leaves a wall thicker than asked and `refused` is not a
-/// refusal that allows it ([`Wide`]), more than [`MAX_FEATURES`] are refused, the shell of what
+/// off, has a part in the opening or has room for a cavity, one leaves a wall thicker than asked
+/// and `refused` is not a refusal that allows it ([`Wide`]) or a face is open (0.69.0 took no
+/// feature off an open shell), more than [`MAX_FEATURES`] are refused, the shell of what
 /// is left is refused for another reason, or a join fails: the caller's refusal stands.
 /// `refused` is that refusal, `None` where the shell was not tried. With the shell, the walls
 /// left thicker than asked.
@@ -761,9 +821,10 @@ fn shell_taking_off_thin_features(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
+    open: &[FaceId],
     refused: Option<&SolidError>,
 ) -> Result<Option<(Brep, Vec<ThickWall>)>> {
-    match taking_off(k, b, options, refused) {
+    match taking_off(k, b, options, open, refused) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
         ok => ok,
@@ -775,6 +836,7 @@ fn taking_off(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
+    open: &[FaceId],
     refused: Option<&SolidError>,
 ) -> Result<Option<(Brep, Vec<ThickWall>)>> {
     let wall = -options.offset.distance;
@@ -801,6 +863,9 @@ fn taking_off(
     for step in steps(k, b, wall)? {
         let mut took = false;
         for faces in step {
+            if !clear_of(&current, &faces, open)? {
+                continue;
+            }
             if taken.len() >= MAX_FEATURES {
                 return Ok(None);
             }
@@ -816,7 +881,7 @@ fn taking_off(
             else {
                 continue;
             };
-            if wall_there.is_some() && !wide.allowed(k, wall)? {
+            if wall_there.is_some() && !(open.is_empty() && wide.allowed(k, wall)?) {
                 continue;
             }
             thick.extend(wall_there);
@@ -828,7 +893,7 @@ fn taking_off(
         if !took {
             continue;
         }
-        match shell_brep_simple(k, &current, options, &[]) {
+        match shell_brep_simple(k, &current, options, open) {
             Ok(shelled) => {
                 let mut result = shelled;
                 for f in taken {
@@ -861,8 +926,7 @@ fn taking_off(
     Ok(None)
 }
 
-/// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell of a closed body
-/// refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
+/// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
 /// [`shell_taking_off_thin_features`]: the shell every caller makes, so that each gets the
 /// same hollow. The first refusal stands where the second way builds nothing.
 ///
@@ -910,15 +974,15 @@ pub fn shell_brep_with_walls(
             .into_error());
         }
         if !found.is_empty() {
-            if let Some(made) = shell_taking_off_thin_features(k, b, options, None)? {
+            if let Some(made) = shell_taking_off_thin_features(k, b, options, open, None)? {
                 return Ok(made);
             }
         }
     }
-    let closed_inward = options.offset.distance < 0.0 && open.is_empty();
+    let inward = options.offset.distance < 0.0;
     let refused = match shell_brep_simple(k, b, options, open) {
-        Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
-            match shell_taking_off_thin_features(k, b, options, Some(&e))? {
+        Err(e) if inward && refused_for_a_thin_feature(&e) => {
+            match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
                 Some(made) => return Ok(made),
                 None => e,
             }
@@ -930,7 +994,7 @@ pub fn shell_brep_with_walls(
     // that cause and the wall the shell must stay under, in place of what the unmated edge
     // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused
     // either way
-    if closed_inward && !refused.is_unported_or_cancelled() {
+    if inward && open.is_empty() && !refused.is_unported_or_cancelled() {
         if let Some((face, below)) = crossing_bosses(k, b, wall)? {
             return Err(crate::error::Failure::new(
                 "offset::thin_features::shell_brep",

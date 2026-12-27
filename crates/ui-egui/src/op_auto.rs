@@ -526,7 +526,10 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
     if !matches!(d.kind, Kind::Emboss { .. }) || d.editing.is_some() {
         return Ok(());
     }
-    let Some(shown) = solidcraft_engine::shown_scope(&app.session) else { return Ok(()) };
+    // A Deboss is a cut: a shown mesh body beside a solid is not one of its targets (#33717).
+    let deboss = matches!(d.kind, Kind::Emboss { deboss: true, .. });
+    let operation = if deboss { solidcraft_engine::doc::Operation::Cut } else { solidcraft_engine::doc::Operation::Join };
+    let Some(shown) = solidcraft_engine::shown_scope_for(&app.session, operation) else { return Ok(()) };
     for (_, p) in cmds {
         // With a Target Face an Emboss names that face's body as its target, so it is left as it is.
         let named = ["targets", "participants"].iter().any(|k| p.get(*k).and_then(Value::as_array).is_some_and(|a| !a.is_empty()));

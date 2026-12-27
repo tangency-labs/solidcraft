@@ -558,6 +558,7 @@ fn do_loops_intersect_in_uv(
     uv_tol: f64,
     counts: &mut Face38Counts,
 ) -> Result<bool> {
+    const EDGE_INDEX_THRESHOLD: usize = 8;
     let margin = (uv_tol.is_finite() && uv_tol >= 0.0).then_some(2.0 * uv_tol);
 
     // both loops read, every trim boxed, and the loops' boxes apart: no pair meets
@@ -573,22 +574,48 @@ fn do_loops_intersect_in_uv(
             continue; // inconclusive - nothing to intersect
         };
 
+        // Once loop2 has been read with a finite bbox, a trim of loop1 whose bbox is
+        // disjoint from all of loop2 cannot meet any trim of loop2: skip loop2 in O(1)
+        // so outer-vs-small-hole pairs stay linear in trims without building an index.
+        if loop2.read
+            && t1
+                .bbox
+                .zip(loop2.bbox)
+                .zip(margin)
+                .is_some_and(|((tb1, lb2), m)| tb1.are_disjoint(&lb2, m))
+        {
+            continue;
+        }
+
         // the first time: every Loop2 UVTrimCurve in order, as upstream reads them;
-        // later only those whose boxes come near this one, in order (a trim without
-        // box, or one that did not build, is always visited)
-        let candidates: Vec<usize> = match (loop2.read, t1.bbox, margin) {
-            (true, Some(bbox), Some(m)) => {
+        // later (for large loops) only those whose boxes come near this one, in order
+        // (a trim without box, or one that did not build, is always visited)
+        if loop2.read && loop2.edgeuses.len() > EDGE_INDEX_THRESHOLD {
+            if let (Some(bbox), Some(m)) = (t1.bbox, margin) {
                 let trims = &loop2.trims;
-                loop2
+                let candidates = loop2
                     .index
                     .get_or_insert_with(|| {
                         SpatialIndex::new(trims.iter().map(|t| t.as_ref().and_then(|t| t.bbox)))
                     })
-                    .boxes_in_box(&bbox, m)
+                    .boxes_in_box(&bbox, m);
+                for j in candidates {
+                    let Some(t2) = loop2.get(k, b, j)? else {
+                        continue; // inconclusive - nothing to intersect
+                    };
+                    counts.trim_pairs += 1;
+                    if !trims_near(t1, t2, margin) {
+                        continue; // boxes apart: no solution
+                    }
+                    counts.intersections += 1;
+                    if trims_intersect(k, t1, t2, uv_tol)? {
+                        return Ok(true);
+                    }
+                }
+                continue;
             }
-            _ => (0..loop2.edgeuses.len()).collect(),
-        };
-        for j in candidates {
+        }
+        for j in 0..loop2.edgeuses.len() {
             let Some(t2) = loop2.get(k, b, j)? else {
                 continue; // inconclusive - nothing to intersect
             };
@@ -603,6 +630,11 @@ fn do_loops_intersect_in_uv(
         }
         if !loop2.read {
             loop2.finish_read();
+            if let (Some(b1), Some(b2), Some(m)) = (loop1.bbox, loop2.bbox, margin) {
+                if b1.are_disjoint(&b2, m) {
+                    return Ok(false);
+                }
+            }
         }
     }
     if !loop1.read {
@@ -626,12 +658,58 @@ pub fn assert_test_face38(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     Ok(assert_test_face38_counted(k, b, f)?.0)
 }
 
+/// Checks whether loops `ii` and `jj` of `f` intersect in UV, lazily initializing their
+/// `LoopTrims` and the face's mapped UV tolerance on first use.
+#[allow(clippy::too_many_arguments)]
+fn check_face38_loop_pair(
+    k: &Kernel,
+    b: &mut Brep,
+    surface: &crate::surface::surface::Surface,
+    zone_tol_3d: f64,
+    loops: &[LoopId],
+    trims: &mut [Option<LoopTrims>],
+    uv_tol: &mut Option<f64>,
+    counts: &mut Face38Counts,
+    ii: usize,
+    jj: usize,
+) -> Result<bool> {
+    counts.loop_pairs += 1;
+    for (slot, &l) in [(ii, loops.get(ii)), (jj, loops.get(jj))]
+        .iter()
+        .filter_map(|&(i, l)| l.map(|l| (i, l)))
+    {
+        if let Some(t @ None) = trims.get_mut(slot) {
+            *t = Some(LoopTrims::new(b, l)?);
+        }
+    }
+    let tol = if let Some(tol) = *uv_tol {
+        tol
+    } else {
+        // UVTrimCurves are measured in UVSpace, so the 3d ZoneTol has to be mapped there
+        let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
+        let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, surface)?;
+        *uv_tol.insert(tol)
+    };
+    // the second loop is taken out while the first is borrowed, then put back
+    let mut second = trims.get_mut(jj).and_then(Option::take);
+    let (Some(Some(l1)), Some(l2)) = (trims.get_mut(ii), second.as_mut()) else {
+        return Err(null("sm_AssertTestFace38: loop out of range"));
+    };
+    let met = do_loops_intersect_in_uv(k, b, l1, l2, tol, counts)?;
+    if let Some(slot) = trims.get_mut(jj) {
+        *slot = second;
+    }
+    Ok(met)
+}
+
 /// [`assert_test_face38`] with the work it did.
 pub fn assert_test_face38_counted(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
 ) -> Result<(bool, Face38Counts)> {
+    const INNER_LOOP_INDEX_THRESHOLD: usize = 8;
+
     let mut counts = Face38Counts::default();
     let loops = crate::topology::face::p2::loops(b, f, false, None)?;
     let (surface, zone_tol_3d) = {
@@ -655,38 +733,91 @@ pub fn assert_test_face38_counted(
     let mut trims: Vec<Option<LoopTrims>> = loops.iter().map(|_| None).collect();
     let mut uv_tol = None;
 
-    // for every pair of Face Loops
-    for ii in 0..loops.len() {
-        for jj in ii + 1..loops.len() {
-            counts.loop_pairs += 1;
-            for (slot, &l) in [(ii, loops.get(ii)), (jj, loops.get(jj))]
+    // Pass ii == 0 (outer loop vs every inner loop) in exact upstream order, lazily
+    // populating every inner loop's trims and bounding box on first touch.
+    for jj in 1..loops.len() {
+        if check_face38_loop_pair(
+            k,
+            b,
+            &surface,
+            zone_tol_3d,
+            &loops,
+            &mut trims,
+            &mut uv_tol,
+            &mut counts,
+            0,
+            jj,
+        )? {
+            return Ok((false, counts));
+        }
+    }
+
+    // For faces with many inner loops, index inner-loop bounding boxes once so inner-vs-inner
+    // checks skip provably disjoint pairs (where `do_loops_intersect_in_uv` would immediately
+    // return false on its loop-box check) while visiting all candidates in ascending order.
+    let margin = uv_tol
+        .filter(|&tol| tol.is_finite() && tol >= 0.0)
+        .map(|tol| 2.0 * tol);
+    let inner_index = if loops.len() > INNER_LOOP_INDEX_THRESHOLD + 1
+        && margin.is_some()
+        && trims
+            .iter()
+            .skip(1)
+            .all(|t| t.as_ref().is_some_and(|t| t.read))
+    {
+        Some(SpatialIndex::new(
+            trims
                 .iter()
-                .filter_map(|&(i, l)| l.map(|l| (i, l)))
-            {
-                if let Some(t @ None) = trims.get_mut(slot) {
-                    *t = Some(LoopTrims::new(b, l)?);
+                .skip(1)
+                .map(|t| t.as_ref().and_then(|t| t.bbox)),
+        ))
+    } else {
+        None
+    };
+
+    // for every pair of inner Face Loops
+    for ii in 1..loops.len() {
+        if let (Some(index), Some(m), Some(b1)) = (
+            inner_index.as_ref(),
+            margin,
+            trims.get(ii).and_then(Option::as_ref).and_then(|t| t.bbox),
+        ) {
+            for slot in index.boxes_in_box(&b1, m) {
+                let jj = slot + 1;
+                if jj <= ii {
+                    continue;
+                }
+                if check_face38_loop_pair(
+                    k,
+                    b,
+                    &surface,
+                    zone_tol_3d,
+                    &loops,
+                    &mut trims,
+                    &mut uv_tol,
+                    &mut counts,
+                    ii,
+                    jj,
+                )? {
+                    return Ok((false, counts));
                 }
             }
-            let tol = if let Some(tol) = uv_tol {
-                tol
-            } else {
-                // UVTrimCurves are measured in UVSpace, so the 3d ZoneTol has to be
-                // mapped there
-                let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
-                let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, &surface)?;
-                *uv_tol.insert(tol)
-            };
-            // the second loop is taken out while the first is borrowed, then put back
-            let mut second = trims.get_mut(jj).and_then(Option::take);
-            let (Some(Some(l1)), Some(l2)) = (trims.get_mut(ii), second.as_mut()) else {
-                return Err(null("sm_AssertTestFace38: loop out of range"));
-            };
-            let met = do_loops_intersect_in_uv(k, b, l1, l2, tol, &mut counts)?;
-            if let Some(slot) = trims.get_mut(jj) {
-                *slot = second;
-            }
-            if met {
-                return Ok((false, counts));
+        } else {
+            for jj in ii + 1..loops.len() {
+                if check_face38_loop_pair(
+                    k,
+                    b,
+                    &surface,
+                    zone_tol_3d,
+                    &loops,
+                    &mut trims,
+                    &mut uv_tol,
+                    &mut counts,
+                    ii,
+                    jj,
+                )? {
+                    return Ok((false, counts));
+                }
             }
         }
     }
@@ -922,6 +1053,111 @@ mod tests {
             assert!(!assert_test_face38(&k, &mut b, f).unwrap(), "{f:?}");
         }
         assert_eq!(two_loop_faces, 2);
+    }
+
+    #[test]
+    fn assert_test_face38_indexed_prunes_multi_hole_and_catches_high_index_overlap() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let mut curves = Vec::new();
+        let add_rect = |curves: &mut Vec<Curve>, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            for w in pts.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        };
+        add_rect(&mut curves, 0.0, 0.0, 100.0, 100.0);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let cx = 12.5 + 25.0 * f64::from(ix);
+                let cy = 12.5 + 25.0 * f64::from(iy);
+                add_rect(&mut curves, cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
+            }
+        }
+        let mut base = create_planar_faces(&mut k, &curves).unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut base).unwrap();
+        let f = base.face_list()[0];
+        let loops = p2::loops(&base, f, false, None).unwrap();
+        assert_eq!(loops.len(), 17);
+
+        // 1. Disjoint 16 holes: passes, and inner-loop SpatialIndex visits far fewer than
+        //    all 17 * 16 / 2 = 136 loop pairs (only the 16 outer-vs-inner pairs).
+        let mut b_ok = base.clone_standing_for_self().unwrap();
+        let (ok, counts) = assert_test_face38_counted(&k, &mut b_ok, f).unwrap();
+        assert!(ok);
+        assert_eq!(counts.loop_pairs, 16, "expected only outer-vs-inner pairs");
+
+        // 2. Shift hole #15 across adjacent hole #14 -> caught by inner-loop SpatialIndex.
+        let mut b_overlap = base.clone_standing_for_self().unwrap();
+        let center_of = |b: &Brep, l: LoopId| {
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut n = 0usize;
+            for v in loopuse::loop_vertices(b, l).unwrap().into_iter().flatten() {
+                let p = b.vertex(v).unwrap().point;
+                sx += p.x;
+                sy += p.y;
+                n += 1;
+            }
+            (sx / n as f64, sy / n as f64)
+        };
+        let (cx14, cy14) = center_of(&b_overlap, loops[14]);
+        let (cx15, cy15) = center_of(&b_overlap, loops[15]);
+        let dx = cx14 - cx15 + 3.0;
+        let dy = cy14 - cy15;
+        let shift = Axis2Placement::new(
+            Point3::new(dx, dy, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let mut moved_verts = std::collections::BTreeSet::new();
+        for e in loopuse::loop_edges(&b_overlap, loops[15])
+            .unwrap()
+            .into_iter()
+            .flatten()
+        {
+            let mut curve = b_overlap.edge(e).unwrap().curve.clone().unwrap();
+            curve.transform(&k, &shift, None).unwrap();
+            b_overlap.edge_mut(e).unwrap().curve = Some(curve);
+            for v in b_overlap.edge(e).unwrap().vertices {
+                if moved_verts.insert(v) {
+                    let p = b_overlap.vertex(v).unwrap().point;
+                    b_overlap.vertex_mut(v).unwrap().point = Point3::new(p.x + dx, p.y + dy, p.z);
+                }
+            }
+            for eu in b_overlap.edge(e).unwrap().edgeuses.clone() {
+                b_overlap.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+        }
+        assert!(!assert_test_face38(&k, &mut b_overlap, f).unwrap());
+
+        // 3. Even if hole #14 has a non-finite trim control point (bbox -> None / unbounded in
+        //    SpatialIndex), the inner-loop index still visits (14, 15) and catches the overlap.
+        let mut b_unbounded = b_overlap.clone_standing_for_self().unwrap();
+        let eu14 = loopuse::loop_edgeuses(&b_unbounded, loops[14]).unwrap()[0];
+        if let Some(trim) = b_unbounded
+            .edgeuse_mut(eu14)
+            .unwrap()
+            .uv_trim_curve
+            .as_mut()
+        {
+            if let CurveKind::BSpline(bs) = trim.kind_mut() {
+                if let Some(nurb) = bs.nurb.as_mut() {
+                    if let Some(cp) = nurb.cpts_mut().first_mut() {
+                        cp.x = f64::NAN;
+                    }
+                }
+            }
+        }
+        assert!(!assert_test_face38(&k, &mut b_unbounded, f).unwrap());
     }
 
     /// Two disjoint face loops 5e-6 apart fail test 38 at the default 1e-5 zone tolerance

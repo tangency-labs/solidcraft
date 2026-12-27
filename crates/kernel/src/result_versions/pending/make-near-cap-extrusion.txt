@@ -1,1 +1,0 @@
-make: place the nearer end cap directly on its requested level without reversing planar extrusion topology

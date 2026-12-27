@@ -70,7 +70,8 @@ fn catalog(kind: &str, command: &str) -> Result<&'static [Value]> {
         let mut catalogs = BTreeMap::new();
         for &kind in KINDS {
             let source = super::library_data::catalog(kind).ok_or_else(|| format!("missing built-in catalog {kind}"))?;
-            let value: Value = serde_json::from_str(source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
+            let source = crate::packed_text::unpack(source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
+            let value: Value = serde_json::from_str(&source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
             if !value.get("items").is_some_and(Value::is_array) {
                 return Err(format!("built-in catalog {kind} has no items"));
             }

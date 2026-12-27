@@ -1,1 +1,0 @@
-offset: a shell, offset or thicken of a spline face whose box crosses one of its knots proves the wall and reads its least radius on the whole knot span, restricted to the box, not on a sliver of the span, so a wall that fits builds and one that does not is refused with the true least radius (#34654)

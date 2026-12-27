@@ -227,7 +227,7 @@ pub struct InterferenceResult {
     pub skipped_pairs: usize,
     /// The pairs whose boxes overlap.
     pub pairs_candidate: usize,
-    /// Of those, the pairs cleared by their meshes, without a boolean.
+    /// Of those, the pairs cleared by their exact boxes or exact contact test, without a boolean.
     pub pairs_cleared: usize,
     /// The pairs intersected exactly.
     pub pairs_intersected: usize,

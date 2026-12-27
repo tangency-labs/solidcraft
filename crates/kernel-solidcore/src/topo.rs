@@ -101,8 +101,9 @@ struct Faces<'a> {
     /// The body, for what the kernel is asked of it.
     body: &'a Body,
     /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
-    /// first time one is; `None` where the query failed, which leaves the faces incomplete.
-    closings: OnceCell<Option<Vec<usize>>>,
+    /// first time one is; [`crate::blend::CreaseClosings::Interrupted`] leaves the faces
+    /// incomplete.
+    closings: OnceCell<crate::blend::CreaseClosings>,
     /// [`Faces::same`]'s answer for each pair of faces asked: the walks of a whole edge ask it
     /// again at every end, and for two free-form faces each answer compares their surfaces
     /// and recognises a revolution in each (#7961: 1.6 s of a ball screw's first hover).
@@ -146,15 +147,14 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether every item a body another kernel holds was asked for so far was given: false
-    /// once its kernel gave no answer for one, or once the crease query failed. Otherwise
-    /// always true for a record.
+    /// Whether every item a body another kernel holds was asked for so far was given, and no
+    /// crease query was transiently interrupted (`Reentered`, `Cancelled`, `OutOfFuel`).
     fn complete(&self) -> bool {
         let given = match &self.shape {
             Shape::Record(_) => true,
             Shape::Held(h) => !h.missing.get(),
         };
-        given && !matches!(self.closings.get(), Some(None))
+        given && !matches!(self.closings.get(), Some(crate::blend::CreaseClosings::Interrupted))
     }
 
     fn face_count(&self) -> usize {
@@ -257,14 +257,13 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). Where the
-    /// query failed (cancelled mid-pick, #30729 review) the crease counts as closing, so the
-    /// pieces stay apart, and [`Self::complete`] is false: a table read from these faces is not
-    /// kept, and the next pick asks again.
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). When the
+    /// query was refused or interrupted, the crease counts as closing so the pieces stay apart;
+    /// only a transient interruption leaves [`Self::complete`] false so the next pick asks again.
     fn closes(&self, v: u32) -> bool {
         match self.closings.get_or_init(|| crate::blend::crease_closings_read(self.body)) {
-            Some(closings) => closings.binary_search(&(v as usize)).is_ok(),
-            None => true,
+            crate::blend::CreaseClosings::Known(closings) => closings.binary_search(&(v as usize)).is_ok(),
+            crate::blend::CreaseClosings::Refused | crate::blend::CreaseClosings::Interrupted => true,
         }
     }
 
@@ -383,6 +382,26 @@ fn is_seam(faces: &Faces, e: usize, fs: &[usize]) -> bool {
 pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
     let faces = Faces::of(b, surface_tol(b));
     (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
+}
+
+/// Pairs of distinct faces `(x, y)` that meet along a seam of one curved surface and not along an
+/// authored Split Face line ([`Body::split_keep`]): e.g. the two pieces of a split cylinder half
+/// that crosses the cylinder's own periodic seam. Reads exact geometry only.
+pub fn seam_face_pairs(b: &Body) -> Vec<(usize, usize)> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let mut pairs = Vec::new();
+    for e in 0..faces.edge_count() {
+        let fs = faces.edge_faces(e);
+        if let [x, y] = fs.as_slice()
+            && *x != *y
+            && is_seam(&faces, e, &fs)
+            && (keep.is_empty() || !on_split_line(&faces.edge_points(e), keep))
+        {
+            pairs.push((*x, *y));
+        }
+    }
+    pairs
 }
 
 /// Most record edges [`whole_edge`] gathers into one edge.
@@ -713,10 +732,19 @@ fn polygon_area(faces: &Faces, f: usize) -> f64 {
 /// (#35280).
 pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let body_tol = b.tolerance().max(1e-9);
-    let faces = Faces::of(b, body_tol);
+    // Of a moved part, its record is not made for the counts: that proves the bound of every
+    // offset face again, which nothing here reads (#26513).
+    let looked_at = b.record.moved_to_look_at();
+    let faces = match &looked_at {
+        Some(record) => Faces::new(b, record, body_tol),
+        None => Faces::of(b, body_tol),
+    };
     let nf = faces.face_count();
     let tiny = (body_tol * 1e-3).min(1e-9).det_powi(2);
-    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
+    // A move keeps every area, so a moved part's faces are measured where it was made.
+    let made_at = OnceCell::new();
+    let area = |f: usize| face_area_exact(made_at.get_or_init(|| b.before_its_move()).as_ref().unwrap_or(b), f);
+    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && area(f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
     // Edge → faces, edge → vertices. Vertices and edges lying on each other count once (two
@@ -1143,6 +1171,111 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     let region = Region2 { outer: Loop2::circle_from(Vec2::ZERO, r_out, seam), holes };
     let ring = crate::extrude(&plane, &[region], 0.0, a1 - a0)?.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
     Ok(crate::boolean(b, &ring, crate::BoolOp::Intersect)?.is_some())
+}
+
+/// The cone a thread's end runs out into ([`solidcraft_kernel_api::EndOpening`]): a cone about the
+/// axis through `centre` along `axis` (the way out of the part) that goes all the way round the
+/// crest's circle of `radius` at `centre` with one rim, the other rim further out along the axis,
+/// wider in a `bore`, narrower on a shaft. The matches are within a millionth of the radius. A
+/// cone that covers only part of the circle (the rest milled flat, say) is none. Its outer rim
+/// lies on a flat face when it too goes all the way round and the one other face along it is a
+/// plane square to the axis facing out along it (with air beyond it); that face stays flat out
+/// to the radius of the coaxial circle bounding it further out (a counterbore's wall), or
+/// without limit when it has none (the end of the part).
+pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<solidcraft_kernel_api::EndOpening> {
+    use std::f64::consts::TAU;
+    if b.is_mesh() || !(centre.is_finite() && axis.is_finite() && radius.is_finite() && radius > 0.0) || crate::watch::cancelled() {
+        return None;
+    }
+    let k = axis.unit()?;
+    // How far a rim's circles may lie off it: the body's own tolerance, or the fit of the pieces a
+    // boolean leaves a rim in (a seam can leave one a few 1e-5 mm off its circle), by the face's
+    // radius and not the part's size.
+    let tol = b.tolerance().max(radius * 1e-4).max(1e-6);
+    // whether circle pieces of radius `r` span the whole way round. An arc of up to 4 `tol` may be
+    // missing (about 0.001 mm on an M5 hole), so on a coarse imported body (`tol` 0.05 mm) a slot
+    // narrower than about 0.2 mm through the cone still counts as the whole way round.
+    let full = |spans: f64, r: f64| spans >= TAU - 1e-6 - 4.0 * tol / r;
+    let parallel = |a: Vec3| cad_geom::vector::directions_aligned(a.into(), (*k).into(), 1.0 - 1e-9, true);
+    let along = |p: Vec3| cad_geom::vector::distance_along(p.into(), centre.into(), (*k).into());
+    let on_axis = |p: Vec3| p.dist(centre + *k * along(p)) <= tol;
+    // a circle square to the axis about it: how far along it lies, its radius, the angle it spans
+    let ring = |e: usize| crate::edge_circle(b, e).filter(|c| parallel(*c.axis) && on_axis(c.center)).map(|c| (along(c.center), c.radius, c.angle));
+    // the angle the edges `of` span in the circle `at` along the axis of `r` radius, and the edges
+    let circle_at = |of: &[usize], at: f64, r: f64| -> (f64, Vec<usize>) {
+        let found: Vec<(usize, f64)> = of
+            .iter()
+            .filter_map(|&e| ring(e).filter(|&(u, rr, _)| (u - at).abs() <= tol && (rr - r).abs() <= tol).map(|(_, _, angle)| (e, angle)))
+            .collect();
+        (found.iter().map(|f| f.1).sum(), found.into_iter().map(|f| f.0).collect())
+    };
+    for face in 0..b.face_count() {
+        // cheap first: only a cone about this axis is read further
+        let Some(crate::FaceSurface::Cone { apex, axis: cone_axis, half_angle }) = crate::face_surface(b, face) else { continue };
+        if !parallel(*cone_axis) || !on_axis(apex) {
+            continue;
+        }
+        let Some((cone, half)) = crate::cone_face(b, face) else { continue };
+        let rim = |s: f64| (along(cone.axis_point + *cone.axis * s), s * half.det_tan());
+        let rims = [rim(cone.start), rim(cone.end)];
+        for (here, far) in [(rims[0], rims[1]), (rims[1], rims[0])] {
+            let opens = if bore { far.1 > here.1 + tol } else { far.1 < here.1 - tol };
+            if here.0.abs() > tol || (here.1 - radius).abs() > tol || far.0 <= tol || !opens {
+                continue;
+            }
+            // the faces of this one cone (a cone may be held as several faces, split along its
+            // seam), and their edges
+            let same: Vec<usize> = (0..b.face_count())
+                .filter(|&g| {
+                    matches!(crate::face_surface(b, g), Some(crate::FaceSurface::Cone { apex: a, axis: x, half_angle: h })
+                        if parallel(*x) && on_axis(a) && (h - half_angle).abs() < 1e-9 && (along(a) - along(apex)).abs() <= tol)
+                })
+                .collect();
+            let mut edges: Vec<usize> = same.iter().flat_map(|&g| crate::face_edge_indices(b, g)).collect();
+            edges.sort_unstable();
+            edges.dedup();
+            // the whole way round the crest's circle
+            if !full(circle_at(&edges, here.0, here.1).0, here.1) {
+                continue;
+            }
+            let (rise, rim_radius) = far;
+            let slope = (far.1 - here.1).abs() / rise;
+            // the outer rim's edges, and the faces other than the cone's along them
+            let flat_to = (|| {
+                let (spans, outer) = circle_at(&edges, rise, rim_radius);
+                if !full(spans, rim_radius) {
+                    return None;
+                }
+                let mut flats: Vec<usize> = Vec::new();
+                for &edge in &outer {
+                    let mut beside = (0..b.face_count()).filter(|&g| !same.contains(&g) && crate::face_edge_indices(b, g).contains(&edge));
+                    let g = beside.next().filter(|_| beside.next().is_none())?;
+                    if !flats.contains(&g) {
+                        flats.push(g);
+                    }
+                }
+                // out to the coaxial circle bounding them further out, if any
+                let mut reach = f64::INFINITY;
+                for &flat in &flats {
+                    let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
+                    if !(parallel(*normal)
+                        && cad_geom::vector::directions_aligned((*normal).into(), (*k).into(), 0.0, false)
+                        && (along(point) - rise).abs() <= tol)
+                    {
+                        return None;
+                    }
+                    for other in crate::face_edge_indices(b, flat) {
+                        if let Some((_, r, _)) = ring(other).filter(|&(u, r, _)| (u - rise).abs() <= tol && r > rim_radius + tol) {
+                            reach = reach.min(r);
+                        }
+                    }
+                }
+                (!flats.is_empty()).then_some(reach)
+            })();
+            return Some(solidcraft_kernel_api::EndOpening { rise, rim_radius, slope, flat_to });
+        }
+    }
+    None
 }
 
 /// The cylindrical face whose axial end is centred at `p`, the nearest when several are.
