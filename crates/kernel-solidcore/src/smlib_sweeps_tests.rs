@@ -77,6 +77,20 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
     assert!(origins(&b).iter().filter(|o| o.contains("Profile")).count() >= 1);
 }
 
+/// Saved designs hold these names: a wall beside a side shorter than twice the sweep's nearness
+/// (1e-5 of the body's size) is swept from its own side and the short one, whose middle is that near.
+#[test]
+fn the_walls_beside_a_very_short_side_keep_the_names_saved_designs_hold() {
+    let short = 2e-4;
+    let r =
+        region(Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 8.0), Vec2::new(10.0 - short, 8.0), Vec2::new(0.0, 5.0)]));
+    let b = crate::extrude(&Plane::XY, &[r], 0.0, 20.0).unwrap().remove(0);
+    let walls = |s: &[usize]| format!("{:?}", s.iter().map(|&segment| FaceOrigin::Profile { segment }).collect::<Vec<_>>());
+    let mut want = vec![cap(false), cap(true), walls(&[0]), walls(&[1, 2]), walls(&[2]), walls(&[2, 3]), walls(&[4])];
+    want.sort();
+    assert_eq!(origins(&b), want);
+}
+
 #[test]
 fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment() {
     // The issue's cut: a trapezoid 0.6 mm wide at radius 8 and 1.7 mm wide at radius 6, so its
@@ -1163,7 +1177,8 @@ fn fast_cylinder_rejects_invalid_inputs() {
     assert!(crate::cylinder(Vec3::ZERO, Vec3::ZERO, 5.0, 10.0).is_err());
     assert!(crate::cylinder(Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0), 5.0, 10.0).is_err());
     assert!(crate::cylinder(Vec3::new(f64::INFINITY, 0.0, 0.0), Vec3::Z, 5.0, 10.0).is_err());
-    for bad_r in [0.0, -2.0, 1e-6, 1e-5, f64::NAN, f64::INFINITY, 1e7] {
+    // 5e-6: a disc the zone tolerance across, no area the kernel can tell from a point (#32258).
+    for bad_r in [0.0, -2.0, 1e-6, 5e-6, f64::NAN, f64::INFINITY, 1e7] {
         assert!(crate::cylinder(Vec3::ZERO, Vec3::Z, bad_r, 10.0).is_err(), "radius {bad_r}");
     }
     for bad_h in [0.0, 5e-7, -5e-7, f64::NAN, f64::INFINITY, 1e7, -1e7] {

@@ -1,0 +1,1 @@
+blend: a chamfer or round of an inside edge that is wider than the face beside it says which face or edge each of its faces came from, where the whole body had lost that, so its flat faces keep a sketch (#29481)

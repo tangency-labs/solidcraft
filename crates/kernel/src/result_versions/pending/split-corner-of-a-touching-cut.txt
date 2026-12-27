@@ -1,0 +1,1 @@
+split: a cut that touches an edge places its corner where the two curves were cut, not up to a few 1e-4 mm beside it, so a face split by a plane that just touches the rim of a bar or hole builds (#40941)

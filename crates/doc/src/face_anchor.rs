@@ -1118,8 +1118,9 @@ impl Document {
         anchor.x_axis = [picked.x.dot(canonical.x), picked.x.dot(canonical.y)];
         // A part built against another component uses that assembly context to define its
         // own shape. Moving either occurrence later must not move the sketch inside the part.
-        // Root sketches and references inside the same component keep their live placements.
-        if author != 0 && author != anchor.component {
+        // Root sketches, references inside the same component, and sketches in an assembly on
+        // a face of one of its own descendant occurrences keep their live placements (#35553).
+        if author != 0 && author != anchor.component && !anchor.path.starts_with(&anchor.author_path) {
             let inverse = crate::mat_inverse(&anchor.author_frame(self, author)?)
                 .ok_or_else(|| DocError::Invalid("attached sketch author frame is invalid".into()))?;
             let source = EmbossFace::component_frame(self, anchor.component, &anchor.path)?;
@@ -1178,7 +1179,39 @@ impl Document {
     ///
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
     /// face counts.
+    ///
+    /// On the body a joined mirror's piece merged into, the face is looked for as on the piece. A
+    /// construction certificate is the same on a face and on its mirror image, so of the faces it
+    /// finds there only the image counts, never the source's own face across the mirror plane.
     pub fn anchored_face_indices(&self, state: &ModelState, body: &ModelBody, target: &ConfigFaceTarget) -> Result<(Vec<usize>, Option<String>)> {
+        if body.definition_name() != target.body
+            && state.merged_mirror_pieces.get(&target.body).is_some_and(|source| source == body.definition_name())
+        {
+            let mut on_source = target.clone();
+            on_source.body = body.definition_name().to_string();
+            if matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage)) {
+                return self.anchored_face_indices(state, body, &on_source);
+            }
+            self.certify_config_face(&on_source)?;
+            let names = crate::naming::names(body);
+            let copied = |i: usize| {
+                names.faces.get(i).is_some_and(|name| crate::persistent_name::is_copy(name))
+                    || names
+                        .info
+                        .get(i)
+                        .is_some_and(|info| info.synonyms.iter().chain(&info.aliases).any(|name| crate::persistent_name::is_copy(name)))
+            };
+            let same_certificate = |i: usize| {
+                self.strong_face_target(body, i, target.point)
+                    .is_ok_and(|found| found.origin_feature == target.origin_feature && found.certificate == target.certificate)
+            };
+            let indices: Vec<usize> = (0..body.body.face_count()).filter(|&i| copied(i) && same_certificate(i)).collect();
+            if indices.is_empty() {
+                return Err(DocError::Unknown(format!("face `{}` on `{}` no longer exists", target.name, target.body)));
+            }
+            self.coplanar_pieces(body, &indices, |_| true)?;
+            return Ok((indices, None));
+        }
         if body.definition_name() != target.body && split_piece_of(body.definition_name(), &target.body) {
             return self.split_face_indices(body, target).map(|indices| (indices, None));
         }
@@ -1245,9 +1278,10 @@ impl Document {
     /// the face. A join that leaves a piece touching the rest only along an edge or at a point
     /// makes it a body of its own (`Body1 (2)`, [`Touching::Separate`](crate::Touching)); when
     /// that piece took the face with it, the attachment follows it there, as long as it is the
-    /// only such piece holding the exact face. `None` when the body is gone.
+    /// only such piece holding the exact face. A joined mirror's piece that merged into its source
+    /// is that body. `None` when the body is gone.
     pub fn anchored_body<'a>(&self, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<&'a ModelBody> {
-        let own = state.body(&target.body);
+        let own = state.body(&target.body).or_else(|| state.merged_mirror_pieces.get(&target.body).and_then(|source| state.body(source)));
         if own.is_some_and(|body| self.anchored_face_indices(state, body, target).is_ok()) {
             return own;
         }
@@ -1880,6 +1914,28 @@ mod tests {
         assert!(doc.resolve_face_anchor(&legacy, author, &state).unwrap().origin.dist(picked.origin - Vec3::X * 40.) < 1e-9);
         doc.occurrences.clear();
         assert!(doc.resolve_face_anchor(&anchor, author, &state).is_err(), "a captured context still validates its paths");
+    }
+
+    #[test]
+    fn assembly_anchor_on_own_descendant_stays_live_while_sibling_instance_captures() {
+        let (mut doc, mut body, index, picked) = fixture();
+        let asm = doc.add_component(Some("Asm"), 0).unwrap();
+        let sub = doc.add_component(Some("Sub"), asm).unwrap();
+        let pin = doc.add_component(Some("Pin"), sub).unwrap();
+        doc.body_components.insert(body.name.clone(), pin);
+        body.component = pin;
+        let asm_path = doc.first_path(asm);
+        let pin_path = doc.first_path(pin);
+        assert!(pin_path.starts_with(&asm_path));
+        // Sketch in Asm on its own descendant Pin: live placement (placement == None).
+        let live = doc.capture_face_anchor(&body, index, &picked, &pin_path, asm, &asm_path).unwrap();
+        assert_eq!(live.placement, None, "descendant inside the authoring assembly must stay live");
+        // Sketch in Asm:1 on Pin inside a sibling instance Asm:2: captured placement (Some).
+        let asm2 = doc.add_occurrence(asm, 0, crate::IDENTITY).unwrap();
+        let mut sibling_pin_path = pin_path.clone();
+        sibling_pin_path[0] = asm2;
+        let captured = doc.capture_face_anchor(&body, index, &picked, &sibling_pin_path, asm, &asm_path).unwrap();
+        assert_eq!(captured.placement, Some(crate::IDENTITY), "descendant in another assembly instance must capture placement");
     }
 
     #[test]
