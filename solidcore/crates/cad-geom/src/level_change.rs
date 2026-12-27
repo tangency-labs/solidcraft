@@ -137,6 +137,13 @@ fn nearest_inside(points: &[[f64; 3]], at: [f64; 3], tolerance: f64) -> bool {
         .is_some_and(|(_, on)| !together(on, *first, tolerance) && !together(on, *last, tolerance))
 }
 
+/// Whether `p` and `q` lie as far along straight `edge` as one another, within `tolerance`, however
+/// far beside it.
+#[must_use]
+pub fn level_with(edge: [[f64; 3]; 2], p: [f64; 3], q: [f64; 3], tolerance: f64) -> bool {
+    unit(sub(edge[1], edge[0])).is_some_and(|along| distance_along(p, q, along).abs() <= tolerance)
+}
+
 /// Whether outlines `a` and `b` are sure to have nothing in common, not even where they touch: the
 /// boxes that hold them stand apart.
 #[must_use]
@@ -529,6 +536,18 @@ mod tests {
         let circle = Loop2::circle(Vec2::new(4.0, 1.0), 1.0);
         assert!(outlines_apart(&rect(0.5), &circle));
         assert!(!outlines_apart(&rect(1.5), &circle));
+    }
+
+    #[test]
+    fn points_are_level_however_far_beside_the_edge_they_lie() {
+        assert!(level_with(EDGE, [50.0, 40.0, 4.0], [54.0, 40.0, 2.0], 1e-9));
+        assert!(!level_with(
+            EDGE,
+            [50.0, 40.0, 4.0],
+            [54.0, 41.0, 2.0],
+            1e-9
+        ));
+        assert!(!level_with([EDGE[0], EDGE[0]], EDGE[0], EDGE[0], 1e-9));
     }
 
     #[test]

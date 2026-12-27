@@ -708,6 +708,53 @@ fn three_thicknesses_that_meet_at_a_point_are_sewn_there() {
     check_connected(part([0.0, 20.0], [20.0, 20.0]), 5110.0, 6, [1.0, 3.0], 324.0);
 }
 
+/// Four thicknesses round one point, 6, 4, 3 and 1, their sheets at 3, 2, 1.5 and 0.5. Each steps to
+/// the two beside it, 40 x 1, 50 x 0.5, 20 x 1 and 50 x 2.5 on sheets of 6000, and to the one across
+/// from it nowhere. Free are the outline of it all, 320, and the outer end of each of the four faces
+/// between, 5 together. The same turned round the point, and with the sides the other way about.
+#[test]
+fn four_thicknesses_that_meet_at_a_point_are_sewn_there() {
+    let [right, left] = [[50.0, 50.0], [0.0, 50.0]];
+    let [low, high] = [[0.0, 40.0], [40.0, 20.0]];
+    let quarter = |x: [f64; 2], y: [f64; 2], h: f64, how| block([x[0], y[0], 0.0], [x[1], y[1], h], how);
+    for (a, b) in [(left, right), (right, left)] {
+        let part = design(&[quarter(a, low, 6.0, "new"), quarter(b, low, 4.0, "join"), quarter(b, high, 3.0, "join"), quarter(a, high, 1.0, "join")]);
+        check_connected(part, 6210.0, 8, [0.5, 3.0], 325.0);
+    }
+}
+
+/// Three thicknesses at a point where the side of the thickest leans, from x = 50 at the top to 56 at
+/// the flat side: the 2 and the 4 start where it has come down to them, at x = 54 and 52. Sheets of
+/// 50 x 60, 46 x 40 and 48 x 20; between them 40 times the root of 20, 20 times the root of 5, and,
+/// from the 4 down to the 2, a face 48 long above and 46 below: all three end on one line. The free
+/// edges are the outlines past the steps, 160 + 86 + 68, and the three faces' outer ends.
+#[test]
+fn three_thicknesses_at_a_point_on_a_leaning_side_are_sewn_there() {
+    let mut part = design(&[]);
+    slab(&mut part, [[0, 60, 0], [1, 0, 0], [0, 0, 1]], &json!([[0, 0], [56, 0], [50, 6], [0, 6]]), 60.0, "new");
+    for (cmd, p) in [block([50.0, 0.0, 0.0], [50.0, 40.0, 2.0], "join"), block([50.0, 40.0, 0.0], [50.0, 20.0, 4.0], "join")] {
+        part.execute(cmd, &p).unwrap();
+    }
+    let root = 5.0_f64.sqrt();
+    check_connected(part, 5847.0 + 100.0 * root, 6, [1.0, 3.0], 315.0 + 3.0 * root);
+}
+
+/// The leaning side of [`a_tab_on_a_side_that_is_not_square_is_connected`] with the tab in the middle
+/// or at the other rim: the wall ends in the slope at both ends of the step, or at the other one. The
+/// free edges are the outlines, 220, 170 and 80 + 2 times the root of 26, less the 40 that each two
+/// share, twice.
+#[test]
+fn a_tab_anywhere_along_a_leaning_side_is_connected() {
+    let root = 26.0_f64.sqrt();
+    for y in [-60.0, -50.0, -40.0] {
+        let mut part = design(&[]);
+        slab(&mut part, [[0, 0, 0], [1, 0, 0], [0, 0, 1]], &json!([[0, 0], [60, 0], [50, 4], [0, 4]]), 60.0, "new");
+        let (cmd, p) = block([50.0, y, 0.0], [50.0, 40.0, 2.0], "join");
+        part.execute(cmd, &p).unwrap();
+        check_connected(part, 4800.0 + 40.0 * root, 3, [1.0, 2.0], 310.0 + 2.0 * root);
+    }
+}
+
 /// The same 6 and 2 with, in place of the 4, a wedge that is no thickness: the face between the two
 /// ends inside the wall, where nothing meets its edge. It is made, 3000 + 2000 + 80, and that is
 /// said.

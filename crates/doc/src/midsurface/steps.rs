@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cad_geom::level_change::{
-    abreast, as_one, cut_at, edge_after, face_between, height_over, loop_in, moved, on_curve, on_line, outlines_apart, same_curve, side_by_side,
-    spanned_by, stretch_between, together,
+    abreast, as_one, cut_at, edge_after, face_between, height_over, level_with, loop_in, moved, on_curve, on_line, outlines_apart, same_curve,
+    side_by_side, spanned_by, stretch_between, together,
 };
 use solidcraft_kernel::extrude_sheet;
 
@@ -184,6 +184,21 @@ struct Run {
     /// Whether what lies between runs from an end of one edge to an end of the other, at each end:
     /// the corner of a pad with leaning sides. Else it ends square to them, with both.
     own: [bool; 2],
+    /// Whether the wall ends there, at each end: beside the end of the lower level, what lies
+    /// between goes on down to the flat side.
+    closed: [bool; 2],
+}
+
+impl Run {
+    /// This run and `other` as one, when they lie on the same two lines.
+    fn with(&self, other: &Run, slack: f64) -> Option<Run> {
+        let on = [as_one(self.on[0], other.on[0], slack)?, as_one(self.on[1], other.on[1], slack)?];
+        // Each end is one of theirs, and is as it was there.
+        let at_end = |k: usize, said: fn(&Run) -> [bool; 2]| {
+            [self, other].into_iter().any(|r| r.on[0].iter().zip(said(r)).any(|(p, yes)| yes && together(*p, on[0][k], slack)))
+        };
+        Some(Run { on, own: [0, 1].map(|k| at_end(k, |r| r.own)), closed: [0, 1].map(|k| at_end(k, |r| r.closed)) })
+    }
 }
 
 /// A way down a step from a face of a wall to a lower one, each across from the same flat side.
@@ -553,7 +568,7 @@ fn steps_of(body: &Body, q: &Query, pairs: &[Pair], matching: f64) -> Result<Vec
                 }
                 let mut between: Vec<usize> = if to.contains(rf) { from_p.intersection(from_r).copied().collect() } else { Vec::new() };
                 between.sort_unstable();
-                out.push(step_between(q, flat, [(*i, *p, *pf), (*j, *r, *rf)], (between, &down), matching)?);
+                out.extend(step_between(q, flat, &walls, [(*i, *p, *pf), (*j, *r, *rf)], (between, &down), matching)?);
             }
         }
     }
@@ -561,14 +576,17 @@ fn steps_of(body: &Body, q: &Query, pairs: &[Pair], matching: f64) -> Result<Vec
 }
 
 /// The step between two pairs (each with its index and its own face) over the faces `open`, which
-/// don't border the flat side, and the ways `down`.
+/// don't border the flat side, and the ways `down`. `walls` are all the pairs with that flat side.
+/// `None` when every edge of the two along those faces is at a step to another of them: the two
+/// are reached from one another round a corner, and lie nowhere side by side.
 fn step_between(
     q: &Query,
     flat: usize,
+    walls: &[(usize, &Pair, usize)],
     [(i, p, pf), (j, r, rf)]: [(usize, &Pair, usize); 2],
     (open, down): (Vec<usize>, &[&Way]),
     matching: f64,
-) -> Result<Step> {
+) -> Result<Option<Step>> {
     let slack = level_slack(matching);
     // The edges of a pair's own face along the step, where the pair's sheet has them: another wall
     // standing on the flat side splits it, and each pair then has only its part of the step. A face
@@ -632,8 +650,29 @@ fn step_between(
         // wall wherever it is read.
         Ok(across && stands_square(q, side, &p.mid, (p.thickness - r.thickness).abs(), matching))
     };
-    let mut square = !ours.is_empty() && !theirs.is_empty();
-    for (edges, f, to) in [(&ours, pf, rf), (&theirs, rf, pf)] {
+    // Where three or more thicknesses meet, the faces between two of them lead on to those between
+    // the others: an edge that runs beside another thickness's is at the step to that one, as are
+    // the faces from one to the other.
+    let mut elsewhere: Vec<usize> = Vec::new();
+    let mut over_there: HashSet<usize> = HashSet::new();
+    for (edges, own, f, to) in [(&ours, p, pf, rf), (&theirs, r, rf, pf)] {
+        let other_step = |g: usize| walls.iter().any(|(_, w, x)| *x == g && g != f && g != to && (w.thickness - own.thickness).abs() > slack);
+        for e in edges.iter().filter(|e| !runs.iter().any(|(x, y, _)| x == *e || y == *e)) {
+            let Some(first) = over_edge(q, *e, f).filter(|g| open.contains(g)) else { continue };
+            let led = over_from(q, &p.mid, (*e, first), &|g| open.contains(&g) && !ledges.contains(&g), &other_step, slack)?;
+            if !led.is_empty() {
+                elsewhere.push(*e);
+                over_there.extend(led.into_iter().flat_map(|(_, over)| over));
+            }
+        }
+    }
+    let here = |edges: &[usize]| -> Vec<usize> { edges.iter().copied().filter(|e| !elsewhere.contains(e)).collect() };
+    let (our_own, their_own) = (here(&ours), here(&theirs));
+    if !elsewhere.is_empty() && our_own.is_empty() && their_own.is_empty() {
+        return Ok(None);
+    }
+    let mut square = !our_own.is_empty() && !their_own.is_empty();
+    for (edges, f, to) in [(&our_own, pf, rf), (&their_own, rf, pf)] {
         for e in edges {
             square = square && faces_it(*e, f, to)?;
         }
@@ -641,36 +680,39 @@ fn step_between(
     let mut lines: Vec<Run> = Vec::new();
     let mut lost = false;
     let (our_loops, their_loops) = (loops_on_level(p, matching)?, loops_on_level(r, matching)?);
+    let flat_side = flat_plane(p, flat);
     for (e, other, over) in &runs {
         let (Some(a), Some(b)) = (straight(q, *e, &p.mid)?, straight(q, *other, &r.mid)?) else { continue };
         let (Some(a), Some(b)) = (part_on(a, &our_loops, matching), part_on(b, &their_loops, matching)) else { continue };
         // Either edge may run on past the other: the step lies between them only as far as both go,
         // or from an end of one to an end of the other where its own corner runs so.
-        let own = if square { [false; 2] } else { own_ends(q, over, [(*e, a, &p.mid), (*other, b, &r.mid)], slack)? };
-        match stretch_between(a, b, own, slack) {
-            Some(on) => lines.push(Run { on, own }),
-            None => lost = true,
+        let own = own_ends(q, over, [(*e, a, &p.mid), (*other, b, &r.mid)], slack)?;
+        let Some(on) = stretch_between(a, b, own, slack) else {
+            lost = true;
+            continue;
+        };
+        let (low, side, mid, ends) = if r.thickness < p.thickness { (*other, over.last(), &r.mid, on[1]) } else { (*e, over.first(), &p.mid, on[0]) };
+        let mut closed = [false; 2];
+        for (end, closed) in ends.into_iter().zip(&mut closed) {
+            *closed = side.is_some_and(|f| goes_down(q, (low, *f), (end, mid), &flat_side, slack));
         }
+        lines.push(Run { on, own, closed });
     }
-    let loose: Vec<usize> = ours
+    let loose: Vec<usize> = our_own
         .iter()
         .filter(|e| !runs.iter().any(|(x, ..)| x == *e))
-        .chain(theirs.iter().filter(|e| !runs.iter().any(|(_, x, _)| x == *e)))
+        .chain(their_own.iter().filter(|e| !runs.iter().any(|(_, x, _)| x == *e)))
         .copied()
         .collect();
     let loose = (lost || !loose.is_empty()).then(|| if loose.iter().all(|e| q.edge_is_line(*e)) { UNMATCHED } else { CURVED });
-    let lines = if square {
-        let lines = made_one(lines.into_iter().map(|l| l.on).collect(), [&our_loops, &their_loops], matching);
-        lines.into_iter().map(|on| Run { on, own: [false; 2] }).collect()
-    } else {
-        lines
-    };
+    let lines = if square { made_one(lines, [&our_loops, &their_loops], matching) } else { lines };
     let mut between = open;
+    between.retain(|f| !over_there.contains(f) || runs.iter().any(|(.., over)| over.contains(f)));
     between.extend(down.iter().flat_map(|w| w.over.iter().copied()));
     between.sort_unstable();
     between.dedup();
     let ledge = !ledges.is_empty();
-    Ok(Step { flat, pairs: [i, j], others: [pf, rf], between, straight: lines, edges: [ours, theirs], square, loose, ledge })
+    Ok(Some(Step { flat, pairs: [i, j], others: [pf, rf], between, straight: lines, edges: [ours, theirs], square, loose, ledge }))
 }
 
 /// Whether face `f` stands square to the plane `mid` at the points of its edges: over a height of
@@ -684,34 +726,56 @@ fn stands_square(q: &Query, f: usize, mid: &OutwardPlane, height: f64, matching:
     })
 }
 
+/// The two ends of edge `e`.
+fn ends_of(q: &Query, e: usize) -> Option<[[f64; 3]; 2]> {
+    let [t0, t1] = q.edge_interval(e)?;
+    Some([array(q.edge_at(e, t0)?.0), array(q.edge_at(e, t1)?.0)])
+}
+
+/// Pair `p`'s face `flat` as a plane, facing as the pair's mid-plane does.
+fn flat_plane(p: &Pair, flat: usize) -> OutwardPlane {
+    let [first, second] = p.points;
+    OutwardPlane { point: if p.faces[0] == flat { first } else { second }, outward: p.mid.outward }
+}
+
+/// Whether face `f`, which edge `low` of a level ends on, goes on down to the flat side beside the
+/// end of `low` that is seen on the level's mid-plane at the point given: an edge of `f` leads from
+/// one to the other. The wall ends there. Where it leads up, or nowhere, more of the wall lies beside.
+fn goes_down(q: &Query, (low, f): (usize, usize), (at, mid): ([f64; 3], &OutwardPlane), flat: &OutwardPlane, slack: f64) -> bool {
+    let is_end = |p: &[f64; 3]| ms::onto_plane(mid, *p).is_ok_and(|seen| together(seen, at, slack));
+    let Some(corner) = ends_of(q, low).and_then(|ends| ends.into_iter().find(is_end)) else { return false };
+    let on_flat = |p: [f64; 3]| distance_along(p, flat.point, flat.outward).abs() <= slack;
+    face_edges(q, f)
+        .into_iter()
+        .filter(|e| *e != low)
+        .filter_map(|e| ends_of(q, e))
+        .any(|[s, t]| (together(s, corner, slack) && on_flat(t)) || (together(t, corner, slack) && on_flat(s)))
+}
+
 /// Whether the step over the faces `over`, in order, runs from an end of one of two edges to an end
-/// of the other at each end of the first: each edge with the part of it that is the step's, and the
-/// plane that part is seen on. It does where an edge of the body leads over each face from one end
-/// to the other, as at the corner of a pad.
+/// of the other that isn't level with it, at each end of the first: each edge with the part of it
+/// that is the step's, and the plane that part is seen on. It does where an edge of the body leads
+/// at a slant over each face from one end to the other, as at the corner of a pad with leaning
+/// sides. Ends that are level with one another say nothing: the step is as long as both edges.
 fn own_ends(q: &Query, over: &[usize], [a, b]: [(usize, [[f64; 3]; 2], &OutwardPlane); 2], slack: f64) -> Result<[bool; 2]> {
-    let ends = |e: usize| -> Option<[[f64; 3]; 2]> {
-        let [t0, t1] = q.edge_interval(e)?;
-        Some([array(q.edge_at(e, t0)?.0), array(q.edge_at(e, t1)?.0)])
-    };
-    let (Some(from), Some(to)) = (ends(a.0), ends(b.0)) else { return Ok([false; 2]) };
-    // The ends of the edge that are ends of its part.
-    let kept = |[s, t]: [[f64; 3]; 2], part: [[f64; 3]; 2], on: &OutwardPlane| -> Result<Vec<([f64; 3], [bool; 2])>> {
+    let (Some(from), Some(to)) = (ends_of(q, a.0), ends_of(q, b.0)) else { return Ok([false; 2]) };
+    // The ends of the edge that are ends of its part: each with where it is seen.
+    let kept = |[s, t]: [[f64; 3]; 2], part: [[f64; 3]; 2], on: &OutwardPlane| -> Result<Vec<([f64; 3], [f64; 3])>> {
         let mut out = Vec::new();
         for at in [s, t] {
             let seen = ms::onto_plane(on, at).map_err(ops_err("an edge at a step"))?;
-            let is = part.map(|p| together(p, seen, slack));
-            if is[0] || is[1] {
-                out.push((at, is));
+            if part.iter().any(|p| together(*p, seen, slack)) {
+                out.push((at, seen));
             }
         }
         Ok(out)
     };
-    let to: Vec<[f64; 3]> = kept(to, b.1, b.2)?.into_iter().map(|(at, _)| at).collect();
+    let to = kept(to, b.1, b.2)?;
     let mut own = [false; 2];
-    for (at, is) in kept(from, a.1, a.2)? {
+    for (at, seen) in kept(from, a.1, a.2)? {
         let mut reached = vec![at];
         for f in over {
-            let edges: Vec<[[f64; 3]; 2]> = face_edges(q, *f).into_iter().filter_map(&ends).collect();
+            let edges: Vec<[[f64; 3]; 2]> = face_edges(q, *f).into_iter().filter_map(|e| ends_of(q, e)).collect();
             reached = reached
                 .iter()
                 .flat_map(|p| {
@@ -719,8 +783,10 @@ fn own_ends(q: &Query, over: &[usize], [a, b]: [(usize, [[f64; 3]; 2], &OutwardP
                 })
                 .collect();
         }
-        if reached.iter().any(|p| to.iter().any(|t| together(*p, *t, slack))) {
-            own = [own[0] || is[0], own[1] || is[1]];
+        if to.iter().any(|(t, there)| !level_with(a.1, seen, *there, slack) && reached.iter().any(|p| together(*p, *t, slack))) {
+            for (own, end) in own.iter_mut().zip(a.1) {
+                *own = *own || together(end, seen, slack);
+            }
         }
     }
     Ok(own)
@@ -743,18 +809,18 @@ fn level_slack(matching: f64) -> f64 {
 /// `lines`, the straight runs of a square step, with those either side of a wall that stands
 /// against the step made one: both sheets carry on there (`loops`, their outlines), and so does the
 /// face between them.
-fn made_one(lines: Vec<[[[f64; 3]; 2]; 2]>, loops: [&Vec<Vec<[f64; 3]>>; 2], matching: f64) -> Vec<[[[f64; 3]; 2]; 2]> {
+fn made_one(lines: Vec<Run>, loops: [&Vec<Vec<[f64; 3]>>; 2], matching: f64) -> Vec<Run> {
     let one_side = |line: [[f64; 3]; 2], loops: &Vec<Vec<[f64; 3]>>| {
         loops
             .iter()
             .any(|corners| corners.iter().zip(corners.iter().skip(1).chain(corners.first())).any(|(p, q)| spanned_by(line, &[[*p, *q]], matching)))
     };
-    let mut out: Vec<[[[f64; 3]; 2]; 2]> = Vec::new();
+    let mut out: Vec<Run> = Vec::new();
     for mut line in lines {
         // Each it joins may bring it up to one more.
-        while let Some((k, whole)) = out.iter().enumerate().find_map(|(k, [a, b])| {
-            let whole = [as_one(*a, line[0], level_slack(matching))?, as_one(*b, line[1], level_slack(matching))?];
-            (one_side(whole[0], loops[0]) && one_side(whole[1], loops[1])).then_some((k, whole))
+        while let Some((k, whole)) = out.iter().enumerate().find_map(|(k, run)| {
+            let whole = run.with(&line, level_slack(matching))?;
+            (one_side(whole.on[0], loops[0]) && one_side(whole.on[1], loops[1])).then_some((k, whole))
         }) {
             out.remove(k);
             line = whole;
@@ -868,15 +934,24 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
     Ok(out)
 }
 
-/// The pairs of `analysis` that the walls of a feature on one level step to and it doesn't have, by
-/// their faces: `points` are its own, as stored. One of those that is no pair any more says nothing.
+/// The pairs of `analysis` that the walls of `own`, a feature's on one level, step to and it doesn't
+/// have, by their faces.
+///
+/// # Errors
+/// As [`with_their_steps`].
+pub fn left_out(body: &Body, analysis: &Analysis, own: &[Pair]) -> Result<Vec<[usize; 2]>> {
+    let all = with_their_steps(body, analysis, own.to_vec(), &[], &[])?;
+    Ok(all.iter().map(|p| p.faces).filter(|faces| !own.iter().any(|p| p.faces == *faces)).collect())
+}
+
+/// [`left_out`] for a feature whose pairs are `points`, as stored. One of those that is no pair any
+/// more says nothing.
 ///
 /// # Errors
 /// As [`with_their_steps`].
 pub fn left_out_by(body: &Body, analysis: &Analysis, points: &[[[f64; 3]; 2]]) -> Result<Vec<[usize; 2]>> {
     let own: Vec<Pair> = points.iter().filter_map(|two| pairs_at(body, analysis, &[*two]).ok()).flatten().collect();
-    let all = with_their_steps(body, analysis, own.clone(), &[], &[])?;
-    Ok(all.iter().map(|p| p.faces).filter(|faces| !own.iter().any(|p| p.faces == *faces)).collect())
+    left_out(body, analysis, &own)
 }
 
 /// [`analyze`] with `opts`, whose largest thickness was suggested, not asked for (what
@@ -1190,9 +1265,7 @@ fn connected(q: &Query, pairs: &[Pair], steps: Vec<Step>, matching: f64) -> Resu
         let [i, j] = s.pairs;
         let (Some(p), Some(r)) = (with_it(i), with_it(j)) else { continue };
         let theirs = regions_in(r, &p.frame)?;
-        let [first, second] = p.points;
-        let at = if p.faces[0] == s.flat { first } else { second };
-        let flat = Some((s.flat, OutwardPlane { point: at, outward: p.mid.outward }));
+        let flat = Some((s.flat, flat_plane(p, s.flat)));
         let none = || Between::Straight(Vec::new());
         let (by, why) = if round.as_ref().is_some_and(|o| o.cut.is_none()) {
             (none(), Some(FOOT))
@@ -1362,6 +1435,8 @@ struct Riser {
     flat: Option<(usize, OutwardPlane)>,
     plane: Plane,
     corners: [[f64; 3]; 4],
+    /// Whether the wall ends at each of its two ends ([`Run::closed`]).
+    closed: [bool; 2],
 }
 
 /// The faces between the levels of `links`, as sheets of their own after those `built`: each on
@@ -1420,7 +1495,7 @@ pub(super) fn connect(q: &Query, built: &mut Vec<(usize, Sheet)>, before: &[(usi
                         .filter(|(m, s)| *m == n && !s.collapsed)
                         .find_map(|(_, s)| edge_after(edge, own, if s.curved { &[] } else { s.corners.as_slice() }, matching))
                 };
-                for Run { on: [on_a, on_b], own } in runs {
+                for Run { on: [on_a, on_b], own, closed } in runs {
                     // A joint may have moved the end of one edge and not of the other.
                     let made = now(i, *on_a)
                         .zip(now(j, *on_b))
@@ -1431,7 +1506,7 @@ pub(super) fn connect(q: &Query, built: &mut Vec<(usize, Sheet)>, before: &[(usi
                         continue;
                     };
                     cuts.push(corners.to_vec());
-                    risers.push((faces.len(), Riser { pair: i, theirs, flat: link.flat, plane, corners }));
+                    risers.push((faces.len(), Riser { pair: i, theirs, flat: link.flat, plane, corners, closed: *closed }));
                     faces.push(blank(i, link.faces, thickness));
                 }
             }
@@ -1470,7 +1545,8 @@ fn not_all_along(theirs: [usize; 2], why: &str) -> String {
 
 /// Says each flat face at a step (`risers`, with their places in `faces`) that ends inside its wall
 /// with an edge that no other sheet has: a gap, where another thickness was not connected. At the
-/// wall's own edge there is nothing to meet.
+/// wall's own edge there is nothing to meet, also where the wall ends in a slope and the flat side
+/// runs on under it.
 fn say_open_ends(q: &Query, built: &mut [(usize, Sheet)], faces: &[(usize, Sheet)], risers: &[(usize, Riser)], matching: f64) -> Result<()> {
     let sides = |corners: &[[f64; 3]]| -> Vec<[[f64; 3]; 2]> {
         let next = corners.iter().skip(1).chain(corners.first());
@@ -1485,8 +1561,10 @@ fn say_open_ends(q: &Query, built: &mut [(usize, Sheet)], faces: &[(usize, Sheet
     for (at, riser) in risers {
         let (Some((flat, plane)), Some(own)) = (riser.flat, made.get(*at)) else { continue };
         let [a0, a1, b1, b0] = riser.corners;
-        let along = |s: &[[f64; 3]; 2]| [[a0, a1], [b0, b1]].into_iter().any(|edge| s.iter().all(|p| on_line(edge, *p, matching)));
-        for side in own.iter().filter(|s| !along(s) && !together(s[0], s[1], matching)) {
+        let on = |edge: [[f64; 3]; 2], s: &[[f64; 3]; 2]| s.iter().all(|p| on_line(edge, *p, matching));
+        let along = |s: &[[f64; 3]; 2]| on([a0, a1], s) || on([b0, b1], s);
+        let ends = |s: &[[f64; 3]; 2]| (riser.closed[0] && on([a0, b0], s)) || (riser.closed[1] && on([a1, b1], s));
+        for side in own.iter().filter(|s| !along(s) && !ends(s) && !together(s[0], s[1], matching)) {
             let met = made.iter().enumerate().any(|(n, other)| n != *at && other.iter().any(|x| one(side, x)))
                 || built.iter().any(|(_, s)| !s.curved && !s.collapsed && sides(&s.corners).iter().any(|x| one(side, x)));
             if met {
