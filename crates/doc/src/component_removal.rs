@@ -88,7 +88,7 @@ impl Document {
 
     /// The names of the bodies the design records something for that a later body of that name would
     /// take over: what [`Self::forget_bodies`] drops, but for the body's place in the browser, and
-    /// the component a body was moved to.
+    /// also the component a body was moved to and the configuration columns of its painted faces.
     pub fn recorded_body_names(&self) -> BTreeSet<&str> {
         use crate::config::Column;
         let columns = self.configs.columns.iter().filter_map(|column| match column {

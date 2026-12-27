@@ -250,10 +250,9 @@ fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &Strin
 }
 
 /// The names a new body can't be given: those of later bodies ([`later_body_names`]) and those of
-/// bodies a Remove or a Combine took that the design still keeps something for (#41597). Such a
-/// body is still made in the history and comes back with its material, its mass setting and the
-/// rest when the history is rolled back, so they stay under its name, and a new body of that name
-/// would start with them. A suppressed feature's names are left out: the alternatives of a
+/// bodies that are gone and that the design still keeps something for (#41597, see
+/// `browser::move_recorded_body_aside`): a new body of that name would start with their material,
+/// mass setting and the rest. A suppressed feature's names are left out: the alternatives of a
 /// configuration table share them on purpose.
 pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let mut names = later_body_names(s);
@@ -262,8 +261,9 @@ pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSe
         return names;
     }
     let state = s.model.state();
+    let live: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     let earlier = s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
-    names.extend(earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && state.body(n).is_none()).cloned());
+    names.extend(earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned());
     names
 }
 

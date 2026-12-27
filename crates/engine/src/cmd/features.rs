@@ -1606,6 +1606,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if keep_removed && !solidcraft_doc::keeps_removed_material(&kind) {
         return Err(EngineError::Other("`keep_removed` needs a cut: a feature with operation cut that makes its own tool".into()));
     }
+    // A body that is gone and still keeps its material or another setting under a name given here
+    // moves aside with them, so the new body starts clean (#41597). One that can't move leaves the
+    // new body a numbered name (below).
+    if s.redefining.is_none() {
+        for name in given.iter().filter(|n| !n.is_empty()) {
+            super::browser::move_recorded_body_aside(s, UNKNOWN_COMMAND, name, &[])?;
+        }
+    }
     let mut kind = kind;
     reverse_construction(p, &mut kind)?;
     // The bodies before the feature, to say which ones it changed or removed.
@@ -1815,9 +1823,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // With the history rolled back, a name a feature after the marker gives its body is numbered
     // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
     // the name and the later features that name it, and the later body would be renamed. So is the
-    // name of a body that a Remove or a Combine took and that still keeps its material or another
-    // setting: the new body would start with them (#41597).
-    let later = if s.redefining.is_some() { super::clipboard::later_body_names(s) } else { super::clipboard::taken_body_names(s) };
+    // name of a body that is gone, still keeps its settings and could not move aside (#41597).
+    let later = if names.is_empty() {
+        Default::default()
+    } else if s.redefining.is_some() {
+        super::clipboard::later_body_names(s)
+    } else {
+        super::clipboard::taken_body_names(s)
+    };
     if !later.is_empty() {
         let state = s.model.state();
         // An Extrude numbers a name another body has (`Rib (2)`) as it builds, where it can't see

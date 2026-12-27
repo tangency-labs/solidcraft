@@ -7463,36 +7463,115 @@ fn steel_without_mass(s: &mut Session, name: &str) {
     run(s, "body.mass", json!({"body": name, "include": false}));
 }
 
+/// The design saved and opened again.
+fn reopened(s: &Session) -> Session {
+    let mut opened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
+    opened.refresh();
+    opened
+}
+
+/// `Base` and a Steel `Spacer` without mass that a Remove took or a Combine used up, and that
+/// feature's id.
+fn spacer_gone(used_up: bool) -> (Session, Value) {
+    let mut s = Session::default();
+    small_box(&mut s, "Base", 0.0);
+    small_box(&mut s, "Spacer", 10.0);
+    steel_without_mass(&mut s, "Spacer");
+    let gone = if used_up {
+        run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Spacer"], "operation": "join"}))
+    } else {
+        run(&mut s, "solid.remove", json!({"bodies": ["Spacer"]}))
+    };
+    assert_eq!(gone["removed_bodies"], json!(["Spacer"]), "{gone}");
+    (s, gone["feature"].clone())
+}
+
+fn assert_no_errors(s: &Session) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+}
+
 /// A body that a Remove or a Combine took keeps its material and its mass setting, as it comes
-/// back when that feature goes. A new body given its name is numbered instead of starting in that
-/// material without mass (#41597), in a saved design opened again too.
+/// back when that feature goes. A new body given its name starts without them: the body that is
+/// gone moves aside with its own (#41597), in a saved design opened again too.
 #[test]
 fn a_new_body_does_not_start_in_the_material_of_a_removed_or_combined_body() {
     for used_up in [false, true] {
-        let mut s = Session::default();
-        small_box(&mut s, "Base", 0.0);
-        small_box(&mut s, "Spacer", 10.0);
-        steel_without_mass(&mut s, "Spacer");
-        let gone = if used_up {
-            run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Spacer"], "operation": "join"}))
-        } else {
-            run(&mut s, "solid.remove", json!({"bodies": ["Spacer"]}))
-        };
-        assert_eq!(gone["removed_bodies"], json!(["Spacer"]), "{gone}");
-        let mut opened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
-        opened.refresh();
+        let (mut s, taker) = spacer_gone(used_up);
+        let base = weighed(&mut s, "Base");
+        let mut opened = reopened(&s);
         for s in [&mut s, &mut opened] {
+            let before = serde_json::to_value(&*s.doc).unwrap();
             let made = small_box(s, "Spacer", 60.0);
-            assert_eq!(made["created_bodies"], json!(["Spacer (2)"]), "used up {used_up}: {made}");
-            let (material, mass) = weighed(s, "Spacer (2)");
+            assert_eq!(made["created_bodies"], json!(["Spacer"]), "used up {used_up}: {made}");
+            let (material, mass) = weighed(s, "Spacer");
             assert!(material == "Default" && (mass - 0.774).abs() < 1e-9, "used up {used_up}: {material}, {mass} g");
-            // The next one of that name goes on counting.
-            assert_eq!(small_box(s, "Spacer", 90.0)["created_bodies"], json!(["Spacer (3)"]));
+            assert_eq!(weighed(s, "Base"), base, "used up {used_up}: the design builds what it did");
+            assert_no_errors(s);
+            // One undo step.
+            run(s, "edit.undo", json!({}));
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "used up {used_up}");
+            run(s, "edit.redo", json!({}));
+            assert_eq!(weighed(&mut reopened(s), "Spacer").0, "Default", "used up {used_up}: after a rebuild too");
             // Without the feature that took it, the first body is back as it was.
-            run(s, "timeline.delete", json!({"feature": gone["feature"]}));
-            assert_eq!(weighed(s, "Spacer"), ("Steel".to_string(), 0.0), "used up {used_up}");
-            assert_eq!(weighed(s, "Spacer (2)").0, "Default", "used up {used_up}");
+            run(s, "timeline.delete", json!({"feature": taker}));
+            assert_eq!(weighed(s, "Spacer (2)"), ("Steel".to_string(), 0.0), "used up {used_up}");
+            assert_eq!(weighed(s, "Spacer").0, "Default", "used up {used_up}");
+            assert_no_errors(s);
         }
+    }
+}
+
+/// While a feature is suppressed the body that is gone can't move aside: the new body takes a
+/// numbered name, as one made with the history rolled back does.
+#[test]
+fn a_new_body_is_numbered_while_the_body_that_is_gone_can_not_move_aside() {
+    for used_up in [false, true] {
+        let (mut s, taker) = spacer_gone(used_up);
+        let other = small_box(&mut s, "Other", 100.0)["feature"].clone();
+        run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+        assert_eq!(small_box(&mut s, "Spacer", 60.0)["created_bodies"], json!(["Spacer (2)"]), "used up {used_up}");
+        assert_eq!(weighed(&mut s, "Spacer (2)").0, "Default", "used up {used_up}");
+        run(&mut s, "timeline.delete", json!({"feature": taker}));
+        assert_eq!(weighed(&mut s, "Spacer"), ("Steel".to_string(), 0.0), "used up {used_up}");
+    }
+}
+
+/// A script that makes a tool of the same name again and again, gives it a material and joins it
+/// goes on working: each step finds the new body by the name it was given.
+#[test]
+fn a_tool_name_used_again_in_a_loop_names_the_new_body_each_time() {
+    let mut s = Session::default();
+    small_box(&mut s, "Base", 0.0);
+    for k in 1..=3 {
+        let x = 15.0 * f64::from(k);
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 15.0, 10]}));
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": 4, "operation": "new", "body_name": "Rib"}));
+        assert_eq!(weighed(&mut s, "Rib").0, "Default", "rib {k}");
+        run(&mut s, "material.assign", json!({"bodies": ["Rib"], "material": "Steel"}));
+        run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Rib"], "operation": "join"}));
+    }
+    assert_no_errors(&s);
+    // Four boxes of 600 mm3 in a row, 1.29 g/cm3.
+    for s in [&mut reopened(&s), &mut s] {
+        let (material, mass) = weighed(s, "Base");
+        assert!(s.model.state().bodies.len() == 1 && material == "Default" && (mass - 3.096).abs() < 1e-9, "{material}, {mass} g");
+    }
+}
+
+/// A body renamed to the name of one a Combine used up does not take over its settings either.
+#[test]
+fn a_body_renamed_to_a_used_up_bodys_name_keeps_its_own_material() {
+    for list in [false, true] {
+        let (mut s, taker) = spacer_gone(true);
+        small_box(&mut s, "New", 60.0);
+        let rename = if list { json!({"bodies": ["New"], "name": "Spacer"}) } else { json!({"body": "New", "name": "Spacer"}) };
+        run(&mut s, "body.rename", rename);
+        let (material, mass) = weighed(&mut s, "Spacer");
+        assert!(material == "Default" && (mass - 0.774).abs() < 1e-9, "list {list}: {material}, {mass} g");
+        assert_no_errors(&s);
+        run(&mut s, "timeline.delete", json!({"feature": taker}));
+        assert_eq!(weighed(&mut s, "Spacer (2)"), ("Steel".to_string(), 0.0), "list {list}");
     }
 }
 
@@ -7505,14 +7584,15 @@ fn a_new_body_takes_the_name_of_a_removed_body_with_no_settings() {
     run(&mut s, "solid.remove", json!({"bodies": ["Spacer"]}));
     assert_eq!(small_box(&mut s, "Spacer", 30.0)["created_bodies"], json!(["Spacer"]));
     // One whose feature is deleted leaves nothing behind (#32941).
+    let mut s = Session::default();
+    let id = small_box(&mut s, "Spacer", 0.0)["feature"].clone();
     steel_without_mass(&mut s, "Spacer");
-    let id = s.doc.features.last().unwrap().id;
     run(&mut s, "timeline.delete", json!({"feature": id}));
     assert_eq!(small_box(&mut s, "Spacer", 30.0)["created_bodies"], json!(["Spacer"]));
     assert_eq!(weighed(&mut s, "Spacer").0, "Default");
 }
 
-/// So do a pasted body, and one of an Extrude: both take the next number after a body that is
+/// A pasted body and one of an Extrude take the next number after a body that is
 /// there, and pass over the number of one that is gone and keeps its material (#41597).
 #[test]
 fn a_numbered_body_passes_over_the_name_of_a_removed_body_with_a_material() {

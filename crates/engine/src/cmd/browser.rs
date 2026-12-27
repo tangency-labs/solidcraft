@@ -3563,7 +3563,7 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
 }
 
 /// What [`move_removed_body_aside`] did with a name a Remove feature may keep.
-enum Aside {
+pub(super) enum Aside {
     /// No Remove feature keeps the name.
     Free,
     /// The removed body took another name; the name is free now.
@@ -3641,6 +3641,31 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
     if holders.len() > 1 || !may_move {
         return Ok(Aside::Kept(remove));
     }
+    Ok(if move_body_aside(s, cmd, name, at, sources)? { Aside::Moved } else { Aside::Kept(remove) })
+}
+
+/// What stands in the way of giving `name` to a body, where the design still keeps settings under
+/// it (a material, the mass setting and the rest, [`solidcraft_doc::Document::recorded_body_names`])
+/// for a body that is gone (#41597): one a Combine or another feature used up, or a Remove took.
+/// That body is still made in the history and comes back with its settings, so they stay its own:
+/// it moves aside with them, as a removed body does for a rename ([`move_removed_body_aside`]), and
+/// the body then given `name` starts clean. Kept, with the feature that took the body, when it
+/// can't move. A suppressed feature's body is not looked for: the alternatives of a configuration
+/// table share its name on purpose. `sources` as there.
+pub(super) fn move_recorded_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[String]) -> Result<Aside> {
+    if !s.doc.recorded_body_names().contains(name) || s.model.state().body(name).is_some() {
+        return Ok(Aside::Free);
+    }
+    let end = s.doc.marker.unwrap_or(usize::MAX).min(s.doc.features.len());
+    let had = |f: &solidcraft_doc::Feature| s.model.result(f.id).is_some_and(|r| !r.skipped && r.state.body(name).is_some());
+    let Some(last) = s.doc.features.iter().take(end).rposition(had) else { return Ok(Aside::Free) };
+    let Some(taker) = s.doc.features.get(last + 1).map(|f| f.name.clone()) else { return Ok(Aside::Free) };
+    Ok(if move_body_aside(s, cmd, name, last + 1, sources)? { Aside::Moved } else { Aside::Kept(taker) })
+}
+
+/// Give the body called `name` just before feature `at`, which takes it, a free numbered name, as
+/// [`move_removed_body_aside`] says. False, and nothing changed, when it can't move.
+fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &[String]) -> Result<bool> {
     let (marker, selection, visibility) = (s.doc.marker, s.selection.clone(), s.visibility.clone());
     // Every feature built, those past the marker too, to see every body that ever has the name;
     // and checked: a background check still running may yet fail a feature.
@@ -3663,9 +3688,9 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
     Ok(match moved? {
         Some(free) => {
             follow_moved_body(s, name, &free);
-            Aside::Moved
+            true
         }
-        None => Aside::Kept(remove),
+        None => false,
     })
 }
 
@@ -4181,6 +4206,18 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
         validate_body_rename(s, cmd, &old, name, |n| st.body(n).is_some(), None)?;
     }
     let moved = match move_removed_body_aside(s, cmd, name, std::slice::from_ref(&old), move_removed)? {
+        // A body used up by a Combine moves aside too when the design keeps settings for it, or
+        // the renamed body would take them over (#41597).
+        Aside::Free if move_removed => match move_recorded_body_aside(s, cmd, name, std::slice::from_ref(&old))? {
+            Aside::Free => false,
+            Aside::Moved => true,
+            Aside::Kept(taker) => {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` still keeps the material or other settings of a body that `{taker}` took; choose a different body name"),
+                ));
+            }
+        },
         Aside::Free => false,
         Aside::Moved => true,
         Aside::Kept(remove) => {
