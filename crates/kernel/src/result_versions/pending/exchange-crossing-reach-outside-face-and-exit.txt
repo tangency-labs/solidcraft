@@ -1,1 +1,0 @@
-exchange: clip crossing_reach outside padded face UV domains and certify one-sided exit past 2*tol (#35225)

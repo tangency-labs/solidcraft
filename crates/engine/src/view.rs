@@ -1304,6 +1304,13 @@ pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
     PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }
 
+/// `cam` framing what `s` shows, looking the same way: a model render's `fit`. `s` is what the
+/// picture is drawn from ([`picture_shown`]), so bodies left out of it do not count.
+pub fn picture_fit(s: &Session, mut cam: Camera) -> Result<Camera> {
+    cam.fit(&solidcraft_render::view_bounds(&bounds(s)?));
+    Ok(cam)
+}
+
 /// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
 /// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
 /// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
@@ -1607,18 +1614,23 @@ fn build_scene(
         } else if s.surface_types {
             // Surface Types: a plane keeps the stock grey, whatever look the body has.
             p.body
-        } else if let Some([r, g, b]) = component_color(s, body.component) {
+        } else if s.colored_components.is_some() {
+            let [r, g, b] = s.doc.identification_tint(body).color;
             Rgb(r, g, b)
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected || s.colored_components.is_some() {
+        let face_colors = if selected {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
             all_faces_opaque = Some(true);
             surface_types_face_colors(&body.body, &p.kernel_kinds)
+        } else if s.colored_components.is_some() {
+            // Identification colours share the body's opacity and have no surface finish.
+            all_faces_opaque = Some(true);
+            s.doc.identification_faces(body).into_iter().filter_map(|(f, [r, g, b])| Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))).collect()
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
@@ -1639,7 +1651,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+        let finish = if selected || s.surface_types || s.colored_components.is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1759,6 +1771,21 @@ pub fn section_segments(m: &solidcraft_geom::Mesh, o: Vec3, n: Vec3) -> Vec<(Vec
         cut_triangle(m, t, o, n, eps, tol, &mut out);
     }
     out
+}
+
+/// The middle of what `plane` cuts, on the plane: of the box, in the plane's axes, around the
+/// outlines of its cut through every body on show, whatever other planes hide. Where Look At
+/// centres the view on a section; none when the plane cuts no body.
+pub fn section_middle(s: &Session, plane: &SectionPlane) -> Option<Vec3> {
+    let on = Plane::from_normal(plane.origin, plane.normal)?;
+    let state = s.world_state().ok()?;
+    let mut cut: Vec<[f64; 3]> = Vec::new();
+    for (_, body) in visible_body_meshes(s, &state) {
+        let lines = section_segments(&body.mesh(), plane.origin, plane.normal);
+        cut.extend(lines.into_iter().flat_map(|(a, b)| [on.to_local(a), on.to_local(b)]).map(|p| [p.x, p.y, 0.0]));
+    }
+    let [x, y, _] = solidcraft_kernel::points::point_bounds_center(cut)?;
+    Some(on.to_world(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
 /// The part of a cut outline segment `a`–`b` of plane `own` (from [`section_segments`]) that
@@ -2081,7 +2108,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || v.hidden_sketches.contains(&id) {
+    if placement_hidden || s.sketch_hidden(id, path) {
         return false;
     }
     if s.doc
@@ -2435,6 +2462,13 @@ mod tests {
         assert_eq!(drawn(&isolated), [100.0]);
         let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
         assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        // Fitted, the picture frames what it shows, not the design; the direction stays.
+        let framed = picture_fit(&isolated, cam).unwrap();
+        let middle = framed.target;
+        assert!((middle.x - 62.5).abs() < 1e-6 && (middle.y - 2.5).abs() < 1e-6 && (middle.z - 2.5).abs() < 1e-6, "on the screw: {middle:?}");
+        assert!(framed.distance < cam.distance / 4.0, "{} of {}", framed.distance, cam.distance);
+        assert_eq!((framed.yaw, framed.pitch), (cam.yaw, cam.pitch));
+        assert_eq!(picture_fit(&s, cam).unwrap().distance, cam.distance, "the design itself: as Home frames it");
         let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
         assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
 

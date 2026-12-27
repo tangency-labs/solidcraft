@@ -371,6 +371,29 @@ mod tests {
         assert!(note.to_string().contains("a face closes to nothing there"), "{note}");
     }
 
+    /// A hole's wall and the ring round its mouth, offset by d, join in one sheet wherever the part
+    /// stands: a wall of radius r - d and height h + d and a ring from there to the outside,
+    /// 2π (r - d) (h + d) + π (R² - (r - d)²). They were left apart at the last two places, a few
+    /// hundred millimetres out: the proof that the moved rim lies on both faces ran out of steps.
+    #[test]
+    fn a_holes_wall_and_mouth_join_wherever_it_stands() {
+        let (outer, hole, h) = (16.0, 10.0, 25.0);
+        for (o, axis) in [(Vec3::ZERO, Vec3::X), (Vec3::new(300.0, 400.0, 0.0), Vec3::X), (Vec3::new(700.0, 900.0, -200.0), Vec3::X)] {
+            let tool = cylinder(o - axis, axis, hole, h + 2.0).unwrap();
+            let part = crate::boolean(&cylinder(o, axis, outer, h).unwrap(), &tool, crate::BoolOp::Cut).unwrap().unwrap();
+            let faces = [face_at(&part, o + Vec3::Z * hole + axis * (h / 2.0)), face_at(&part, o + Vec3::Z * 13.0 + axis * h)];
+            for d in [2.0, -2.0] {
+                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                assert!(kept_apart.is_empty(), "{o:?} by {d}: {kept_apart:?}");
+                let r = hole - d;
+                let want = std::f64::consts::PI * (2.0 * r * (h + d) + outer * outer - r * r);
+                let area = measure(&out).unwrap().area;
+                assert!(rel(area, want) < 1e-9, "{o:?} by {d}: {area} vs {want}");
+                assert_eq!(out.face_count(), 2, "{o:?} by {d}");
+            }
+        }
+    }
+
     /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of
     /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body. So do
     /// several components none of which turns (the block's top and bottom; three faces apart),
@@ -407,6 +430,32 @@ mod tests {
             let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended).unwrap().0;
             let apart = offset_surface(body, &faces, d, 0.01).unwrap();
             assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()), "{faces:?} by {d}");
+        }
+    }
+
+    /// A 15 mm arc turns 45° between two tangent lines. Raising the middle section 3 mm
+    /// bends the loft but keeps both seams smooth. The three four-sided faces still share
+    /// two edges after offsetting, leaving eight free edges and no faces kept apart (#38604).
+    #[test]
+    fn extended_corners_report_no_gap_when_the_loft_sews_back_together() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+        let section = |x, z| {
+            let arc = Seg2::Arc { center: Vec2::new(15.0 * (1.0 - SQRT_2), z - 15.0), radius: 15.0, start: FRAC_PI_2, sweep: -FRAC_PI_4 };
+            let first = Seg2::Line { a: Vec2::new(-60.0, z), b: arc.start() };
+            let last = Seg2::Line { a: arc.end(), b: Vec2::new(20.0 * SQRT_2, z - 20.0 * SQRT_2) };
+            (Plane::YZ.offset(x), vec![first, arc, last])
+        };
+        let (a, m, b) = (section(0.0, -3.0), section(100.0, 0.0), section(200.0, -3.0));
+        for sections in [vec![a.clone(), b.clone()], vec![a, m, b]] {
+            let sheet = crate::surfaces::loft_sheet(&sections).unwrap();
+            let (out, notes) = offset_surface_with(&sheet, &[2, 1, 0], -0.5, 0.01, OffsetCorners::Extended).unwrap();
+            for b in [&sheet, &out] {
+                assert_eq!((b.shell_count(), b.face_count(), edges(b)), (1, 3, 10));
+                assert_eq!(sewn_soundly(b), (true, 8));
+            }
+            offsets_of(&out, &[2, 1, 0]);
+            assert!(notes.is_empty(), "{} sections: {notes:?}", sections.len());
         }
     }
 

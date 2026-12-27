@@ -134,7 +134,7 @@ pub(super) fn continuation(
     let Some(contact) = corner_section_contact(k, solver, target, Some(vertex), rail)? else {
         return Ok(None);
     };
-    let chord = contact - target.vertex(vertex)?.point;
+    let chord = contact.point - target.vertex(vertex)?.point;
     let curve = need(edge::curve(target, edge)?, "side edge without curve")?;
     let jet = curve.evaluate(k, end, 2, low, true)?;
     let &[_, velocity, acceleration, ..] = jet.as_slice() else {

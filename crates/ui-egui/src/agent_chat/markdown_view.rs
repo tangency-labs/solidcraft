@@ -22,6 +22,7 @@ use solidcraft_theme::Tokens;
 pub(super) struct LinkInteraction {
     pub hovered: Option<EntityRef>,
     pub clicked: Option<EntityRef>,
+    pub focused: bool,
 }
 
 impl LinkInteraction {
@@ -32,6 +33,7 @@ impl LinkInteraction {
         if self.clicked.is_none() {
             self.clicked = other.clicked;
         }
+        self.focused |= other.focused;
     }
 }
 
@@ -58,6 +60,19 @@ fn blocks(ctx: &egui::Context, slot: usize, src: &str) -> Arc<Vec<Block>> {
     let parsed = Arc::new(markdown::parse(src));
     ctx.data_mut(|d| d.insert_temp(id, (key, parsed.clone())));
     parsed
+}
+
+/// Whether rendering `src` with [`show_with_entities`] produces any keyboard Tab stop
+/// (fenced code Copy button or hyperlink) when screen-reader label focus is off.
+pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str) -> bool {
+    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. }));
+    blocks(ctx, slot, src).iter().any(|block| match block {
+        Block::Code { .. } => true,
+        Block::Paragraph(s) | Block::Quote(s) => has_link(s),
+        Block::List { items, .. } => items.iter().any(|item| has_link(item)),
+        Block::Table { rows, .. } => rows.iter().any(|row| row.iter().any(|cell| has_link(cell))),
+        Block::Heading { .. } | Block::Pre(_) | Block::Rule => false,
+    })
 }
 
 fn job(
@@ -249,7 +264,7 @@ fn spans_in(
     }
     let (pos, galley, response) =
         selectable_galley(ui, egui::Label::new(text).wrap_mode(if wrap { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend }), selected);
-    let mut out = LinkInteraction::default();
+    let mut out = LinkInteraction { focused: response.has_focus(), ..Default::default() };
     if !matches.is_empty() {
         let hovered = if response.hovered()
             && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
@@ -319,7 +334,10 @@ fn spans_in(
             for (label, url) in links {
                 // The text above already shows the label; the button says where it goes.
                 let to = format!("↗ {}", host(url));
-                ui.hyperlink_to(RichText::new(to).size(size - (t.font_button - t.font_body)), url).backing_on_hover_text(format!("{label}: {url}"));
+                let link = ui
+                    .hyperlink_to(RichText::new(to).size(size - (t.font_button - t.font_body)), url)
+                    .backing_on_hover_text(format!("{label}: {url}"));
+                out.focused |= link.has_focus();
             }
         });
     }
