@@ -131,27 +131,12 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
     let t = Tokens::get();
     let total_avail = ui.available_height().max(120.0);
 
-    // 1. Live state badge and transport buttons on one compact bar.
+    // 1. Transport buttons at a fixed left position (never jump as the step count grows),
+    // followed by the live state dot, label, and step count.
     let state = app.session.recorder.state;
     let total = app.session.recorder.steps.len();
     let enabled = app.session.recorder.enabled_count();
     ui.horizontal_wrapped(|ui| {
-        let (dot_color, state_label) = match state {
-            RecorderState::Recording => (t.error, tr!("recorder.state_recording")),
-            RecorderState::Paused => (t.warning, tr!("recorder.state_paused")),
-            RecorderState::Idle => (t.text_dim, tr!("recorder.state_idle")),
-        };
-        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-        ui.label(RichText::new(state_label).strong().color(dot_color));
-
-        let count_text = if total == 1 && enabled == 1 {
-            tr!("recorder.step_count_one").to_owned()
-        } else {
-            tr!("recorder.step_count", enabled = &enabled.to_string(), total = &total.to_string())
-        };
-        ui.label(RichText::new(count_text).color(t.text_dim));
-        ui.add_space(4.0);
         match state {
             RecorderState::Idle => {
                 let rec_btn = ui_kit::button(ui, tr!("recorder.record"), ui_kit::Button::Primary);
@@ -198,6 +183,22 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
                 }
             }
         }
+        ui.add_space(4.0);
+        let (dot_color, state_label) = match state {
+            RecorderState::Recording => (t.error, tr!("recorder.state_recording")),
+            RecorderState::Paused => (t.warning, tr!("recorder.state_paused")),
+            RecorderState::Idle => (t.text_dim, tr!("recorder.state_idle")),
+        };
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+        ui.label(RichText::new(state_label).strong().color(dot_color));
+
+        let count_text = if total == 1 && enabled == 1 {
+            tr!("recorder.step_count_one").to_owned()
+        } else {
+            tr!("recorder.step_count", enabled = &enabled.to_string(), total = &total.to_string())
+        };
+        ui.label(RichText::new(count_text).color(t.text_dim));
     });
 
     let mut collapse_undo = app.session.recorder.collapse_undo;

@@ -304,6 +304,9 @@ impl Recorder {
         let mut next_body_var: usize = 1;
 
         for (i, step) in enabled.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
             let step_num = i + 1;
             let _ = writeln!(out, "// {step_num}. {}", step.label);
             let args = format_ts_params(&step.params, &bindings);
