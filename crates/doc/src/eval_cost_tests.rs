@@ -674,6 +674,64 @@ fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_ori
     assert_eq!(after.feature_searches, 0, "{after:?}");
 }
 
+/// #41805: joints to faces whose bodies were given to another component after them. Each face is
+/// found once, however often the joints are solved (a drag, a drive), and found again when a body
+/// changes: it was kept by the bodies of the joint side's own component alone, which these faces
+/// are not on, and stayed where it was.
+#[test]
+fn joints_to_bodies_given_away_find_their_faces_once_and_again_when_a_body_changes() {
+    use crate::joints::{JointOrigin, Snap};
+    const JOINTS: usize = 12;
+    let mut doc = Document::new("joints to bodies given away");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let names: Vec<String> = (0..JOINTS).map(|k| format!("Post {k}")).collect();
+    for (k, name) in names.iter().enumerate() {
+        block(&mut doc, name, Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    block(&mut doc, "Stays", Vec3::new(0.0, 50.0, 0.0), [10.0, 10.0, 10.0]);
+    let posts: Vec<u64> = doc.features.iter().map(|f| f.id).take(JOINTS).collect();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let on_top = |model: &Model, pick: Vec3| {
+        let face = joints::face_name_at(&doc, &model.state(), 0, pick, false).unwrap();
+        JointOrigin::new(0, Snap::FaceCenter { pick, face: Some(face), x: None })
+    };
+    let origins: Vec<_> = (0..JOINTS).map(|k| on_top(&model, Vec3::new(20.0 * k as f64 + 5.0, 5.0, 10.0))).collect();
+    let stays = on_top(&model, Vec3::new(5.0, 55.0, 10.0));
+    let bodies = names.iter().map(|n| crate::BodyName(n.as_str().into())).collect();
+    let transfer = doc.add_feature(FeatureKind::BodyTransfer { bodies, from: 0, to: part, transform: crate::IDENTITY }, None).unwrap();
+    doc.feature_mut(transfer).unwrap().component = part;
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    // The heights of the faces, and how many were looked for on the bodies.
+    let solve = |doc: &Document, model: &Model| {
+        let state = model.state();
+        let before = state.origin_resolutions();
+        let resolver = joints::OriginResolver::new(doc, &state);
+        let tops: Vec<f64> = origins.iter().chain([&stays]).map(|o| resolver.resolve(o).unwrap()[3][2]).collect();
+        (tops, state.origin_resolutions() - before)
+    };
+    let mut tops = vec![10.0; JOINTS + 1];
+    let close = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    let (found, looked) = solve(&doc, &model);
+    assert!(close(&found, &tops), "{found:?}");
+    assert_eq!(looked, JOINTS + 1);
+    for _ in 0..5 {
+        assert_eq!(solve(&doc, &model), (found.clone(), 0), "the same bodies: nothing is looked for again");
+    }
+    // One post higher: the faces on bodies given away are looked for once more, the one on the
+    // side's own body is not.
+    let FeatureKind::Box { height, .. } = &mut doc.feature_mut(posts[3]).unwrap().kind else { panic!("box") };
+    *height = "14".into();
+    model.evaluate(&doc);
+    tops[3] = 14.0;
+    let (found, looked) = solve(&doc, &model);
+    assert!(close(&found, &tops), "{found:?}");
+    assert_eq!(looked, JOINTS);
+    assert_eq!(solve(&doc, &model), (found, 0));
+}
+
 /// Every solve of a drag resolves its edge origins again: they share the joint faces' one
 /// measurement, as a face origin does, instead of tessellating the whole body each time.
 #[test]
@@ -5064,6 +5122,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -5705,6 +5764,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -5862,6 +5922,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -12947,6 +13008,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 auto_thread_diameter: false,
                 saved_drill_for: None,
                 clearance: None,
+                allowance: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -15864,6 +15926,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     auto_thread_diameter: false,
                     saved_drill_for: None,
                     clearance: None,
+                    allowance: None,
                     thread_depth: None,
                     hand: Default::default(),
                     thread_class: None,
