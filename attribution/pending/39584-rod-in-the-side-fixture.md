@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/offset-rod-in-the-side-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a rod in its side and an Offset Face (issue #39584), saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

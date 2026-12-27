@@ -8529,6 +8529,481 @@ fn a_block_top_lowered_past_its_chamfers_cuts_them_away() {
     moved_to(&b, &[[15.0, 10.0, 20.0]], -10.0, 6000.0, [6, 12, 8]);
 }
 
+/// A cylinder of radius 3 along x from `x0`, `long`, its axis through y = `y` and z = `z`.
+fn rod_along_x(x0: f64, long: f64, [y, z]: [f64; 2]) -> Body {
+    // (a quarter turn about y takes z to x and x to -z)
+    let rod = make_cylinder([-z, y, x0], 3.0, long).unwrap();
+    rod.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap())
+        .unwrap();
+    rod
+}
+
+/// The 20 x 20 x 10 block with the rod of [`rod_along_x`] joined to it, through y = 2.5, z = 6: 0.5 of
+/// it stands out of the side y = 0, from z = 6 - sqrt(2.75) = 4.342 to z = 7.658.
+fn block_with_a_rod_in_its_side(x0: f64, long: f64) -> Body {
+    crate::boolean::boolean(
+        make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap(),
+        rod_along_x(x0, long, [2.5, 6.0]),
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// solidcraft#39584: the top moved in to a height inside the rod leaves the whole strip of the rod
+/// that stands out of the side, a circle's segment of 1.12539 mm² times its length, also where the
+/// rod runs to the block's ends or past them and cuts the side in two faces. Moved to z = 5 it left
+/// 2002.384 of 2022.508: the side's upper face was taken for one the move closes for good, and the
+/// top went on along the rod and cut it at its own height.
+#[test]
+fn a_top_moved_in_leaves_a_rod_that_cuts_the_side_from_end_to_end() {
+    all_fixes();
+    let strip = disc_segment(3.0, 2.5);
+    for (x0, long) in [(0.0_f64, 20.0_f64), (-1.0, 22.0), (1.0, 18.0), (0.0, 19.0)] {
+        let within = (x0 + long).min(20.0) - x0.max(0.0);
+        let ends = (long - within) * PI * 9.0;
+        for top in [8.0, 7.0, 6.0, 5.0, 4.4] {
+            let b = block_with_a_rod_in_its_side(x0, long);
+            let o = order(&b);
+            let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+            offset_faces(&b, &o, &[picked], top - 10.0).unwrap();
+            let want = 400.0 * top + strip * within + ends;
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "rod {x0} + {long}, top {top}: {got} vs {want}"
+            );
+            b.check_solid().unwrap();
+            // the bottom, the far side, the two ends, the top, the side below the rod, and the rod's
+            // strip with its back on the side's plane
+            if long == 20.0 && top < 7.0 {
+                assert_eq!(b.counts().unwrap(), [8, 18, 12], "top {top}");
+            }
+        }
+    }
+}
+
+/// solidcraft#39584, review: a block read at a finer tolerance than the kernel's own (a mesh made a
+/// solid is) keeps it, where the rod cuts the side in two and where the side is one face round it.
+#[test]
+fn a_top_moved_in_past_a_rod_keeps_a_finer_blocks_tolerance() {
+    all_fixes();
+    for (x0, long) in [(0.0, 20.0), (1.0, 18.0)] {
+        let (mut r, _) = block_with_a_rod_in_its_side(x0, long).to_record().unwrap();
+        let fine = 0.1 * r.tolerance;
+        r.tolerance = fine;
+        r.edges.iter_mut().for_each(|e| e.tolerance = fine);
+        r.vertices.iter_mut().for_each(|v| v.tolerance = fine);
+        let b = Body::from_record(&r, true).unwrap().0;
+        let before = b.tolerance().unwrap();
+        let o = order(&b);
+        let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+        offset_faces(&b, &o, &[picked], -5.0).unwrap();
+        let after = b.tolerance().unwrap();
+        assert!(after <= before, "rod {x0} + {long}: {after} from {before}");
+        let want = 2000.0 + long * disc_segment(3.0, 2.5);
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+        b.check_solid().unwrap();
+    }
+}
+
+/// The same beside what else a top can have: a second rod in the other side, a chamfer the move
+/// takes away first, a boss that stays and whose walls run down as one face each, and a hole.
+#[test]
+fn a_top_moved_in_past_a_rod_keeps_what_stands_beside_it() {
+    use crate::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let strip = 20.0 * disc_segment(3.0, 2.5);
+    let with = |other: Body, op| {
+        crate::boolean::boolean(block_with_a_rod_in_its_side(0.0, 20.0), other, op)
+            .unwrap()
+            .unwrap()
+    };
+    let chamfered = block_with_a_rod_in_its_side(0.0, 20.0);
+    let far = edge_at(&chamfered, [10.0, 20.0, 10.0]);
+    blend(
+        &chamfered,
+        Blend::Chamfer,
+        &[far],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let boss = make_box([12.0, 12.0, 0.0], [4.0, 4.0, 15.0]).unwrap();
+    let drill = make_cylinder([12.0, 12.0, -1.0], 2.0, 12.0).unwrap();
+    let cases = [
+        (
+            "two rods",
+            with(rod_along_x(0.0, 20.0, [17.5, 6.0]), Union),
+            2000.0 + 2.0 * strip,
+            10,
+        ),
+        ("a chamfer", chamfered, 2000.0 + strip, 8),
+        ("a boss", with(boss, Union), 2160.0 + strip, 13),
+        (
+            "a hole",
+            with(drill, Subtract),
+            2000.0 + strip - 20.0 * PI,
+            9,
+        ),
+    ];
+    for (what, b, want, faces) in cases {
+        let o = order(&b);
+        let picked = through(&b, &o, [5.0, 10.0, 10.0]);
+        offset_faces(&b, &o, &[picked], -5.0).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{what}: {got} vs {want}");
+        b.check_solid().unwrap();
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
+/// A notch 4 wide and 3 deep in the side, from the bottom up to z = 5 behind the rod, leaves the side
+/// below the rod in two faces, neither under the middle of the rod: the strip stays whole there too.
+/// It was cut at the top's height, 2146.393 instead of 2162.508 at z = 5.5.
+#[test]
+fn a_top_moved_in_leaves_a_rod_over_a_side_a_notch_cuts_in_two() {
+    all_fixes();
+    let strip = 20.0 * disc_segment(3.0, 2.5);
+    for top in [7.0, 5.5] {
+        let b = crate::boolean::boolean(
+            block_with_a_rod_in_its_side(0.0, 20.0),
+            make_box([8.0, 0.0, 0.0], [4.0, 3.0, 5.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&b);
+        let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+        offset_faces(&b, &o, &[picked], top - 10.0).unwrap();
+        let (got, want) = (volume(&b), 400.0 * top + strip - 60.0);
+        assert!(rel(got, want) < 1e-9, "top {top}: {got} vs {want}");
+        b.check_solid().unwrap();
+        assert_eq!(b.counts().unwrap(), [14, 34, 22], "top {top}");
+    }
+}
+
+/// The top's far edge rounded 1: the round comes off, the top moves past the rod, and the round goes
+/// back on the edge the prism's end leaves, found by the mark that edge carries.
+#[test]
+fn a_round_follows_a_top_moved_in_past_a_rod() {
+    all_fixes();
+    let b = block_with_a_rod_in_its_side(0.0, 20.0);
+    let far = edge_at(&b, [10.0, 20.0, 10.0]);
+    blend(&b, Blend::Round, &[far], &[1.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+    offset_faces(&b, &o, &[picked], -5.0).unwrap();
+    let want = 2000.0 + 20.0 * disc_segment(3.0, 2.5) - 20.0 * (1.0 - PI / 4.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    b.check_solid().unwrap();
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+}
+
+/// Where a face beside the top does not run along the move (the far edge chamfered 6, so the chamfer
+/// is still there 5 down), the prism is not the move. The rod was cut there too, 1992.384 instead of
+/// 2022.008: refused, the block as it was.
+#[test]
+fn a_top_beside_a_rod_and_a_standing_chamfer_never_cuts_the_rod() {
+    all_fixes();
+    let b = block_with_a_rod_in_its_side(0.0, 20.0);
+    let far = edge_at(&b, [10.0, 20.0, 10.0]);
+    blend(&b, Blend::Chamfer, &[far], &[6.0], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    let o = order(&b);
+    let picked = through(&b, &o, [10.0, 8.0, 10.0]);
+    assert!(
+        offset_faces(&b, &o, &[picked], -5.0).is_err(),
+        "{}",
+        volume(&b)
+    );
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// The rod's feet rounded 0.3: the top moved in to a height inside the rod takes its own 5 x 400 and
+/// nothing of the rod or its rounds, or is refused with the block as it was.
+#[test]
+fn a_top_moved_in_past_a_rod_with_rounded_feet_never_cuts_it() {
+    all_fixes();
+    let b = block_with_a_rod_in_its_side(0.0, 20.0);
+    let half = det::sqrt(2.75);
+    let feet = [6.0 + half, 6.0 - half].map(|z| edge_at(&b, [10.0, 0.0, z]));
+    blend(&b, Blend::Round, &feet, &[0.3; 2], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    let o = order(&b);
+    let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+    let moved = offset_faces(&b, &o, &[picked], -5.0);
+    let want = if moved.is_ok() {
+        before - 2000.0
+    } else {
+        before
+    };
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "{moved:?}: {} vs {want}",
+        volume(&b)
+    );
+    b.check_solid().unwrap();
+}
+
+/// Moved in past the whole rod, the top would leave the strip loose beside the block: refused, never
+/// another body, and the block stays as it was.
+#[test]
+fn a_top_moved_in_past_a_whole_rod_never_leaves_its_strip_loose() {
+    all_fixes();
+    for top in [4.3, 4.0, 3.0] {
+        let b = block_with_a_rod_in_its_side(0.0, 20.0);
+        let before = volume(&b);
+        let o = order(&b);
+        let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+        assert!(
+            offset_faces(&b, &o, &[picked], top - 10.0).is_err(),
+            "top {top}: {}",
+            volume(&b)
+        );
+        assert!(rel(volume(&b), before) < 1e-12, "top {top}");
+    }
+}
+
+/// The other way round: a slot 10 wide from z = 2 up, with a groove of radius 3 along its wall
+/// y = 5, 0.5 deep, from z = 3.342 to 6.658. The slot's floor raised to a height inside the groove
+/// leaves the groove whole; it filled it up to the floor's height, 2988.746 instead of 2977.492 at
+/// z = 5.
+#[test]
+fn a_slots_floor_raised_past_a_groove_in_its_wall_leaves_the_groove() {
+    all_fixes();
+    let groove = 20.0 * disc_segment(3.0, 2.5);
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for up in [1.0, 2.0, 3.0, 4.0] {
+        let slot = cut(
+            make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0, 5.0, 2.0], [20.0, 10.0, 8.0]).unwrap(),
+        );
+        let b = cut(slot, rod_along_x(0.0, 20.0, [7.5, 5.0]));
+        let o = order(&b);
+        let floor = through(&b, &o, [10.0, 10.0, 2.0]);
+        offset_faces(&b, &o, &[floor], up).unwrap();
+        let (got, want) = (volume(&b), 2400.0 + 200.0 * up - groove);
+        assert!(rel(got, want) < 1e-9, "floor up {up}: {got} vs {want}");
+        b.check_solid().unwrap();
+        assert_eq!(b.counts().unwrap()[0], 12, "floor up {up}");
+    }
+}
+
+/// solidcraft#39584, review: the face of `b` through `at` moved by `by` gives the volume `want`, or is refused
+/// with `b` as it was; which of the two.
+fn moved_right_or_refused(what: &str, b: &Body, at: [f64; 3], by: f64, want: f64) -> bool {
+    let before = volume(b);
+    let o = order(b);
+    let picked = through(b, &o, at);
+    let built = offset_faces(b, &o, &[picked], by).is_ok();
+    let (got, want) = (volume(b), if built { want } else { before });
+    assert!(
+        rel(got, want) < 1e-9,
+        "{what}, built {built}: {got} vs {want}"
+    );
+    b.check_solid().unwrap();
+    built
+}
+
+/// A cone `radius` wide at `top` and `deep` down to its point, as a drill leaves it. [`crate::make_cone`]
+/// makes one with its point up: half a turn about x.
+fn point_down(top: [f64; 3], radius: f64, deep: f64) -> Body {
+    let cone = crate::make_cone([0.0; 3], radius, 0.0, deep).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], PI).unwrap();
+    cone.transform(&turn).unwrap();
+    cone.transform(&crate::affine::translation(top).unwrap())
+        .unwrap();
+    cone
+}
+
+/// solidcraft#39584, review: holes in the top that end on the way of the move, beside the rod. Past its
+/// floor such a hole is gone, or the move is refused. The prism with the hole's outline went on down
+/// past the floor and left a plug standing on the new top, 2047.641 of 2022.508 for a round hole 3 deep.
+/// What ends on the way is told by the hole's wall where it is round, by its highest edge where the
+/// floor slants or a bore across ends it, and where another pocket or notch lies in line below.
+#[test]
+fn a_top_moved_in_past_a_rod_and_the_end_of_a_hole_leaves_no_plug() {
+    use crate::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let block = 2000.0 + 20.0 * disc_segment(3.0, 2.5);
+    let cut = |b: Body, tool: Body| crate::boolean::boolean(b, tool, Subtract).unwrap().unwrap();
+    let join = |a: Body, b: Body| crate::boolean::boolean(a, b, Union).unwrap().unwrap();
+    let round = |r: f64, from: f64, long: f64| make_cylinder([10.0, 12.0, from], r, long).unwrap();
+    let across = |z: f64| {
+        let bore = make_cylinder([0.0; 3], 1.0, 14.0).unwrap();
+        // (a quarter turn about x takes z to -y)
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], PI / 2.0).unwrap();
+        bore.transform(&turn).unwrap();
+        bore.transform(&crate::affine::translation([10.0, 22.0, z]).unwrap())
+            .unwrap();
+        bore
+    };
+    // a round hole whose floor slants by 45 degrees, from 0.5 to 4.5 deep
+    let slanted = {
+        let wedge = make_box([-9.0, -9.0, -18.0], [18.0, 18.0, 18.0]).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 4.0).unwrap();
+        wedge.transform(&turn).unwrap();
+        wedge
+            .transform(&crate::affine::translation([10.0, 12.0, 7.5]).unwrap())
+            .unwrap();
+        cut(round(2.0, 2.0, 12.0), wedge)
+    };
+    let point = point_down([10.0, 12.0, 8.0], 2.0, 1.2);
+    let square = |from: f64, high: f64| make_box([8.0, 10.0, from], [4.0, 4.0, high]).unwrap();
+    let cases = [
+        ("3 deep", vec![round(2.0, 7.0, 5.0)], block),
+        (
+            "just as deep as the move",
+            vec![round(2.0, 5.0, 7.0)],
+            block,
+        ),
+        (
+            "a counterbore",
+            vec![round(3.0, 8.0, 4.0), round(2.0, -1.0, 12.0)],
+            block - 20.0 * PI,
+        ),
+        (
+            "a drill's point",
+            vec![join(round(2.0, 8.0, 4.0), point)],
+            block,
+        ),
+        ("a slanted floor", vec![slanted], block),
+        (
+            "ended by a bore across",
+            vec![round(2.0, 7.0, 5.0), across(6.6)],
+            block,
+        ),
+        (
+            "two pockets in line",
+            vec![square(7.0, 4.0), square(-1.0, 3.0)],
+            block - 32.0,
+        ),
+        (
+            "two notches in line",
+            vec![
+                make_box([8.0, 16.0, 7.0], [4.0, 5.0, 4.0]).unwrap(),
+                make_box([8.0, 16.0, -1.0], [4.0, 5.0, 3.0]).unwrap(),
+            ],
+            block - 32.0,
+        ),
+    ];
+    for (what, tools, want) in cases {
+        let b = tools
+            .into_iter()
+            .fold(block_with_a_rod_in_its_side(0.0, 20.0), cut);
+        moved_right_or_refused(what, &b, [5.0, 10.0, 10.0], -5.0, want);
+    }
+}
+
+/// The same with holes that do not end on the way: the move is made, and the hole stays under the new top.
+/// A bore across the hole, all above the new top, goes with what is taken off.
+#[test]
+fn a_top_moved_in_past_a_rod_keeps_a_hole_deeper_than_the_move() {
+    all_fixes();
+    let block = 2000.0 + 20.0 * disc_segment(3.0, 2.5);
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let bore = make_cylinder([0.0; 3], 1.0, 14.0).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], PI / 2.0).unwrap();
+    bore.transform(&turn).unwrap();
+    bore.transform(&crate::affine::translation([10.0, 22.0, 7.5]).unwrap())
+        .unwrap();
+    let round = |from: f64| make_cylinder([10.0, 12.0, from], 2.0, 12.0).unwrap();
+    let rod = || block_with_a_rod_in_its_side(0.0, 20.0);
+    let cases = [
+        ("7 deep", cut(rod(), round(3.0)), block - 8.0 * PI),
+        (
+            "7 deep, a groove across its floor that leaves the circle there in pieces",
+            cut(
+                cut(rod(), round(3.0)),
+                make_box([7.0, 11.5, 2.5], [6.0, 1.0, 0.5]).unwrap(),
+            ),
+            block - 8.0 * PI - 3.0,
+        ),
+        (
+            "through, with a bore across it",
+            cut(cut(rod(), round(-1.0)), bore),
+            block - 20.0 * PI,
+        ),
+    ];
+    for (what, b, want) in cases {
+        assert!(
+            moved_right_or_refused(what, &b, [5.0, 10.0, 10.0], -5.0, want),
+            "{what}: refused"
+        );
+    }
+}
+
+/// The hole a cone, whose wall is none along the move: right or refused, the cone's part under the new top left.
+#[test]
+fn a_top_moved_in_past_a_rod_beside_a_conical_hole_is_right_or_refused() {
+    all_fixes();
+    let block = 2000.0 + 20.0 * disc_segment(3.0, 2.5);
+    // 3 wide in radius at the top, 1 at the bottom; blind, its point 4 deep
+    let through_cone = crate::make_cone([10.0, 12.0, 0.0], 1.0, 3.0, 10.0).unwrap();
+    let blind = point_down([10.0, 12.0, 10.0], 2.0, 4.0);
+    let left = PI * 5.0 * (1.0 + 2.0 + 4.0) / 3.0;
+    for (what, tool, want) in [
+        ("through", through_cone, block - left),
+        ("blind", blind, block),
+    ] {
+        let b = crate::boolean::boolean(
+            block_with_a_rod_in_its_side(0.0, 20.0),
+            tool,
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        moved_right_or_refused(what, &b, [5.0, 10.0, 10.0], -5.0, want);
+    }
+}
+
+/// The other way round: a round boss on the slot's floor. The floor raised by 3 past a boss 1 high took the
+/// boss's outline out of what it adds, a round hole in the raised floor, 2952.359 of 2977.492: the boss is
+/// gone there, or the move is refused. One 6 high stands on the raised floor.
+#[test]
+fn a_slots_floor_raised_past_a_groove_and_a_round_boss_leaves_no_hole() {
+    all_fixes();
+    let groove = 20.0 * disc_segment(3.0, 2.5);
+    let with = |high: f64| {
+        let cut = |b: Body, tool: Body| {
+            crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let slot = cut(
+            make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0, 5.0, 2.0], [20.0, 10.0, 8.0]).unwrap(),
+        );
+        crate::boolean::boolean(
+            cut(slot, rod_along_x(0.0, 20.0, [7.5, 5.0])),
+            make_cylinder([10.0, 11.0, 1.0], 2.0, 1.0 + high).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let raised = 3000.0 - groove;
+    moved_right_or_refused("1 high", &with(1.0), [5.0, 10.0, 2.0], 3.0, raised);
+    let stands = moved_right_or_refused(
+        "6 high",
+        &with(6.0),
+        [5.0, 10.0, 2.0],
+        3.0,
+        raised + 12.0 * PI,
+    );
+    assert!(stands, "6 high: refused");
+}
+
 /// The block 30 x 20 x 20 with its half x < 15 cut down to z = 10, and the lower top raised
 /// 15, past the upper top at z = 20. The step wall between them reaches the upper top's
 /// plane, a face that stays: that is not a face closing on the way, and moving to it first

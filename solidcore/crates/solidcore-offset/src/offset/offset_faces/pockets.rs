@@ -72,7 +72,14 @@ fn sine(a: Vec3, b: Vec3) -> f64 {
 /// `normal`, `depth` deep: a plane through the normal, or a cylinder along it, near enough
 /// that over the depth it stands off the prism the floor's loop sweeps by at most `tol`
 /// ([`leans_within`]).
-fn is_wall(k: &Kernel, b: &Brep, f: FaceId, normal: Vec3, depth: f64, tol: f64) -> Result<bool> {
+pub(super) fn is_wall(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    normal: Vec3,
+    depth: f64,
+    tol: f64,
+) -> Result<bool> {
     if let Some(p) = consumed::plane(b, f)? {
         return Ok(leans_within(p.normal.dot(normal), depth, tol));
     }
