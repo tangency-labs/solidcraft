@@ -282,9 +282,8 @@ fn is_blank(v: &Value) -> bool {
     v.as_str().is_some_and(|t| t.trim().is_empty())
 }
 
-/// A length as [`LengthExpr`] reads it, where blank text and `null` are left out, as the handler
-/// leaves them out (`depth`, `diameter`).
-fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
+/// A length as [`LengthExpr`] reads it, where blank text and `null` are left out.
+pub(super) fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
     let v = Value::deserialize(d)?;
     if v.is_null() || is_blank(&v) {
         return Ok(None);
@@ -292,7 +291,7 @@ fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>
     LengthExpr::deserialize(v).map(Some).map_err(D::Error::custom)
 }
 
-fn blank_or_length_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn blank_or_length_schema(generator: &mut SchemaGenerator) -> Schema {
     let length = generator.subschema_for::<LengthExpr>();
     json_schema!({"anyOf": [length, blank_text(), {"type": "null"}]})
 }

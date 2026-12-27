@@ -176,6 +176,11 @@ shared body name and does not split the pieces into separate Browser entries. Un
 keep the original bodies separate. Changing the default does not alter operations already saved
 in a design.
 
+**Letters joined with Combine.** A text extruded with New Body makes one body per letter, and a
+Combine keeps the names of the letters you picked. When the text gets longer, the new letters stay
+separate bodies, and the Combine's warning names them. Extrude the text with the operation Join
+instead, and it joins whatever letters the text has.
+
 **A clearance round a Combine cut.** Parts that fit into each other, such as a pin in a hole
 or a slider in a slot, need a small gap. With the operation Cut, Combine's **Offset** grows each
 tool by that much before it cuts; the tool bodies themselves do not change. A negative offset

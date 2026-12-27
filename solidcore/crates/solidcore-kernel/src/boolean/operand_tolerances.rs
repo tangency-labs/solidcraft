@@ -39,7 +39,7 @@ use crate::topology::brep::validation::{
     check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, vertex, Brep, EdgeId, Snapshot};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -175,8 +175,15 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
 /// Use a lower bound on their separation, excluding supports already coincident
 /// at their declared tolerances. Resolving rounding alone would turn tolerated
 /// offsets at a curved seam into artificial sliver features.
+///
+/// Turning a body rounds its stored normals, so two supports that were parallel lean by a
+/// rounding. Such a pair counts where the planes stay apart all over `a`'s box: a point `x`
+/// of the first plane lies `gap + (x - q)·(m - n)` from the second, `q` the second's origin and
+/// `n`, `m` their unit normals turned the same way, so at least `gap - |x - q| |m - n|`. Planes
+/// that could meet inside the box leave nothing of that and do not count, whatever their angle.
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
+    let mut a_box = None;
     for fa in a.faces().ids() {
         k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
         let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
@@ -194,17 +201,13 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                 continue;
             };
             let bp = pb.position();
-            // Only exactly parallel stored normals: near-parallel planes can
-            // intersect, so their origin offset is not a separation bound.
-            if n.cross(bp.z_axis()).length() != 0.0 {
-                continue;
-            }
+            let m = bp.z_axis();
             let delta = bp.origin() - ap.origin();
             let gap = delta.dot(n).abs() / len;
             // Three subtractions, three products, two additions and division;
             // gamma(12) also covers normal length and the final subtraction.
             let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
-            let separation = gap - round;
+            let mut separation = gap - round;
             // An offset inside either face's declared coincidence reach is
             // already one place, not a feature to resolve more finely. In
             // particular, tightening to a fraction of such an offset would
@@ -212,6 +215,22 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             let size = ap.origin().length().max(bp.origin().length());
             let coincidence =
                 coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            // What a lean adds only narrows the gap.
+            if separation > coincidence && n.cross(m).length() != 0.0 {
+                let m_len = m.length();
+                if !(m_len.is_finite() && m_len > 0.0) {
+                    continue;
+                }
+                let a_box = match a_box {
+                    Some(a_box) => a_box,
+                    None => {
+                        *a_box.insert(calculate_bounding_box(k, a, BoundingBoxOptions::default())?)
+                    }
+                };
+                let (n, m) = (n * (1.0 / len), m * (1.0 / m_len));
+                let lean = (m - n).length().min((m + n).length()) + gamma(12);
+                separation -= lean * a_box.max_distance_to_point(bp.origin());
+            }
             if separation > coincidence {
                 smallest = smallest.min(separation);
             }
@@ -332,12 +351,53 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
-fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+/// The operands as they were before the gap between two parallel planes tightened them, for a
+/// boolean that is refused at that finer tolerance ([`matched_tolerances_or_without_planes`]).
+pub struct WithoutPlanes {
+    a: Snapshot,
+    b: Snapshot,
+    /// The clearance of the corner feet, which holds whatever the planes do.
+    feet: f64,
+}
+
+impl WithoutPlanes {
+    /// Both operands, matched by every rule of [`matched_tolerances`] but that of the planes.
+    ///
+    /// # Errors
+    /// As [`matched_tolerances`].
+    pub fn matched(self, k: &mut Kernel) -> Result<(Brep, Brep)> {
+        let (mut a, mut b) = (Brep::new(), Brep::new());
+        a.restore(self.a);
+        b.restore(self.b);
+        tighten_for_clearance(k, &mut a, &mut b, self.feet)?;
+        matched_after_clearance(k, &mut a, &mut b)?;
+        Ok((a, b))
+    }
+}
+
+fn resolve_distinct_corner_feet(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<WithoutPlanes>> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
+    let feet = first.min(second);
     let planes = distinct_parallel_planes(k, a, b)?;
-    tighten_for_clearance(k, a, b, first.min(second).min(planes))
+    let before = (a.tolerance(), b.tolerance());
+    let need = zone_tolerance(FEATURE_MARGIN * planes);
+    let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
+        Some(WithoutPlanes {
+            a: a.snapshot()?,
+            b: b.snapshot()?,
+            feet,
+        })
+    } else {
+        None
+    };
+    tighten_for_clearance(k, a, b, feet.min(planes))?;
+    Ok(kept.filter(|_| (a.tolerance(), b.tolerance()) != before))
 }
 
 /// Both operands must validate at their resulting zones before either is changed.
@@ -405,8 +465,33 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    matched_tolerances_or_without_planes(k, a, b).map(|_| ())
+}
+
+/// [`matched_tolerances`], and the operands to run the boolean on once more if it is refused.
+///
+/// A gap between two parallel planes that the operands' tolerances would take for one place is a
+/// step to imprint, so it tightens both ([`distinct_parallel_planes`]). Where one body has a
+/// curved side whose edges close only to the tolerance it came with, the finer one can leave the
+/// boolean's loops open there: a box cut from beside a twisted leg, 0.000015 mm below the top of
+/// the plate the leg stands on (#37439). At the tolerances the operands came with it builds.
+/// `None` where the planes tightened nothing.
+///
+/// # Errors
+/// As [`matched_tolerances`].
+pub fn matched_tolerances_or_without_planes(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<WithoutPlanes>> {
     tightened_to_finer(k, a, b)?;
-    resolve_distinct_corner_feet(k, a, b)?;
+    let without = resolve_distinct_corner_feet(k, a, b)?;
+    matched_after_clearance(k, a, b)?;
+    Ok(without)
+}
+
+/// The rules of [`matched_tolerances`] after the feet's and the planes'.
+fn matched_after_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -933,6 +1018,65 @@ mod tests {
                 let before = (a.tolerance(), b.tolerance());
                 matched_tolerances(&mut k, &mut a, &mut b).unwrap();
                 assert_eq!((a.tolerance(), b.tolerance()), before);
+            }
+        }
+    }
+
+    /// #32094: a block and the same block lifted to overlap it by `gap`, turned together. Their
+    /// normals lean by a rounding, and the gap between the first one's top and the other's
+    /// bottom is still found, less at most what that lean adds across the block. A block whose
+    /// bottom really leans, and meets the top inside it, bounds no gap. One whose bottom lies
+    /// 1.2e-4 deep at one end of the top and 8e-5 at the other does, though 1.2e-4 alone, eight
+    /// times the default zone and more, would ask for no finer one.
+    #[test]
+    fn supports_leaning_by_a_rounding_bound_the_gap_between_them() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let (c, s) = (0.8, 0.6);
+        // (each the product of two 3-4-5 turns)
+        let x = Point3::new(c, s * c, s * s);
+        let y = Point3::new(-s, c * c, c * s);
+        for at in [Point3::ZERO, Point3::new(100_000.0, -200_000.0, 50_000.0)] {
+            for size in [0.6, 60.0, 60_000.0] {
+                let turn = Axis2Placement::new(at, x, y);
+                let height = size * 5.0 / 12.0;
+                let mut block = |corner: Point3, placement: &Axis2Placement| {
+                    let mut b = create_box(&mut k, corner, size, size * 2.0 / 3.0, height).unwrap();
+                    transform(&mut k, &mut b, placement, None, false).unwrap();
+                    b
+                };
+                // a block whose bottom is `deep` under the top at one end, and `rise` less at
+                // the other
+                let leaning = |deep: f64, rise: f64| {
+                    Axis2Placement::new(
+                        at + turn.transform_vector(Point3::new(0.0, 0.0, height - deep)),
+                        turn.transform_vector(Point3::new(1.0, 0.0, rise / size)),
+                        turn.transform_vector(Point3::Y),
+                    )
+                };
+                let gap = 2e-5;
+                let a = block(Point3::ZERO, &turn);
+                let lifted = block(Point3::new(0.0, 0.0, height - gap), &turn);
+                let crossing = block(Point3::ZERO, &leaning(gap, 2.0 * gap));
+                let apart = block(Point3::ZERO, &leaning(1.2e-4, 4e-5));
+                let bound = |b: &Brep| distinct_parallel_planes(&k, &a, b).unwrap();
+                let found = bound(&lifted);
+                // Coordinates to 2.1e5 are held to 2.9e-11, a frame's axes to a few 1e-16.
+                assert!(
+                    found <= gap + 1e-9 && found > gap - 1e-9,
+                    "size {size} at {at:?}: {found:e}"
+                );
+                let met = bound(&crossing);
+                assert!(met > 1e-3 * size, "size {size} at {at:?}: {met:e}");
+                // no more than the planes' least distance over the top, and past a contact
+                let least = bound(&apart);
+                assert!(
+                    least <= 8e-5 + 1e-9 && least > 2e-5,
+                    "size {size} at {at:?}: {least:e}"
+                );
             }
         }
     }
