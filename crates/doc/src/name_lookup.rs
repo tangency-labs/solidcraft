@@ -144,10 +144,14 @@ pub(crate) fn locate_edge_off_corners(b: &ModelBody, name: &str, near: Vec3) -> 
     let free = b.body.topology().edge_uses(hit.edge).into_iter().flatten().count() == 1;
     let corner = hit.on_point
         && free
-        && b.mesh().edges.get(hit.edge).and_then(|line| Some((*line.first()?, *line.last()?))).is_some_and(|(first, last)| {
-            // A closed edge's ends are its seam, which no other edge of it meets.
-            first.dist(last) > reach && (first.dist(near) < reach || last.dist(near) < reach)
-        });
+        && b.body
+            .topology()
+            .edge_vertices(hit.edge)
+            .and_then(|[first, last]| Some((b.body.vertex_point(first as usize)?, b.body.vertex_point(last as usize)?)))
+            .is_some_and(|(first, last)| {
+                // A closed edge's ends are its seam, which no other edge of it meets.
+                first.dist(last) > reach && (first.dist(near) < reach || last.dist(near) < reach)
+            });
     if !corner {
         return Ok(hit.point);
     }
