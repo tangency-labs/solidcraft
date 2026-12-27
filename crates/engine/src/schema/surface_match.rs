@@ -34,6 +34,12 @@ pub struct MatchSurfaceParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "MatchOrder")]
     pub order: Option<MatchOrder>,
+    /// Whether the body's other faces stay, joined to the rebuilt one. Default: true;
+    /// `timeline.redefine` without it keeps what the match has. False leaves the rebuilt face alone in
+    /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
+    /// matches saved before the others were kept do.
+    #[serde(default)]
+    pub keep_other_faces: Option<bool>,
     // Not `FeatureCommon`: a match makes no body, so `body_name` and `body_names` would do
     // nothing. `participants` stays because `timeline.redefine` passes a feature's own back.
     /// The feature's name in the timeline.

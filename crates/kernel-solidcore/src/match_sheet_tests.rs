@@ -592,6 +592,28 @@ fn an_edge_on_a_long_arc_is_told_from_one_off_it() {
     assert_ne!(on(&again), RunsOn::Off);
 }
 
+/// Points of a wavy curve of 160 cubic spans (a clamped B-spline over the knots 0 to 160, its 163
+/// control points 1 mm apart, 10 mm to either side by turns) lie on it: nothing between them is as
+/// far as 1e-6 mm. From 64 even samples the search settled up to 1.8 mm beside them, on another
+/// wave, which read as an edge that leaves the one it lies on. A point 20 mm to the side is at least
+/// 10 mm away, since the curve lies among its control points.
+#[test]
+fn a_point_on_an_edge_of_many_spans_is_found_there() {
+    let last = 160.0;
+    let knots: Vec<f64> = [0.0; 3].into_iter().chain((0..=160).map(f64::from)).chain([last; 3]).collect();
+    let points = (0..163).map(|i| [f64::from(i), if i % 2 == 0 { 10.0 } else { -10.0 }, 0.0]).collect();
+    let curve = b::Curve::Spline { knots, points };
+    let edge = crate::surface_extend::EdgeSearch::of(&curve, [0.0, last]).unwrap();
+    let exact = solidcore_ops::eval_curve::ExactCurve::read(&curve).unwrap();
+    for k in 0..=8 {
+        let p = exact.point(last * (0.013 + 0.974 * f64::from(k) / 8.0)).unwrap();
+        let d = edge.distance(p);
+        assert!(d < 1e-6, "station {k}: {d}");
+        let aside = edge.distance(v(p.x, 20.0, 0.0));
+        assert!((10.0..=30.0).contains(&aside), "station {k}: {aside}");
+    }
+}
+
 /// The two ends of an edge.
 fn edge_ends(e: &b::Edge) -> [Vec3; 2] {
     let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();

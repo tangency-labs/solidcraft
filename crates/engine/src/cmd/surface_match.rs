@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; a match saved before they were kept leaves the rebuilt face alone, until timeline.redefine sends it again or timeline.edit sets keep_other_faces: true), and the body keeps its name",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one)",
         ),
 ];
 
@@ -75,9 +75,18 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
             target: BodyName::from(target),
             edges: edges.into_iter().map(Position).collect(),
             order,
-            keep_other_faces: true,
+            keep_other_faces: keep_other_faces(p, cmd)?,
         },
     )
+}
+
+/// Whether the body's other faces stay, as they do unless `keep_other_faces` is false. An edit that
+/// doesn't name it keeps what the match has (`timeline.redefine`).
+fn keep_other_faces(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("keep_other_faces") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keep_other_faces` must be true or false")),
+    }
 }
 
 #[cfg(test)]
@@ -515,27 +524,47 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
-    /// The match `name` sent again with the picks it has, as OK in its window does.
-    fn press_ok(s: &mut Session, name: &str) {
+    /// The parameters the match `name` is stored with, those of `surface.match`.
+    fn stored(s: &Session, name: &str) -> Value {
         let mut params = serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap();
-        params.as_object_mut().unwrap().retain(|k, _| ["body", "faces", "target", "edges", "order"].contains(&k.as_str()));
+        params.as_object_mut().unwrap().remove("type");
+        params
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The match `name` sent again with the picks it has and continuity `order`, as OK in its window
+    /// does, which knows nothing of `keep_other_faces`: the match has what it had there.
+    fn press_ok(s: &mut Session, name: &str, order: &str) {
+        let was = keeps(s, name).0;
+        let mut params = stored(s, name);
+        params.as_object_mut().unwrap().remove("keep_other_faces");
+        params["order"] = json!(order);
+        run(s, "timeline.redefine", json!({"feature": name, "command": "surface.match", "params": params}));
+        assert_eq!(keeps(s, name).0, was, "{name}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The match `name` sent again as it is stored, asked to keep the other faces.
+    fn keep_others(s: &mut Session, name: &str) {
+        let mut params = stored(s, name);
+        params["keep_other_faces"] = json!(true);
         run(s, "timeline.redefine", json!({"feature": name, "command": "surface.match", "params": params}));
         assert_eq!(keeps(s, name).0, Some(true), "{name}");
     }
 
     #[cfg(feature = "solidcore")]
     /// What a match saved without the other faces says to get them back.
-    const PRESS_OK: &str = "To keep them, edit the match and press OK.";
+    const TO_KEEP: &str = "To keep them, make the match again, or edit it with `keep_other_faces: true` in a script.";
 
     #[cfg(feature = "solidcore")]
     /// #36287's design saved by 0.69.0 (its release CLI, the issue's repro), whose match kept
     /// 150 mm² in one face. It keeps that: opened, checked again, built from nothing, pasted, and
-    /// with its continuity changed by `timeline.edit`, which leaves what it doesn't name. Its warning
-    /// names the lost face and the way to keep it, which works: OK in the match's window gives the
-    /// sheet with both faces, 250 mm² and 7 kernel edges, and so does `timeline.edit` asked for it.
-    /// Undo goes back to the one face, 4 edges.
+    /// with its continuity changed, by `timeline.edit` or by OK in its window. Its warning names the
+    /// lost face and the way to keep it, which works: `keep_other_faces: true` in `timeline.edit` or
+    /// `timeline.redefine` gives the sheet with both faces, 250 mm² and 7 kernel edges. An edit after
+    /// that keeps both. Undo goes back to the one face, 4 edges.
     #[test]
-    fn a_match_on_two_faces_saved_by_0_69_0_keeps_its_one_face_until_edited() {
+    fn a_match_on_two_faces_saved_by_0_69_0_keeps_its_one_face_until_asked() {
         let mut s = opened("match-sheet-of-two-faces-0.69.0.sc");
         let is = |s: &mut Session, body: &str, name: &str, both: bool, when: &str| {
             let (area, edges) = area_and_edges_of(s, body);
@@ -547,7 +576,7 @@ mod tests {
         let mut cold = from_nothing(&s);
         is(&mut cold, "A", "Match1", false, "built from nothing");
         let said = keeps(&cold, "Match1").1;
-        assert!(said.contains("`A` loses its other faces (1)") && said.ends_with(PRESS_OK), "{said}");
+        assert!(said.contains("`A` loses its other faces (1)") && said.ends_with(TO_KEEP), "{said}");
 
         let all: Vec<String> = cold.doc.features.iter().map(|f| f.name.to_string()).collect();
         run(&mut cold, "timeline.copy", json!({"features": all}));
@@ -562,12 +591,60 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         is(&mut s, "A", "Match1", false, "that undone");
 
-        press_ok(&mut s, "Match1");
-        is(&mut s, "A", "Match1", true, "OK pressed");
-        assert_eq!(keeps(&s, "Match1").1, "", "nothing is lost");
-        is(&mut from_nothing(&s), "A", "Match1", true, "saved so");
+        press_ok(&mut s, "Match1", "g2");
+        is(&mut s, "A", "Match1", false, "OK pressed");
+        is(&mut from_nothing(&s), "A", "Match1", false, "OK pressed, built from nothing");
         run(&mut s, "edit.undo", json!({}));
         is(&mut s, "A", "Match1", false, "OK undone");
+
+        keep_others(&mut s, "Match1");
+        is(&mut s, "A", "Match1", true, "sent again to keep them");
+        assert_eq!(keeps(&s, "Match1").1, "", "nothing is lost");
+        is(&mut from_nothing(&s), "A", "Match1", true, "saved so");
+        press_ok(&mut s, "Match1", "g2");
+        is(&mut s, "A", "Match1", true, "OK pressed on it then");
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        is(&mut s, "A", "Match1", false, "both undone");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `keep_other_faces` as a parameter, on the sheet of [`floor_and_upright`] matched to x = 15: a new
+    /// match keeps both faces (250 mm²) without it, and with `true` or null; with `false` it leaves the
+    /// rebuilt one (150 mm²) and says so, and anything else is refused. The parameters a match is
+    /// stored with, sent back whole with the parameters checked, give the same match.
+    #[test]
+    fn keep_other_faces_can_be_given() {
+        let call = |keep: Option<Value>| {
+            let mut p = json!({"body": "A", "faces": [[5, 5, 0]], "target": "Tg", "edges": [[15, 5, 0]], "order": "g1", "name": "M"});
+            if let Some(keep) = keep {
+                p["keep_other_faces"] = keep;
+            }
+            p
+        };
+        for (keep, area) in [(None, 250.0), (Some(json!(true)), 250.0), (Some(Value::Null), 250.0), (Some(json!(false)), 150.0)] {
+            let when = format!("{keep:?}");
+            let mut s = Session::default();
+            floor_and_upright(&mut s, 0.0);
+            run(&mut s, "surface.match", call(keep));
+            let is = |s: &mut Session, when: &str| {
+                let (got, said) = (area_and_edges_of(s, "A").0, keeps(s, "M").1);
+                assert!((got - area).abs() < 1e-6, "{when}: {got} mm² for {area}");
+                assert_eq!(said.contains("loses its other faces (1)"), area < 200.0, "{when}: {said}");
+            };
+            is(&mut s, &when);
+            let params = stored(&s, "M");
+            s.param_check = crate::schema::ParamCheck::Strict;
+            run(&mut s, "timeline.redefine", json!({"feature": "M", "command": "surface.match", "params": params}));
+            s.param_check = crate::schema::ParamCheck::Off;
+            is(&mut s, &format!("{when}, sent back"));
+            assert_eq!(stored(&s, "M"), params, "{when}");
+        }
+        let mut s = Session::default();
+        floor_and_upright(&mut s, 0.0);
+        let refused = s.execute("surface.match", &call(Some(json!("yes")))).unwrap_err().to_string();
+        assert!(refused.contains("`keep_other_faces` must be true or false"), "{refused}");
     }
 
     #[cfg(feature = "solidcore")]
@@ -585,9 +662,12 @@ mod tests {
     /// - `G`: two coplanar faces, x 0..10, where the pick is, and −12..0, which came first: 0.74.0
     ///   rebuilt that one, x −12..15, 270 mm².
     ///
-    /// All of it is so when opened, built from nothing, and after an edit is undone. With OK pressed
-    /// in its window, `G` has the picked face rebuilt (150 mm²) beside the other (120), and `D`
-    /// both faces (250 mm²), so the Thicken takes the corner of both, 300 + 200 mm³ less or more the
+    /// All of it is so when opened, built from nothing, and after an edit is undone. With the
+    /// continuity of each match made G2 in its window, every feature still builds, and gives what
+    /// 0.74.0 gives for the same edit (its CLI): the raised points on another rebuilt surface,
+    /// `A` 154.910714 mm² and `C` 707.614735, `D` and `G` their one face as before. Asked to keep the
+    /// other faces, `G` has the picked face rebuilt (150 mm²) beside the other (120), and `D` both
+    /// faces (250 mm²), so the Thicken takes the corner of both, 300 + 200 mm³ less or more the
     /// 2 × 2 × 10 mm at the bend, by the side it goes to.
     #[test]
     fn what_was_made_on_a_match_saved_by_0_74_0_stays_as_it_was() {
@@ -596,13 +676,17 @@ mod tests {
             let m = run(s, "inspect.measure", json!({}));
             m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name)).cloned().unwrap_or_else(|| panic!("{name}: {m}"))
         };
-        let as_saved = |s: &mut Session, when: &str| {
+        let holds = |s: &mut Session, when: &str, a: f64, c: f64| {
             assert_eq!(failing(s), Vec::<String>::new(), "{when}");
-            for (name, field, want) in
-                [("A", "area_mm2", 154.375), ("D", "area_mm2", 150.0), ("G", "area_mm2", 270.0), ("Thick", "volume_mm3", 300.0)]
-            {
+            for (name, field, want, by) in [
+                ("A", "area_mm2", a, 1e-6),
+                ("C", "area_mm2", c, 1e-4),
+                ("D", "area_mm2", 150.0, 1e-6),
+                ("G", "area_mm2", 270.0, 1e-6),
+                ("Thick", "volume_mm3", 300.0, 1e-6),
+            ] {
                 let got = of(s, name)[field].as_f64().unwrap();
-                assert!((got - want).abs() < 1e-6, "{when}: {name} {got} for {want}");
+                assert!((got - want).abs() < by, "{when}: {name} {got} for {want}");
             }
             let end = of(s, "C")["bbox"]["max"][0].as_f64().unwrap();
             assert!((end - 110.0 - 4.0 / 9.0).abs() < 1e-6, "{when}: C reaches x = {end}");
@@ -610,16 +694,26 @@ mod tests {
                 assert_eq!(of(s, name)["kernel"]["faces"], json!(1), "{when}: {name}");
             }
         };
+        let (a, c) = (154.375, 707.653_860);
+        let as_saved = |s: &mut Session, when: &str| holds(s, when, a, c);
         let mut s = opened(file);
         as_saved(&mut s, "opened");
         let mut cold = from_nothing(&s);
         as_saved(&mut cold, "built from nothing");
         for name in ["A", "D", "C", "G"] {
             let (saved, said) = keeps(&cold, &format!("Match {name}"));
-            assert!(saved.is_none() && said.contains(&format!("`{name}` loses its other faces (1)")) && said.ends_with(PRESS_OK), "{name}: {said}");
+            assert!(saved.is_none() && said.contains(&format!("`{name}` loses its other faces (1)")) && said.ends_with(TO_KEEP), "{name}: {said}");
         }
 
-        press_ok(&mut s, "Match G");
+        for (name, a, c) in [("A", 154.910_714_286, c), ("C", a, 707.614_735), ("D", a, c), ("G", a, c)] {
+            press_ok(&mut s, &format!("Match {name}"), "g2");
+            holds(&mut s, &format!("{name} made G2"), a, c);
+            holds(&mut from_nothing(&s), &format!("{name} made G2, built from nothing"), a, c);
+            run(&mut s, "edit.undo", json!({}));
+            as_saved(&mut s, &format!("{name} made G2, undone"));
+        }
+
+        keep_others(&mut s, "Match G");
         let g = of(&mut s, "G");
         assert_eq!(g["kernel"]["faces"], json!(2), "{g}");
         assert!((g["area_mm2"].as_f64().unwrap() - 270.0).abs() < 1e-6, "{g}");
@@ -633,7 +727,7 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         as_saved(&mut s, "the edit of G undone");
 
-        press_ok(&mut s, "Match D");
+        keep_others(&mut s, "Match D");
         assert!((of(&mut s, "D")["area_mm2"].as_f64().unwrap() - 250.0).abs() < 1e-6);
         let thick = of(&mut s, "Thick")["volume_mm3"].as_f64().unwrap();
         assert!((thick - 460.0).abs() < 1e-3 || (thick - 540.0).abs() < 1e-3, "both faces are thickened: {thick} mm³");
@@ -655,8 +749,8 @@ mod tests {
     /// The raised face is (x(v), y, N(y)·B(v)), its area ∫∫|Sᵤ × Sᵥ| = 151.507105 mm² (N the cubic
     /// B-spline of the point over its knots 1/32 apart, B = 3v²(1 − v), x from the four points 15,
     /// 14⅙, ⅚, 0; Gauss quadrature); an offset plane keeps its 150 mm², 2 mm to the side the target
-    /// faces. Opened and built from nothing, all is as saved. With OK pressed in the window of each
-    /// match, each sheet has its upright too, 100 mm² more, and every feature is where it was; Undo
+    /// faces. Opened and built from nothing, all is as saved. With each match asked to keep the
+    /// other faces, each sheet has its upright too, 100 mm² more, and every feature is where it was; Undo
     /// goes back to the faces alone.
     #[test]
     fn features_on_a_matched_face_saved_by_0_74_0_stay_on_it() {
@@ -692,7 +786,7 @@ mod tests {
             holds(&mut s, "as opened", 0.0);
             holds(&mut from_nothing(&s), "built from nothing", 0.0);
             for name in ["Match A", "Match D", "Match E"] {
-                press_ok(&mut s, name);
+                keep_others(&mut s, name);
             }
             holds(&mut s, "edited", 100.0);
             holds(&mut from_nothing(&s), "edited and built from nothing", 100.0);

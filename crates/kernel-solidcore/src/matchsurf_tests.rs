@@ -1219,3 +1219,66 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     assert!((area - 450.0).abs() <= 1e-9 * 450.0, "area {area}");
     assert_eq!(made.edge_count(), 4);
 }
+
+/// A failure inside the kernel while the kept side is built closer (its stations at the target)
+/// costs that only: the face built through 33 stations stays, as 0.74.0 gives it. A stop ends the
+/// match. The distance asked for here is below any, so closer stations are always tried.
+#[test]
+fn a_kernel_failure_in_a_closer_build_leaves_the_face_as_built() {
+    let sheet = cylinder_sheet(R_SHEET, 0.0, SPAN, 9);
+    let patch = Patch::of(sheet.record(), 0).unwrap();
+    let far = bridge::chain(&sheet, &[at(SPAN, R_SHEET, 0.5 * HEIGHT)]).unwrap();
+    let (near_mid, far_mid) = (at(0.0, R_SHEET, 0.5 * HEIGHT), at(SPAN, R_SHEET, 0.5 * HEIGHT));
+    let refined = |fails: fn() -> KernelError| {
+        let asked = std::cell::Cell::new(0);
+        let near_at = |stations: usize| -> Result<Vec<Frame>> {
+            asked.set(stations);
+            Err(fails())
+        };
+        let seam = Seam {
+            near_frames: Vec::new(),
+            near_at: &near_at,
+            hold: Some(-1.0),
+            leave: (far_mid - near_mid).normalized().unwrap(),
+            order: Continuity::G1,
+            original: &patch,
+            mid: near_mid,
+            opposes: &|_| false,
+        };
+        let out = seam.refined(sheet.clone(), [0.0, 0.0], (&sheet, 0, &far), -1.0);
+        assert_eq!(asked.get(), 2 * STATIONS - 1, "closer stations are asked for once");
+        out
+    };
+    let out = refined(|| KernelError::Internal("stations".into())).unwrap();
+    assert_eq!(out.record().faces[0].parameters(), sheet.record().faces[0].parameters());
+    assert!(matches!(refined(|| KernelError::Stopped("stations".into())), Err(KernelError::Stopped(_))));
+}
+
+/// Of two coplanar faces, over x ∈ [−10, 0] and [0, 10], the pick at (5, 5) is on the second. Where
+/// the distances to the faces as trimmed fail, that can't be told, and it is said; on a floor with a
+/// wall 5 mm away the floor is the nearest by its surface alone, and there is nothing to say. A stop
+/// is passed on.
+#[test]
+fn a_pick_that_cannot_be_told_from_another_face_is_said() {
+    let plate = |plane: Plane, x: f64| {
+        let outer = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 10.0, 0.0), Vec2::new(x + 10.0, 10.0), Vec2::new(x, 10.0)]);
+        crate::patch_region(&plane, &Region2 { outer, holes: vec![] }).unwrap()
+    };
+    let pick = Vec3::new(5.0, 5.0, 0.0);
+    let flat = stitch(&[&plate(Plane::XY, -10.0), &plate(Plane::XY, 0.0)], 1e-6).unwrap();
+    let distances: Trimmed = &|p| flat.faces_within(p, 1.0);
+    let told = face_near(&flat, &[pick], 1.0, Some(distances)).unwrap();
+    assert_eq!(told, (flat.face_at(pick, 1e-6).unwrap(), None));
+    let fails: Trimmed = &|_| Err(KernelError::Internal("distances".into()));
+    let (_, note) = face_near(&flat, &[pick], 1.0, Some(fails)).unwrap();
+    let note = note.expect("a note");
+    assert!(note.contains("could not be told") && note.contains("distances"), "{note}");
+
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 0.0, 1.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let bent = stitch(&[&plate(upright, 0.0), &plate(Plane::XY, 0.0)], 1e-6).unwrap();
+    let floor = bent.face_at(pick, 1e-6).unwrap();
+    assert_eq!(face_near(&bent, &[pick], 1.0, Some(fails)).unwrap(), (floor, None));
+
+    let stopped: Trimmed = &|_| Err(KernelError::Stopped("distances".into()));
+    assert!(matches!(face_near(&flat, &[pick], 1.0, Some(stopped)), Err(KernelError::Stopped(_))));
+}

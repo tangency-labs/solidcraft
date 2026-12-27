@@ -4745,9 +4745,9 @@ pub enum FeatureKind {
         #[serde(default = "match_order")]
         order: Continuity,
         /// The body's other faces stay, joined to the rebuilt one, and of several faces on one
-        /// surface the picked one is rebuilt (#36287), as in every match made or redefined since.
-        /// Off in a match saved before: the body is left with the rebuilt face alone, as it was
-        /// then, so what was made on it later still fits
+        /// surface the picked one is rebuilt (#36287), as in every match made since. Off in a match
+        /// saved before, also once it is edited, unless the edit asks for it: the body is left with
+        /// the rebuilt face alone, as it was then, so what was made on it later still fits
         /// (`format/pending/match-keeps-other-faces.rs`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_other_faces: bool,

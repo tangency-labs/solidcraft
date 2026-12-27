@@ -26,7 +26,7 @@ type Marked = (Piece, Vec<usize>);
 /// Whether failure `e` ends the match: the work was stopped (cancelled, or its allowance spent).
 /// Any other, one inside the kernel too, only costs the sheet what it was for, which a note says:
 /// the rebuilt face and the faces beside it are made by then.
-fn ends(e: &KernelError) -> bool {
+pub(crate) fn ends(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_)) || stopped()
 }
 

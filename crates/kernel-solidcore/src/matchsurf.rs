@@ -113,7 +113,9 @@ pub fn match_surface_with_warning(
         return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
     }
     let (record, target_record) = (body.record(), target.record());
-    let face = face_near(body, faces, body.size() * 0.05 + 1e-6, keep_others)?;
+    let reach = body.size() * 0.05 + 1e-6;
+    let trimmed: Trimmed = &|p| body.faces_within(p, reach);
+    let (face, unsure) = face_near(body, faces, reach, keep_others.then_some(trimmed))?;
     let original = Patch::of(record, face)?;
     let chain = bridge::chain(target, target_pick)?;
     let line = chain_polyline(target_record, &chain)?;
@@ -195,7 +197,7 @@ pub fn match_surface_with_warning(
         };
         let turn = sense(sheet.record(), 0).is_some_and(|m| against(m, sense(record, face)));
         let (out, notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
-        let said: Vec<String> = warning.into_iter().chain(notes).collect();
+        let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
         return Ok((out, (!said.is_empty()).then(|| said.join("; "))));
     }
     let history = History {
@@ -360,12 +362,13 @@ impl Seam<'_> {
     /// sewn to it: a side through 33 stations is a cubic between them, as near a curved edge as its
     /// spans are short, so it is built again through twice as many until it runs that near. Where
     /// it never does ([`MOST_STATIONS`]: an edge with a corner in it) or more stations cannot be
-    /// read or built, `made` as it is: the sheet's sewing then finds what stays joined.
+    /// read or built, the kernel failing inside too, `made` as it is: the sheet's sewing then finds what
+    /// stays joined. Only a stop is an error.
     fn refined(&self, made: Body, crowns: [f64; 2], far: (&Body, usize, &Chain), hold: f64) -> Result<Body> {
         let (far_body, far_face, far_edges) = far;
         match bridge::far_gap(&made, far_body, far_edges, STATIONS) {
             Ok(gap) if gap > hold => {}
-            Err(e) if stops(&e) => return Err(e),
+            Err(e) if crate::match_sheet::ends(&e) => return Err(e),
             _ => return Ok(made),
         }
         let mut stations = STATIONS;
@@ -380,7 +383,7 @@ impl Seam<'_> {
             match finer {
                 Ok((finer, gap)) if gap <= hold => return Ok(finer),
                 Ok(_) => {}
-                Err(e) if stops(&e) => return Err(e),
+                Err(e) if crate::match_sheet::ends(&e) => return Err(e),
                 Err(_) => return Ok(made),
             }
         }
@@ -986,43 +989,61 @@ impl Patch {
     }
 }
 
+/// The distances of a body's faces, as trimmed, from a point, by face: those within the reach.
+type Trimmed<'a> = &'a dyn Fn(Vec3) -> Result<Vec<(usize, f64)>>;
+
 /// The face of `body` the picks lie on: they must all pick the same one, each within `reach`
 /// of its surface (a pick is a point the caller clicked). A pick takes the face whose surface is
-/// nearest it, or, of a sheet's several faces, one that as trimmed is nearer it than that face is:
+/// nearest it, or, of a sheet's several faces, one that as `trimmed` is nearer it than that face is:
 /// surfaces alone can't tell two faces on one plane or one cylinder apart. Picks that then lie on
 /// different faces, but have one nearest surface, take that surface's face. Without `trimmed` the
-/// surfaces alone say it, the first face of those that tie, as up to 0.74.0.
-fn face_near(body: &Body, picks: &[Vec3], reach: f64, trimmed: bool) -> Result<usize> {
+/// surfaces alone say it, the first face of those that tie, as up to 0.74.0. With the face comes a
+/// note where those distances failed and another face's surface is as near a pick.
+fn face_near(body: &Body, picks: &[Vec3], reach: f64, trimmed: Option<Trimmed<'_>>) -> Result<(usize, Option<String>)> {
     let r = body.record();
     if picks.is_empty() || picks.len() > MAX_PICKS || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("pick 1 to {MAX_PICKS} points on the face to match")));
     }
     let one = |hits: &[usize]| hits.first().copied().filter(|f| hits.iter().all(|h| h == f));
     let (mut surfaces, mut faces) = (Vec::with_capacity(picks.len()), Vec::with_capacity(picks.len()));
+    let mut unsure = None;
     for p in picks {
-        let hit = (0..r.faces.len())
-            .filter_map(|f| Patch::of(r, f).ok().and_then(|x| x.normal_near(*p)).map(|(_, d)| (d, f)))
+        let near: Vec<(f64, usize)> =
+            (0..r.faces.len()).filter_map(|f| Patch::of(r, f).ok().and_then(|x| x.normal_near(*p)).map(|(_, d)| (d, f))).collect();
+        let (d, hit) = near
+            .iter()
+            .copied()
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .filter(|(d, _)| *d <= reach)
-            .map(|(_, f)| f)
             .ok_or_else(|| KernelError::Invalid(format!("no face of the body passes through {p}")))?;
         surfaces.push(hit);
-        faces.push(if !trimmed || r.faces.len() == 1 { hit } else { trimmed_nearer(body, *p, hit, reach)? });
+        let distances = trimmed.filter(|_| r.faces.len() > 1).map(|t| t(*p));
+        faces.push(match distances {
+            None => hit,
+            Some(Ok(distances)) => trimmed_nearer(&distances, hit, body.tolerance()),
+            Some(Err(e)) if crate::match_sheet::ends(&e) => return Err(e),
+            Some(Err(e)) => {
+                if near.iter().any(|(other, f)| *f != hit && *other <= d + body.tolerance()) {
+                    unsure = Some(format!(
+                        "which of the body's faces on one surface was picked could not be told ({}): the one rebuilt may be another",
+                        reason(&e)
+                    ));
+                }
+                hit
+            }
+        });
     }
-    one(&faces).or_else(|| one(&surfaces)).ok_or_else(|| KernelError::Invalid("the picks are on different faces: match one face".into()))
+    let face =
+        one(&faces).or_else(|| one(&surfaces)).ok_or_else(|| KernelError::Invalid("the picks are on different faces: match one face".into()))?;
+    Ok((face, unsure))
 }
 
-/// The face of `body` that as trimmed is nearest `p`, within `reach`, where it is nearer than the
-/// face `hit` by more than the body's tolerance; else `hit`. A stop is passed on.
-fn trimmed_nearer(body: &Body, p: Vec3, hit: usize, reach: f64) -> Result<usize> {
-    let near = match body.faces_within(p, reach) {
-        Ok(near) => near,
-        Err(e) if stops(&e) => return Err(e),
-        Err(_) => return Ok(hit),
-    };
-    let own = near.iter().find(|(f, _)| *f == hit).map_or(f64::INFINITY, |(_, d)| *d);
-    let best = near.into_iter().min_by(|a, b| a.1.total_cmp(&b.1));
-    Ok(best.filter(|(_, d)| d + body.tolerance() < own).map_or(hit, |(f, _)| f))
+/// The face nearest by `distances` (of faces as trimmed), where it is nearer than the face `hit` by
+/// more than `tol`; else `hit`.
+fn trimmed_nearer(distances: &[(usize, f64)], hit: usize, tol: f64) -> usize {
+    let own = distances.iter().find(|(f, _)| *f == hit).map_or(f64::INFINITY, |(_, d)| *d);
+    let best = distances.iter().min_by(|a, b| a.1.total_cmp(&b.1));
+    best.filter(|(_, d)| d + tol < own).map_or(hit, |(f, _)| *f)
 }
 
 /// A chain of the record's edges as a polyline (each edge sampled the chain's way), for lengths

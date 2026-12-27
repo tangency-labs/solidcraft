@@ -1294,18 +1294,51 @@ pub(crate) fn runs_on(body: &Body, shared: &[usize], e: &brep::Edge, tol: f64) -
     if ops.curve_on_edges(order, shared, e.parameters(), e.interval, tol).map_err(|err| crate::body::ops_failure("shared edge", err))? {
         return Ok(RunsOn::On);
     }
-    let curve = |e: &brep::Edge| ExactCurve::read(e.parameters()).ok().map(|c| (c, e.interval));
-    let (Some((own, [a, b])), Some(others)) = (curve(e), edges.iter().map(|s| curve(s)).collect::<Option<Vec<_>>>()) else {
+    // An edge that can't be read shows nothing.
+    let (Ok(own), Some(others)) =
+        (ExactCurve::read(e.parameters()), edges.iter().map(|s| EdgeSearch::of(s.parameters(), s.interval)).collect::<Option<Vec<_>>>())
+    else {
         return Ok(RunsOn::Unproved);
     };
-    // A point that can't be read is near: it shows nothing.
-    let gap = |p: Vec3, (c, [a, b]): &(ExactCurve, [f64; 2])| {
-        let ends = [*a, *b].into_iter().map(|t| c.point(t).map_or(0.0, |q| q.dist(p))).fold(f64::INFINITY, f64::min);
-        crate::surfaces::nearest_parameter(c, [*a, *b], p).map_or(ends, |(_, d)| d.min(ends))
-    };
-    let off =
-        (0..=OFF_STATIONS).filter_map(|k| own.point(a + (b - a) * k as f64 / OFF_STATIONS as f64)).any(|p| others.iter().all(|s| gap(p, s) > tol));
+    let [a, b] = e.interval;
+    let off = (0..=OFF_STATIONS)
+        .filter_map(|k| own.point(a + (b - a) * k as f64 / OFF_STATIONS as f64))
+        .any(|p| others.iter().all(|s| s.distance(p) > tol));
     Ok(if off { RunsOn::Off } else { RunsOn::Unproved })
+}
+
+/// An edge's curve, read for its distance from points ([`runs_on`]).
+pub(crate) struct EdgeSearch {
+    curve: ExactCurve,
+    interval: [f64; 2],
+    /// Its two ends.
+    ends: [Vec3; 2],
+    /// How many even samples the nearest is looked for from: eight to each knot span, as a curve
+    /// of many spans needs ([`crate::surfaces::nearest_parameter_in`]), and 64 at least.
+    samples: usize,
+}
+
+impl EdgeSearch {
+    /// `None` where the curve, or its point at one of the samples, can't be read: what is nearest
+    /// may then be the part that is missing.
+    pub(crate) fn of(curve: &brep::Curve, interval: [f64; 2]) -> Option<EdgeSearch> {
+        let spans = match curve {
+            brep::Curve::Spline { knots, .. } | brep::Curve::RationalSpline { knots, .. } => knots.windows(2).filter(|w| w[1] > w[0]).count(),
+            _ => 1,
+        };
+        let samples = (8 * spans).max(64);
+        let curve = ExactCurve::read(curve).ok()?;
+        let [a, b] = interval;
+        let read = (0..=samples).all(|k| curve.point(a + (b - a) * k as f64 / samples as f64).is_some());
+        let ends = [curve.point(a)?, curve.point(b)?];
+        read.then_some(EdgeSearch { curve, interval, ends, samples })
+    }
+
+    /// How far `p` is from the edge.
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        let ends = self.ends.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min);
+        crate::surfaces::nearest_parameter_in(&self.curve, self.interval, p, self.samples).map_or(ends, |(_, d)| d.min(ends))
+    }
 }
 
 /// Whether `piece` meets face `g` of `body`, a face it is sewn to along `body`'s edges `shared`,
