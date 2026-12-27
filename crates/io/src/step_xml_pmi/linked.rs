@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_kernel::{ImportedBody, PmiFace, PmiItem, PmiMeasured, PmiSize, PmiToleranceKind, PmiZone, StepPmi};
+use solidcraft_kernel::{ImportedBody, PmiFace, PmiFit, PmiItem, PmiMeasured, PmiQualifier, PmiSize, PmiToleranceKind, PmiZone, StepPmi};
 
 use super::{Bore, FaceLink, Result, file_key, invalid};
 
@@ -69,6 +69,10 @@ pub struct Counterpart<'a> {
 #[derive(Debug, PartialEq)]
 pub enum Difference {
     DiameterMm { xml: f64, part21: f64 },
+    DiameterDeviationsMm { part21: [f64; 2] },
+    DiameterFit { part21: PmiFit },
+    DiameterDatum { part21: String },
+    BasicLocationMm { location: String, xml: f64, part21: f64 },
     ZoneDiameterMm { xml: f64, part21: f64 },
     ZoneForm { part21: PmiZone },
     Wall,
@@ -81,8 +85,10 @@ pub enum Difference {
 pub enum Comparison {
     /// No evidence that the files describe the same requirement.
     Unlinked,
-    /// Some external geometry or an explicitly linked record is absent.
+    /// External geometry, a linked record or part of the PMI could not be read.
     Unresolved,
+    /// The basic distances to this axis could not be paired one to one.
+    UnresolvedLocations,
     Agrees,
     Conflict(Vec<Difference>),
 }
@@ -141,7 +147,54 @@ fn same_faces(items: &[PmiItem], faces: &[PmiFace]) -> bool {
         && items.iter().collect::<BTreeSet<_>>().len() == items.len()
 }
 
+// Allow only roundoff after conversion to mm. No absolute floor: zero is distinct
+// from even a very small nonzero requirement.
+fn same_mm(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
+}
+
 impl Resolution<'_> {
+    // A linear distance can be written either way round. Its ends must identify
+    // the derived axis (not the wall surface) and the whole mapped datum feature.
+    fn compare_locations(&self, pmi: &StepPmi, wall: &[PmiFace], differences: &mut Vec<Difference>) -> bool {
+        let axis = |end: &[PmiItem]| matches!(end, [PmiItem::Centre(face)] if wall.binary_search(face).is_ok());
+        let mut distances = BTreeMap::new();
+        for dim in &pmi.dimensions {
+            let PmiMeasured::Distance { from, to } = &dim.measured else { continue };
+            if dim.qualifier != Some(PmiQualifier::Theoretical) {
+                continue;
+            }
+            let origin = match (axis(from), axis(to)) {
+                (true, false) => to,
+                (false, true) => from,
+                (false, false) => continue,
+                (true, true) => return false,
+            };
+            // Part 21 resolves a centre only for a single imported face.
+            if wall.len() != 1 || dim.deviations.is_some() || dim.fit.is_some() || dim.datum.is_some() {
+                return false;
+            }
+            let mut datums = self.bore.datums.iter();
+            let Some(datum) = datums.find(|d| self.faces.get(d.face.uid.as_str()).is_some_and(|faces| same_faces(origin, faces))) else {
+                return false;
+            };
+            if distances.insert(datum.feature.as_str(), dim.value).is_some() {
+                return false;
+            }
+        }
+        let mut complete = distances.len() == self.bore.locations.len();
+        for location in &self.bore.locations {
+            let Some(&part21) = distances.get(location.origin.as_str()) else {
+                complete = false;
+                continue;
+            };
+            if !same_mm(location.mm, part21) {
+                differences.push(Difference::BasicLocationMm { location: location.uid.clone(), xml: location.mm, part21 });
+            }
+        }
+        complete
+    }
+
     fn compare(&self, part: &LinkedPart<'_>, link: Counterpart<'_>) -> Result<Comparison> {
         let bore = self.bore;
         let (Some(size), Some(position)) = (part.pmi.dimensions.get(link.dimension_index), part.pmi.tolerances.get(link.tolerance_index)) else {
@@ -158,12 +211,21 @@ impl Resolution<'_> {
         if !same_faces(items, wall) || !same_faces(&position.items, wall) {
             differences.push(Difference::Wall);
         }
-        if size.value != bore.diameter_mm {
+        if !same_mm(size.value, bore.diameter_mm) {
             differences.push(Difference::DiameterMm { xml: bore.diameter_mm, part21: size.value });
+        }
+        if let Some(part21) = size.deviations {
+            differences.push(Difference::DiameterDeviationsMm { part21 });
+        }
+        if let Some(fit) = &size.fit {
+            differences.push(Difference::DiameterFit { part21: fit.clone() });
+        }
+        if let Some(datum) = &size.datum {
+            differences.push(Difference::DiameterDatum { part21: datum.clone() });
         }
         if position.zone != PmiZone::Diameter {
             differences.push(Difference::ZoneForm { part21: position.zone });
-        } else if position.value_mm != bore.zone_diameter_mm {
+        } else if !same_mm(position.value_mm, bore.zone_diameter_mm) {
             differences.push(Difference::ZoneDiameterMm { xml: bore.zone_diameter_mm, part21: position.value_mm });
         }
         if size.qualifier.is_some() || position.material.is_some() || position.datums.iter().any(|d| d.material.is_some()) {
@@ -188,7 +250,17 @@ impl Resolution<'_> {
                 break;
             }
         }
-        Ok(if differences.is_empty() { Comparison::Agrees } else { Comparison::Conflict(differences) })
+        let locations_complete = self.compare_locations(&part.pmi, wall, &mut differences);
+        Ok(if !differences.is_empty() {
+            Comparison::Conflict(differences)
+        } else if !locations_complete {
+            Comparison::UnresolvedLocations
+        } else if !part.not_read.is_empty() {
+            // A partial read can leave a different same-letter datum as the only candidate.
+            Comparison::Unresolved
+        } else {
+            Comparison::Agrees
+        })
     }
 }
 

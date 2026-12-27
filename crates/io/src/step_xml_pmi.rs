@@ -321,13 +321,32 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "solidcore")]
     #[test]
-    fn linked_part_supplies_e3_pmi_and_checks_e4_only_with_explicit_identity() {
+    fn xml_text_decodes_only_character_references_and_the_five_xml_entities_once() {
+        let named = PLATE.replace(">Plate<", ">Plate &amp; Bracket<");
+        assert_eq!(read(&named), read(PLATE));
+        let encoded = PLATE.replace(">B</IdentifierString>", ">B&amp;&lt;&gt;&quot;&apos;&#32;&#x2300;&amp;amp;</IdentifierString>");
+        assert_eq!(read(&encoded).datums[1].label, "B&<>\"' ⌀&amp;");
+        for bad in ["&custom;", "&nbsp;", "&#0;", "&#x1f;", "&#xD800;", "&#xFFFF;", "&#x110000;", "&#xno;"] {
+            assert!(read_e4("pair.stpx", &named.replace("&amp;", bad)).is_err(), "{bad}");
+        }
+        assert!(read_e4("pair.stpx", &format!("&#32;{PLATE}")).is_err());
+        assert!(read_e4("pair.stpx", &format!(r#"<!DOCTYPE m:Uos [<!ENTITY custom "Plate">]>{PLATE}"#)).is_err());
+    }
+
+    #[cfg(feature = "solidcore")]
+    struct Plate {
+        text: String,
+        bodies: Vec<solidcraft_kernel::ImportedBody>,
+        faces: [u64; 4],
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn plate_with_pmi() -> Plate {
         use cad_values::Vec3;
         use solidcraft_kernel::{
-            self as kernel, FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiFace, PmiItem, PmiMeasured, PmiSize, PmiTolerance, PmiToleranceKind,
-            PmiZone, StepPmi,
+            self as kernel, FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiFace, PmiItem, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+            PmiToleranceKind, PmiZone, StepPmi,
         };
 
         // An independent Part 21 source for the XML example. The synthetic UUID
@@ -348,7 +367,7 @@ mod tests {
         let planes = [-Vec3::Z, -Vec3::X, -Vec3::Y].map(|n| face(Some(n)));
         let items = |face| vec![PmiItem::Face(PmiFace { body: 0, face })];
         let labels = ["A", "B", "C"];
-        let pmi = StepPmi {
+        let mut pmi = StepPmi {
             datums: labels.into_iter().zip(planes).map(|(label, f)| PmiDatum { label: label.into(), items: items(f) }).collect(),
             dimensions: vec![PmiDimension {
                 measured: PmiMeasured::Size { size: PmiSize::Diameter, items: items(wall) },
@@ -368,21 +387,157 @@ mod tests {
                 datums: labels.into_iter().map(|label| PmiDatumRef { label: label.into(), material: None }).collect(),
             }],
         };
+        for (plane, value) in [(planes[1], 20.0), (planes[2], 15.0)] {
+            pmi.dimensions.push(PmiDimension {
+                measured: PmiMeasured::Distance { from: items(plane), to: vec![PmiItem::Centre(PmiFace { body: 0, face: wall })] },
+                value,
+                qualifier: Some(PmiQualifier::Theoretical),
+                deviations: None,
+                fit: None,
+                datum: None,
+            });
+        }
         let product = kernel::ExportBody { name: "plate".into(), body: &body, color: None };
         let header = kernel::StepHeader { edition: kernel::Ap242Edition::Third, ..Default::default() };
         let written = kernel::step_export_bodies_with_pmi(&[product], &header, |_, _| String::new(), &pmi).unwrap();
         let import = kernel::step_import(&written.text).unwrap();
-        let mut part = LinkedPart::read("plate.stp", &written.text, &import.bodies).unwrap();
+        let faces = [wall, planes[0], planes[1], planes[2]].map(|face| written.face_ids[0][face]);
+        Plate { text: written.text, bodies: import.bodies, faces }
+    }
+
+    #[cfg(feature = "solidcore")]
+    const LINK: Counterpart<'static> =
+        Counterpart { document: "pair.stpx", size: "size", position: "pos", file: "plate.stp", dimension_index: 0, tolerance_index: 0 };
+
+    #[cfg(feature = "solidcore")]
+    impl Plate {
+        fn linked(&self) -> LinkedPart<'_> {
+            let mut part = LinkedPart::read("plate.stp", &self.text, &self.bodies).unwrap();
+            for (i, face) in self.faces.into_iter().enumerate() {
+                part.face_ids.insert(format!("c6c3e3ed-5280-4bd0-96ef-ee6c7d81211{i}"), face);
+            }
+            part
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn compare(bore: &Bore, part: &LinkedPart<'_>) -> Comparison {
+        bore.resolve(Some(part), Some(LINK)).unwrap().comparison
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_nominal_diameter_has_neither_deviations_nor_a_fit() {
+        let bore = read(PLATE);
+        let plate = plate_with_pmi();
+        let mut part = plate.linked();
+        let deviations = [0.1, -0.05];
+        part.pmi.dimensions[0].deviations = Some(deviations);
+        assert_eq!(compare(&bore, &part), Comparison::Conflict(vec![Difference::DiameterDeviationsMm { part21: deviations }]));
+
+        let mut part = plate.linked();
+        let fit = solidcraft_kernel::PmiFit { deviation: "H".into(), grade: "7".into() };
+        part.pmi.dimensions[0].fit = Some(fit.clone());
+        assert_eq!(compare(&bore, &part), Comparison::Conflict(vec![Difference::DiameterFit { part21: fit }]));
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_datum_established_by_the_diameter_is_a_separate_requirement() {
+        let plate = plate_with_pmi();
+        let mut part = plate.linked();
+        part.pmi.dimensions[0].datum = Some("D".into());
+        assert_eq!(compare(&read(PLATE), &part), Comparison::Conflict(vec![Difference::DiameterDatum { part21: "D".into() }]));
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn basic_locations_match_by_datum_feature_and_axis_in_either_order() {
+        use solidcraft_kernel::PmiMeasured;
+        let bore = read(PLATE);
+        let plate = plate_with_pmi();
+        let mut part = plate.linked();
+        part.pmi.dimensions[1].value = 25.0;
+        assert_eq!(
+            compare(&bore, &part),
+            Comparison::Conflict(vec![Difference::BasicLocationMm { location: "locB".into(), xml: 20.0, part21: 25.0 }])
+        );
+        part.pmi.dimensions[1].value = 20.0;
+        part.pmi.dimensions.swap(1, 2);
+        let PmiMeasured::Distance { from, to } = &mut part.pmi.dimensions[1].measured else { panic!("expected the distance from C") };
+        std::mem::swap(from, to);
+        assert_eq!(compare(&bore, &part), Comparison::Agrees);
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn missing_ambiguous_or_unrelated_distances_cannot_confirm_a_location() {
+        use solidcraft_kernel::{PmiMeasured, PmiQualifier};
+        let bore = read(PLATE);
+        let plate = plate_with_pmi();
+        let mut part = plate.linked();
+        let distance = part.pmi.dimensions.pop().unwrap();
+        assert_eq!(compare(&bore, &part), Comparison::UnresolvedLocations);
+        part.pmi.dimensions.extend([distance.clone(), distance]);
+        assert_eq!(compare(&bore, &part), Comparison::UnresolvedLocations);
+
+        let mut part = plate.linked();
+        part.pmi.dimensions[1].qualifier = Some(PmiQualifier::Auxiliary);
+        assert_eq!(compare(&bore, &part), Comparison::UnresolvedLocations);
+        let mut part = plate.linked();
+        let PmiMeasured::Distance { to, .. } = &mut part.pmi.dimensions[1].measured else { panic!("expected the distance from B") };
+        *to = part.pmi.tolerances[0].items.clone(); // The wall itself is not the axis.
+        assert_eq!(compare(&bore, &part), Comparison::UnresolvedLocations);
+        let mut part = plate.linked();
+        let PmiMeasured::Distance { from, .. } = &mut part.pmi.dimensions[1].measured else { panic!("expected the distance from B") };
+        *from = part.pmi.datums[0].items.clone(); // Same value, measured from A instead of B.
+        assert_eq!(compare(&bore, &part), Comparison::UnresolvedLocations);
+        let mut part = plate.linked();
+        part.not_read.push("datum B: unmapped feature".into());
+        assert_eq!(compare(&bore, &part), Comparison::Unresolved);
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn millimetres_allow_conversion_roundoff_but_no_absolute_tolerance() {
+        let bore = read(&PLATE.replace(">0.20<", ">0.03<"));
+        let plate = plate_with_pmi();
+        let mut part = plate.linked();
+        part.pmi.tolerances[0].value_mm = 0.00003 * 1000.0;
+        assert_ne!(part.pmi.tolerances[0].value_mm, bore.zone_diameter_mm);
+        assert_eq!(compare(&bore, &part), Comparison::Agrees);
+
+        let bore = read(PLATE);
+        let mut part = plate.linked();
+        part.pmi.dimensions[0].value = 10.0_f64.next_up();
+        assert_eq!(compare(&bore, &part), Comparison::Agrees);
+        part.pmi.dimensions[0].value = 10.00001;
+        assert_eq!(compare(&bore, &part), Comparison::Conflict(vec![Difference::DiameterMm { xml: 10.0, part21: 10.00001 }]));
+
+        let mut part = plate.linked();
+        part.pmi.dimensions[1].value = 20.0_f64.next_down();
+        assert_eq!(compare(&bore, &part), Comparison::Agrees);
+
+        let mut part = plate.linked();
+        part.pmi.tolerances[0].value_mm = 1e-15;
+        let zero = read(&PLATE.replace(">0.20<", ">0<"));
+        assert_eq!(compare(&zero, &part), Comparison::Conflict(vec![Difference::ZoneDiameterMm { xml: 0.0, part21: 1e-15 }]));
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn linked_part_supplies_e3_pmi_and_checks_e4_only_with_explicit_identity() {
+        let plate = plate_with_pmi();
+        let mut part = plate.linked();
         assert!(part.not_read.is_empty(), "{:?}", part.not_read);
         assert_eq!(part.pmi.dimensions[0].value, 10.0);
         assert_eq!(part.pmi.tolerances[0].value_mm, 0.20);
 
         let bore = read(PLATE);
-        let link = Counterpart { document: "pair.stpx", size: "size", position: "pos", file: "plate.stp", dimension_index: 0, tolerance_index: 0 };
+        let link = LINK;
+        let mapping = std::mem::take(&mut part.face_ids);
         assert_eq!(bore.resolve(Some(&part), Some(link)).unwrap().unresolved.len(), 4);
-        for (i, face) in [wall, planes[0], planes[1], planes[2]].into_iter().enumerate() {
-            part.face_ids.insert(format!("c6c3e3ed-5280-4bd0-96ef-ee6c7d81211{i}"), written.face_ids[0][face]);
-        }
+        part.face_ids = mapping;
         assert_eq!(bore.resolve(Some(&part), None).unwrap().comparison, Comparison::Unlinked);
         let resolved = bore.resolve(Some(&part), Some(link)).unwrap();
         assert_eq!(resolved.counterpart, Some(link));

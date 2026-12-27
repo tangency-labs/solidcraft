@@ -12,7 +12,7 @@ use super::{Result, invalid};
 const E4: &[u8] = b"https://standards.iso.org/iso/ts/10303/-4442/ed-5/tech/xml-schema/domain_model";
 const XSI: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
 
-// Independent of the assembly loader's budget. No external resolution, DTDs or entity expansion.
+// Independent of the assembly loader's budget. No external resolution, DTDs or custom entities.
 const MAX_BYTES: usize = 2 << 20;
 const MAX_ELEMENTS: usize = 16_384;
 const MAX_DEPTH: usize = 48;
@@ -186,6 +186,19 @@ pub(super) fn read(xml: &str) -> Result<Element> {
                     parent.text.push_str(&value);
                 } else if !value.trim().is_empty() {
                     return Err(invalid("text outside Uos"));
+                }
+            }
+            Event::GeneralRef(reference) => {
+                let parent = stack.last_mut().ok_or_else(|| invalid("reference outside Uos"))?;
+                if let Some(ch) = reference.resolve_char_ref().map_err(invalid)? {
+                    // A Rust char can still be forbidden in XML 1.0.
+                    if matches!(ch, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}') {
+                        return Err(invalid("invalid XML character reference"));
+                    }
+                    parent.text.push(ch);
+                } else {
+                    let name = reference.decode().map_err(invalid)?;
+                    parent.text.push_str(quick_xml::escape::resolve_xml_entity(&name).ok_or_else(|| invalid("unknown XML entity"))?);
                 }
             }
             Event::Decl(_) if count == 0 => {}
