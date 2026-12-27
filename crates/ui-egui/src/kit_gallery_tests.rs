@@ -13,7 +13,7 @@ use solidcraft_theme::Tokens;
 const APP_ELEMENTS: &[Element] = &[
     element!("navigation_mapping", |ui, _| {
         let app = crate::test_support::sample_app();
-        let rows = crate::prefs::navigation::mapping_rows(&app);
+        let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
         settings_mouse_mapping(ui, &rows, |_| {});
     }),
     element!("history_icons", |ui, _| history_example(ui, false)),
@@ -66,7 +66,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
     let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_mapping").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
     let app = crate::test_support::sample_app();
-    let rows = crate::prefs::navigation::mapping_rows(&app);
+    let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
     assert!(rows.len() >= 3);
     for index in 0..rows.len() {
         assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}")).is_some());
@@ -332,6 +332,8 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                             name: "Extrude1",
                             icon_accent: crate::workspace::feature_icon_accent(kind, icon),
                             selected: false,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim: false,
                             suppressed: false,

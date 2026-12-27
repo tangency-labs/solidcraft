@@ -247,6 +247,108 @@ fn an_origin_axis_picked_first_is_the_symmetry_line() {
     assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
 }
 
+/// Points p (10, 5) and q (-12, -3) in a sketch 10 above XY with its origin over (`x`, 0), the
+/// origin shown and the camera over the middle of the picks.
+fn two_points_above_the_origin(x: f64) -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":{"origin":[x,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+    h.settle();
+    h.app.cam.target = cad_values::Vec3::new(x * 0.5, 0.0, 10.0);
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h
+}
+
+/// #24314: an origin axis outside the sketch's plane is clicked as any of the three picks, and the
+/// points are mirrored in its projection. Before, the click was ignored. The Y axis is x = 0 in the
+/// world, so x = -`x` in a sketch whose origin is over (`x`, 0). The point picked first stays, and
+/// the other goes to its mirror image, (-2x - px, py).
+#[test]
+fn an_origin_axis_outside_the_sketch_plane_is_the_symmetry_line_whatever_the_pick_order() {
+    for x in [0.0, 20.0] {
+        for order in ORDERS {
+            let mut h = two_points_above_the_origin(x);
+            let before = [point(&h, "p"), point(&h, "q")];
+            h.app.start("sketch.constraint.symmetry");
+            for i in order {
+                match i {
+                    0 => click_sketch(&mut h, [10.0, 5.0]),
+                    1 => click_sketch(&mut h, [-12.0, -3.0]),
+                    // The Y axis, away from the origin.
+                    _ => click_world(&mut h, [0.0, 6.0, 0.0]),
+                }
+            }
+            let first = order.into_iter().find(|i| *i < 2).unwrap();
+            let after = [point(&h, "p"), point(&h, "q")];
+            let (kept, moved) = (after[first], after[1 - first]);
+            let mirrored = Vec2::new(-2.0 * x - before[first].x, before[first].y);
+            assert!((kept - before[first]).len() < 1e-6, "{x} {order:?}: the first point stays: {after:?} ({:?})", h.app.status);
+            assert!((moved - mirrored).len() < 1e-6, "{x} {order:?}: {moved:?}, expected {mirrored:?} ({:?})", h.app.status);
+        }
+    }
+}
+
+/// #24314: the axis square to the sketch, clicked in the browser, is seen end on: the points are
+/// symmetric about where it meets the sketch, as Coincident takes it. The Z axis meets the sketch
+/// at (-20, 0), so p (10, 5) stays and q goes to (2 * -20 - 10, -5).
+#[test]
+fn symmetry_about_the_origin_axis_square_to_the_sketch_is_about_its_point() {
+    let mut h = two_points_above_the_origin(20.0);
+    h.app.start("sketch.constraint.symmetry");
+    click_sketch(&mut h, [10.0, 5.0]);
+    click_sketch(&mut h, [-12.0, -3.0]);
+    assert!(super::pick_axis_from_browser(&mut h.app, "Z"), "the tool takes the axis");
+    let (p, q) = (point(&h, "p"), point(&h, "q"));
+    assert!((p - Vec2::new(10.0, 5.0)).len() < 1e-6, "p stays: {p:?} ({:?})", h.app.status);
+    assert!((q - Vec2::new(-50.0, -5.0)).len() < 1e-6, "q is p turned about the axis: {q:?} ({:?})", h.app.status);
+}
+
+/// #24314: a point and an origin axis outside the sketch's plane, selected before the tool starts,
+/// are its first two picks. The Y axis is x = 0 in the sketch, so q goes to (-10, 5).
+#[test]
+fn a_selected_point_and_an_axis_outside_the_sketch_plane_start_symmetry() {
+    use solidcraft_engine::Sel;
+    let mut h = two_points_above_the_origin(0.0);
+    h.app.session.selection = vec![Sel::SketchPoint { id: "p".into() }, Sel::Axis { name: "Y".into(), feature: None }];
+    h.app.start("sketch.constraint.symmetry");
+    assert_eq!(held_picks(&h), 2, "the selection is held: {:?}", h.app.status);
+    click_sketch(&mut h, [-12.0, -3.0]);
+    let (p, q) = (point(&h, "p"), point(&h, "q"));
+    assert!((p - Vec2::new(10.0, 5.0)).len() < 1e-6, "p stays: {p:?} ({:?})", h.app.status);
+    assert!((q - Vec2::new(-10.0, 5.0)).len() < 1e-6, "q is mirrored in the Y axis: {q:?} ({:?})", h.app.status);
+}
+
+/// #24314: a body's edge straight above an origin axis stays the pick, so the symmetry follows the
+/// edge. The box's top edge at x = 0 covers the Y axis seen from the top.
+#[test]
+fn a_body_edge_over_an_origin_axis_stays_the_symmetry_pick() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    h.app.cam.target = cad_values::Vec3::new(0.0, 6.0, 10.0);
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let (edge, axis) = (h.at(&json!({"world":[0.0, 6.0, 10.0]})).unwrap(), h.at(&json!({"world":[0.0, 6.0, 0.0]})).unwrap());
+    assert!((edge[0] - axis[0]).det_hypot(edge[1] - axis[1]) < 2.0, "the edge covers the axis: {edge:?} {axis:?}");
+    h.app.start("sketch.constraint.symmetry");
+    click_sketch(&mut h, [10.0, 5.0]);
+    click_sketch(&mut h, [-12.0, -3.0]);
+    click_world(&mut h, [0.0, 6.0, 10.0]);
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let sources: Vec<_> = sk.links.iter().map(|l| &l.source).collect();
+    assert!(matches!(sources.as_slice(), [solidcraft_engine::sketch::LinkSource::Edge { .. }]), "{sources:?} ({:?})", h.app.status);
+    let (p, q) = (point(&h, "p"), point(&h, "q"));
+    assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the edge: {p:?} {q:?}");
+}
+
 /// Picks whose kinds leave more than one way of giving the roles keep the rule from before #24226:
 /// three points take the last as the centre.
 #[test]
@@ -342,6 +444,11 @@ fn coincident_with_a_body_edge_at_its_middle_takes_the_middle() {
         assert!((q.x - 40.0).abs() < 1e-6, "middle {at_middle}: q at {q:?} is on the edge ({:?})", h.app.status);
         assert_eq!((q.y - 15.0).abs() < 1e-6, at_middle, "middle {at_middle}: q at {q:?}");
     }
+}
+
+fn click_sketch(h: &mut Harness, at: [f64; 2]) {
+    let at = h.call("ui.at", json!({ "sketch": at }))["result"].clone();
+    h.step(&json!({ "click": at })).unwrap();
 }
 
 fn click_world(h: &mut Harness, at: [f64; 3]) {
@@ -596,6 +703,31 @@ fn two_points_and_a_selected_origin_axis_apply_symmetry_at_once() {
         let (p, q) = (point(&h, "p"), point(&h, "q"));
         assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "{order:?}: mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
         assert!(h.app.tool.is_none(), "{order:?}: no tool is left waiting for picks");
+    }
+}
+
+/// #24314: the same in a sketch away from the axis, as on a face: the points are mirrored in the
+/// axis's projection at once. Before, the tool started empty and the selection was lost. The Y axis
+/// is x = -`x` in a sketch whose origin is over (`x`, 0), so the points' x add up to -2 `x`.
+#[test]
+fn two_points_and_a_selected_origin_axis_outside_the_sketch_plane_apply_symmetry_at_once() {
+    use solidcraft_engine::Sel;
+    for x in [0.0, 20.0] {
+        for order in ORDERS {
+            let mut h = two_points_above_the_origin(x);
+            // p, q, and the Y axis away from the origin point.
+            let at = [json!({"sketch":[10, 5]}), json!({"sketch":[-12, -3]}), json!({"world":[0, 6, 0]})];
+            for (n, i) in order.iter().enumerate() {
+                let spot = h.call("ui.at", at[*i].clone())["result"].clone();
+                h.step(&json!({ "click": spot, "shift": n > 0 })).unwrap();
+            }
+            let selection = &h.app.session.selection;
+            assert!(selection.len() == 3 && selection.contains(&Sel::Axis { name: "Y".into(), feature: None }), "{x} {order:?}: {selection:?}");
+            h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+            let (p, q) = (point(&h, "p"), point(&h, "q"));
+            assert!((p.x + q.x + 2.0 * x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "{x} {order:?}: {p:?} {q:?} ({:?})", h.app.status);
+            assert!(h.app.tool.is_none(), "{x} {order:?}: no tool is left waiting for picks");
+        }
     }
 }
 

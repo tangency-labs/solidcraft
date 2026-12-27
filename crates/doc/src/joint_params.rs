@@ -175,7 +175,8 @@ impl Document {
     }
 
     /// The names a named joint value depends on: what its joint's own expressions and the motion
-    /// links that set it read, and the named values of the joints that drive it.
+    /// links that set it read, and the named values of the joints that drive it. A driver without
+    /// a name is followed on to what sets it, so a chain through it is not lost.
     pub(crate) fn joint_value_reads(&self, j: &Joint, index: usize) -> Vec<String> {
         let x = &j.exprs;
         let mut out: Vec<String> = [&x.offset_x, &x.offset_y, &x.offset, &x.angle]
@@ -186,15 +187,25 @@ impl Document {
             .chain(x.limits.iter().flatten().flatten().map(String::as_str))
             .flat_map(expr::references)
             .collect();
-        for l in self.assembly.links.iter().filter(|l| l.b == j.id && l.ib == index) {
-            out.extend(l.offset_expr.as_deref().into_iter().flat_map(expr::references));
-            for size in l.coupling.as_ref().map(joints::Coupling::sizes).unwrap_or_default() {
-                if let joints::Size::Expr(e) = size {
-                    out.extend(expr::references(e));
+        let mut seen = std::collections::BTreeSet::from([(j.id, index)]);
+        let mut pending = vec![(j.id, index)];
+        while let Some((id, at)) = pending.pop() {
+            for l in self.assembly.links.iter().filter(|l| l.b == id && l.ib == at) {
+                out.extend(l.offset_expr.as_deref().into_iter().flat_map(expr::references));
+                for size in l.coupling.as_ref().map(joints::Coupling::sizes).unwrap_or_default() {
+                    if let joints::Size::Expr(e) = size {
+                        out.extend(expr::references(e));
+                    }
                 }
-            }
-            if let Some(driver) = self.assembly.joints.iter().find(|d| d.id == l.a).and_then(|d| d.value_param(l.ia)) {
-                out.push(driver.to_string());
+                let Some(driver) = self.assembly.joints.iter().find(|d| d.id == l.a) else { continue };
+                if let Some(name) = driver.value_param(l.ia) {
+                    out.push(name.to_string());
+                } else if seen.insert((l.a, l.ia)) {
+                    let x = &driver.exprs;
+                    out.extend(x.values.get(l.ia).into_iter().flatten().flat_map(|e| expr::references(e)));
+                    out.extend(x.limits.get(l.ia).into_iter().flatten().flatten().flat_map(|e| expr::references(e)));
+                    pending.push((l.a, l.ia));
+                }
             }
         }
         out

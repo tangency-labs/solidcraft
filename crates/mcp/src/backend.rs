@@ -156,6 +156,12 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// Whether ending this process would lose work held here: a design with changes not saved,
+    /// or a render still running (`solidcraft_mcp_server::Tools::holds_work`). A bridge to the app
+    /// holds none: the design is the app's.
+    fn holds_work(&self) -> bool {
+        false
+    }
     /// The design as it is now, for a step's `delta`, worked out in the session itself
     /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
     /// the delta reads it through the control channel instead.
@@ -205,6 +211,7 @@ pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
 pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
 
+pub(crate) const TRANSPARENT_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `transparent`; update it and try again";
 pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
 
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
@@ -386,7 +393,7 @@ impl Headless {
                     Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
-                solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 // Bodies this picture hides, isolates or fades: drawn from a copy, the design
                 // and its undo history stay as they are.
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
@@ -395,13 +402,19 @@ impl Headless {
                 let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
+                let transparent = p.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+                if transparent && labels {
+                    return Err("ui.render: `transparent` and `labels` cannot be used together".into());
+                }
                 let (png, labels) = if labels {
                     let (png, labels) = capture::png_with_body_labels(s, &mut scene, &cam, w, h, false)?;
                     (png, Some(labels))
+                } else if transparent {
+                    (capture::png_transparent(&mut scene, &cam, w, h)?, None)
                 } else {
                     (capture::png(&scene, &cam, w, h)?, None)
                 };
-                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 let mut reply = json!({
                     "path": path,
                     "bytes": png.bytes.len(),
@@ -483,6 +496,10 @@ impl Backend for Headless {
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check
+    }
+    fn holds_work(&self) -> bool {
+        let renders = self.session.render_queue_state();
+        self.session.is_dirty() || renders.running > 0 || renders.waiting > 0 || renders.preparing
     }
     fn design_state(&mut self) -> Option<DesignState> {
         let revision = self.session.design_revision();

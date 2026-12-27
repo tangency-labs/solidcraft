@@ -517,6 +517,107 @@ fn what_no_step_makes_is_listed_as_left_out() {
     }
 }
 
+/// Each setting alone warrants its own warning, even with no welds or contact sets.
+#[test]
+fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Arm", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "name": "Pivot",
+            "a": {"occurrence": "Base:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}},
+            "b": {"occurrence": "Arm:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}}}),
+    );
+    assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], json!([]));
+    for (command, params, what) in [
+        ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
+        ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
+        ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
+        ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
+        ("parameters.name_joint_value", json!({"joint": "Pivot", "name": "lift"}), "names of joint values"),
+        ("occurrence.bom_type", json!({"occurrence": "Arm:1", "bom_type": "reference"}), "BOM types of placed parts"),
+        ("assembly.bom.item.set", json!({"row": 1, "item": 7, "locked": true}), "saved BOM item numbers"),
+        ("assembly.intended_contact.add", json!({"a": "Base:1", "b": "Arm:1", "reason": "bearing"}), "intended contacts"),
+        ("component.mirror", json!({"components": ["Arm"], "plane": "YZ", "follow": true}), "links from mirrored parts to their sources"),
+        ("design_notes.record", json!({"on": true}), "design notes"),
+        ("weld.standard", json!({"standard": "aws_a2_4_2020"}), "weld standard"),
+        ("weld.symbol.look", json!({"look": {"line_width": 2}}), "weld symbol appearance"),
+    ] {
+        run(&mut s, command, params);
+        let r = run(&mut s, "timeline.export_script", json!({}));
+        assert_eq!(r["omitted"], json!([format!("{what} ({command})")]), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // A one-time mirror needs only the copy and its placement.
+    run(&mut s, "component.mirror", json!({"components": ["Arm"], "plane": "YZ", "follow": false}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert!(commands(&r["script"]).contains(&"occurrence.copy"));
+    assert_eq!(r["omitted"], json!([]));
+}
+
+/// The script can't name a joint's value, so a design where something reads such a name is refused,
+/// naming it: a replay would stop at what reads it. A name nothing reads is only left out.
+#[test]
+fn a_design_that_reads_a_joint_value_by_its_name_is_refused_by_that_name() {
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0), ("Arm", 30)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Rail",
+            "a": {"occurrence": "Base:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}},
+            "b": {"occurrence": "Arm:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}}}),
+    );
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "lift"}));
+    let listed = json!(["names of joint values (parameters.name_joint_value)"]);
+    assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], listed);
+    for (command, params) in [
+        ("solid.box", json!({"length": 5, "width": 5, "height": "lift + 5 mm", "corner": [100, 0, 0]})),
+        ("parameters.add", json!({"name": "twice", "expression": "2 * lift"})),
+    ] {
+        run(&mut s, command, params);
+        let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("a joint's value by its name (`lift`, used by "), "{command}: {e}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], listed, "{command}, undone");
+    }
+}
+
+/// The script leaves a joint value's name out, so it sets no comment or favourite on it either.
+#[test]
+fn a_joint_values_comment_and_favourite_are_left_out_with_its_name() {
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0), ("Arm", 30)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Rail",
+            "a": {"occurrence": "Base:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}},
+            "b": {"occurrence": "Arm:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}}}),
+    );
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "lift"}));
+    run(&mut s, "parameters.comment", json!({"name": "lift", "comment": "how high"}));
+    run(&mut s, "parameters.favorite", json!({"name": "lift", "favorite": true}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let made = commands(&r["script"]);
+    assert!(!made.contains(&"parameters.comment") && !made.contains(&"parameters.favorite"), "{made:?}");
+}
+
 /// The export leaves the whole table out and says why, and the rest of the script replays
 /// without it (#15441).
 fn left_out(s: &mut Session, reason: &str) {

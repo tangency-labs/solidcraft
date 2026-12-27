@@ -4,7 +4,7 @@
 use solidcore::geom::curve_sweep as k;
 use solidcore::geom::vector3d::Vec3;
 
-pub use k::{SweepRefusal, ALONG_FACE};
+pub use k::{span_on_faces, Crossing, SweepRefusal, ALONG_FACE};
 
 fn vec([x, y, z]: [f64; 3]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -129,6 +129,38 @@ pub fn extruded_rows(
     box_max: [f64; 3],
 ) -> Option<[Vec<[f64; 4]>; 2]> {
     k::extruded_rows(ctrl, vec(dir), vec(box_min), vec(box_max))
+}
+
+/// [`extruded_rows`] no lower and no higher than the heights `span` from the curve
+/// ([`k::extruded_rows_within`]).
+#[must_use]
+pub fn extruded_rows_within(
+    ctrl: &[[f64; 4]],
+    dir: [f64; 3],
+    box_min: [f64; 3],
+    box_max: [f64; 3],
+    span: [f64; 2],
+) -> Option<[Vec<[f64; 4]>; 2]> {
+    k::extruded_rows_within(ctrl, vec(dir), vec(box_min), vec(box_max), span)
+}
+
+/// How a sweep leans to a face ([`k::slant`]).
+#[must_use]
+pub fn slant(normal: [f64; 3], dir: [f64; 3]) -> f64 {
+    k::slant(vec(normal), vec(dir))
+}
+
+/// The heights of a sheet along its cylinder's own axis ([`k::span_on_axis`]).
+#[must_use]
+pub fn span_on_axis(x: [f64; 3], y: [f64; 3], dir: [f64; 3], span: [f64; 2]) -> [f64; 2] {
+    k::span_on_axis(vec(x), vec(y), vec(dir), span)
+}
+
+/// Whether a point is past the ends of a curve's sheet ([`k::past_span`]).
+#[must_use]
+pub fn past_span(points: &[[f64; 3]], dir: [f64; 3], span: [f64; 2], p: [f64; 3]) -> bool {
+    let points: Vec<Vec3> = points.iter().copied().map(vec).collect();
+    k::past_span(&points, vec(dir), span, vec(p))
 }
 
 /// How far an open curve's end at `from` must run on to pass the box ([`k::reach_past`]).

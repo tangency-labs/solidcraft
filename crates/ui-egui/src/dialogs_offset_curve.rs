@@ -104,7 +104,7 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
 /// its face and what it is offset from picked again where they are stored, its numbers in the
 /// design's unit. `None` when `source` is not an offset curve.
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(OffsetCurveOpts, Vec<SelInput>)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip } = source else { return None };
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } = source else { return None };
     let s = &app.session;
     let only = |b: &str| (!b.is_empty()).then_some(b.to_string());
     let face = crate::dialogs::face_sel_on(s, only(body).as_deref(), *at);
