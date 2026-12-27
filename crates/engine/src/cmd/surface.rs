@@ -7663,7 +7663,7 @@ mod tests {
     /// The x of both ends of each edge of body `name` along the line y 30, z 0, in order.
     fn on_the_foot_line(s: &Session, name: &str) -> Vec<[i64; 2]> {
         let st = s.world_state().unwrap();
-        let record = st.body(name).unwrap().body.record();
+        let record = st.body(name).unwrap().body.try_record().unwrap();
         let ends = record.edges.iter().map(|e| e.vertices.map(|v| record.vertices[v as usize].point));
         let mut on: Vec<[i64; 2]> = ends
             .filter(|ends| ends.iter().all(|[_, y, z]| (y - 30.0).abs() < 1e-6 && z.abs() < 1e-6))
