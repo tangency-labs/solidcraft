@@ -1,0 +1,551 @@
+//! Bodies written into the neutral model and read back: valid, of the volume and area their
+//! dimensions give, each face and edge against its original one to one, each on the kind of surface
+//! or curve it was on, and what the model does not hold named.
+
+use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI};
+use std::mem::discriminant;
+
+use cad_geom::det::DetMath;
+use solidcore_record::brep::{Curve, Surface};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral as model};
+
+use super::{from_neutral, to_neutral};
+use crate::{Body, BoolOp, boolean, box_solid, cylinder, measure_mass};
+
+/// The product's linear tolerance, mm.
+const LINEAR: f64 = 1e-6;
+
+fn v(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+/// A volume or area whose boundary is off by the linear tolerance is off by no more than that
+/// times the measure of the boundary: `reach`.
+fn close(what: &str, got: f64, want: f64, reach: f64) {
+    assert!((got - want).abs() <= LINEAR * reach, "{what}: {got} against {want}, {} apart", (got - want).abs());
+}
+
+/// `body` through the model and back.
+fn crossed(what: &str, body: &Body) -> (NeutralBody, HandedOver<Body>) {
+    let given = to_neutral(body).unwrap_or_else(|e| panic!("{what}: written: {e}"));
+    owners(what, &given.model);
+    let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: read: {e}"));
+    (given, back)
+}
+
+/// `body` through the model and back, with everything the module docs promise checked. `volume`
+/// and `area` are the ones its dimensions give, where there is a closed form.
+fn round_trip(what: &str, body: &Body, volume: Option<f64>, area: Option<f64>) -> (NeutralBody, HandedOver<Body>) {
+    let (given, back) = crossed(what, body);
+    assert_eq!(body.is_surface(), back.body.is_surface(), "{what}: solid or sheet");
+    if !body.is_surface() {
+        assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+    }
+    let (was, is) = (body.record(), back.body.record());
+    for (kind, pairs, n, m) in [("faces", &back.faces, was.faces.len(), is.faces.len()), ("edges", &back.edges, was.edges.len(), is.edges.len())] {
+        let (mut from, mut to): (Vec<u64>, Vec<u64>) = pairs.iter().copied().unzip();
+        from.sort_unstable();
+        to.sort_unstable();
+        assert_eq!(from, (0..n as u64).collect::<Vec<_>>(), "{what}: each original of the {kind} once");
+        assert_eq!(to, (0..m as u64).collect::<Vec<_>>(), "{what}: each of the {kind} read once");
+    }
+    assert!(back.made_faces.is_empty() && back.made_edges.is_empty(), "{what}: made {:?} {:?}", back.made_faces, back.made_edges);
+    let lost: Vec<Item> = definitions(&given).map(|n| n.item).collect();
+    for &(from, to) in &back.faces {
+        let (a, b) = (&was.faces[from as usize], &is.faces[to as usize]);
+        if lost.contains(&Item::Face(from)) {
+            assert!(matches!(b.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }), "{what}: face {from}'s net");
+        } else {
+            assert_eq!(discriminant(&a.surface), discriminant(&b.surface), "{what}: face {from}: {:?} back as {:?}", a.surface, b.surface);
+        }
+        // The same piece of it: its area.
+        let (x, y) = (body.face_area(from as usize).unwrap().unwrap(), back.body.face_area(to as usize).unwrap().unwrap());
+        close(&format!("{what}: face {from}'s area"), y, x, 1.0 + x);
+    }
+    for &(from, to) in &back.edges {
+        let (a, b) = (&was.edges[from as usize], &is.edges[to as usize]);
+        // An edge named for its form's parameters alone is still the curve it was.
+        let form = |n: &NotKept| n.item == Item::Edge(from) && n.reason == NotKeptReason::FormParameters;
+        assert_eq!(given.not_kept.iter().any(form), a.nurbs.is_some() && !lost.contains(&Item::Edge(from)), "{what}: edge {from}'s form");
+        if !lost.contains(&Item::Edge(from)) {
+            assert_eq!(discriminant(&a.curve), discriminant(&b.curve), "{what}: edge {from}: {:?} back as {:?}", a.curve, b.curve);
+        }
+        assert!(b.tolerance >= a.tolerance, "{what}: edge {from} held to {} came back held to {}", a.tolerance, b.tolerance);
+    }
+    let (a, b) = (measure_mass(body).unwrap(), measure_mass(&back.body).unwrap());
+    let reach = 1.0 + a.area;
+    close(&format!("{what}: area as it was"), b.area, a.area, reach);
+    if let Some(want) = area {
+        close(&format!("{what}: area"), b.area, want, reach);
+    }
+    if !body.is_surface() {
+        close(&format!("{what}: volume as it was"), b.volume, a.volume, reach);
+    }
+    if let Some(want) = volume {
+        close(&format!("{what}: volume"), b.volume, want, reach);
+    }
+    (given, back)
+}
+
+/// Every reference of `m` names one thing, whose owner is the one that lists it.
+fn owners(what: &str, m: &model::Model) {
+    let shells: HashMap<_, _> = m.shells.iter().map(|x| (&x.id, x)).collect();
+    let faces: HashMap<_, _> = m.faces.iter().map(|x| (&x.id, x)).collect();
+    let loops: HashMap<_, _> = m.loops.iter().map(|x| (&x.id, x)).collect();
+    let coedges: HashMap<_, _> = m.coedges.iter().map(|x| (&x.id, x)).collect();
+    assert_eq!((shells.len(), faces.len()), (m.shells.len(), m.faces.len()), "{what}: ids once");
+    let mut seen = 0;
+    for r in &m.regions {
+        assert!(m.bodies.iter().any(|b| b.id == r.body && b.regions.contains(&r.id)), "{what}: region {}", r.id);
+        for s in &r.shells {
+            assert_eq!(shells[s].region, r.id, "{what}: shell {s}");
+            for f in &shells[s].faces {
+                seen += 1;
+                assert_eq!(&faces[f].shell, s, "{what}: face {f}");
+                for l in super::read::loops_of(faces[f]).0 {
+                    assert_eq!(&loops[l].face, f, "{what}: loop {l}");
+                    if let model::Boundary::Ring(ring) = &loops[l].boundary {
+                        // Each coedge starts where the one before ends.
+                        let ends: Vec<_> = ring
+                            .iter()
+                            .map(|c| {
+                                assert_eq!(&coedges[c].owner_loop, l, "{what}: coedge {c}");
+                                let e = m.edges.iter().find(|e| e.id == coedges[c].edge).unwrap();
+                                if coedges[c].sense == model::Sense::Forward { (&e.start, &e.end) } else { (&e.end, &e.start) }
+                            })
+                            .collect();
+                        for k in 0..ends.len() {
+                            assert_eq!(ends[k].1, ends[(k + 1) % ends.len()].0, "{what}: loop {l} at {k}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen, m.faces.len(), "{what}: every face listed");
+}
+
+/// What did not cross as what it is: all but the edges named for their form's parameters.
+fn definitions(given: &NeutralBody) -> impl Iterator<Item = &NotKept> {
+    given.not_kept.iter().filter(|n| n.reason != NotKeptReason::FormParameters)
+}
+
+fn cube(half: f64) -> Body {
+    box_solid(v(-half, -half, -half), v(half, half, half)).unwrap()
+}
+
+fn block() -> Body {
+    box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 4.0)).unwrap()
+}
+
+fn cone() -> Body {
+    let tri = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(0.0, 3.0)]), holes: Vec::new() };
+    crate::revolve(&Plane::XY, &[tri], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap()
+}
+
+/// A rectangle 6 wide and 4 high from `x`, with a parabola on top: its area is 24 + 12, evenly
+/// about the middle of its width.
+fn arched(x: f64) -> Region2 {
+    let p = |u: f64, w: f64| Vec2::new(x + u, w);
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: p(0.0, 0.0), b: p(6.0, 0.0) },
+            Seg2::Line { a: p(6.0, 0.0), b: p(6.0, 4.0) },
+            Seg2::Cubic { p0: p(6.0, 4.0), p1: p(4.0, 8.0), p2: p(2.0, 8.0), p3: p(0.0, 4.0) },
+            Seg2::Line { a: p(0.0, 4.0), b: p(0.0, 0.0) },
+        ],
+    };
+    Region2 { outer, holes: Vec::new() }
+}
+
+/// `arched` turned about an axis 3 beside it: 36 of area carried round at radius 6 (Pappus).
+fn turned() -> (Body, f64) {
+    let body = crate::revolve(&Plane::XY, &[arched(3.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    (body, 2.0 * PI * 6.0 * 36.0)
+}
+
+/// A turn of 0.7 about (1, 2, 2)/3 and a move, by columns.
+fn motion() -> [[f64; 4]; 4] {
+    let (k, (s, c)) = ([1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], (0.7_f64.det_sin(), 0.7_f64.det_cos()));
+    let skew = [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]];
+    let r = |i: usize, j: usize| (if i == j { c } else { 0.0 }) + s * skew[i][j] + (1.0 - c) * k[i] * k[j];
+    let column = |j: usize| [r(0, j), r(1, j), r(2, j), 0.0];
+    [column(0), column(1), column(2), [5.0, -3.0, 2.0, 1.0]]
+}
+
+#[test]
+fn primitives_come_back_as_they_were() {
+    let whole = |what: &str, body: &Body, volume: f64, area: f64| {
+        let (given, _) = round_trip(what, body, Some(volume), Some(area));
+        assert_eq!(definitions(&given).count(), 0, "{what}: {:?}", given.not_kept);
+    };
+    whole("a box", &box_solid(v(0.0, 0.0, 0.0), v(4.0, 3.0, 2.0)).unwrap(), 24.0, 52.0);
+    whole("a cylinder", &cylinder(v(1.0, 2.0, 3.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap(), 20.0 * PI, 28.0 * PI);
+    whole("a tilted cylinder", &cylinder(v(0.0, 0.0, 0.0), v(1.0, 1.0, 0.5), 1.5, 4.0).unwrap(), 9.0 * PI, 16.5 * PI);
+    whole("a cone", &cone(), 4.0 * PI, PI * 2.0 * 13.0_f64.sqrt() + 4.0 * PI);
+    whole("a sphere", &crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap(), 36.0 * PI, 36.0 * PI);
+    whole("a torus", &crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap(), 10.0 * PI * PI, 20.0 * PI * PI);
+}
+
+#[test]
+fn a_hole_and_a_dent_come_back_on_their_surfaces() {
+    let hole = cylinder(v(5.0, 5.0, -1.0), v(0.0, 0.0, 1.0), 2.0, 6.0).unwrap();
+    let drilled = boolean(&block(), &hole, BoolOp::Cut).unwrap().unwrap();
+    // Two discs of area off the block's faces, the wall on.
+    round_trip("a block with a hole", &drilled, Some(400.0 - 16.0 * PI), Some(360.0 - 8.0 * PI + 16.0 * PI));
+    let ball = crate::sphere(v(10.0, 10.0, 4.0), 3.0).unwrap();
+    let dented = boolean(&block(), &ball, BoolOp::Cut).unwrap().unwrap();
+    // An eighth of the ball: three quarter discs off the faces, an eighth of its skin on.
+    round_trip("a block with a dent", &dented, Some(400.0 - 4.5 * PI), Some(360.0 - 0.75 * 9.0 * PI + 4.5 * PI));
+}
+
+#[test]
+fn voids_and_several_solids_cross() {
+    let hollow = boolean(&cube(5.0), &cube(2.0), BoolOp::Cut).unwrap().unwrap();
+    let (given, back) = round_trip("a box with a void", &hollow, Some(1000.0 - 64.0), Some(600.0 + 96.0));
+    assert_eq!((given.model.bodies.len(), given.model.regions[0].shells.len()), (1, 2), "one solid of an outer shell and a void");
+    assert_eq!(back.body.shell_count(), 2);
+    let far = box_solid(v(20.0, 0.0, 0.0), v(21.0, 2.0, 3.0)).unwrap();
+    let rod = cylinder(v(30.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0, 2.0).unwrap();
+    let three = crate::ops::join_apart(&[hollow, far, rod]).unwrap().unwrap();
+    let (given, back) = round_trip("three solids", &three, Some(936.0 + 6.0 + 2.0 * PI), Some(696.0 + 22.0 + 6.0 * PI));
+    assert_eq!(given.model.bodies.len(), 3);
+    assert_eq!(back.body.lumps().unwrap().len(), 3);
+}
+
+#[test]
+fn an_island_in_a_void_stays_material() {
+    let hollow = boolean(&cube(5.0), &cube(4.0), BoolOp::Cut).unwrap().unwrap();
+    let nested = boolean(&cube(2.0), &hollow, BoolOp::Union).unwrap().unwrap();
+    let (_, back) = round_trip("a box in a box's void", &nested, Some(1000.0 - 512.0 + 64.0), Some(600.0 + 384.0 + 96.0));
+    let mesh = back.body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+    for (x, material) in [(0.0, true), (3.0, false), (4.5, true), (6.0, false)] {
+        assert_eq!(mesh.contains(v(x, 0.1, 0.2)), material, "material at {x}");
+    }
+}
+
+#[test]
+fn a_sheet_stays_a_sheet() {
+    // The block's top moved up by 1: a square of 10.
+    let b = block();
+    let top = (0..b.face_count()).find(|&f| b.face_centroid(f).unwrap().is_some_and(|(_, c)| c.z > 3.9)).expect("a top face");
+    let sheet = crate::offset_surface(&b, &[top], 1.0, 1e-3).unwrap();
+    let (given, _) = round_trip("a flat sheet", &sheet, None, Some(100.0));
+    assert!(given.model.bodies.iter().all(|b| b.kind == model::BodyKind::Sheet));
+}
+
+#[test]
+fn nurbs_walls_and_their_pcurves_cross() {
+    let body = crate::extrude(&Plane::XY, &[arched(0.0)], 0.0, 5.0).unwrap().pop().unwrap();
+    let (given, back) = round_trip("an arched wall", &body, Some(36.0 * 5.0), None);
+    let wall = given.model.surfaces.iter().find(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_))).expect("a NURBS wall");
+    let face = given.model.faces.iter().find(|f| f.surface == wall.id).unwrap();
+    let on_wall: Vec<_> = given.model.loops.iter().filter(|l| l.face == face.id).map(|l| &l.id).collect();
+    let coedges: Vec<_> = given.model.coedges.iter().filter(|c| on_wall.contains(&&c.owner_loop)).collect();
+    assert!(coedges.len() == 4 && coedges.iter().all(|c| matches!(c.pcurve, Some(model::Pcurve::Nurbs(_)))), "{coedges:?}");
+    // The net comes back point for point.
+    let i = given.faces.iter().find(|(_, id)| *id == face.id).unwrap().0;
+    let to = back.faces.iter().find(|(from, _)| *from == i).unwrap().1;
+    assert_eq!(body.record().faces[i as usize].surface, back.body.record().faces[to as usize].surface);
+}
+
+#[test]
+fn revolutions_cross_by_their_profile_where_they_are_placed() {
+    // The kernel's own turning makes a net, so the arch's wall is stated as a revolution of the
+    // curve its seam runs on, as another kernel would state it, and read.
+    let (body, volume) = turned();
+    let mut given = to_neutral(&body).unwrap();
+    let wall = given.model.surfaces.iter().position(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_))).expect("the arch's wall");
+    let seam = body.record().edges.iter().position(|e| matches!(e.curve, Curve::Spline { .. })).expect("the wall's seam");
+    let start = body.record().vertices[body.record().edges[seam].vertices[0] as usize].point;
+    given.model.surfaces[wall].carrier = model::SurfaceCarrier::Revolution { profile: format!("k{seam}"), origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+    let id = given.model.surfaces[wall].id.clone();
+    for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
+        // ∂angle × ∂profile is up, out of the body, for a profile that runs inward from radius 9.
+        f.sense = if (start[0] * start[0] + start[2] * start[2]).sqrt() > 6.0 { model::Sense::Forward } else { model::Sense::Reversed };
+    }
+    given.model.coedges.iter_mut().for_each(|c| c.pcurve = None);
+    let read = from_neutral(&given).unwrap().body;
+    assert!(read.record().faces.iter().any(|f| matches!(f.surface, Surface::PlacedRevolution { .. })), "the record holds the revolution");
+    let placed = crate::transform_matrix(&read, motion()).unwrap();
+    for (what, body) in [("a turned arch", &read), ("a turned arch, moved", &placed)] {
+        let (given, _) = round_trip(what, body, Some(volume), None);
+        assert_eq!(definitions(&given).count(), 0, "{what}: {:?}", given.not_kept);
+        assert!(given.model.surfaces.iter().any(|s| matches!(s.carrier, model::SurfaceCarrier::Revolution { .. })), "{what}: a revolution");
+    }
+}
+
+#[test]
+fn conics_and_splines_where_walls_meet_cross() {
+    // A plane across a cylinder at 45 degrees meets it in an ellipse of radii 2 and 2 sqrt 2.
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 10.0).unwrap();
+    let wedge = Region2 { outer: Loop2::polygon(&[Vec2::new(-5.0, 0.0), Vec2::new(5.0, 10.0), Vec2::new(-5.0, 10.0)]), holes: Vec::new() };
+    let side = Plane { origin: v(0.0, -5.0, 0.0), x: v(1.0, 0.0, 0.0), y: v(0.0, 0.0, 1.0) };
+    let wedge = crate::extrude(&side, &[wedge], -10.0, 10.0).unwrap().pop().unwrap();
+    let cut = boolean(&rod, &wedge, BoolOp::Cut).unwrap().unwrap();
+    // The cut's mean height is the plane's on the axis, 5.
+    let (given, _) = round_trip("a rod cut aslant", &cut, Some(4.0 * PI * 5.0), Some(4.0 * PI + 4.0 * PI * 5.0 + 4.0 * 2.0_f64.sqrt() * PI));
+    let ellipse = given.model.curves.iter().find_map(|c| match c.carrier {
+        model::CurveCarrier::Ellipse { major, minor, .. } => Some((major, minor)),
+        _ => None,
+    });
+    let (major, minor) = ellipse.expect("an ellipse");
+    close("the ellipse's major radius", major, 2.0 * 2.0_f64.sqrt(), 1.0);
+    close("the ellipse's minor radius", minor, 2.0, 1.0);
+    assert!(given.model.coedges.iter().any(|c| matches!(c.pcurve, Some(model::Pcurve::Ellipse { .. }))), "its image in the plane");
+    let bore = cylinder(v(-5.0, 0.0, 5.0), v(1.0, 0.0, 0.0), 1.0, 10.0).unwrap();
+    let crossed = boolean(&rod, &bore, BoolOp::Cut).unwrap().unwrap();
+    round_trip("a rod bored across", &crossed, None, None);
+}
+
+#[test]
+fn rounds_and_chamfers_cross_as_their_nets_and_are_named() {
+    let edge = [v(10.0, 5.0, 4.0)];
+    // A round takes (1 - π/4) r² off along the 10 mm edge.
+    let off = |r: f64| 10.0 * (1.0 - PI / 4.0) * r * r;
+    let named = |what: &str, body: &Body, volume: Option<f64>| {
+        let (given, back) = round_trip(what, body, volume, None);
+        let blends: Vec<u64> = (0..).zip(&body.record().faces).filter(|(_, f)| matches!(f.surface, Surface::Blend { .. })).map(|(i, _)| i).collect();
+        assert!(!blends.is_empty(), "{what}: a face held by its definition");
+        let lost: Vec<u64> = given
+            .not_kept
+            .iter()
+            .filter_map(|n| match n.item {
+                Item::Face(f) => Some(f),
+                Item::Edge(_) => None,
+            })
+            .collect();
+        assert_eq!(lost, blends, "{what}: each named, and no other face");
+        assert!(given.not_kept.iter().filter(|n| matches!(n.item, Item::Face(_))).all(|n| n.reason == NotKeptReason::NotCarried));
+        assert!(back.not_kept.is_empty(), "{what}: the reader does not say again what the giver said");
+        measure_mass(&back.body).unwrap().volume
+    };
+    // A constant round of a straight edge is a cylinder, and crosses as one with nothing lost.
+    let (given, _) = round_trip("a round", &crate::fillet(&block(), &edge, 1.0).unwrap(), Some(400.0 - off(1.0)), None);
+    assert_eq!(definitions(&given).count(), 0, "a round: {:?}", given.not_kept);
+    let got = named("a round from 1 to 2", &crate::fillet_variable(&block(), edge[0], v(10.0, 0.0, 4.0), 1.0, 2.0).unwrap(), None);
+    assert!(400.0 - off(2.0) < got && got < 400.0 - off(1.0), "between its two sizes: {got}");
+    let got = named("a G2 round", &crate::fillet_g2(&block(), &edge, 1.0).unwrap(), None);
+    assert!(400.0 - 5.0 < got && got < 400.0, "between the sharp edge and its chamfer: {got}");
+    let tall = crate::fillet(&block(), &[v(10.0, 10.0, 2.0)], 2.0).unwrap();
+    // Its top edge runs straight, round the first round and straight on: cylinders and a torus.
+    let (given, back) = round_trip("a round on a round", &crate::fillet(&tall, &[v(10.0, 5.0, 4.0)], 0.5).unwrap(), None, None);
+    assert_eq!(definitions(&given).count(), 0, "a round on a round: {:?}", given.not_kept);
+    let got = measure_mass(&back.body).unwrap().volume;
+    assert!(got < 400.0 - 4.0 * (1.0 - PI / 4.0) * 4.0, "both rounds take material: {got}");
+}
+
+#[test]
+fn a_chamfer_crosses() {
+    let cut = crate::chamfer(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap();
+    // A triangle of half a square along the edge; its two strips of face for the slope.
+    round_trip("a chamfer", &cut, Some(400.0 - 5.0), Some(360.0 - 20.0 - 1.0 + 10.0 * 2.0_f64.sqrt()));
+}
+
+/// A rod of radius 5 and height 4, its top rim rounded by 1, and the round's face.
+fn rounded_rod() -> (Body, usize) {
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    let body = crate::fillet(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap();
+    let f = body.record().faces.iter().position(|f| matches!(f.surface, Surface::Blend { .. })).expect("a round held by its definition");
+    (body, f)
+}
+
+#[test]
+fn the_round_of_a_rim_crosses() {
+    let (round, f) = rounded_rod();
+    // The corner taken off is a unit square less a quarter disc, turned about the axis: its
+    // first moment about the rim is 5/6 - π/4 (Pappus).
+    let taken = 2.0 * PI * (5.0 * (1.0 - PI / 4.0) - (5.0 / 6.0 - PI / 4.0));
+    let (given, _) = round_trip("a rim's round", &round, Some(100.0 * PI - taken), None);
+    let lost: Vec<_> = definitions(&given).cloned().collect();
+    assert_eq!(lost, [NotKept { item: Item::Face(f as u64), kind: DefinitionKind::Blend, reason: NotKeptReason::NotCarried }]);
+}
+
+#[test]
+fn the_offset_of_a_round_crosses_as_its_net() {
+    let (round, f) = rounded_rod();
+    let sheet = crate::offset_surface(&round, &[f], 0.5, 1e-3).unwrap();
+    // A quarter circle of radius 1.5 about a point 4 from the axis, turned about it (Pappus).
+    let area = 2.0 * PI * 1.5 * (4.0 * FRAC_PI_2 + 1.5);
+    round_trip("an offset round", &sheet, None, Some(area));
+}
+
+#[test]
+fn a_thread_crosses_as_its_nets_and_its_walls_are_named() {
+    let thread = crate::exact::tests::ridge_thread(6.0, 1.0, 3.0);
+    let (given, back) = round_trip("a thread", &thread, None, None);
+    let walls = thread.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count();
+    assert!(walls > 0, "{:?}", given.not_kept);
+    assert_eq!(given.not_kept.iter().filter(|n| n.kind == DefinitionKind::ScrewWall).count(), walls);
+    // Between its core and its crest, 5 long.
+    let got = measure_mass(&back.body).unwrap().volume;
+    let core = 3.0 - 5.0 / 8.0 * 3.0_f64.sqrt() / 2.0;
+    assert!(PI * core * core * 5.0 < got && got < 45.0 * PI, "{got}");
+}
+
+#[test]
+fn tolerances_cross_and_only_grow() {
+    let mut given = to_neutral(&block()).unwrap();
+    let (e, vertex) = (given.model.edges[0].id.clone(), given.model.vertices[7].id.clone());
+    given.model.edges[0].tolerance = Some(2e-4);
+    given.model.vertices[7].tolerance = Some(3e-4);
+    let point = given.model.vertices[7].point;
+    let back = from_neutral(&given).unwrap();
+    let original = given.edges.iter().find(|(_, id)| *id == e).unwrap().0;
+    let to = back.edges.iter().find(|(from, _)| *from == original).unwrap().1;
+    let record = back.body.record();
+    assert_eq!(record.edges[to as usize].tolerance, 2e-4);
+    let at = record.vertices.iter().find(|x| x.point == point).unwrap_or_else(|| panic!("vertex {vertex}"));
+    assert!(at.tolerance >= 3e-4);
+    let again = to_neutral(&back.body).unwrap();
+    assert_eq!(again.model.edges[to as usize].tolerance, Some(2e-4), "and out again");
+    // A face's is held by its edges, the record having none of a face's own.
+    let mut given = to_neutral(&block()).unwrap();
+    given.model.faces[0].tolerance = Some(5e-4);
+    let back = from_neutral(&given).unwrap();
+    assert_eq!(back.body.record().edges.iter().filter(|e| e.tolerance >= 5e-4).count(), 4);
+}
+
+/// The whole model stated in centimetres, its bodies placed and each carrier under a placement:
+/// what another writer may give for the same body.
+#[test]
+fn units_and_placements_are_read() {
+    let m = motion();
+    let turn = |t: [f64; 3]| model::Placement { rows: [0, 1, 2].map(|i| [m[0][i], m[1][i], m[2][i], t[i]]) };
+    let mut given = to_neutral(&cone()).unwrap();
+    given.model.units = model::LengthUnit::Centimetre;
+    given.model.bodies[0].placement = Some(turn([1.0, 2.0, 3.0]));
+    let back = from_neutral(&given).unwrap();
+    let mass = measure_mass(&back.body).unwrap();
+    close("a cone in centimetres", mass.volume, 4000.0 * PI, 1.0 + mass.area);
+    // Its apex, 3 up the y axis.
+    let apex = [0, 1, 2].map(|i| 10.0 * (3.0 * m[1][i] + [1.0, 2.0, 3.0][i]));
+    let apex = v(apex[0], apex[1], apex[2]);
+    assert!(back.body.record().vertices.iter().any(|x| (Vec3::from(x.point) - apex).len() <= LINEAR), "its apex at {apex:?}");
+
+    // Each carrier turned back where it is stated and out again by its placement.
+    let body = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap();
+    let mut given = to_neutral(&body).unwrap();
+    let shift = model::Placement { rows: [[1.0, 0.0, 0.0, 7.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] };
+    for s in &mut given.model.surfaces {
+        match &mut s.carrier {
+            model::SurfaceCarrier::Plane { frame } | model::SurfaceCarrier::Cylinder { frame, .. } => frame.origin[0] -= 7.0,
+            other => panic!("{other:?}"),
+        }
+    }
+    let placed: Vec<_> = given
+        .model
+        .surfaces
+        .iter()
+        .map(|s| model::Surface { id: format!("{} placed", s.id), carrier: model::SurfaceCarrier::Placed { basis: s.id.clone(), placement: shift } })
+        .collect();
+    given.model.surfaces.extend(placed);
+    given.model.faces.iter_mut().for_each(|f| f.surface = format!("{} placed", f.surface));
+    let back = from_neutral(&given).unwrap();
+    close("placed carriers", measure_mass(&back.body).unwrap().volume, 20.0 * PI, 1.0 + 28.0 * PI);
+}
+
+#[test]
+fn an_extrusion_is_read_and_its_spline_named() {
+    let ellipse =
+        |body: &Body| body.record().edges.iter().position(|e| matches!(e.curve, Curve::Ellipse { .. } | Curve::Circle { .. })).expect("a rim");
+    for (what, body, volume, named) in [
+        ("a cylinder", cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap(), 20.0 * PI, false),
+        ("an arch", crate::extrude(&Plane::XY, &[arched(0.0)], 0.0, 5.0).unwrap().pop().unwrap(), 180.0, true),
+    ] {
+        let mut given = to_neutral(&body).unwrap();
+        let wall = given
+            .model
+            .surfaces
+            .iter()
+            .position(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_) | model::SurfaceCarrier::Cylinder { .. }))
+            .expect("a curved wall");
+        // Its profile: the curve of the wall's own edge at the bottom, run as it is.
+        let profile = if named {
+            let e = body.record().edges.iter().position(|e| matches!(e.curve, Curve::Spline { .. })).expect("the arch's edge");
+            format!("k{e}")
+        } else {
+            format!("k{}", ellipse(&body))
+        };
+        given.model.surfaces[wall].carrier = model::SurfaceCarrier::Extrusion { profile, vector: [0.0, 0.0, 1.0] };
+        let id = given.model.surfaces[wall].id.clone();
+        for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
+            // The wall's normal as an extrusion's, ∂profile × up: outward for a profile that runs
+            // counter-clockwise from above, as both do.
+            f.sense = model::Sense::Forward;
+        }
+        given.model.coedges.iter_mut().for_each(|c| c.pcurve = None);
+        let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+        close(what, measure_mass(&back.body).unwrap().volume, volume, 1000.0);
+        let kinds: Vec<_> = back.not_kept.iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, if named { vec![DefinitionKind::Extrusion] } else { vec![] }, "{what}");
+    }
+}
+
+#[test]
+fn what_cannot_be_read_is_refused_by_name() {
+    let given = to_neutral(&block()).unwrap();
+    let refusal = |what: &str, spoil: &dyn Fn(&mut model::Model), says: &str| {
+        let mut bad = given.clone();
+        spoil(&mut bad.model);
+        let e = from_neutral(&bad).map(|_| ()).expect_err(what).to_string();
+        assert!(e.contains(says), "{what}: {e}");
+    };
+    refusal("a wire body", &|m| m.bodies[0].kind = model::BodyKind::Wire, "a wire body");
+    refusal("a wire edge", &|m| m.shells[0].wire_edges.push("e0".into()), "the wire edge e0");
+    refusal("a free vertex", &|m| m.shells[0].free_vertices.push("v0".into()), "the free vertex v0");
+    refusal("a kind of its own", &|m| m.surfaces[0].carrier = model::SurfaceCarrier::Other { kind: "helicoid".into() }, "a helicoid");
+    refusal("a missing surface", &|m| m.faces[0].surface = "nowhere".into(), "no surface nowhere");
+    refusal("two faces of one name", &|m| m.faces[1].id = m.faces[0].id.clone(), "are named f0");
+    refusal("another's loop", &|m| m.loops[0].face = "f3".into(), "belongs to f3");
+    refusal("a face listed twice", &|m| m.shells[0].faces.push("f0".into()), "listed twice");
+    refusal("a face no shell lists", &|m| drop(m.shells[0].faces.pop()), "is listed by no shell");
+    refusal("a number that is none", &|m| m.vertices[0].point[1] = f64::NAN, "not finite");
+    refusal("no unit", &|m| m.units = model::LengthUnit::Other { name: "none".into(), millimetres: 0.0 }, "unit");
+    refusal("no body", &|m| m.bodies.clear(), "face f0 is in no body");
+    let grown = model::Placement { rows: [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0]] };
+    refusal("a placement that scales", &|m| m.bodies[0].placement = Some(grown), "not a rotation");
+    refusal(
+        "a placement of itself",
+        &|m| {
+            let id = m.surfaces[0].id.clone();
+            let still = model::Placement { rows: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] };
+            m.surfaces[0].carrier = model::SurfaceCarrier::Placed { basis: id, placement: still };
+        },
+        "placements",
+    );
+    let mut twice = given.clone();
+    twice.faces[1].1 = twice.faces[0].1.clone();
+    assert!(from_neutral(&twice).is_err(), "two originals of one face");
+}
+
+#[test]
+fn a_seam_the_reading_makes_is_listed_as_made() {
+    // A whole sphere bounded by nothing: the record needs a seam, which is no edge of the model's.
+    let mut given = to_neutral(&crate::sphere(v(0.0, 0.0, 0.0), 3.0).unwrap()).unwrap();
+    given.model.faces[0].loops = model::FaceLoops::Unspecified(Vec::new());
+    given.edges.clear();
+    let back = from_neutral(&given).unwrap();
+    close("a sphere", measure_mass(&back.body).unwrap().volume, 36.0 * PI, 1.0 + 36.0 * PI);
+    assert_eq!((back.faces.len(), back.edges.len()), (1, 0));
+    assert_eq!(back.made_edges.len(), back.body.edge_count());
+    assert!(!back.made_edges.is_empty());
+}
+
+#[cfg(feature = "backend-loopback")]
+#[test]
+fn the_seam_gives_and_takes_a_held_body() {
+    use solidcraft_kernel_api::HeldKernel;
+    let kernel = crate::loopback::LoopbackKernel;
+    let body = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap();
+    let held = kernel.import(&solidcraft_kernel_api::Exported { record: body.record().clone(), history: None }).unwrap().unwrap();
+    let given = held.body.to_neutral().expect("the kernel writes the model").unwrap();
+    let back = kernel.from_neutral(&given).expect("the kernel reads the model").unwrap();
+    assert_eq!(back.body.counts(), Some((3, 3)));
+    assert_eq!((back.faces.len(), back.edges.len()), (3, 3));
+    assert!(back.not_kept.is_empty());
+}
