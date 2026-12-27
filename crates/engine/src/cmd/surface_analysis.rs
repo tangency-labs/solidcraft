@@ -1348,6 +1348,12 @@ fn measure_thickness(
         let chosen: Vec<usize> = order.iter().copied().take(affordable).collect();
         over_budget += order.len() - chosen.len();
         let position = |i: usize| mesh.positions.get(i).copied();
+        // Whether the ray from `p` along `d` runs along face `g`, not the point's `own`, to where it
+        // is said to meet it `s` further on (a hole's wall, from the hole's rim): such a face is not
+        // the other side of a wall, wherever along it rounding puts the meeting.
+        let along = |g: usize, own: u32, p: Vec3, d: Vec3, s: f64| {
+            g as u32 != own && q.face_contains(g, p, accept) && q.face_contains(g, p + d * (0.5 * s), accept)
+        };
         let mut inward: std::collections::HashMap<usize, (Vec3, Vec3)> = std::collections::HashMap::new();
         let mut exact: Vec<usize> = Vec::new();
         let mut answered = 0usize;
@@ -1372,11 +1378,7 @@ fn measure_thickness(
                     continue;
                 }
                 answered += 1;
-                let along = |m: &&(f64, usize, Vec3)| {
-                    let (s, g, _) = **m;
-                    g as u32 != own && q.face_contains(g, p, accept) && q.face_contains(g, p + d * (0.5 * s), accept)
-                };
-                if let (Some((s, _, _)), Some(slot)) = (meets.iter().find(|m| !along(m)), thickness.get_mut(i)) {
+                if let (Some((s, _, _)), Some(slot)) = (meets.iter().find(|(s, g, _)| !along(*g, own, p, d, *s)), thickness.get_mut(i)) {
                     *slot = *s;
                 }
             }
@@ -1407,7 +1409,13 @@ fn measure_thickness(
             let rays: Vec<(Vec3, Vec3)> = group.iter().map(|(_, r)| *r).collect();
             spent[1] += rays.len();
             for ((i, _), hit) in group.iter().zip(b.body.fire_rays(&rays)) {
+                let runs_along = |hit: &solidcraft_kernel::RayPick| {
+                    let (Some((d, p)), Some(&own)) = (way(*i), face.get(*i)) else { return false };
+                    along(hit.face, own, p, d, hit.depth + start)
+                };
                 match (hit, thickness.get_mut(*i)) {
+                    // Only the first meeting is told here: every one along the ray is looked at below.
+                    (Ok(Some(hit)), _) if runs_along(&hit) => on_surface.push(*i),
                     (Ok(Some(hit)), Some(slot)) if hit.depth.is_finite() => *slot = hit.depth + start,
                     (Ok(_), _) => {}
                     (Err(_), _) => on_surface.push(*i),
@@ -1419,10 +1427,11 @@ fn measure_thickness(
             if solidcraft_doc::progress::cancelled() {
                 break;
             }
-            let Some((d, p)) = way(i) else { continue };
+            let (Some((d, p)), Some(&own)) = (way(i), face.get(i)) else { continue };
             spent[2] += 1;
             let Ok(hits) = b.body.face_hits_by_ray([p.x, p.y, p.z], [d.x, d.y, d.z]) else { continue };
-            if let (Some(hit), Some(slot)) = (hits.iter().find(|h| h.distance > accept), thickness.get_mut(i)) {
+            let other_side = |h: &&solidcraft_kernel::api::FaceHit| h.distance > accept && !along(h.face, own, p, d, h.distance);
+            if let (Some(hit), Some(slot)) = (hits.iter().find(other_side), thickness.get_mut(i)) {
                 *slot = hit.distance;
             }
         }
