@@ -4072,7 +4072,10 @@ fn resized_name(d: &solidcraft_doc::Document, comp: u64, default: &str, copy_num
 /// its sketches, which goes with them. The part is built in an empty design, and the component's
 /// features, in the order they were made, are matched with that one's by kind; what is left over
 /// was added. Names say nothing, they can be changed. A step the part lacks is no fault: a nut from
-/// before nuts had face chamfers has two features fewer.
+/// before nuts had face chamfers has two features fewer. An added feature can pass for such a step
+/// if it is of the same kind and no later step of the library follows it: a sketch and a revolve
+/// added to an old inch nut, which has no thread. The ids can't tell them apart, they run on
+/// without a gap from the library's to those of a feature made right after it.
 fn added_features(s: &Session, comp: u64, family: &str, sh: &Shape, mode: ThreadMode) -> Result<Vec<String>> {
     let mut library = Session::default();
     build(&mut library, family, sh, ThreadMode::Cosmetic, None)?;
@@ -6281,6 +6284,15 @@ mod tests {
         wire_hole(&mut drilled, "WireHole", 2.5);
         let error = drilled.execute("parts.resize", &json!({"component":comp,"size":"M8"})).unwrap_err().to_string();
         assert!(error.contains("added to it: `WireHole`."), "{error}");
+        // A sketch and a revolve of one's own don't pass for the chamfers: they come after the thread.
+        let mut grooved = s.scratch();
+        run(&mut grooved, "component.activate", json!({"component":comp}));
+        run(&mut grooved, "sketch.create", json!({"plane":"XZ","name":"MySketch"}));
+        run(&mut grooved, "sketch.rectangle.two_point", json!({"p0":[2,1],"p1":[4,2]}));
+        run(&mut grooved, "sketch.finish", json!({}));
+        run(&mut grooved, "solid.revolve", json!({"sketch":"MySketch","axis":"y","operation":"cut","targets":["Body1"],"name":"MyGroove"}));
+        let error = grooved.execute("parts.resize", &json!({"component":comp,"size":"M8"})).unwrap_err().to_string();
+        assert!(error.contains("added to it: `MySketch`, `MyGroove`."), "{error}");
         run(&mut s, "parts.resize", json!({"component":comp,"size":"M8"}));
         assert_eq!(s.doc.parts[&comp].size, "M8");
     }
