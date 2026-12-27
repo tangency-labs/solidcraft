@@ -69,7 +69,9 @@ mod winit_pointers;
 mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
+use solidcraft_ui_egui::recovery_ui::Startup;
 use solidcraft_ui_egui::save_job::SaveAsEnd;
+use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
@@ -552,6 +554,7 @@ impl eframe::App for App {
         // backend retry), and a new graphics API is confirmed only once it drew the view.
         if !self.up && self.frames >= 2 && self.setup.settled() {
             self.up = true;
+            solidcraft_ui_egui::recovery_ui::app_up(&mut self.solve);
             mark("app up (3D view ready)");
             solidcraft_engine::crash::phase(solidcraft_engine::crash::RUNNING);
             if let Some((path, attempt)) = self.backend_attempt.take()
@@ -1204,13 +1207,16 @@ fn any_case(exts: &[&str]) -> Vec<String> {
 }
 
 /// Linux file dialogs match patterns by case, so each extension goes in as lower and upper
-/// case, plus FreeCAD's own mixed casing.
+/// case, plus the mixed casing FreeCAD and packed STEP files (`.stpZ`) use.
 fn case_variants(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
         let mut forms: Vec<String> = dialog_patterns(e).iter().flat_map(|p| [p.to_ascii_lowercase(), p.to_ascii_uppercase()]).collect();
         if e.eq_ignore_ascii_case("fcstd") {
             forms.push("FCStd".into());
+        }
+        if let Some(step @ ("stp" | "step")) = e.strip_suffix('z') {
+            forms.push(format!("{step}Z"));
         }
         for v in forms {
             if !all.contains(&v) {
@@ -2726,6 +2732,7 @@ pub fn run() -> eframe::Result {
                 setup = setup.beside(move |a: &mut App, ctx| view_step(a, ctx, &gpu_setup));
             }
         }
+        let mut scan = None;
         let setup = setup
             .then(if opening { "starting.design" } else { "" }, move |a: &mut App, _ctx| {
                 solidcraft_engine::crash::phase("design");
@@ -2759,18 +2766,30 @@ pub fn run() -> eframe::Result {
                     app.home.show(rev);
                 }
             })
-            .then("starting.recovery", move |a: &mut App, _ctx| {
+            .until("starting.recovery", move |a: &mut App, _ctx| {
                 solidcraft_engine::crash::phase("recovery");
                 let app = &mut a.solve;
                 // Autosave, and offer what crashed sessions left behind.
                 if let Some(dir) = recovery_dir.as_ref() {
-                    solidcraft_ui_egui::recovery_ui::start(app, dir, std::time::Duration::MAX);
+                    // Keep drawing the starting page during folder I/O. No autosave or
+                    // restore runs against a partial scan, even on a slow drive.
+                    if scan.is_none() {
+                        match spawn_recovery_scan(dir.clone(), _ctx.clone(), wake.clone()) {
+                            Ok(worker) => scan = Some(worker),
+                            Err(error) => log::warn!("recovery: scanning on the window thread: {error}"),
+                        }
+                    }
+                    let startup = match scan.as_ref().map(Worker::poll) {
+                        Some(Poll::Running) => return false,
+                        Some(Poll::Done(result)) => result,
+                        Some(Poll::Failed) | None => Startup::scan(dir),
+                    };
+                    startup.install(app, std::time::Duration::MAX);
                     solidcraft_ui_egui::prefs::set_autosave(app);
                     // The copies follow every change, so a start after a crash loses nothing.
                     if let Some(autosave) = app.autosave.as_mut() {
                         autosave.keep_current = true;
                     }
-                    solidcraft_engine::recovery::prune_open_designs(dir);
                     // After a crash: its unsaved designs come back without asking.
                     if let Some(runs) = &restore {
                         solidcraft_ui_egui::recovery_ui::restore_after_crash(app, runs);
@@ -2808,6 +2827,7 @@ pub fn run() -> eframe::Result {
                 }
                 mark("app created");
                 solidcraft_engine::crash::phase("first frame");
+                true
             });
         Ok(App {
             // Before `app` moves: the settings as read, already on disk.
@@ -2873,6 +2893,30 @@ pub fn run() -> eframe::Result {
         }
         r => r,
     }
+}
+
+fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: control_server::Wake) -> std::io::Result<Worker<Startup>> {
+    Worker::spawn_with_wake(
+        "recovery scan",
+        move || {
+            // A control request can arrive while setup still blocks app logic. A covered
+            // window may get no frame for a repaint, so resume logic directly too.
+            wake.run_logic_now();
+            ctx.request_repaint();
+        },
+        move || Startup::scan(&folder),
+    )
+}
+
+#[test]
+fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    let h = solidcraft_ui_egui::scenario::Harness::new();
+    let wake = control_server::Wake::default();
+    let (tx, woken) = std::sync::mpsc::channel();
+    wake.set(move || tx.send(()).unwrap());
+    let scan = spawn_recovery_scan(h.dir.join("recovery"), h.ctx.clone(), wake).unwrap();
+    woken.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    assert!(matches!(scan.poll(), Poll::Done(_)));
 }
 
 /// What the 3D view's setup step needs from the window's graphics device.
@@ -2951,7 +2995,6 @@ fn compile_pipelines_off_thread(backend: eframe::wgpu::Backend) -> bool {
 ///
 /// [`Worker`]: solidcraft_ui_egui::starting::Worker
 fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
-    use solidcraft_ui_egui::starting::{Poll, Worker};
     let gpu_meshing = !a.solve.cpu_meshing;
     let (scene_samples, depth_bits) = (gpu.scene_samples, gpu.depth_bits);
     let build = move |rs: &eframe::egui_wgpu::RenderState| {
@@ -3660,7 +3703,7 @@ mod prefs_writer_tests {
         let now = Instant::now();
         assert_eq!(writer.store(&mut disk, app.prefs(), now), None);
         assert_eq!(disk.flushes, 0, "the settings read at start are not written again");
-        app.preferences.navigator_style = NavigatorStyle::Custom;
+        app.preferences.navigation.navigator_style = NavigatorStyle::Custom;
         app.preferences.display_quality = "fine".into();
         assert!(writer.due(true, now), "a frame with input is checked");
         assert_eq!(writer.store(&mut disk, app.prefs(), now), None);
@@ -3672,7 +3715,7 @@ mod prefs_writer_tests {
         let mut next = new_app();
         let stored = solidcraft_ui_egui::prefs::stored(|k| disk.flushed.get(k).cloned()).expect("settings on disk");
         next.load_prefs(&stored);
-        assert_eq!(next.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(next.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         assert_eq!(next.preferences.display_quality, "fine");
         assert!(disk.flushed.contains_key(STORAGE_KEY));
     }
@@ -3815,6 +3858,7 @@ mod dialog_folder_tests {
         }
         assert_eq!(creo.first().map(String::as_str), Some("prt"), "the plain extension comes first");
         assert_eq!(super::case_variants(&["step"]), ["step", "STEP"]);
+        assert_eq!(super::case_variants(&["stpz"]), ["stpz", "STPZ", "stpZ"]);
         assert!(super::any_case(&["prt"]).contains(&"prt.1*".to_string()), "the assistant's file picker too");
     }
 
