@@ -1107,6 +1107,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
     }
 }
 
+/// A comment keeps the spaces at its ends through `parameters.export` and `parameters.import`, in
+/// the default table and in the one with the model's own values (#41986).
+#[test]
+fn a_comment_keeps_the_spaces_at_its_ends_through_an_export_and_import() {
+    let comments = ["  indented ", " start", "end ", "   ", "\u{a0}no-break\u{a0}", " a, b ", " =x ", "plain"];
+    let mut s = Session::default();
+    for (i, comment) in comments.iter().enumerate() {
+        run(&mut s, "parameters.add", json!({"name": format!("p{i}"), "expression": "1", "comment": comment}));
+    }
+    let of = |s: &Session| s.doc.param_rows().into_iter().map(|r| r.comment).collect::<Vec<_>>();
+    assert_eq!(of(&s), comments);
+    for export in [json!({"format": "csv"}), json!({"format": "csv", "include_model": true}), json!({"format": "json"})] {
+        let text = run(&mut s, "parameters.export", export.clone())["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(of(&t), comments, "{export}: {text}");
+    }
+}
+
 /// A long text with many apostrophes and a space at its end, typed inside double quotes, is
 /// exported inside double quotes too. Exported inside single quotes, each apostrophe would be
 /// doubled, and the import would refuse the export as longer than 4096 bytes.
