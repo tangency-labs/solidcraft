@@ -116,7 +116,7 @@ mod along;
 mod bends;
 
 pub use along::runs_along;
-pub use bends::{leaves, turns_within, Beside};
+pub use bends::{keeps_off, leaves, turns_within, Beside};
 
 const OP: &str = "nurbs::certificate";
 

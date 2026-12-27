@@ -1,6 +1,6 @@
 //! How a curve in a plane bends, proved on the Bernstein coefficients of its Bézier spans, not
-//! read at points: whether it turns on too tight a radius, and which side of a line or a circle it
-//! leaves to.
+//! read at points: whether it turns on too tight a radius, which side of a line or a circle it
+//! leaves to, and whether it keeps off a straight line.
 //!
 //! Upstream: none (not upstream; solidcore-native).
 //!
@@ -8,6 +8,7 @@
 //! |-----------------|----------|
 //! | [`turns_within`] | (none)  |
 //! | [`leaves`]      | (none)   |
+//! | [`keeps_off`]   | (none)   |
 //!
 //! Each span is `X = p + H / W` ([`RailSpans::about`]), its polynomials with a bound on their
 //! coefficients' error ([`Bounded`]). A polynomial lies between its least and its largest
@@ -285,6 +286,88 @@ pub fn leaves(
     Ok(end[0] > tol - slack)
 }
 
+/// How much of the end of its line, in tolerances, [`keeps_off`] leaves out.
+const LEFT_OUT: f64 = 10.0;
+
+/// Whether `nurb` over `interval` is proved to stay more than `tol` off the straight line `from` to
+/// `to`, but for the last [`LEFT_OUT`] tolerances of it: a curve that ends at `to` keeps off it too,
+/// unless it runs up to it nearly along the line. `false` where it does not stay off, and where
+/// [`MAX_PIECES`] and [`MAX_HALVINGS`] do not show that it does.
+///
+/// A piece is off the line where it lies past either end of it, or on one side of it in one of two
+/// directions square to it.
+///
+/// # Errors
+///
+/// Those of [`RailSpans::about`], of a product of too high a degree, and a stop, asked for at every
+/// piece.
+pub fn keeps_off(
+    k: &Kernel,
+    nurb: &NurbCurve,
+    interval: [f64; 2],
+    [from, to]: [Point3; 2],
+    tol: f64,
+) -> Result<bool> {
+    let bi = Binomials::new();
+    let length = (to - from).length();
+    let Ok(on) = (to - from).unitize() else {
+        return Ok(false);
+    };
+    // the axis the line runs along least, so that the product has a length
+    let (x, y, z) = (on.x.abs(), on.y.abs(), on.z.abs());
+    let axis = if x <= y && x <= z {
+        Vec3::X
+    } else if y <= z {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let Ok(side) = on.cross(axis).unitize() else {
+        return Ok(false);
+    };
+    let other = on.cross(side);
+    let mut pieces = Vec::new();
+    for (h, w, stretch) in RailSpans::about(nurb, from)?.within(interval) {
+        let forms = [
+            along(&h, on, &bi)?,
+            along(&h, side, &bi)?,
+            along(&h, other, &bi)?,
+            w,
+        ];
+        pieces.push((forms.map(|f| over_stretch(&f, stretch)), 0));
+    }
+    // (an interval that reaches into no span proves nothing)
+    if pieces.is_empty() {
+        return Ok(false);
+    }
+    let mut taken = 0;
+    while let Some((forms, depth)) = pieces.pop() {
+        k.check_cancelled(OP)?;
+        taken += 1;
+        let [far, side, other, w] = &forms;
+        let w = range(w);
+        if w[0] > 0.0 {
+            let off = |f: &Bounded, [lo, hi]: [f64; 2]| {
+                let at = over(range(f), w);
+                at[1] < lo || at[0] > hi
+            };
+            if off(far, [-tol, length - LEFT_OUT * tol])
+                || off(side, [-tol, tol])
+                || off(other, [-tol, tol])
+            {
+                continue;
+            }
+        }
+        if depth >= MAX_HALVINGS || taken >= MAX_PIECES {
+            return Ok(false);
+        }
+        let halves = forms.each_ref().map(|f| f.halves(true));
+        pieces.push((halves.clone().map(|(_, b)| b), depth + 1));
+        pieces.push((halves.map(|(a, _)| a), depth + 1));
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +474,45 @@ mod tests {
         }
     }
 
+    /// The quarter circle of radius 5 from (5, 0) to (0, 5) and straight lines about it: one across it,
+    /// one that ends 5 - 3 sqrt 2 = 0.757 short of it, one up to its end, square to it, and one past
+    /// that end, one beside it, and one that starts past it.
+    #[test]
+    fn an_arc_keeps_off_the_lines_that_do_not_reach_it() {
+        let w = 0.5_f64.sqrt();
+        let arc = bezier(&[([5.0, 0.0], 1.0), ([5.0, 5.0], w), ([0.0, 5.0], 1.0)]);
+        for (from, to, off) in [
+            ([1.0, 1.0], [6.0, 6.0], false),
+            ([1.0, 1.0], [3.0, 3.0], true),
+            ([1.0, 0.0], [5.0, 0.0], true),
+            ([1.0, 0.0], [7.0, 0.0], false),
+            ([-3.0, 1.0], [-3.0, 5.0], true),
+            ([4.0, 4.0], [6.0, 6.0], true),
+        ] {
+            let line = [from, to].map(|[x, y]| Point3::new(x, y, 0.0));
+            let got = keeps_off(&Kernel::default(), &arc, WHOLE, line, 1e-6);
+            assert_eq!(got.expect("read"), off, "{from:?} {to:?}");
+        }
+    }
+
+    /// `(10 t, a t (1 - t)^2 - 1e-6)` comes nearest the line y = 0 at `t` = 1/3, `1e-6 - 4 a / 27`
+    /// under it: with the line `tol` = 1e-7 wide, `a` = 6.0e-6 stays off it (1.11e-7 under) and
+    /// 6.2e-6 (8.1e-8) does not.
+    #[test]
+    fn a_curve_that_comes_within_the_tolerance_does_not_keep_off() {
+        let line = [Point3::new(-1.0, 0.0, 0.0), Point3::new(11.0, 0.0, 0.0)];
+        for (a, off) in [(6.0e-6, true), (6.2e-6, false)] {
+            let net = [
+                ([0.0, -1e-6], 1.0),
+                ([10.0 / 3.0, a / 3.0 - 1e-6], 1.0),
+                ([20.0 / 3.0, -1e-6], 1.0),
+                ([10.0, -1e-6], 1.0),
+            ];
+            let got = keeps_off(&Kernel::default(), &bezier(&net), WHOLE, line, 1e-7);
+            assert_eq!(got.expect("read"), off, "{a}");
+        }
+    }
+
     /// A stop is seen before a piece is taken.
     #[test]
     fn a_stop_is_passed_on() {
@@ -409,6 +531,8 @@ mod tests {
             matches!(left, Err(SolidError::Cancelled { .. })),
             "{left:?}"
         );
+        let off = keeps_off(&k, &curve, WHOLE, [Point3::ZERO, Vec3::Y], 1e-6);
+        assert!(matches!(off, Err(SolidError::Cancelled { .. })), "{off:?}");
     }
 
     fn line(reach: f64) -> Beside {

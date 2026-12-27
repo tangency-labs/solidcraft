@@ -46,6 +46,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::certificate::keeps_off;
 use crate::primitive::api_curves::create_line_segment;
 use crate::surface::extend::ExtendRefusal;
 use crate::surface::plane::Plane;
@@ -345,8 +346,8 @@ impl Moved {
 }
 
 /// Where the neighbour leaving `from` along `along` for `reach` meets the moved edge, at its end
-/// (`at_end`) or start: on the curve ([`hit`]), else past that end ([`meet_past`]); `None` where it
-/// meets neither.
+/// (`at_end`) or start: on the curve ([`hit`]), else past that end ([`unmet`]); `None` where it meets
+/// neither.
 fn meet(
     k: &Kernel,
     ray: (Point3, Vec3, f64),
@@ -363,15 +364,37 @@ fn meet(
             carried_from: None,
         }));
     }
-    // (a search of the curve that failed may still find the neighbour past its end)
-    let failed = matches!(on_curve, Err(SolidError::Unsupported { .. }));
-    if moved.straight || !(failed || on_curve.is_ok()) {
-        return on_curve.map(|_| None);
+    unmet(k, on_curve.map(|_| ()), ray, moved, at_end, tol)
+}
+
+/// [`meet`] where the search of the moved curve, `searched`, found no meeting: past its end
+/// ([`meet_past`]). A search that failed does not say that the neighbour misses the curve: past the
+/// end is then taken only where the curve is proved to keep off the way there ([`keeps_off`]), else
+/// the failure stands.
+fn unmet(
+    k: &Kernel,
+    searched: Result<()>,
+    ray: (Point3, Vec3, f64),
+    moved: &Moved,
+    at_end: bool,
+    tol: f64,
+) -> Result<Option<Meeting>> {
+    let failed = matches!(searched, Err(SolidError::Unsupported { .. }));
+    if moved.straight || !(failed || searched.is_ok()) {
+        return searched.map(|()| None);
     }
-    match meet_past(k, ray, moved, at_end, tol)? {
-        Some(met) => Ok(Some(met)),
-        None => on_curve.map(|_| None),
+    let Some(met) = meet_past(k, ray, moved, at_end, tol)? else {
+        return searched.map(|()| None);
+    };
+    if failed {
+        let over = [moved.run.interval.min(), moved.run.interval.max()];
+        let curve = ends::spline_of(&moved.run.curve)?;
+        let off = native_failure(keeps_off(k, curve, over, [ray.0, met.point], tol))?;
+        if off != Some(true) {
+            return searched.map(|()| None);
+        }
     }
+    Ok(Some(met))
 }
 
 /// Where the neighbour leaving `from` along `along` for `reach` meets the straight line that carries
@@ -1462,6 +1485,47 @@ mod tests {
         k.set_cancel_token(stop);
         let got = hit(&k, from, up, 10.0, &bow, 1e-6);
         assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
+    }
+
+    /// The quarter circle of radius 5 from (5, 0) to (0, 5), run on along y = 5 past its end. From
+    /// (-3, 1) straight up it is met at (-3, 5) whether the search of the circle found nothing or
+    /// failed: the way there keeps off it. From (5, 3) towards (-3, 5) the way runs into the circle
+    /// first (it is 5.83 from the centre at its start and 4.12 at (1, 4)): a search that failed is not
+    /// taken for a miss, and is passed on. Run the other way round it is the same.
+    #[test]
+    fn a_search_that_failed_is_no_miss() {
+        let k = Kernel::default();
+        let arc = Curve::from(create_arc(Point3::ZERO, 5.0, 0.0, 90.0).expect("arc"));
+        let past = Point3::new(-3.0, 5.0, 0.0);
+        for same in [true, false] {
+            let run = Use {
+                edge: EdgeId::from_index(0),
+                interval: arc.natural_interval(),
+                curve: arc.clone(),
+                same,
+            };
+            let moved = Moved {
+                run,
+                straight: false,
+            };
+            let met = |from: Point3, searched| {
+                let along = (past - from).unitize().expect("a direction");
+                unmet(&k, searched, (from, along, 100.0), &moved, same, 1e-6)
+            };
+            let (clear, across) = (Point3::new(-3.0, 1.0, 0.0), Point3::new(5.0, 3.0, 0.0));
+            for searched in [Ok(()), Err(never())] {
+                let met = met(clear, searched).expect("met").expect("a meeting");
+                assert!((met.point - past).length() <= 1e-6, "{:?}", met.point);
+                assert!(met.carried_from.is_some());
+            }
+            let got = met(across, Err(never())).map(|met| met.is_some());
+            assert_eq!(got, Err(never()));
+            // (searched, the circle is what it meets)
+            let along = (past - across).unitize().expect("a direction");
+            let on = meet(&k, (across, along, 100.0), &moved, same, 1e-6);
+            let on = on.expect("met").expect("a meeting");
+            assert!((on.point.length() - 5.0).abs() <= 1e-4 && on.carried_from.is_none());
+        }
     }
 
     /// A square 20 x 20 with a round hole of two half circles (radius 3 about (10, 10)): the
