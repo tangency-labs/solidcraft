@@ -120,9 +120,11 @@ fn picks_on_a_weighted_profiles_chord_walls_saved_by_0_69_stay() {
 }
 
 /// The same saved design while its imported solid has equal weights for a time, and a notch in its
-/// straight side, and the sketch Projected is edited then, which saves its curve without weights:
-/// with the weights as they were and the notch suppressed, every pick on a chord wall is found again
-/// and every body is the saved one, as 0.74.0 gives them after the same steps.
+/// straight side, and the sketch Projected is edited then, which saves its curve without weights.
+/// Side then has one exact wall for the curve, as 0.74.0 gives it: 8 faces, and 10 times the plain
+/// cubic's area, 325.5, less the notch's 4. With the weights as they were and the notch suppressed,
+/// every pick on a chord wall is found again and every body is the saved one, as 0.74.0 gives them
+/// after the same steps.
 #[test]
 fn picks_on_chord_walls_come_back_when_the_weights_were_equal_for_a_time() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/weighted-profile-chord-picks-0.69.2.sc");
@@ -160,7 +162,12 @@ fn picks_on_chord_walls_come_back_when_the_weights_were_equal_for_a_time() {
         _ => None,
     });
     let saved = saved.unwrap();
-    assert!(matches!(saved.kind, solidcraft_sketch::CurveKind::Spline { nurbs: None, .. }) && saved.chords, "{saved:?}");
+    // Its knots may be saved, but no weights.
+    let solidcraft_sketch::CurveKind::Spline { nurbs, .. } = &saved.kind else { panic!("{saved:?}") };
+    assert!(nurbs.as_ref().is_none_or(|n| n.weights.is_empty()) && saved.chords, "{saved:?}");
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["Side"]}));
+    let side = &m["bodies"][0];
+    assert!(side["faces"] == 8 && rel(side["volume_mm3"].as_f64().unwrap(), 3215.0) < 1e-9, "{m}");
 
     read_from(&mut s, &weighted);
     run(&mut s, "timeline.suppress", json!({"feature": "Notch"}));

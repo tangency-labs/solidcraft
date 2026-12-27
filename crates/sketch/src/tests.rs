@@ -3899,8 +3899,8 @@ fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
 /// drawn as it was then, so the walls named after its chords stay: no exact pieces and 24 chords
 /// a knot span, each corner the spline's point at k / 24 of its span. That holds at degree 1
 /// too, and for a span that is a conic beside one that is not. Unmarked, each span is one piece.
-/// The mark changes nothing where there were exact pieces: weights all equal, or every span a
-/// conic.
+/// The mark changes nothing where there were exact pieces: weights all equal, none, or every span
+/// a conic.
 #[test]
 fn a_spline_marked_chords_is_drawn_as_before_it_had_rational_pieces() {
     let open = |degree: usize, inner: &[f64], end: f64| [vec![0.0; degree + 1], inner.to_vec(), vec![end; degree + 1]].concat();
@@ -3915,6 +3915,7 @@ fn a_spline_marked_chords_is_drawn_as_before_it_had_rational_pieces() {
         (1, vec![v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)], vec![1.0, 5.0, 2.0], open(1, &[1.0], 2.0), 2, 48),
         (3, conic.to_vec(), raised.to_vec(), open(3, &[], 1.0), 1, 1),
         (3, conic.to_vec(), vec![2.0; 4], open(3, &[], 1.0), 1, 1),
+        (3, conic.to_vec(), Vec::new(), open(3, &[], 1.0), 1, 1),
     ];
     for (degree, ctrl, weights, knots, spans, drawn) in cases {
         let nurbs = Nurbs { knots, weights };
