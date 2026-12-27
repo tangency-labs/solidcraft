@@ -18728,7 +18728,7 @@ mod tests {
             ("needle tube", tube(3.0, 12.0, 20.0), [3.0, 12.0, 1.0, 20.0]),
         ] {
             let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
-            let size = a.max(b);
+            let size = f64::max(a, b);
             let limit = 3e-7 + 1e-7 * size;
             for (from, to) in [
                 (-30.0, 30.0),
