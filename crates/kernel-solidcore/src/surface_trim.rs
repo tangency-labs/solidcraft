@@ -362,6 +362,20 @@ pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], tar
     Ok(met.into_iter().map(|m| (m.face, m.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())).collect())
 }
 
+/// Whether `target` cuts strictly into the interior of a face of `surface`
+/// ([`solidcore_ops::stop::crosses_body_interior`]): `false` when `target` is a mesh, lies apart
+/// from `surface`, or only touches `surface` along its existing edges.
+pub(crate) fn crosses_body_interior(surface: &Body, target: &Body) -> Result<bool> {
+    const NAME: &str = "checking whether the extension runs through the body";
+    let _span = solidcraft_profile::span("kernel", "crosses_body_interior");
+    if target.is_mesh() || crate::apart(surface, target)? {
+        return Ok(false);
+    }
+    let no_form = || KernelError::Failed(format!("{NAME}: a body has no solidcore form"));
+    let (form, tool) = (surface.ops_body().ok_or_else(no_form)?, target.ops_body().ok_or_else(no_form)?);
+    stopped(NAME, || solidcore_ops::stop::crosses_body_interior(&form.0, &form.1, &tool.0))
+}
+
 /// What an extrude To Next found ([`extrude_to_next`]), over solidcore's body: kernel-api's value.
 pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 

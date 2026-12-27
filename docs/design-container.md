@@ -260,7 +260,7 @@ cache, so opening and saving cannot replace the inclined wall with a fixed impor
 On return, a build that understands the direction rebuilds a model saved without
 that capability from the preserved timeline.
 
-The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
+The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `apps/solidcraft-cli/evaluation_source.rs`) is a
 digest of the committed source a model is computed from: the `doc` crate and every
 workspace crate it is built from (a test checks the list against their manifests),
 the vendored kernel in `solidcore/` and the patched dependencies in `vendor/` (not the

@@ -340,6 +340,44 @@ pub fn faces_met_first(
     Ok(met)
 }
 
+/// Whether `body` cuts strictly into the interior of a face of `surface` (in its record order
+/// `order`): `body` is imprinted on a copy of `surface` ([`imprint_edges`]), and any edge placed
+/// by `body` whose midpoint lies off every existing edge of `surface` (within tolerance) means
+/// `surface` runs through `body` rather than ending on it. Both bodies are unchanged.
+///
+/// # Errors
+/// Those of [`imprint_edges`] and the kernel's edge queries.
+pub fn crosses_body_interior(surface: &Body, order: &Order, body: &Body) -> Result<bool> {
+    provenance::take::<Piece>()?;
+    let (cur, mapped) = surface.copy_with_order(order)?;
+    tag(&cur, &mapped, &[])?;
+    let Some(cur) = imprinted_by(cur, &[body], imprint_edges)? else {
+        return Ok(false);
+    };
+    let (record, rorder) = cur.to_record()?;
+    let Edges { cut, .. } = Edges::of(&cur, &rorder);
+    let (lo, hi) = cur.bounds()?;
+    let accept = vertex_match_tolerance(
+        largest_tolerance(&record),
+        box_max_distance_to_point(lo, hi, lo)?,
+    );
+    let existing: Vec<usize> = (0..order.edges.len()).collect();
+    for (i, &is_cut) in cut.iter().enumerate() {
+        if !is_cut {
+            continue;
+        }
+        let mid = cur.edge_middle(&rorder, i)?;
+        let on_existing = !existing.is_empty()
+            && surface
+                .closest_to_point(order, &[], &existing, mid)?
+                .is_some_and(|n| n.distance <= accept);
+        if !on_existing {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The edges the body cut (`feet`, each with the original surface's points nearest it) that
 /// bound a kept face (record faces `kept` of `cur`, order `order`) from in front somewhere: the
 /// kernel's binormal of an edge use on the face, pointing into it, leads back toward the original
@@ -739,8 +777,10 @@ fn cut_feet(
 
 /// Refuses a kept face (record faces `kept` of `cur`, order `order`) that runs on away from the
 /// original surface across one of the edges the body cut (`feet`, each edge's nearest points of
-/// that surface): there the kernel's binormal of the face's edge use, pointing into the face,
-/// leads away from it. A sample at the nearest point itself decides nothing.
+/// that surface): there the kernel's binormal of an edge use on the face, pointing into the face,
+/// leads away from it. Every edge use of the edge on the face is checked (a slit imprinted by a
+/// fin ending inside the face has one on either side). A sample at the nearest point itself
+/// decides nothing.
 ///
 /// # Errors
 /// The kernel's, for a sample it cannot evaluate: the side there is not known.
@@ -755,21 +795,23 @@ fn runs_away(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Result
                 let Some((_, at)) = feet.iter().find(|(c, _)| *c == e) else {
                     continue;
                 };
-                let Some(eu) = edge::edgeuse_of_face(b, e, Some(f))? else {
-                    continue;
-                };
-                for (s, foot) in SIDE_SAMPLES.into_iter().zip(at) {
-                    let Some([x, y, z]) = *foot else {
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    if eu1::face(b, eu)? != Some(f) {
                         continue;
-                    };
-                    let foot = Point3::new(x, y, z);
-                    let Some(part) = edgeuse_binormal_away_from(k, b, eu, s, foot)? else {
-                        continue;
-                    };
-                    if part > ON_PAST {
-                        return Ok(Err(Error::Unsupported(
-                            "part of the extension runs on past the side of the body it would stop at",
-                        )));
+                    }
+                    for (s, foot) in SIDE_SAMPLES.into_iter().zip(at) {
+                        let Some([x, y, z]) = *foot else {
+                            continue;
+                        };
+                        let foot = Point3::new(x, y, z);
+                        let Some(part) = edgeuse_binormal_away_from(k, b, eu, s, foot)? else {
+                            continue;
+                        };
+                        if part > ON_PAST {
+                            return Ok(Err(Error::Unsupported(
+                                "part of the extension runs on past the side of the body it would stop at",
+                            )));
+                        }
                     }
                 }
             }
@@ -779,10 +821,11 @@ fn runs_away(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Result
 }
 
 /// Refuses a kept face (record faces `kept` of `cur`, order `order`) that runs on with `along`
-/// across one of the edges a body cut (`cut`): the kernel's binormal of the face's edge use,
-/// pointing into the face, has a part along `along` over [`ON_PAST`] somewhere on the edge. That
-/// is proved over the whole edge, never sampled (the kernel's `side_along`): an edge it cannot
-/// place on either side is refused too, as not proved.
+/// across one of the edges a body cut (`cut`): the kernel's binormal of an edge use on the face,
+/// pointing into the face, has a part along `along` over [`ON_PAST`] somewhere on the edge. Every
+/// edge use of the edge on the face is checked (a slit imprinted by a fin ending inside the face
+/// has one on either side). That is proved over the whole edge, never sampled (the kernel's
+/// `side_along`): an edge it cannot place on either side is refused too, as not proved.
 fn runs_on_past(
     cur: &Body,
     order: &Order,
@@ -800,20 +843,22 @@ fn runs_on_past(
                 if !cut.contains(&e) {
                     continue;
                 }
-                let Some(eu) = edge::edgeuse_of_face(b, e, Some(f))? else {
-                    continue;
-                };
-                match side_along(k, b, eu, along, ON_PAST)? {
-                    SideAlong::Within => {}
-                    SideAlong::RunsOn { .. } => {
-                        return Ok(Err(Error::Unsupported(
-                            "part of a wall runs on past the side of a body in its way (the body covers only part of the wall)",
-                        )));
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    if eu1::face(b, eu)? != Some(f) {
+                        continue;
                     }
-                    SideAlong::Undecided { .. } => {
-                        return Ok(Err(Error::Unsupported(
-                            "which side of a body part of a wall lies on is not proved along the edge where they meet",
-                        )));
+                    match side_along(k, b, eu, along, ON_PAST)? {
+                        SideAlong::Within => {}
+                        SideAlong::RunsOn { .. } => {
+                            return Ok(Err(Error::Unsupported(
+                                "part of a wall runs on past the side of a body in its way (the body covers only part of the wall)",
+                            )));
+                        }
+                        SideAlong::Undecided { .. } => {
+                            return Ok(Err(Error::Unsupported(
+                                "which side of a body part of a wall lies on is not proved along the edge where they meet",
+                            )));
+                        }
                     }
                 }
             }
@@ -1657,6 +1702,61 @@ mod tests {
                 "{p:?}"
             );
         }
+    }
+
+    /// SolidCraft #41766: a sheet body with a wall at `x = 40` that turns back into a fin at
+    /// `x = 30` covering only `y = 15..20` of a `20 x 20` sheet imprints a slit edge inside the
+    /// kept face (`x = 0..40`). Both `stop_extension` and `stop_at_bodies` must check every edge
+    /// use of that slit on the face and refuse running past the fin.
+    #[test]
+    fn a_slit_fin_in_front_of_a_wall_refuses_running_past_it() {
+        all_fixes();
+        let short = sheet([0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [1.0, 0.0, 0.0], 20.0);
+        let long_natural = sheet([0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [1.0, 0.0, 0.0], 50.0);
+        let strip = sheet([20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [1.0, 0.0, 0.0], 30.0);
+        let long_law = crate::stitch::sew(&[&short, &strip], 1e-6).unwrap().body;
+        let pts = [[30.0, 15.0], [30.0, 22.0], [40.0, 22.0], [40.0, -2.0]];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::Line {
+                start: [w[0][0], w[0][1], -2.0],
+                end: [w[1][0], w[1][1], -2.0],
+            })
+            .collect();
+        let fin_and_wall = extrude(
+            &curves,
+            [0.0, 0.0, 1.0],
+            4.0,
+            0.0,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap();
+        let inside = [[10.0, 10.0, 0.0]];
+
+        for (label, long) in [("natural", &long_natural), ("law", &long_law)] {
+            let (_, order) = long.to_record().unwrap();
+            let err = stop_extension(long, &order, &short, &inside, &fin_and_wall).unwrap_err();
+            assert!(
+                matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
+                "{label}: expected runs-on-past refusal across fin slit, got {err:?}"
+            );
+        }
+
+        // Same slit check for `stop_at_bodies` (surface extrude To Next).
+        let (_, nat_order) = long_natural.to_record().unwrap();
+        let err = stop_at_bodies(
+            &long_natural,
+            &nat_order,
+            &[&fin_and_wall],
+            &[[0.0, 0.0, 0.0]],
+            [1.0, 0.0, 0.0],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
+            "stop_at_bodies: expected runs-on-past refusal across fin slit, got {err:?}"
+        );
     }
 
     /// Hostile input is refused, not a crash.
