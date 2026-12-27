@@ -160,6 +160,9 @@ const NO_KERNEL: &[&str] = &[
     // a thread's paired rounds on a step's riser: a setting the next blend reads, no kernel call
     "paired_riser_scope",
     "paired_riser",
+    // a thread's choice for a boss on a wall a round takes whole: a setting the next round reads, no kernel call
+    "wall_boss_scope",
+    "wall_boss",
     // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
     "chamfer_corner_scope",
     "chamfer_corner",

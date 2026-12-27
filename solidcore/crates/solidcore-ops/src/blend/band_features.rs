@@ -406,12 +406,40 @@ pub(super) fn round_over(
     if seen != searched {
         return Err(Error::ChangedMeanwhile);
     }
-    let mut made = normal(&plain, &plain_order)?;
+    let (mut made, mut plain) = match normal(&plain, &plain_order) {
+        Ok(made) => (made, plain),
+        // a boss on a curved face is refused where any round reaches it, as one whose walls would
+        // have to be carried down that face; a round that only adds material meets the walls the
+        // boss has, so it is made once more with what stands in its fill kept (solidcraft#40639)
+        Err(
+            unbuilt @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Unsupported,
+                ..
+            },
+        ) if concave
+            && options.wall_boss != super::WallBoss::Loose
+            // (a second try makes no other inside it)
+            && !super::trimming_at_end_rims()
+            && watch.probes.iter().any(|w| w.kind == BandFeatureKind::Boss) =>
+        {
+            let (kept, kept_order, kept_seen) = body.copy_counted_with_order(&order)?;
+            if kept_seen != searched {
+                return Err(Error::ChangedMeanwhile);
+            }
+            match with_features_kept_in_fills(|| normal(&kept, &kept_order)) {
+                Ok(made) => (made, kept),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Err(_) => return Err(unbuilt),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let refused = |w: &Watched| Error::BandFeatureLost {
         kind: w.kind,
         at: [w.at.x, w.at.y, w.at.z],
     };
-    let mut plain = plain;
     let mut gone = lost(&plain, &watch)?;
     if let Some(w) = gone.iter().find(|w| w.part == Part::Whole && !w.bored) {
         return Err(refused(w));

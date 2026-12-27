@@ -172,6 +172,36 @@ pub fn paired_riser() -> bool {
     PAIRED_RISER.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static WALL_BOSS: std::cell::Cell<solidcore_ops::WallBoss> = const { std::cell::Cell::new(solidcore_ops::WallBoss::JoinedOrLoose) };
+}
+
+/// What this thread's rounds do with a boss on a wall they take whole
+/// ([`solidcore_ops::BlendOptions::wall_boss`]) until it is dropped ([`wall_boss_scope`]).
+#[must_use = "the choice holds only while the scope is kept"]
+#[derive(Debug)]
+pub struct WallBossScope {
+    before: solidcore_ops::WallBoss,
+}
+
+impl Drop for WallBossScope {
+    fn drop(&mut self) {
+        WALL_BOSS.with(|w| w.set(self.before));
+    }
+}
+
+/// This thread's rounds treat a boss on a wall they take whole as `boss` says until the returned
+/// scope is dropped: rounds made one after the other then all make the same choice.
+pub fn wall_boss_scope(boss: solidcore_ops::WallBoss) -> WallBossScope {
+    WallBossScope { before: WALL_BOSS.with(|w| w.replace(boss)) }
+}
+
+/// What the [`WallBossScope`] held on this thread asks, or the default.
+#[must_use]
+pub fn wall_boss() -> solidcore_ops::WallBoss {
+    WALL_BOSS.with(std::cell::Cell::get)
+}
+
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
 /// chamfer made on this thread while a [`ChamferCornerScope`] is held: with none held,
 /// [`ChamferCorner::Mitre`], as chamfers were built before the choice

@@ -371,9 +371,74 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
 /// edges together, the picks whose round carries a face on are rounded one at a time, after the
 /// others ([`lone_blends_in_turn`]). Where none of that applies, SMLib's error.
+///
+/// Several edges with a boss on a wall that a round takes whole ([`takes_a_wall_with_a_boss`]):
+/// all of that with the boss joined to the round, without the end-rim trim
+/// ([`solidcore_ops::without_end_rim_trim`]), and where it is refused, with the boss left loose, as if
+/// the first had not been tried: one try more, not one for each of the others.
+/// A boss left loose that runs into the round at the wall's foot ([`runs_into_a_loose_piece`]) is
+/// refused as too large: that material would be there twice.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
+    if edges.len() > 1 && takes_a_wall_with_a_boss(body, edges, radius)? {
+        let with = |boss| {
+            let _boss = solidcraft_smlib::wall_boss_scope(boss);
+            fillet_removing_as_asked(body, edges, radius, turn)
+        };
+        return match solidcore_ops::without_end_rim_trim(|| with(solidcore_ops::WallBoss::Joined)) {
+            Err(_) if !cancelled() => {
+                let (made, gone) = with(solidcore_ops::WallBoss::Loose)?;
+                match runs_into_a_loose_piece(body, &made)? {
+                    Some([x, y, z]) => Err(too_large(&format!(
+                        "the rounds would cut the boss at ({x:.3}, {y:.3}, {z:.3}) loose and then run into it: round it smaller, or make the boss after the round"
+                    ))),
+                    None => Ok((made, gone)),
+                }
+            }
+            made => made,
+        };
+    }
+    fillet_removing_as_asked(body, edges, radius, turn)
+}
+
+/// Where a piece that the rounds cut loose from `before` runs through a face of `made`
+/// ([`crate::validity::crossing`]). `None` where they cut nothing loose, where `before` crosses itself
+/// already, or where it cannot be told; the error where the work was stopped.
+fn runs_into_a_loose_piece(before: &Body, made: &Body) -> Result<Option<[f64; 3]>> {
+    if made.material_region_count() <= before.material_region_count() {
+        return Ok(None);
+    }
+    let crosses = |b: &Body| crate::watch::under_stop(|| crate::validity::crossing(b));
+    let at = match crosses(made) {
+        Ok(Some(found)) if matches!(crosses(before), Ok(None)) => Some(found.at),
+        _ => None,
+    };
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    Ok(at)
+}
+
+/// Whether a boss stands on a wall that a round of `edges` takes whole
+/// ([`solidcore_ops::boss_on_a_taken_wall`]). The error where the work was stopped; false where it
+/// cannot be told.
+fn takes_a_wall_with_a_boss(body: &Body, edges: &[Vec3], radius: f64) -> Result<bool> {
+    let found = crate::blend_smlib::picked_middles(body, edges).map(|(picked, _)| {
+        body.ops_body().is_some_and(|form| {
+            let (ops, order) = &*form;
+            crate::watch::under_stop(|| solidcore_ops::boss_on_a_taken_wall(ops, order, &picked, &[radius])).unwrap_or(false)
+        })
+    });
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    Ok(found.unwrap_or(false))
+}
+
+/// [`fillet_removing`] with a boss on a taken wall left to the thread's choice
+/// ([`solidcraft_smlib::wall_boss_scope`]).
+fn fillet_removing_as_asked(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let mut op = attempts::begin("app.fillet");
     op.note("picks", &edges.len());
     op.note("radius", &radius);

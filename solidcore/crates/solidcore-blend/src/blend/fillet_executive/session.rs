@@ -111,6 +111,7 @@ mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
 mod keep_features;
+pub(crate) use keep_features::lean;
 mod law_corners;
 mod original_merge;
 mod original_trim;

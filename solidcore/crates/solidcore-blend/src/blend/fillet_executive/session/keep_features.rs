@@ -390,7 +390,7 @@ fn rising(k: &Kernel, b: &mut Brep, rim: &[EdgeId], support: FaceId, normal: Vec
 /// round lies below the footprint, so a wall leaning by `s` puts its continuation `depth s` off
 /// the wall's own: half a degree is 8.7 mm a metre down. Upright now means within the length
 /// tolerance over that depth ([`leans_within`]).
-fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
+pub(crate) fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
     let surface =
         face::p2::surface(b, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
     let domain = face::p2::uv_domain(b, f)?;

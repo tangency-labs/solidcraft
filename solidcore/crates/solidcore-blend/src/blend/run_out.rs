@@ -49,7 +49,7 @@ use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fill_past_rim::exact_implicit_of;
-use crate::blend::fillet_executive::session::edge_section;
+use crate::blend::fillet_executive::session::{edge_section, lean};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{
     flat_wedge, straight_along, straight_wedge, StraightWedge, CORNER,
@@ -57,11 +57,11 @@ use crate::blend::straight_wedge::{
 use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, leans_within, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
-use crate::prism::profile::{halves, height, point_of, Loop2, Region2, Seg2, H2};
+use crate::prism::profile::{axes, halves, height, point_of, Loop2, Region2, Seg2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -226,6 +226,10 @@ struct SideClosing {
     into: Vec3,
     /// The face's outward normal.
     out: Vec3,
+    /// How far in from the edge the face runs.
+    width: f64,
+    /// Whether this run-out is the one closed along the face already.
+    closed: bool,
 }
 
 /// The air past the plane of the narrow face a round runs past: the region `region` of `frame`
@@ -414,7 +418,8 @@ impl Takes {
 const TAKES_WITHIN: f64 = 1e-7;
 
 /// One of a convex edge's flat faces that holds the whole blend's band
-/// (tangency-labs/solidcraft#36291): what the part has standing on it within the band.
+/// (tangency-labs/solidcraft#36291), or the narrow one a round runs past
+/// (tangency-labs/solidcraft#40639): what the part has standing on it within the band.
 #[derive(Debug, Clone)]
 pub struct BandFace {
     /// The face's plane: x along the edge from its start, y into the face.
@@ -427,6 +432,8 @@ pub struct BandFace {
     pub across: [f64; 2],
     /// How far in from the edge the band runs.
     pub width: f64,
+    /// Whether the blend takes the face whole: the narrow one a round runs past.
+    pub taken: bool,
 }
 
 impl RunOut {
@@ -467,7 +474,16 @@ impl RunOut {
         (to - from > self.tolerance).then_some([from, to])
     }
 
-    /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes.
+    /// Whether this is the run-out closed along the narrow face a round runs past, for what stands off
+    /// that face ([`RunOut::flush_with_side`]).
+    #[must_use]
+    pub fn closed_along_side(&self) -> bool {
+        self.side.is_some_and(|s| s.closed)
+    }
+
+    /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes, and the narrow face
+    /// a round runs past, as wide as it is: a round takes that one whole, and a boss on it is held
+    /// by the round alone.
     #[must_use]
     pub fn band_faces(&self) -> Vec<BandFace> {
         let Some((_, along)) = self.x.cross(self.y).length_and_unit() else {
@@ -481,6 +497,7 @@ impl RunOut {
             return Vec::new();
         };
         let deep = 4.0 * self.reach;
+        let past = self.side.map(|s| s.width);
         [(self.bands[0], i0, i1), (self.bands[1], i1, i0)]
             .into_iter()
             .filter_map(|(band, i, other)| {
@@ -497,7 +514,8 @@ impl RunOut {
                         [-deep, 0.0]
                     },
                     across: [-deep, deep],
-                    width: band?,
+                    width: band.or(past)?,
+                    taken: band.is_none(),
                 })
             })
             .collect()
@@ -513,7 +531,7 @@ impl RunOut {
     /// for the one returned.
     #[must_use]
     pub fn flush_with_side(&self) -> Option<(SideAir, Self)> {
-        let side = self.side?;
+        let side = self.side.filter(|s| !s.closed)?;
         let (_, along) = self.x.cross(self.y).length_and_unit()?;
         let [near, deep] = [self.reach * 1e-4, self.reach * 4.0];
         let ring = [
@@ -547,7 +565,10 @@ impl RunOut {
         };
         let flush = Self {
             section: side.flush,
-            side: None,
+            side: Some(SideClosing {
+                closed: true,
+                ..side
+            }),
             ..*self
         };
         Some((air, flush))
@@ -565,6 +586,62 @@ pub fn regions_in_plane(
     frame: &Frame,
     tolerance: f64,
 ) -> Result<Vec<Region2>> {
+    let there = faces_in_plane(k, b, frame, tolerance)?;
+    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+}
+
+/// Whether what `b` has standing on `frame`'s plane rises square to it: the walls beside its faces
+/// in the plane, carried on `depth` along the plane's normal, stay within the body's tolerance of
+/// their own way. A boss that leans does not: its walls carried straight on would have a kink.
+///
+/// # Errors
+/// The kernel's errors from the topology walk and the walls' normals.
+pub fn stands_square(
+    k: &Kernel,
+    b: &mut Brep,
+    frame: &Frame,
+    depth: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let (_, _, _, up) = axes(frame);
+    let within = brep_approx_tol_3d(k, b, SmallTopoType::NormalSize);
+    let there = faces_in_plane(k, b, frame, tolerance)?;
+    for &f in &there {
+        for e in face_edges(b, f)? {
+            for wall in edge::faces(b, e, None)? {
+                if !there.contains(&wall) && !leans_within(lean(k, b, wall, up)?, depth, within) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The holes of `footprint`, a boss's region in its face's plane, that are bores running on into the
+/// part, told from a ring's by `face`, the regions of the part's own faces in that plane: inside a
+/// ring the face goes on, its outer loop through the ring's corners.
+#[must_use]
+pub fn bores_in(footprint: &Region2, face: &[Region2], tolerance: f64) -> Vec<Loop2> {
+    let corners =
+        |l: &Loop2| -> Vec<crate::math::Point2> { l.segs.iter().map(Seg2::start).collect() };
+    let goes_on = |hole: &Loop2| {
+        let rim = corners(hole);
+        face.iter().any(|r| {
+            corners(&r.outer)
+                .iter()
+                .any(|p| rim.iter().any(|q| (*p - *q).length() <= tolerance))
+        })
+    };
+    let bores = footprint.holes.iter().filter(|&h| !goes_on(h));
+    bores.cloned().collect()
+}
+
+/// The flat faces of `b` that lie in `frame`'s plane within `tolerance`.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn faces_in_plane(k: &Kernel, b: &mut Brep, frame: &Frame, tolerance: f64) -> Result<Vec<FaceId>> {
     let mut there = Vec::new();
     for f in b.face_list().to_vec() {
         let mut level = true;
@@ -578,7 +655,7 @@ pub fn regions_in_plane(
             there.push(f);
         }
     }
-    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+    Ok(there)
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward
@@ -2672,6 +2749,58 @@ pub fn plan_past_narrow_side(
     Ok(Some(plans))
 }
 
+/// Whether one of the convex `edges`, rounded by its radius of `radii` (one for all, or one each),
+/// takes whole a narrow wall beside it that holds more than a plain face's boundary: a boss stands
+/// on it, or a hole goes in. The wall is that of [`plan_past_narrow_side`].
+///
+/// # Errors
+/// The kernel's errors from the measures.
+pub fn boss_on_a_taken_wall(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+) -> Result<bool> {
+    let mut size = None;
+    for (i, &e) in edges.iter().enumerate() {
+        let Some(&r) = radii.get(if radii.len() == 1 { 0 } else { i }) else {
+            return Ok(false);
+        };
+        // (most parts have no such face: nothing is measured for them)
+        let mut holds = false;
+        for f in edge::faces(b, e, None)? {
+            holds |= crate::topology::face::p2::loops(b, f, false, None)?.len() > 1;
+        }
+        if !holds {
+            continue;
+        }
+        let size = match size {
+            Some(size) => size,
+            None => *size.insert(
+                calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+                    .size()
+                    .length(),
+            ),
+        };
+        let tolerance = (size * 1e-9).max(1e-9);
+        let Some(w) = straight_wedge(k, b, e, tolerance)?.filter(|w| !w.concave) else {
+            continue;
+        };
+        let Some(round) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+            continue;
+        };
+        let Some(ns) = straight_narrow_side(k, b, &w, round.reach, tolerance)? else {
+            continue;
+        };
+        let [first, second] = w.faces;
+        let wall = if ns.n == 0 { first } else { second };
+        if crate::topology::face::p2::loops(b, wall, false, None)?.len() > 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The far side of the flat face `f` of `w` (into it along `into`): its one edge other than
 /// `w`'s that is straight, parallel to `w`'s, at the greatest distance `width` in along `into`,
 /// spanning `w`'s edge along its line, and its wedge ([`straight_wedge`]). `None` where there
@@ -3004,6 +3133,8 @@ pub(crate) fn round_past_side(
         flush: closed(&[[-f_in[0] * h / rise, -f_in[1] * h / rise], behind_t0, t0]),
         into: f_in3,
         out: f_out3,
+        width,
+        closed: false,
     });
     // a point within the section: halfway from the arc's middle to the edge's corner
     let inside2 = [mid[0] * 0.5, mid[1] * 0.5];

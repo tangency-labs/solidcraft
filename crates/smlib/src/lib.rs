@@ -45,12 +45,14 @@ pub use ops::OverflowScope;
 pub use ops::PairedRiserScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::WallBossScope;
 pub use ops::chamfer_corner;
 pub use ops::chamfer_corner_scope;
 pub use ops::overflow;
 pub use ops::overflow_scope;
 pub use ops::paired_riser;
 pub use ops::paired_riser_scope;
+pub use ops::wall_boss_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]

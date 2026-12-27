@@ -467,6 +467,23 @@ pub struct BlendOptions {
     /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
     /// as before, and counted ([`square_wall_refusals`]).
     pub square_wall_runs: bool,
+    /// What a round that takes the whole wall of a low step does with a boss on that wall
+    /// ([`WallBoss::JoinedOrLoose`] unless asked).
+    pub wall_boss: WallBoss,
+}
+
+/// What becomes of a boss on a wall that a round wider than the wall takes whole
+/// (tangency-labs/solidcraft#40639).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WallBoss {
+    /// Its sides run on to the round, where they can; elsewhere it is left loose, a piece of its own.
+    #[default]
+    JoinedOrLoose,
+    /// Its sides run on to the round, or the blend is refused: a round beside it may not build with
+    /// the boss there.
+    Joined,
+    /// It is left loose.
+    Loose,
 }
 
 /// [`square_wall_refusals`].
@@ -4105,9 +4122,11 @@ fn blend_impl(
         || {
             or_with_trace_ends_closed(|| {
                 kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-                blend_impl_tried(
-                    body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-                )
+                joining_wall_bosses(body, order, (kind, edges, sizes), options, |options| {
+                    blend_impl_tried(
+                        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+                    )
+                })
             })
         },
         ends_the_work,
@@ -4117,6 +4136,75 @@ fn blend_impl(
     }
     op.end(&made);
     made
+}
+
+/// What `run` makes with `options`, where [`WallBoss::JoinedOrLoose`] is asked and a boss stands on a
+/// wall that a round of the blend takes whole ([`solidcore::blend::run_out::boss_on_a_taken_wall`]):
+/// the boss joined to the round, and where that is refused, or a round beside it is, left loose.
+/// The joined try takes no end-rim trim and asks for none ([`without_end_rim_trim`]), and the second
+/// try of [`then_at_end_rims`] makes none: there the boss is left loose at once.
+fn joining_wall_bosses(
+    body: &Body,
+    order: Option<&crate::Order>,
+    (kind, edges, sizes): (Blend, &[usize], &[f64]),
+    options: BlendOptions,
+    run: impl Fn(BlendOptions) -> Result<Blended>,
+) -> Result<Blended> {
+    let with = |wall_boss| {
+        run(BlendOptions {
+            wall_boss,
+            ..options
+        })
+    };
+    if kind != Blend::Round || options.wall_boss != WallBoss::JoinedOrLoose || options.paired_riser
+    {
+        return run(options);
+    }
+    if trimming_at_end_rims() {
+        return with(WallBoss::Loose);
+    }
+    match boss_on_a_taken_wall_in(body, order, edges, sizes) {
+        Ok(true) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        // (one that cannot be read is left as the round leaves it)
+        Ok(false) | Err(_) => return run(options),
+    }
+    match without_end_rim_trim(|| with(WallBoss::Joined)) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => with(WallBoss::Loose),
+        made => made,
+    }
+}
+
+/// Whether a boss stands on a wall, or a hole goes into it, that a round of one of the convex
+/// `edges` (indices in `order`) takes whole, each by its radius of `radii` (one for all, or one
+/// each): for an application that makes the rounds of a blend one after the other and asks each of
+/// them for the same [`WallBoss`]. False for edges that are not the body's.
+///
+/// # Errors
+/// The kernel's errors from the measures.
+pub fn boss_on_a_taken_wall(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    radii: &[f64],
+) -> Result<bool> {
+    boss_on_a_taken_wall_in(body, Some(order), edges, radii)
+}
+
+/// [`boss_on_a_taken_wall`], with no `order` in the body's own.
+fn boss_on_a_taken_wall_in(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radii: &[f64],
+) -> Result<bool> {
+    measure_body("boss_on_a_taken_wall", body, |k, b| {
+        let Some(picked) = asked_edges_on(b, order, edges) else {
+            return Ok(Ok(false));
+        };
+        solidcore::blend::run_out::boss_on_a_taken_wall(k, b, &picked, radii).map(Ok)
+    })?
 }
 
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
@@ -5246,6 +5334,24 @@ thread_local! {
     static END_RIMS: std::cell::Cell<EndRims> = const { std::cell::Cell::new(EndRims::Off) };
 }
 
+/// What [`END_RIMS`] was, put back when dropped.
+struct EndRimsBefore(EndRims);
+
+impl Drop for EndRimsBefore {
+    fn drop(&mut self) {
+        let before = self.0;
+        let _ = END_RIMS.try_with(|c| c.set(before));
+    }
+}
+
+/// `run` without the end-rim trim and without a second try for it ([`then_at_end_rims`]), and what
+/// it meets asks for none afterwards: for a first try whose refusal is followed by the blend as it
+/// is without that try, end-rim trim and all, so that the two never multiply.
+pub fn without_end_rim_trim<T>(run: impl FnOnce() -> T) -> T {
+    let _restore = EndRimsBefore(END_RIMS.with(|c| c.replace(EndRims::Watching(false))));
+    run()
+}
+
 /// `run` as it is without the end-rim trim; only where all of it is refused, and a rail left
 /// its face across a rim beside an end wall, `run` again with the trim. Where that does not
 /// build either, the first refusal stands. So the trim changes no blend that builds without it:
@@ -5259,17 +5365,10 @@ pub fn then_at_end_rims<T, E>(
     run: impl Fn() -> std::result::Result<T, E>,
     stops: impl Fn(&E) -> bool,
 ) -> std::result::Result<T, E> {
-    struct Restore(EndRims);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let before = self.0;
-            let _ = END_RIMS.try_with(|c| c.set(before));
-        }
-    }
     if END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
         return run();
     }
-    let _restore = Restore(EndRims::Off);
+    let _restore = EndRimsBefore(EndRims::Off);
     END_RIMS.with(|c| c.set(EndRims::Watching(false)));
     let refused = match run() {
         Err(e) if !stops(&e) => e,
@@ -5872,6 +5971,7 @@ fn blend_routes(
                 RunOutPlan::PastNarrowSide {
                     keep_edges: true,
                     rims: false,
+                    joins: false,
                 },
             )
         }) {
@@ -6608,6 +6708,7 @@ fn blend_routes(
                         RunOutPlan::PastNarrowSide {
                             keep_edges,
                             rims: true,
+                            joins: options.wall_boss == WallBoss::Joined,
                         },
                     )
                 }) {
@@ -11606,9 +11707,9 @@ fn blend_running_out(
                 RunOutKind::Chamfer => plan_chamfer_through_walls(k, b, &picked, each)?,
                 RunOutKind::Round => None,
             },
-            RunOutPlan::PastNarrowSide { keep_edges, rims } => {
-                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
-            }
+            RunOutPlan::PastNarrowSide {
+                keep_edges, rims, ..
+            } => plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?,
         };
         let Some(plans) = planned else {
             return Ok(Ok(None));
@@ -11623,6 +11724,7 @@ fn blend_running_out(
     // a piece loose: what stood on the floor of a pocket in the strip it takes off, say. One
     // through a wall leaves none loose either: a rim that nothing holds together would fall in two
     let through_walls = which == RunOutPlan::ChamferThroughWalls;
+    let joins = matches!(which, RunOutPlan::PastNarrowSide { joins: true, .. });
     let whole = if kind == RunOutKind::Chamfer
         && (through_walls || matches!(which, RunOutPlan::PastNarrowSide { .. }))
     {
@@ -11775,9 +11877,12 @@ fn blend_running_out(
             && !through_walls
             && which != RunOutPlan::PastOverlappingStrips
         {
-            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
+            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some(), joins) {
                 Ok(Some(standing)) => blended = standing,
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(
+                    e
+                    @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::BandFeatureLost { .. }),
+                ) => return Err(e),
                 Err(_) if whole.is_some() => return Ok(None),
                 Ok(None) | Err(_) => {}
             }
@@ -12344,6 +12449,9 @@ enum RunOutPlan {
         /// so a rim chamfer they build (before them, this plan is tried for straight edges
         /// alone) stays theirs.
         rims: bool,
+        /// A boss on the face the round takes whole is run on to it, or the round is refused
+        /// ([`WallBoss`]).
+        joins: bool,
     },
     /// After the executives refused: equal chamfers between flat faces whose ends are flat, cut
     /// as the half-space they take ([`solidcore::blend::run_out::plan_chamfer_cut`]).
@@ -12709,34 +12817,46 @@ fn pieces_between_ends(
 
 /// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
 /// standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids than `out`:
-/// a pin on the face within the band lost all the material under it and hung in the air. The
-/// part's material past each face that holds the band, over the band, is what stands there; its
+/// a pin on the face within the band lost all the material under it and hung in the air, and so did
+/// a boss on the wall of a low step rounded wider than the wall (tangency-labs/solidcraft#40639). The
+/// part's material past each of those faces, over the band, is what stands there; its
 /// faces in the face's plane are its footprints
 /// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
 /// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
-/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
-/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
+/// side wall a chamfer takes whole) comes loose all the same. What
+/// stands on the wall is kept whether `cut` came apart or not: a peg held by the floor as well lost
+/// its other foot. `None` where `cut` did not come apart and there is no such wall, nothing stands
+/// in the band, or no fewer pieces come loose than in `cut`; with
 /// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
 /// bridge's other foot holds it).
 ///
 /// # Errors
-/// The kernel's errors from the counts, the prisms, the booleans and the classification.
+/// [`Error::BandFeatureLost`] for a boss that leans on the wall of a low step the round takes whole;
+/// the kernel's errors from the counts, the prisms, the booleans and the classification.
 fn leaving_what_stands(
     out: &Body,
     cut: &Body,
     pieces: &[Body],
     p: &solidcore::blend::run_out::RunOut,
     keep_all: bool,
+    joins: bool,
 ) -> Result<Option<Body>> {
+    use solidcore::blend::run_out::{bores_in, regions_in_plane, stands_square};
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
     let loose = cut.solid_count()?;
-    if !keep_all && loose <= out.solid_count()? {
+    let apart = loose > out.solid_count()?;
+    // (what stands on a wall taken whole loses its foot there, whatever else holds it)
+    let on_the_wall = joins && p.closed_along_side();
+    if !keep_all && !apart && !on_the_wall {
         return Ok(None);
     }
     let mut kept = Vec::new();
     for f in p.band_faces() {
+        if (f.taken && !joins) || (!keep_all && !apart && !f.taken) {
+            continue;
+        }
         // the layer from the face's plane out, `near` to `far` in from the edge
         let past = |[near, far]: [f64; 2]| {
             let ring = [
@@ -12765,10 +12885,29 @@ fn leaving_what_stands(
         let Some(standing) = standing else {
             continue;
         };
-        let footprints = with_body("leaving_what_stands", &standing, |k, b| {
-            solidcore::blend::run_out::regions_in_plane(k, b, &f.frame, p.tolerance)
-                .map(Ok::<_, Error>)
+        let (mut footprints, square) = with_body("leaving_what_stands", &standing, |k, b| {
+            let there = regions_in_plane(k, b, &f.frame, p.tolerance)?;
+            let square = !f.taken || stands_square(k, b, &f.frame, p.reach, p.tolerance)?;
+            Ok(Ok::<_, Error>((there, square)))
         })??;
+        if let (false, Some(s)) = (square, footprints.iter().find_map(|r| r.outer.segs.first())) {
+            // (its walls are not carried on along their own lean yet)
+            let at = solidcore::prism::profile::to_world(&f.frame, s.start(), 0.0);
+            return Err(Error::BandFeatureLost {
+                kind: BandFeatureKind::Boss,
+                at: [at.x, at.y, at.z],
+            });
+        }
+        if f.taken && footprints.iter().any(|r| !r.holes.is_empty()) {
+            // a bore in the boss ends in the part where it did, not at the round
+            let face = with_body("leaving_what_stands", &out.copy()?, |k, b| {
+                regions_in_plane(k, b, &f.frame, p.tolerance).map(Ok::<_, Error>)
+            })??;
+            for footprint in &mut footprints {
+                let bores = bores_in(footprint, &face, p.tolerance);
+                footprint.holes.retain(|h| !bores.contains(h));
+            }
+        }
         // the layer first, so no side of what stands is left for its column's sides to meet
         if !footprints.is_empty() {
             kept.push(past(f.across)?);
@@ -12796,8 +12935,9 @@ fn leaving_what_stands(
         };
         result = less;
     }
-    // a piece nothing can hold still comes loose; what can stand stands beside it
-    Ok((keep_all || result.solid_count()? < loose).then_some(result))
+    // a piece nothing can hold comes loose all the same; what can stand stands beside it
+    let better = keep_all || !apart || result.solid_count()? < loose;
+    Ok(better.then_some(result))
 }
 
 /// A corner of a piece of `cut` that lies wholly within the chamfers' full bars `carriers`, for a
