@@ -444,6 +444,12 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     {
         return false;
     }
+    // Answered from a copy beside the window: acted out, it would run on the window thread once the
+    // pointer was there, and hold it until done (#33803).
+    let on_a_copy = app.apply_off_thread.is_some()
+        && !app.file_load_holds()
+        && app.file_picker.is_none()
+        && crate::control_job::answered_on_a_copy(&app.session, req, app.preferences.agent_off_thread);
     let (stops, off_thread_break_link): (VecDeque<_>, bool) = match method {
         "engine.execute" | "command" => {
             let Some(cmd) = params.get("command").or(params.get("id")).and_then(Value::as_str) else { return false };
@@ -471,9 +477,10 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         },
         _ => return false,
     };
-    if s.speed == Speed::Instant || off_thread_break_link {
-        // No animation: the command runs now (or on the off-thread Break Link worker, which is
-        // never replayed synchronously on the window thread); the pointer jumps to where it acted.
+    if s.speed == Speed::Instant || off_thread_break_link || on_a_copy {
+        // No animation: the command runs now (or on a worker, the off-thread Break Link's or a
+        // copy's, which is never replayed synchronously on the window thread); the pointer jumps
+        // to where it acted.
         if let Some((last, _, world)) = stops.back() {
             app.agent.pos = Some(*last);
             app.agent.anchor = *world;

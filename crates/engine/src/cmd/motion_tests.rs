@@ -2214,6 +2214,78 @@ fn an_animation_has_the_frames_and_the_size_asked_for() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33803: an animation cancelled while it draws stops at that frame and leaves nothing of its own:
+/// an earlier export at the same path stays whole, and a folder made for it goes again.
+#[test]
+fn a_cancelled_animation_stops_at_its_frame_and_leaves_earlier_files_alone() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let s = rail();
+    let dir = out_dir("cancelled");
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    for name in ["frame-0001.png", "frame-0009.png", "notes.txt"] {
+        std::fs::write(frames.join(name), name).unwrap();
+    }
+    for name in ["push.gif", "push.apng"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    let export = |path: &std::path::Path| {
+        let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+        let (stop, drawn) = (Arc::clone(&progress), Arc::new(AtomicUsize::new(0)));
+        let count = Arc::clone(&drawn);
+        let renderer = move |scene: &solidcraft_viewport::Scene, cam: &solidcraft_viewport::Camera, w: u32, h: u32| {
+            // Cancelled while the second of six frames is drawn.
+            if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                stop.cancel();
+            }
+            cpu(scene, cam, w, h)
+        };
+        let p = json!({"joint": "Rail", "from": 10, "to": 0, "path": path.to_string_lossy(), "samples": 6, "width": 16, "height": 16});
+        let r = solidcraft_doc::progress::watch(progress, || super::animation::export_with(&s, &p, Some(&renderer)));
+        assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{}: {r:?}", path.display());
+        assert_eq!(drawn.load(Ordering::Relaxed), 2, "{}: no frame is drawn after the cancel", path.display());
+    };
+    export(&frames);
+    export(&dir.join("new").join("folder"));
+    export(&dir.join("push.gif"));
+    export(&dir.join("push.apng"));
+    let names = |folder: &std::path::Path| {
+        let mut names: Vec<String> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&frames), ["frame-0001.png", "frame-0009.png", "notes.txt"]);
+    assert_eq!(names(&dir), ["frames", "push.apng", "push.gif"], "the new folder is gone again");
+    for file in [frames.join("frame-0001.png"), frames.join("frame-0009.png"), dir.join("push.gif"), dir.join("push.apng")] {
+        assert_eq!(std::fs::read(&file).unwrap(), file.file_name().unwrap().to_string_lossy().as_bytes(), "{}", file.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #33803: a frame whose name is a link out of the agent's folders is refused before any frame of
+/// the earlier export is replaced.
+#[cfg(unix)]
+#[test]
+fn a_refused_frame_name_replaces_no_earlier_frame() {
+    let s = rail();
+    let dir = out_dir("refused_frame");
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    std::fs::write(dir.join("outside.png"), "outside").unwrap();
+    std::fs::write(frames.join("frame-0001.png"), "earlier").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.png"), frames.join("frame-0002.png")).unwrap();
+    let p = json!({"joint": "Rail", "from": 10, "to": 0, "path": frames.to_string_lossy(), "samples": 2, "width": 16, "height": 16});
+    let e = solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([frames.clone()])), || {
+        super::animation::export_with(&s, &p, Some(&cpu)).unwrap_err().to_string()
+    });
+    assert!(e.contains("outside the folders this agent may use"), "{e}");
+    assert_eq!(std::fs::read(frames.join("frame-0001.png")).unwrap(), b"earlier");
+    assert_eq!(std::fs::read(dir.join("outside.png")).unwrap(), b"outside");
+    assert_eq!(std::fs::read_dir(&frames).unwrap().count(), 2, "no unfinished frames are left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A study whose joint can move nothing gives frames that are all one picture: the reply names the
 /// joint and why, as `motion.play` and `motion.export` do.
 #[test]
