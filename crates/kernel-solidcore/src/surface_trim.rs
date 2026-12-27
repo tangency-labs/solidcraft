@@ -1482,7 +1482,7 @@ fn left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3]
 }
 
 /// [`left_short`]'s notes.
-fn sides_left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut Vec<FurtherSide>) -> Result<Vec<String>> {
+fn sides_left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut [FurtherSide]) -> Result<Vec<String>> {
     let ([a, b], [now_a, now_b], within) = (bodies, now, near_reach(bodies));
     let [mut left_a, mut left_b] = sides_left(bodies, one, now)?;
     for left in [&mut left_a, &mut left_b] {
