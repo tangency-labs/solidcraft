@@ -1246,7 +1246,7 @@ mod tests {
         h.app.cam.target = Vec3::ZERO;
         (h.app.ui.auto_ortho_faces, h.app.ui.perspective) = (false, true);
         h.frames(3);
-        assert!(h.app.cam.fov > 0.0, "the view stays in perspective");
+        assert!(h.app.view_fov() > 0.0, "the view is in perspective");
         let (from, up) = (screen(&mut h, grabbed), screen(&mut h, Vec3::new(0.0, 60.0, 15.0)));
         press_and_move(&mut h, from, up);
         assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
