@@ -34,8 +34,8 @@ use super::interval::Ivl;
 use super::series::{v_add, v_scale, v_sub, Trunc, VSer, V3};
 use super::shared_profile::SharedProfile;
 use super::station::{
-    feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, span, surface_partials,
-    vec3, GnStation, Nurbs, StationOptions,
+    feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
+    GnStation, Nurbs, StationOptions,
 };
 use super::tay::{
     acos_clamped, gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells,
@@ -44,7 +44,6 @@ use super::tay::{
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionInput, SectionLimit};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::nurbs_enclosure::nurbs_partials_over_piece;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::{Counted, Kernel};
@@ -55,6 +54,7 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
 use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
@@ -3589,224 +3589,49 @@ fn merged_hermite_deviation_ivl(
     Ok(worst)
 }
 
-/// Outward-rounded Bernstein upper bound on `max |Δu|, max |Δv|` between the merged 2D UV Hermite
-/// span `[a, b]` and every original sub-span `r in a..b`, plus the enclosing UV box `[u_ivl, v_ivl]`
-/// of all control points on `[a, b]`.
-fn merged_uv_deviation_and_box_ivl(
+/// Whether the stored rail `rail_cps` lies within `budget` of `plane` at its stored UV trim
+/// `uv_cps`, all along: `S(u, v) = O + u s_u X + v s_v Y` is affine, so the difference of the two
+/// curves (cubics on the same knots) is the Bezier curve of the control points' differences, each
+/// enclosed in outward-rounded interval arithmetic, and is nowhere longer than the longest.
+fn rail_is_on_plane(
     k: &Kernel,
-    ss: &[f64],
-    p2: &[Vec3],
-    d2_out: &[Vec3],
-    d2_in: &[Vec3],
-    a: usize,
-    b: usize,
-) -> Result<Option<(f64, f64, [Ivl; 2])>> {
-    let (Some(&sa), Some(&sb), Some(&va), Some(&da), Some(&vb), Some(&db)) = (
-        ss.get(a),
-        ss.get(b),
-        p2.get(a),
-        d2_out.get(a),
-        p2.get(b),
-        d2_in.get(b),
-    ) else {
-        return Ok(None);
-    };
-    let va_i = V3::from_vec3(va);
-    let dv_ab = v_sub(V3::from_vec3(vb), va_i);
-    let da_i = V3::from_vec3(da);
-    let db_i = V3::from_vec3(db);
-    let three = Ivl::from(3.0);
-    let mut du_max = 0.0_f64;
-    let mut dv_max = 0.0_f64;
-    let mut u_lo = va.x;
-    let mut u_hi = va.x;
-    let mut v_lo = va.y;
-    let mut v_hi = va.y;
-    for r in a..b {
-        k.check_cancelled(OP_BUILD)?;
-        let (Some(&s0), Some(&s1), Some(&v0), Some(&do0), Some(&v1), Some(&di1)) = (
-            ss.get(r),
-            ss.get(r + 1),
-            p2.get(r),
-            d2_out.get(r),
-            p2.get(r + 1),
-            d2_in.get(r + 1),
-        ) else {
-            return Ok(None);
-        };
-        let (h0, hd0) = hermite_eval_and_deriv_shifted_ivl(sa, sb, dv_ab, da_i, db_i, s0);
-        let (h1, hd1) = hermite_eval_and_deriv_shifted_ivl(sa, sb, dv_ab, da_i, db_i, s1);
-        let h3 = (Ivl::from(s1) - Ivl::from(s0)) / three;
-        let v0i = v_sub(V3::from_vec3(v0), va_i);
-        let v1i = v_sub(V3::from_vec3(v1), va_i);
-        let do0i = V3::from_vec3(do0);
-        let di1i = V3::from_vec3(di1);
-        let hc = [
-            h0,
-            v_add(h0, v_scale(hd0, h3)),
-            v_sub(h1, v_scale(hd1, h3)),
-            h1,
-        ];
-        let gc = [
-            v0i,
-            v_add(v0i, v_scale(do0i, h3)),
-            v_sub(v1i, v_scale(di1i, h3)),
-            v1i,
-        ];
-        for (hp, gp) in hc.iter().zip(&gc) {
-            let d = v_sub(*hp, *gp);
-            let du = d.x.mag();
-            let dv = d.y.mag();
-            if !(du.is_finite() && dv.is_finite()) {
-                return Ok(None);
-            }
-            du_max = du_max.max(du);
-            dv_max = dv_max.max(dv);
-            for pt in [v_add(*hp, va_i), v_add(*gp, va_i)] {
-                if !(pt.x.is_finite() && pt.y.is_finite()) {
-                    return Ok(None);
-                }
-                u_lo = u_lo.min(pt.x.lo);
-                u_hi = u_hi.max(pt.x.hi);
-                v_lo = v_lo.min(pt.y.lo);
-                v_hi = v_hi.max(pt.y.hi);
-            }
-        }
-    }
-    Ok(Some((
-        du_max,
-        dv_max,
-        [Ivl { lo: u_lo, hi: u_hi }, Ivl { lo: v_lo, hi: v_hi }],
-    )))
-}
-
-/// Layer-5 certified check that the stored triple-knot Hermite `(r_full, u_full)` on `keep`
-/// matches `face` within `budget` in outward-rounded interval arithmetic:
-/// - On a [`SurfaceKind::Plane`], `S(u, v) = O + u s_u X + v s_v Y` is affine, so every Bezier
-///   control point difference `r_cp[j] - S(u_cp[j])` encloses `|new_rail(s) - S(new_uv(s))|`
-///   directly over the entire span.
-/// - On an exact-net NURBS surface (`BSpline`, `Sphere`, `Torus`, `SurfOfRevolution`,
-///   `SurfOfExtrusion`, `BallPatch`), encloses `|S_u|` and `|S_v|` over each merged span's UV
-///   box via [`nurbs_partials_over_piece`] and checks `dev3 + |S_u| * du + |S_v| * dv <= budget`.
-/// - Returns `Ok(false)` for any other surface kind or unenclosed box.
-fn collapsed_rail_matches_face_ivl(
-    k: &Kernel,
-    face: &Surface,
-    ss: &[f64],
-    keep: &[usize],
-    p3: &[Vec3],
-    d3_out: &[Vec3],
-    d3_in: &[Vec3],
-    p2: &[Vec3],
-    d2_out: &[Vec3],
-    d2_in: &[Vec3],
-    r_full: &[Vec3],
-    u_full: &[Vec3],
+    plane: &Plane,
+    rail_cps: &[Vec3],
+    uv_cps: &[Vec3],
     budget: f64,
 ) -> Result<bool> {
-    match face.kind() {
-        SurfaceKind::Plane(plane) => {
-            let pos = plane.position();
-            let o = V3::from_vec3(pos.origin());
-            let x = V3::from_vec3(pos.x_axis());
-            let y = V3::from_vec3(pos.y_axis());
-            let scale = plane.uv_scale();
-            let su = Ivl::from(scale.x);
-            let sv = Ivl::from(scale.y);
-            let dom = plane.step_uv_domain();
-            let oob = plane.is_out_of_bounds_enabled();
-            for (rcp, ucp) in r_full.iter().zip(u_full) {
-                k.check_cancelled(OP_BUILD)?;
-                if !oob && !dom.contains_point(Point2::new(ucp.x, ucp.y), 0.0) {
-                    return Ok(false);
-                }
-                let on_plane = v_add(
-                    o,
-                    v_add(
-                        v_scale(x, Ivl::from(ucp.x) * su),
-                        v_scale(y, Ivl::from(ucp.y) * sv),
-                    ),
-                );
-                let Some(gap) = norm_upper(v_sub(V3::from_vec3(*rcp), on_plane)) else {
-                    return Ok(false);
-                };
-                if !(gap.is_finite() && gap <= budget) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+    let pos = plane.position();
+    let o = V3::from_vec3(pos.origin());
+    let x = V3::from_vec3(pos.x_axis());
+    let y = V3::from_vec3(pos.y_axis());
+    let scale = plane.uv_scale();
+    let (su, sv) = (Ivl::from(scale.x), Ivl::from(scale.y));
+    let dom = plane.step_uv_domain();
+    let clamps = !plane.is_out_of_bounds_enabled();
+    for (r, w) in rail_cps.iter().zip(uv_cps) {
+        k.check_cancelled(OP_BUILD)?;
+        if clamps && !dom.contains_point(Point2::new(w.x, w.y), 0.0) {
+            return Ok(false);
         }
-        SurfaceKind::BSpline(_)
-        | SurfaceKind::BallPatch(_)
-        | SurfaceKind::Sphere(_)
-        | SurfaceKind::Torus(_)
-        | SurfaceKind::SurfOfRevolution(_)
-        | SurfaceKind::SurfOfExtrusion(_) => {
-            let Some(bs) = super::station::as_b_spline(k, face)? else {
-                return Ok(false);
-            };
-            let Ok(net) = Nurbs::of(&bs) else {
-                return Ok(false);
-            };
-            let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (
-                net.u.get(net.p),
-                net.u.get(net.nu),
-                net.v.get(net.q),
-                net.v.get(net.nv),
-            ) else {
-                return Ok(false);
-            };
-            for pair in keep.windows(2) {
-                let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
-                    return Ok(false);
-                };
-                if b == a + 1 {
-                    continue;
-                }
-                let dev3 = merged_hermite_deviation_ivl(k, ss, p3, d3_out, d3_in, a, b)?;
-                let Some((du, dv, [u_ivl, v_ivl])) =
-                    merged_uv_deviation_and_box_ivl(k, ss, p2, d2_out, d2_in, a, b)?
-                else {
-                    return Ok(false);
-                };
-                if !(u0 <= u_ivl.lo && u_ivl.hi <= u1 && v0 <= v_ivl.lo && v_ivl.hi <= v1) {
-                    return Ok(false);
-                }
-                let ku0 = span(&net.u, net.p, net.nu, u_ivl.lo);
-                let ku1 = span(&net.u, net.p, net.nu, u_ivl.hi);
-                let kv0 = span(&net.v, net.q, net.nv, v_ivl.lo);
-                let kv1 = span(&net.v, net.q, net.nv, v_ivl.hi);
-                if ku0 != ku1 || kv0 != kv1 {
-                    return Ok(false);
-                }
-                let Ok(partials) = nurbs_partials_over_piece(
-                    &net, ku0, kv0, u_ivl.lo, u_ivl.hi, v_ivl.lo, v_ivl.hi, 1,
-                ) else {
-                    return Ok(false);
-                };
-                let (Some(su), Some(sv)) =
-                    (norm_upper(partials.at(1, 0)), norm_upper(partials.at(0, 1)))
-                else {
-                    return Ok(false);
-                };
-                let total = (Ivl::from(dev3)
-                    + Ivl::from(su) * Ivl::from(du)
-                    + Ivl::from(sv) * Ivl::from(dv))
-                .hi;
-                if !(total.is_finite() && total <= budget) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        let on_plane = v_add(
+            o,
+            v_add(
+                v_scale(x, Ivl::from(w.x) * su),
+                v_scale(y, Ivl::from(w.y) * sv),
+            ),
+        );
+        let gap = norm_upper(v_sub(V3::from_vec3(*r), on_plane));
+        if !gap.is_some_and(|gap| gap.is_finite() && gap <= budget) {
+            return Ok(false);
         }
-        _ => Ok(false),
     }
+    Ok(true)
 }
 
 /// Maps a 2D UV point or derivative by `trim_metric_matrix` `[l0, l1, l2]` into approximate
 /// lengths on the face, matching `BSplineCurve::assert_valid` `Test #15` (`mapped_trim`) for
 /// span-spread selection; actual acceptance is certified in outward-rounded interval arithmetic
-/// via [`collapsed_rail_matches_face_ivl`].
+/// via [`rail_is_on_plane`].
 fn map_uv_metric(v: Vec3, metric: Option<[f64; 3]>) -> Vec3 {
     match metric {
         Some([l0, l1, l2]) => Vec3::new(l0 * v.x + l1 * v.y, l2 * v.y, 0.0),
@@ -3825,11 +3650,11 @@ fn map_uv_metric(v: Vec3, metric: Option<[f64; 3]>) -> Vec3 {
 /// 1. Neither `new_rail` nor `new_uv` has an internal pole (`Test #15`).
 /// 2. Every merged 3D Hermite span stays within `budget` (`tol - blend_bound`) of the original
 ///    certified rail in outward-rounded interval arithmetic ([`merged_hermite_deviation_ivl`]).
-/// 3. When `face` is present, [`collapsed_rail_matches_face_ivl`] certifies in outward-rounded
-///    interval arithmetic that `|new_rail(s) - S_face(new_uv(s))| <= budget` across every span.
+/// 3. The new rail lies within `budget` of `face` at the new UV trim ([`rail_is_on_plane`]).
 ///
-/// Does nothing when neither the 3D rail nor its UV trim has an internal pole, or when any
-/// certification check does not pass.
+/// Does nothing when neither the 3D rail nor its UV trim has an internal pole, when any
+/// certification check does not pass, or when `face` is not a plane: on any other surface the
+/// third bound is not the control points' alone, and the rail stays as it was built.
 fn collapse_sub_pole_rail_spans(
     k: &Kernel,
     ss: &[f64],
@@ -3840,6 +3665,9 @@ fn collapse_sub_pole_rail_spans(
     uv: &mut BSplineCurve,
     budget: f64,
 ) -> Result<()> {
+    let Some(SurfaceKind::Plane(plane)) = face.map(Surface::kind) else {
+        return Ok(());
+    };
     let pole_tol = ZONE_TOL_3D / 10.0;
     if stations.len() < 3
         || !(budget.is_finite() && budget > 0.0)
@@ -4003,13 +3831,8 @@ fn collapse_sub_pole_rail_spans(
     {
         return Ok(());
     }
-    if let Some(s_face) = face {
-        if !collapsed_rail_matches_face_ivl(
-            k, s_face, ss, &keep, &p3, &d3_out, &d3_in, &p2, &d2_out, &d2_in, &r_full, &u_full,
-            budget,
-        )? {
-            return Ok(());
-        }
+    if !rail_is_on_plane(k, plane, &r_full, &u_full, budget)? {
+        return Ok(());
     }
     *rail = new_rail;
     *uv = new_uv;
@@ -4870,8 +4693,7 @@ mod tests {
         let origin = 1.0e5_f64;
         let ss = [0.0, 0.5, 1.0];
         // Dyadic quartic amplitude 2^-10 shifted by 1e5 mm so `origin + amp * s^4` is exact in
-        // IEEE 754 f64 at every station; check both a station (s=0.5) and an interior point
-        // (s=0.25) where the two-span Hermite curve differs from the merged single-span cubic.
+        // IEEE 754 f64 at every station.
         let amp = 1.0 / 1024.0;
         let quartic_v: Vec<Vec3> = ss
             .iter()
@@ -4883,11 +4705,10 @@ mod tests {
             .collect();
         let bound = merged_hermite_deviation_ivl(&k, &ss, &quartic_v, &quartic_d, &quartic_d, 0, 2)
             .unwrap();
-        let true_mid_gap = amp * 0.5 * 0.5 * 0.5 * 0.5;
-        let true_quarter_gap = amp / 32.0;
+        let mid_gap = amp * 0.5 * 0.5 * 0.5 * 0.5;
         assert!(
-            bound >= true_mid_gap && bound >= true_quarter_gap && bound <= 1.0e-4,
-            "bound={bound:e} vs mid={true_mid_gap:e} quarter={true_quarter_gap:e}"
+            bound >= mid_gap && bound <= 1.0e-4,
+            "bound={bound:e} vs mid={mid_gap:e}"
         );
 
         // Exact cubic shifted by 1e5 mm: shifted interval evaluation keeps rounding below 1e-10.
@@ -4904,6 +4725,20 @@ mod tests {
         assert!(
             exact_bound < 1.0e-10,
             "far-from-origin cubic cancellation: {exact_bound:e}"
+        );
+
+        // The same cubic with its middle station's derivative off by 2^-10: the two spans meet
+        // the merged one at every station and part from it only between them, by
+        // `amp h t (1 - t)^2` in the span of length h = 1/2, at most 4/27 amp h; its Bezier points
+        // are off by amp h / 3.
+        let mut bent_d = cubic_d.clone();
+        bent_d[1].y += amp;
+        let between =
+            merged_hermite_deviation_ivl(&k, &ss, &cubic_v, &bent_d, &bent_d, 0, 2).unwrap();
+        let (least, most) = (4.0 / 27.0 * amp * 0.5, amp * 0.5 / 3.0);
+        assert!(
+            between >= least && between <= most + 1.0e-10,
+            "between stations: {between:e}, not in [{least:e}, {most:e}]"
         );
     }
 }
