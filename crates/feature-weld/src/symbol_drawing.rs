@@ -9,7 +9,11 @@
 //! `docs/weld-symbols.md` for clause references, supported combinations and layout limits.
 //! ISO intermittent clear spacing is derived from stored centre pitch, never confused
 //! with it; unsupported combinations return errors.
+//!
+//! The commands that take a symbol publish [`Weld`]'s own schema, so the doc comments on it and
+//! on the types in it are what their callers read.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
@@ -39,10 +43,11 @@ pub enum Side {
     Other,
 }
 
-/// The elementary shapes supported here. Preparation angles and root openings are later work.
-/// A groove welded from both sides (double V, double bevel) is its single shape on each side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The elementary shapes supported here. A groove welded from both sides (double V, double bevel)
+/// is its single shape on each side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "SymbolKind")]
 pub enum Kind {
     Fillet,
     SquareButt,
@@ -157,22 +162,20 @@ impl Kind {
 }
 
 /// A dimension's meaning is retained when changing the rendering convention.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "mm", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "SymbolSize")]
 pub enum Size {
+    /// A fillet's leg.
     Leg(f64),
+    /// A fillet's throat.
     Throat(f64),
-    /// ISO deep penetration needs both the total and nominal throat dimensions.
-    DeepPenetrationThroat {
-        total_mm: f64,
-        nominal_mm: f64,
-    },
+    /// A fillet's: ISO deep penetration needs both the total and nominal throat dimensions.
+    DeepPenetrationThroat { total_mm: f64, nominal_mm: f64 },
+    /// A groove weld's penetration depth.
     ButtPenetration(f64),
     /// A fillet's two legs where they differ: the leg on the first member, then the other.
-    UnequalLegs {
-        first_mm: f64,
-        second_mm: f64,
-    },
+    UnequalLegs { first_mm: f64, second_mm: f64 },
     /// The one plain size of an edge, plug, spot, seam, stud or surfacing weld.
     Nominal(f64),
 }
@@ -198,7 +201,7 @@ impl Size {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Contour {
     /// Straight-face mark: ISO flush; AWS flat for fillets, flush for grooves.
@@ -211,9 +214,10 @@ pub enum Contour {
     ToesBlended,
 }
 
-/// Centre-to-centre pitch, never the clear gap between elements. Supports single-sided
-/// intermittent fillets or matching two-sided chain fillets, never a staggered arrangement.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// Centre-to-centre pitch, never the clear gap between elements. A weld laid in lengths needs a
+/// `length_mm` shorter than the pitch; spots in series are a count and a pitch, with no length. On
+/// both sides the two match (chain), never a staggered arrangement.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
     /// Number of elements when specified. An omitted ISO count covers the joint length.
@@ -222,8 +226,10 @@ pub struct Intermittent {
     pub pitch_mm: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The weld on one side of the joint, its dimensions in mm.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "SymbolSide")]
 pub struct WeldSide {
     pub kind: Kind,
     pub size: Option<Size>,
@@ -295,10 +301,12 @@ impl WeldSide {
     }
 }
 
+/// A welding symbol's content, independent of bead geometry.
 /// No model, source path or sheet attachment is needed for an ordinary manual note.
 /// With neither elementary symbol, a non-empty tail gives the details elsewhere.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "WeldSymbol")]
 pub struct Weld {
     pub arrow_side: Option<WeldSide>,
     pub other_side: Option<WeldSide>,

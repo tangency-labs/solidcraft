@@ -199,6 +199,93 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
+    /// The schemas `engine.describe` publishes for the commands that take a weld symbol accept every
+    /// symbol `weld.create` reads (each kind with the size it takes, each contour, a groove's gap
+    /// and angle) and refuse what it refuses.
+    #[test]
+    fn published_weld_symbol_schemas_take_every_symbol_the_commands_read() {
+        /// `conforms` reads neither `oneOf` nor `const`: the same schema in the words it reads.
+        fn plain(node: &serde_json::Value) -> serde_json::Value {
+            use serde_json::Value;
+            match node {
+                Value::Object(o) => Value::Object(
+                    o.iter()
+                        .map(|(k, v)| match k.as_str() {
+                            "oneOf" => ("anyOf".to_string(), plain(v)),
+                            "const" => ("enum".to_string(), json!([v])),
+                            _ => (k.clone(), plain(v)),
+                        })
+                        .collect(),
+                ),
+                Value::Array(a) => Value::Array(a.iter().map(plain).collect()),
+                _ => node.clone(),
+            }
+        }
+        let mut s = Session::default();
+        let mut published = |id: &str| plain(&s.execute("engine.describe", &json!({"command":id})).unwrap()["input"]);
+        let schemas = [published("weld.create"), published("drawing.manual_weld.add"), published("drawing.manual_weld.edit")];
+        let s = Session::default();
+        let edge = json!({"edge":{"body":"Box","index":0}});
+        let id = solidcraft_doc::ids::encode(1);
+        // [the published schemas take the symbol, weld.create reads it]
+        let taken = |symbol: &serde_json::Value| {
+            let create = json!({"weld_type":"fillet","symbol":symbol});
+            let calls = [create.clone(), json!({"view":id,"controls":edge,"at":[0, 0],"weld":symbol}), json!({"weld":id,"set":{"weld":symbol}})];
+            let by_schema: Vec<bool> = schemas.iter().zip(&calls).map(|(schema, call)| conforms(schema, schema, call)).collect();
+            (by_schema, crate::cmd::weld::settings_of(&s, &create).is_ok())
+        };
+        let on_arrow_side = |side: serde_json::Value| json!({"arrow_side":side,"other_side":null,"all_round":false,"field":false,"tail":null});
+        let depth = json!({"kind":"butt_penetration","mm":4});
+        let size = json!({"kind":"nominal","mm":8});
+        let kinds = [
+            ("fillet", json!({"kind":"unequal_legs","mm":{"first_mm":5,"second_mm":8}})),
+            ("square_butt", depth.clone()),
+            ("single_v_butt", depth.clone()),
+            ("single_bevel_butt", depth.clone()),
+            ("v_broad_root_butt", depth.clone()),
+            ("bevel_broad_root_butt", depth.clone()),
+            ("single_u_butt", depth.clone()),
+            ("single_j_butt", depth.clone()),
+            ("flare_v_butt", depth.clone()),
+            ("flare_bevel_butt", depth.clone()),
+            ("edge", size.clone()),
+            ("plug", size.clone()),
+            ("spot", size.clone()),
+            ("resistance_spot", size.clone()),
+            ("seam", size.clone()),
+            ("resistance_seam", size.clone()),
+            ("stake", size.clone()),
+            ("stud", size.clone()),
+            ("surfacing", size),
+            ("backing_run", json!(null)),
+            ("backing_strip", json!(null)),
+        ];
+        let mut sides: Vec<_> = kinds.iter().map(|(kind, size)| json!({"kind":kind,"size":size})).collect();
+        for size in [
+            json!({"kind":"leg","mm":5}),
+            json!({"kind":"throat","mm":3.5}),
+            json!({"kind":"deep_penetration_throat","mm":{"total_mm":7,"nominal_mm":5}}),
+        ] {
+            sides.push(json!({"kind":"fillet","size":size,"length_mm":20,"intermittent":{"count":3,"pitch_mm":50}}));
+        }
+        for contour in ["flush", "convex", "concave", "toes_blended"] {
+            sides.push(json!({"kind":"fillet","contour":contour}));
+        }
+        sides.push(json!({"kind":"single_v_butt","size":depth,"gap_mm":2,"angle_deg":60}));
+        for side in sides {
+            assert_eq!(taken(&on_arrow_side(side.clone())), (vec![true; 3], true), "{side}");
+        }
+        for side in [
+            json!({"kind":"scarf"}),
+            json!({"kind":"fillet","size":{"kind":"width","mm":5}}),
+            json!({"kind":"fillet","size":{"kind":"unequal_legs","mm":{"first_mm":5}}}),
+            json!({"kind":"fillet","size":{"kind":"unequal_legs","mm":{"first_mm":5,"second_mm":8,"third_mm":9}}}),
+            json!({"kind":"fillet","contour":"flat"}),
+            json!({"kind":"single_v_butt","gap":2}),
+        ] {
+            assert_eq!(taken(&on_arrow_side(side.clone())), (vec![false; 3], false), "{side}");
+        }
+    }
     /// W42 (#24180): the design's weld standard is set, read, kept when set again (no undo step),
     /// rewrites every existing weld when set or changed, taken by a new weld that names none and
     /// refused for one that names another, cleared only in a design with no welds, saved only when
@@ -1593,7 +1680,6 @@ pub struct WeldCreateParams {
     pub overlap: Option<LengthExpr>,
     /// Welding symbol built from the settings; validated using the geometry record's rules.
     #[serde(default)]
-    #[schemars(with = "Option<SymbolSchema>")]
     pub symbol: Option<solidcraft_feature_weld::symbol_drawing::Weld>,
     /// How its symbol looks in the 3D view; a part left out takes the design's default.
     #[serde(default)]
@@ -1781,54 +1867,6 @@ pub struct WeldPickSource {
     /// The originating program or data set, as the user names it; never a file's path.
     #[serde(default)]
     pub system: Option<String>,
-}
-
-/// Optional manufacturing symbol, independent of bead geometry.
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct SymbolSchema {
-    pub arrow_side: Option<SymbolSide>,
-    pub other_side: Option<SymbolSide>,
-    pub all_round: bool,
-    pub field: bool,
-    pub tail: Option<String>,
-}
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct SymbolSide {
-    pub kind: SymbolKind,
-    pub size: Option<SymbolSize>,
-    pub length_mm: Option<f64>,
-    pub intermittent: Option<Intermittent>,
-    pub contour: Option<Contour>,
-}
-#[derive(JsonSchema)]
-#[schemars(rename_all = "snake_case")]
-pub enum SymbolKind {
-    Fillet,
-    SquareButt,
-    SingleVButt,
-}
-#[derive(JsonSchema)]
-#[schemars(tag = "kind", content = "mm", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SymbolSize {
-    Leg(f64),
-    Throat(f64),
-    DeepPenetrationThroat { total_mm: f64, nominal_mm: f64 },
-    ButtPenetration(f64),
-}
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct Intermittent {
-    pub count: Option<u16>,
-    pub pitch_mm: f64,
-}
-#[derive(JsonSchema)]
-#[schemars(rename_all = "snake_case")]
-pub enum Contour {
-    Flush,
-    Convex,
-    Concave,
 }
 
 /// Identity assigned to the new weld graphic.

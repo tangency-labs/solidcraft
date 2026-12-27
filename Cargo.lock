@@ -7176,6 +7176,7 @@ version = "0.75.0"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "schemars",
  "serde",
  "serde_json",
  "solidcraft-feature-sheet-metal",
