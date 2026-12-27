@@ -284,6 +284,8 @@ fn a_linked_assembly_comes_in_as_a_subassembly_and_its_parts_count_in_the_bill_o
 
 #[test]
 fn update_links_follows_the_parts_a_linked_assembly_gains_moves_renames_and_loses() {
+    // The evaluation count below rests on this test's READS cache entry, which other tests clear (#37675).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("update");
     let unit = save_unit(&dir);
     let mut s = Session::default();
