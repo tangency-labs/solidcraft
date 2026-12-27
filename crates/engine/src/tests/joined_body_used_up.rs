@@ -200,6 +200,96 @@ fn a_part_stays_when_a_loose_one_it_stands_on_is_used_up() {
     }
 }
 
+/// `Base` and `Arm` as loose parts, `Arm` drawn at `corner`, with its underside, side a of the joint `Hold`, on the
+/// top of `Base`. Nothing is grounded: the solve keeps `Arm`, and moves `Base` to it.
+fn loose_arm_on_base(corner: [i32; 3]) -> Session {
+    let mut s = Session::default();
+    let part = |name| ("component.create", json!({"name": name, "activate": true, "grounded": false}));
+    let root = || ("component.activate", json!({"component": 0}));
+    let [x, y, z] = corner;
+    let steps = [
+        block("Frame", [0, 0, 0], [60, 60, 10]),
+        part("Base"),
+        block("Base", [0, 100, 0], [30, 30, 10]),
+        root(),
+        part("Arm"),
+        block("Arm", corner, [20, 20, 10]),
+        root(),
+        (
+            "joint.create",
+            json!({"type": "rigid", "name": "Hold", "a": {"occurrence": "Arm:1", "face": [x + 10, y + 10, z]}, "b": {"occurrence": "Base:1", "face": [15, 115, 10]}}),
+        ),
+    ];
+    for (command, params) in steps {
+        run(&mut s, command, params);
+    }
+    s
+}
+
+/// The lowest and highest z of `Base`, and how many joints are in error.
+fn base_heights(s: &mut Session) -> ([f64; 2], usize) {
+    let base = extent(s, "Base");
+    ([base[2], base[5]], joint_errors(s).len())
+}
+
+fn set_height(s: &mut Session, height: i32) {
+    run(s, "timeline.edit", json!({"feature": "Base box", "set": {"height": height}}));
+}
+
+/// The part that a solve with nothing grounded keeps still can't be moved by its joint, so it keeps the joint
+/// when it is used up, as a grounded one does: the other part still follows.
+#[test]
+fn the_part_a_solve_keeps_still_keeps_its_joint_when_it_is_used_up() {
+    for (corner, want) in [([5, 105, 10], FRAME_AND_ARM), ([100, 0, 0], [0.0, 0.0, 0.0, 120.0, 60.0, 10.0])] {
+        let mut s = loose_arm_on_base(corner);
+        let bottom = f64::from(corner[2]);
+        combine(&mut s, "Arm", "join", false);
+        for height in [10, 14, 8] {
+            set_height(&mut s, height);
+            assert_eq!(base_heights(&mut s), ([bottom - f64::from(height), bottom], 0), "Arm at {corner:?}, {height} mm high");
+        }
+        stays(&mut s, want, &format!("Arm kept at {corner:?}"));
+        assert_eq!(base_heights(&mut s), ([bottom - 8.0, bottom], 0), "Arm at {corner:?}, after the edits");
+    }
+}
+
+/// Which part is kept changes with what is grounded and which joints there are. The joint finds its face while the
+/// used-up part is the one kept, and no part moves for losing it.
+#[test]
+fn a_used_up_part_keeps_its_joint_only_while_it_is_the_one_kept() {
+    let mut s = loose_arm_on_base([5, 105, 10]);
+    combine(&mut s, "Arm", "join", false);
+    let mut check = |command: &str, params: Value, want: ([f64; 2], usize)| {
+        run(&mut s, command, params.clone());
+        for computed in [false, true] {
+            if computed {
+                // Not between an undo and its redo.
+                if command == "edit.undo" {
+                    break;
+                }
+                run(&mut s, "timeline.compute_all", json!({}));
+            }
+            assert_eq!((base_heights(&mut s), extent(&s, "Frame")), (want, FRAME_AND_ARM), "{command} {params}, computed: {computed}");
+        }
+    };
+    let height = |height: i32| json!({"feature": "Base box", "set": {"height": height}});
+    let ground = |part: &str, grounded: bool| json!({"occurrence": part, "grounded": grounded});
+    let hold = |suppressed: bool| json!({"joint": "Hold", "suppressed": suppressed});
+    check("timeline.edit", height(14), ([-4.0, 10.0], 0));
+    // `Base` is the one kept now, and `Arm` loses its face.
+    check("occurrence.ground", ground("Base:1", true), ([-4.0, 10.0], 1));
+    check("timeline.edit", height(12), ([-4.0, 8.0], 1));
+    check("occurrence.ground", ground("Base:1", false), ([-2.0, 10.0], 0));
+    check("occurrence.ground", ground("Arm:1", true), ([-2.0, 10.0], 0));
+    check("occurrence.ground", ground("Arm:1", false), ([-2.0, 10.0], 0));
+    check("joint.edit", hold(true), ([-2.0, 10.0], 0));
+    check("timeline.edit", height(14), ([-2.0, 12.0], 0));
+    check("joint.edit", hold(false), ([-4.0, 10.0], 0));
+    check("timeline.edit", height(13), ([-3.0, 10.0], 0));
+    check("edit.undo", json!({}), ([-4.0, 10.0], 0));
+    check("edit.redo", json!({}), ([-3.0, 10.0], 0));
+}
+
 /// A part that was drawn where the joint holds it. The result has only a piece of its face, with another centre:
 /// found there, the part went back and forth by less and less, 5 mm at first.
 #[test]
