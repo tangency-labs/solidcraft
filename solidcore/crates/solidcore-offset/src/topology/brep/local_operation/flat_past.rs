@@ -1958,8 +1958,28 @@ impl WallEnd {
     }
 }
 
+/// Whether the edge `e` of the `wall` ends where the wall meets the `deck`.
+fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    for other in face4::edges(b, wall, None, false, None)? {
+        let across = edge::faces(b, other, None)?;
+        if across.iter().any(|g| *g != wall && deck.faces.contains(g)) {
+            let (v, w) = edge::start_end_vertices(b, other)?;
+            if [v, w]
+                .iter()
+                .flatten()
+                .any(|v| [start, end].contains(&Some(*v)))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The walls that end at the `deck` on the way up, or at a face that leans over them on the way
-/// there. At a floor or a chamfer beside the deck a wall has ended in the open.
+/// there. At a floor beside the deck a wall has ended in the open, and so has one round the corner
+/// from a side that leans back.
 ///
 /// From face to face, but not past a face beside the moved ones, which the cells know.
 fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Hidden>> {
@@ -1969,8 +1989,9 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
         let up = outward(k, b, g)?.map(|(_, n)| n.dot(m.n));
         let between = !deck.faces.contains(&g);
         let roof = between && up.is_some_and(|up| up < -1e-9);
-        // (at a floor or a chamfer a wall below it has ended, and there is the void over it)
-        let over = between && up.is_some_and(|up| up > 1e-9);
+        // (at a floor a wall below it has ended, and there is the void over it)
+        let floor = between && up.is_some_and(|up| up >= 1.0 - 1e-9);
+        let leans_back = between && up.is_some_and(|up| up > 1e-9);
         for e in face4::edges(b, g, None, false, None)? {
             for h in edge::faces(b, e, None)? {
                 if h == g || m.picked.contains(&h) {
@@ -1995,7 +2016,9 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
                     // (over a sharp edge a post goes on: the face there is one of its own sides)
                     deck.faces.contains(&h) && (beside || convex(k, b, e)?)
                 };
-                let ended = over && convex(k, b, e)?;
+                // (at a side that leans back only a wall round the corner has: a chamfer along the
+                // deck is cut off the edge of the wall that goes on behind the deck)
+                let ended = floor || leans_back && convex(k, b, e)? && ends_at(b, h, e, deck)?;
                 if flat || own || ended || edge_inward(k, b, e, h)?.dot(m.n) >= -1e-9 {
                     continue;
                 }

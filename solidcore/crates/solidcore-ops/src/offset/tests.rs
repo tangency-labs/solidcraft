@@ -26828,8 +26828,11 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// Moved out past both holes, the top comes back over the first one with the wall as it is beside
 /// the hole. The wall ends at an edge there, and does not come back past it: on a step at the
 /// step's floor, on a keyed groove at the groove's upper flank. In a pocket whose slanted end runs
-/// below its floor, the floor ends at the slanted end, and what comes free is behind it. Each was
-/// refused, though the general move builds it.
+/// below its floor, the floor ends at the slanted end, and what comes free is behind it. Under a
+/// side that leans back, the walls round the corner end at that side in the open. A hole and a
+/// slot under it, over a pocket's leaning end, are one hole. Each was refused, though the general
+/// move builds it. A chamfer along the hole is cut off the wall's own edge and does not tell where
+/// the wall ends: that move is refused, or right.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -26880,15 +26883,53 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let b = cut(b, y_cylinder(10.48855365, 9.7032191, 1.4365));
         cut(b, x_cylinder(-5.0, 17.5, 9.42759, 1.0, 12.0))
     };
+    let side = |plate: Body| {
+        let b = cut(
+            plate,
+            turned([30.0, -5.0, -20.0], [10.0, 30.0, 60.0], [30.0, 10.0], -20.0),
+        );
+        let b = cut(b, y_cylinder(29.5065948, 9.5716792, 1.818));
+        cut(b, x_cylinder(-5.0, 17.5, 9.6, 1.0, 12.0))
+    };
+    let slot = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([13.5, 5.0, 4.0], [6.5, 10.0, 60.0]).unwrap(),
+        );
+        let b = cut(
+            b,
+            turned([10.0, 5.0, 4.0], [6.0, 10.0, 60.0], [10.0, 10.0], 3.0),
+        );
+        let b = cut(b, y_cylinder(10.44498172, 9.52577959, 1.7301));
+        let b = cut(b, y_cylinder(10.44498172, 8.52577959, 1.7301));
+        let low = [8.71488172, -5.0, 8.52577959];
+        let b = cut(b, make_box(low, [3.4602, 30.0, 1.0]).unwrap());
+        cut(b, x_cylinder(-5.0, 17.5, 9.544995, 1.0, 9.0))
+    };
+    let chamfer = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap(),
+        );
+        let b = cut(b, y_cylinder(9.5370474, 9.09639037, 1.4201));
+        let (z, half) = (7.753870761147586, 0.12327);
+        let low = [10.0 - half, 5.0, z - half];
+        let size = [2.0 * half, 10.0, 2.0 * half];
+        let b = cut(b, turned(low, size, [10.0, z], 45.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.208125, 1.0, 9.0))
+    };
     type Cuts<'a> = &'a dyn Fn(Body) -> Body;
-    let cases: [(&str, Cuts<'_>, f64); 3] = [
-        ("a step", &step, 2.3646),
-        ("a keyed groove", &groove, 1.1885),
-        ("a pocket", &pocket, 0.9502),
+    let cases: [(&str, Cuts<'_>, f64, f64); 6] = [
+        ("a step", &step, 30.0, 2.3646),
+        ("a keyed groove", &groove, 30.0, 1.1885),
+        ("a pocket", &pocket, 30.0, 0.9502),
+        ("a side leaning back", &side, 34.0, 1.3757),
+        ("a slot", &slot, 30.0, 1.2111),
+        ("a chamfer", &chamfer, 30.0, 0.4625),
     ];
     let mut wrong = Vec::new();
-    for (name, cuts, d) in cases {
-        let plate = |height: f64| cuts(make_box([0.0; 3], [30.0, 20.0, height]).unwrap());
+    for (name, cuts, length, d) in cases {
+        let plate = |height: f64| cuts(make_box([0.0; 3], [length, 20.0, height]).unwrap());
         let want = volume(&plate(10.0 + d));
         let b = plate(10.0);
         let o = order(&b);
@@ -26904,6 +26945,9 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
                 .collect()
         };
         let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
+        if moved.is_err() && name == "a chamfer" {
+            continue;
+        }
         if moved.is_err()
             || rel(volume(&b), want) > 1e-9
             || !b.check(crate::CheckLevel::All).unwrap().is_valid()
