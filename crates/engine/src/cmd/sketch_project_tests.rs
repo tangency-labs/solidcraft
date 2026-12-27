@@ -11096,8 +11096,8 @@ fn a_label_or_a_new_fit_point_does_not_change_a_refined_projection_on_reopening(
 }
 
 /// The sketch `name` as evaluated.
-fn shown<'a>(s: &'a Session, name: &str) -> &'a solidcraft_sketch::Sketch {
-    &s.model.state().sketches.iter().find(|k| k.name == name).unwrap_or_else(|| panic!("no {name}")).sketch
+fn shown(s: &Session, name: &str) -> solidcraft_sketch::Sketch {
+    s.model.state().sketches.iter().find(|k| k.name == name).unwrap_or_else(|| panic!("no {name}")).sketch.clone()
 }
 
 /// Edits spline `s1` of the sketch `name` with one command.
