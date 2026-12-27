@@ -770,6 +770,14 @@ Still on the intersection tolerance:
   Where the curve/edge classifier lacks a separation proof, a curve that stays within the
   sum of the two zone tolerances can be classified along the edge. For a rectangular groove
   this still puts the groove's floor on the edge of the block and loses the groove.
+  One case is off it (`crossing_of_a_short_line`): where both are lines, the curve is no
+  longer than twice that sum, and one of its ends is on the edge by the coincidence rule and
+  the other is past it, the curve may cross the edge at their closest approach. Each curve of
+  a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
+  operation reads it so only on a second try, after the first failed or its result did not
+  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
+  smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
   `topology_intersector/p2.rs`), the two vertices of a pair that a proto vertex relates
   (`find_or_create_proto_vertex_crossing`, `proto_topology/p3.rs`) and the combine radius of
@@ -860,6 +868,18 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+Two straight edges that cross within the coincidence rule of each other touch at one point.
+Each also crosses the two faces beside the other, a little way along itself, and the face pairs'
+curves run between those crossings: all of it is at one proto vertex, by the regions above.
+`resolve_edge_touch` (`proto_topology/p2.rs`) makes that proto vertex one definition, edge against
+edge, and drops the curves, when it holds nothing else, each face crossed is one of the other
+edge's, and each curve lies within the sum of the two tolerances of the touch. Imprinted apart and
+glued together again, the four crossings of two boxes' edges 7e-6 to 1e-5 deep left a record no
+reader took, or one box alone, by how the scene was turned. Past the tolerance the edges cross: the
+four points are at two proto vertices, and the four curves between them are one proto edge's
+definitions. Each runs the way its ends lie at the two (`runs_against`): two of them stand at an
+obtuse angle, and by their tangents, upstream's test, one was joined end for end.
 
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
@@ -978,6 +998,20 @@ generator at every ball, some 40 ms for a pipe crossing a plane, so every other 
 sweep without one, as upstream. At 1.5e-5 the cut is still refused, by name: the intersection
 loop is left open across the cut (`LoopLeftOpen`).
 
+A strip no wider than the band is the plain case, a wall that crosses the seamed face steeply. The
+curve L1 is then on the seam as any curve within the band of an edge is on that edge, and
+`read_runs_on_seams` (`topology_intersector/seam_run.rs`) reads it there before a proto vertex is
+made. Read inside the face, as a seam's own reach has it past 1e-5, L1 stayed a second edge between
+the seam's two points. A curve that crosses the strip from the seam to L1's end lies in that one
+contact, so it is no edge: an interval of a curve all of which is proved within one tolerance of
+the segment across the strip is dropped. A groove revolved to end 1.1e-5 to 2e-5 past a rod's seam
+had both faults: the arcs of its floor and ceiling gave an edge from the contact to itself, and the
+cut was refused or lost part of the rod (`solidcore-ops` `boolean.rs`,
+`a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans`). The edge the two
+operands then share keeps the wall's own curve, up to the band beyond the seam. The check that an
+edge's inside lies in the surface reads the side of a seam from the edge use's trim, not from where
+that curve drops, a period away (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`).
+
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
 are proved one curve: every point of each within the sum of their tolerances (the larger of the
@@ -1069,6 +1103,14 @@ intersection's curve, which can lie on the far side of the seam from the face, s
 put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The run was proved within
 the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the
 proved gap as its tolerance where its own is smaller.
+
+Where a seam ends on a vertex of the face, the check asks whether it runs on inside the face, from
+the turn between the directions the face's two edges leave the vertex in. The two edges of a
+crescent's tip leave in one direction, so that turn is nothing or everything by its last digits. One
+that comes out as everything is checked a little way along the edges, where they have parted
+(`cusp_is_sliver`, `intersect/curve_class/p4.rs`): joining or cutting two rings, one touching the
+other's seam, was refused with "Face crosses Seam" at some positions and not at others
+(tangency-labs/solidcraft#41230).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
@@ -1262,8 +1304,10 @@ What the port does today:
   arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
   on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
   tolerance each band takes the class of the point a hundred intersection tolerances off its
-  middle, away from the other band. There is no lower bound: the circles are imprinted below the
-  contact tolerance too.
+  middle, away from the other band: the region the other band's face bounds on that side, read
+  from the face itself. (A ray cast from that point can pass a thin band within its edges'
+  tolerance and meet nothing, and took a point inside a ring for one outside.) There is no lower
+  bound: the circles are imprinted below the contact tolerance too.
   The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
   two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
   ball centred on it, and two tori. Each circle meridian passes through both of the circles'

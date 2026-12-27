@@ -1339,7 +1339,7 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
@@ -1419,7 +1419,7 @@ fn takes_visible_only(name: &str) -> bool {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
-    let has_pmi = app.session.doc.annotations.has_pmi();
+    let has_pmi = app.session.doc.has_pmi();
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
@@ -4200,6 +4200,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
