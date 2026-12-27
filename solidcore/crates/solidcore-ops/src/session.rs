@@ -512,56 +512,51 @@ fn settled<T>(
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt` with this thread's readings, and once more where its answer does not stand
-/// (`stands`) and a short line that leaves an edge was taken as running along it: then with every
-/// such line crossing its edge ([`ContactReadings::crossing_short_lines`],
-/// tangency-labs/solidcraft#29806). Two boxes whose edges cross just past the tolerance may need
-/// it. The second answer is returned only where it stands, and else the first, with its failure's
-/// words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the attempt of
-/// [`settling_contacts`]: each reading of the contacts is then tried both ways.
+/// Runs `attempt` with this thread's readings, and where its answer does not stand (`stands`) once
+/// more for each doubt the operation noted, each of these tries with the readings of the first but
+/// for that doubt, never two together:
 ///
-/// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
+/// - a short line that leaves an edge was taken as running along it: then with every such line
+///   crossing its edge ([`ContactReadings::crossing_short_lines`], tangency-labs/solidcraft#29806).
+///   Two boxes whose edges cross just past the tolerance may need it.
+/// - an end of a crossing curve was moved onto a node beside it: then with such ends left where they
+///   were traced ([`ContactReadings::leaving_near_ends`], tangency-labs/solidcraft#42249). Not in a
+///   later try of the operation ([`trying_again`]).
+///
+/// The first of their answers that stands is returned, and where none does the first try's, with
+/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the
+/// attempt of [`settling_contacts`]: each reading of the contacts is then tried so.
+///
+/// `stands` is asked only where there was such a doubt. It is to be `true` for stopped work, which
 /// is then passed on and not tried again.
-pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_doubts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let readings = CONTACTS.with(|c| c.borrow().clone());
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
-    let first = reading_contacts(readings.clone(), &mut attempt);
-    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+    readings.forget_near_ends();
+    let first = attempt();
+    // (asked now: the tries below note into the same record)
+    let crossing = readings.had_short_line() && !readings.crosses_short_lines();
+    let leaving = readings.moved_a_near_end() && !readings.leaves_near_ends() && !later_try();
+    let others = [
+        crossing.then(|| readings.crossing_short_lines()),
+        leaving.then(|| readings.leaving_near_ends()),
+    ];
+    if !(crossing || leaving) || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
-    if stands(&second) {
-        return second;
+    for other in others.into_iter().flatten() {
+        let next = reading_contacts(other, &mut attempt);
+        if stands(&next) {
+            return next;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
-}
-
-/// Runs `attempt` with this thread's readings, and once more where its answer does not stand
-/// (`stands`) and an end of a crossing curve was moved onto a node beside it, then with such ends
-/// left where they were traced ([`ContactReadings::leaving_near_ends`],
-/// tangency-labs/solidcraft#42249). The second answer is returned where it stands, else the first,
-/// with its failure's words and code. In a later try of the operation ([`trying_again`]) `attempt`
-/// runs once.
-///
-/// `stands` is asked only where an end was moved so. It is to be `true` for stopped work, which
-/// is then passed on and not tried again.
-pub fn settling_near_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let readings = CONTACTS.with(|c| c.borrow().clone());
-    // (an operation before this one may have noted into the same record)
-    readings.forget_near_ends();
-    let first = attempt();
-    if !readings.moved_a_near_end() || readings.leaves_near_ends() || later_try() {
-        return first;
-    }
-    settling_by(
-        first,
-        || reading_contacts(readings.leaving_near_ends(), &mut attempt),
-        stands,
-    )
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew

@@ -22167,7 +22167,7 @@ fn issue_29806_crossing_edges(depth: f64, quarters: usize) -> (Body, Body) {
 }
 
 /// A Boolean of the two bodies `scene` makes, tried as the application tries it
-/// ([`session::settling_short_lines`]): once more where the first answer is refused or fails the
+/// ([`session::settling_doubts`]): once more where the first answer is refused or fails the
 /// full check.
 fn issue_29806_settled(
     scene: impl Fn() -> (Body, Body),
@@ -22182,7 +22182,7 @@ fn issue_29806_settled(
         let (a, b) = scene();
         boolean(a, b, op)
     };
-    session::settling_short_lines(once, stands)
+    session::settling_doubts(once, stands)
 }
 
 /// The `[faces, edges, vertices]` of the join, the cut and what is shared, of two edges that touch

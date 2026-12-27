@@ -446,14 +446,12 @@ mod smlib {
     }
 
     /// [`boolean`] with the contacts read as this thread's calls read them, tried again where two
-    /// edges that cross by a hair may need it
-    /// ([`solidcore_ops::session::settling_short_lines`], #29806), and where a curve's end was
-    /// moved onto a point beside it where two faces touch
-    /// ([`solidcore_ops::session::settling_near_ends`], #42249).
+    /// edges that cross by a hair may need it (#29806), and where a curve's end was moved onto a
+    /// point beside it where two faces touch (#42249): once for each, never both together
+    /// ([`solidcore_ops::session::settling_doubts`]).
     pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        use solidcore_ops::session::{settling_near_ends, settling_short_lines};
         let stands = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref));
-        settling_short_lines(|| settling_near_ends(|| boolean_once(a, b, op), stands), stands)
+        solidcore_ops::session::settling_doubts(|| boolean_once(a, b, op), stands)
     }
 
     /// One try of [`boolean_as_read`].
@@ -608,9 +606,8 @@ mod smlib {
     /// [`union_all`] with the contacts read as this thread's calls read them, tried again as
     /// [`boolean_as_read`] is.
     fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
-        use solidcore_ops::session::{settling_near_ends, settling_short_lines};
         let stands = |r: &Result<Body>| stands(r.as_ref().map(Some));
-        settling_short_lines(|| settling_near_ends(|| union_all_once(bodies), stands), stands)
+        solidcore_ops::session::settling_doubts(|| union_all_once(bodies), stands)
     }
 
     /// One try of [`union_all_as_read`].

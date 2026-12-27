@@ -1417,7 +1417,7 @@ fn a_second_try_does_not_leave_the_crossings_out() {
 fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     let run = |doubt: bool, stands: [bool; 2]| {
         let mut ran = 0_usize;
-        let made = settling_short_lines(
+        let made = settling_doubts(
             || {
                 ran += 1;
                 CONTACTS.with(|c| {
@@ -1447,7 +1447,7 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
 fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
     let run = |moved: bool, stands: [bool; 2]| {
         let mut ran = 0_usize;
-        let made = settling_near_ends(
+        let made = settling_doubts(
             || {
                 ran += 1;
                 CONTACTS.with(|c| {
@@ -1471,7 +1471,7 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
 
     // stopped in the second try: that is the answer, not the first try's refusal
     let mut ran = 0_usize;
-    let stopped = settling_near_ends(
+    let stopped = settling_doubts(
         || {
             ran += 1;
             if ran == 2 {
@@ -1487,6 +1487,40 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
     );
     assert!(matches!(stopped, Err(crate::Error::Cancelled)));
     assert_eq!(ran, 2);
+}
+
+/// solidcraft#42249 beside #29806: an operation that fails with both a short line and a moved end is
+/// tried once with each, from the first reading, never with both: three tries at most, and nested in
+/// nothing of its own. The first of the two that stands is the answer, and where neither does the
+/// first try's refusal, with its words.
+#[test]
+fn an_operation_with_two_doubts_is_tried_once_for_each() {
+    let run = |stands: Option<usize>| {
+        let mut ran = Vec::new();
+        let made = settling_doubts(
+            || {
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    ran.push((c.crosses_short_lines(), c.leaves_near_ends()));
+                    c.note_short_line();
+                    c.note_near_end_moved();
+                });
+                DETAIL.with(|d| d.replace(Some(format!("try {}", ran.len()))));
+                ran.len()
+            },
+            |&r| Some(r) == stands,
+        );
+        (made, ran, take_failure_detail())
+    };
+    let (first, crossing, leaving) = ((false, false), (true, false), (false, true));
+    let (made, ran, words) = run(None);
+    assert_eq!((made, ran), (1, vec![first, crossing, leaving]));
+    assert_eq!(words.as_deref(), Some("try 1"));
+    assert_eq!(run(Some(1)).1, [first]);
+    let (made, ran, _) = run(Some(2));
+    assert_eq!((made, ran), (2, vec![first, crossing]));
+    let (made, ran, _) = run(Some(3));
+    assert_eq!((made, ran), (3, vec![first, crossing, leaving]));
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
