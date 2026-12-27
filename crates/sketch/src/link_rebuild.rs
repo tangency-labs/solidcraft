@@ -671,6 +671,8 @@ impl Sketch {
         }));
         let first_curve = self.curves.len();
         let made = self.build_link(id, lay)?;
+        // The held ends of a followed spline that only [`spline_ends`] finds, not their place.
+        let mut ends_followed: BTreeSet<usize> = BTreeSet::new();
         // Old local point -> new layout point, old local curve -> (new layout curve, a piece).
         // `id_points` and `id_curves` add the entities nothing in the sketch holds: features
         // outside it pick a profile by the ids of its curves (#14249). They are matched after the
@@ -717,6 +719,9 @@ impl Sketch {
                     spline_ends(&mut id_points, cur, lay);
                     for k in &held {
                         if let (Some(slot), Some(found)) = (map.get_mut(*k), id_points.get(*k)) {
+                            if slot.is_none() && found.is_some() {
+                                ends_followed.insert(*k);
+                            }
                             *slot = *found;
                         }
                     }
@@ -773,16 +778,23 @@ impl Sketch {
         let new_point =
             |p: usize| old_point.get(&p).and_then(|k| point_map.get(*k).copied().flatten()).and_then(|li| made.get(li).copied().flatten());
         // A point of the sketch's own curves with no match stays where it was, as a free point.
+        // Releases up to 0.74.0 made one for a followed end too. Its id is used up all the same: the
+        // links after this one get the ids they had there, which the design may name
+        // ([`Sketch::new_ids_named`]).
         let mut free: BTreeMap<usize, usize> = BTreeMap::new();
         let unmatched: BTreeSet<usize> = self
             .curves
             .iter()
             .filter(|c| c.link.as_deref() != Some(id))
             .flat_map(|c| c.kind.point_ids())
-            .filter(|p| old_point.contains_key(p) && new_point(*p).is_none())
+            .filter(|p| old_point.get(p).is_some_and(|k| ends_followed.contains(k) || new_point(*p).is_none()))
             .collect();
         let mut held_on: Vec<(usize, usize)> = Vec::new();
         for p in unmatched {
+            if new_point(p).is_some() {
+                self.fresh("p")?;
+                continue;
+            }
             let pos = self.points.get(p).map_or(Vec2::ZERO, |q| q.pos);
             let point = self.add_point(pos, None)?;
             free.insert(p, point);

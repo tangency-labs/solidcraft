@@ -3307,3 +3307,69 @@ fn a_projection_whose_new_end_the_design_names_is_made_anew_as_before() {
     assert!(saved.point_index(&end).is_none(), "{end} is new");
     assert_eq!(made(&end), as_before);
 }
+
+/// Two projections in one sketch, both refined with an end moved far. 0.74.0 gave a line on the
+/// moved end of the first a free point, `p11`, and so the second's new points were `p13` and `p15`
+/// (measured with that release). The first keeps its curve and its end now, and the ids after it
+/// are the same: a design that names `p15` gets it.
+#[test]
+fn a_projection_after_one_that_keeps_its_end_gets_the_ids_it_had_before() {
+    let arch = |x: f64| [fit(&ARCH.map(|p| [p[0] + x, p[1]]))];
+    let refined = |x: f64| [fit(&[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [80.0, 30.0]].map(|p| [p[0] + x, p[1]]))];
+    let mut saved = Sketch::new();
+    let first = saved.add_link(LinkKind::Project, sketch_curve("s1"), &arch(0.0)).unwrap();
+    let on = saved.point_index("p3").unwrap();
+    let away = saved.add_point(Vec2::new(40.0, -40.0), Some("away")).unwrap();
+    saved.add_line_pts(on, away, Some("hang")).unwrap();
+    let second = saved.add_link(LinkKind::Project, sketch_curve("s2"), &arch(200.0)).unwrap();
+    // `names` are what the design names when the first is updated, then when the second is.
+    let made = |names: [&str; 2]| {
+        let mut sk = saved.clone();
+        for ((link, x), name) in [(&first, 0.0), (&second, 200.0)].into_iter().zip(names) {
+            sk.named_outside.0.insert(name.into());
+            assert!(sk.update_link_detail(link, &refined(x)).unwrap().rebuilt);
+        }
+        sk
+    };
+    let points = |sk: &Sketch, curve: &str| -> Vec<String> {
+        sk.curves[sk.curve_index(curve).unwrap()].kind.point_ids().iter().map(|p| sk.points[*p].id.clone()).collect()
+    };
+    let as_before = made(["s3", "s4"]);
+    assert_eq!(points(&as_before, "hang"), ["p11", "away"]);
+    let now = made(["p15", "p15"]);
+    assert!(now.curve_index("s1").is_some(), "the first keeps its curve");
+    assert_eq!(points(&now, "hang"), ["p3", "away"], "and its end");
+    for sk in [&as_before, &now] {
+        assert_eq!(points(sk, "s4"), ["p4", "p13", "p5", "p15"]);
+        assert_eq!(sk.points[sk.point_index("p15").unwrap()].pos, Vec2::new(280.0, 30.0));
+    }
+}
+
+/// The ids are used up in the order of the points: a line on a fit point that is gone gets the same
+/// free point whether the moved start before it is kept or not.
+#[test]
+fn a_free_point_after_a_kept_end_has_the_id_it_had_before() {
+    let mut saved = Sketch::new();
+    let link = saved.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&[[-30.0, 0.0], [-10.0, 30.0], [10.0, -30.0], [30.0, 0.0]])]).unwrap();
+    for (at, id) in [([-30.0, 0.0], "on_start"), ([-10.0, 30.0], "on_second")] {
+        let on = saved.points.iter().position(|p| p.pos == Vec2::new(at[0], at[1])).unwrap();
+        let away = saved.add_point(Vec2::new(at[0], 90.0), Some(&format!("{id}_away"))).unwrap();
+        saved.add_line_pts(on, away, Some(id)).unwrap();
+    }
+    let made = |name: &str| {
+        let mut sk = saved.clone();
+        sk.named_outside.0.insert(name.into());
+        sk.update_link_detail(&link, &[fit(&[[-80.0, 30.0], [10.0, -30.0], [30.0, 0.0]])]).unwrap();
+        sk
+    };
+    let start = |sk: &Sketch, id: &str| {
+        let (a, _) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+        (sk.points[a].id.clone(), sk.points[a].pos)
+    };
+    let (as_before, now) = (made("s2"), made(""));
+    assert!(as_before.curve_index("s1").is_none() && now.curve_index("s1").is_some());
+    assert_eq!(start(&as_before, "on_start").1, Vec2::new(-30.0, 0.0), "left where it was");
+    assert_eq!(start(&now, "on_start").1, Vec2::new(-80.0, 30.0), "on the start");
+    assert_eq!(start(&now, "on_second").1, Vec2::new(-10.0, 30.0));
+    assert_eq!(start(&now, "on_second"), start(&as_before, "on_second"));
+}
