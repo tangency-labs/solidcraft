@@ -1392,15 +1392,15 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
 }
 
 /// The browser groups that hold bodies, or components and so the bodies in them.
-fn body_groups(doc: &crate::doc::Document) -> HashSet<u64> {
-    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| u64::from(g.id)).collect()
+fn body_groups(doc: &crate::doc::Document) -> HashSet<ObjectId> {
+    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| g.id).collect()
 }
 
 /// Whether the browser folder or group `key` holds bodies in the placement at `path` or in one inside it: its Bodies
 /// folder, or one of `groups` ([`body_groups`]).
-fn holds_bodies_in(key: &str, path: &[u64], groups: &HashSet<u64>) -> bool {
+fn holds_bodies_in(key: &str, path: &[u64], groups: &HashSet<ObjectId>) -> bool {
     let Some((scope, folder)) = key.strip_prefix("o:").and_then(|key| key.rsplit_once('/')) else { return false };
-    let group = || folder.strip_prefix('g').and_then(|id| id.parse().ok()).is_some_and(|id: u64| groups.contains(&id));
+    let group = || folder.strip_prefix('g').and_then(|id| id.parse().ok()).is_some_and(|id: u64| groups.contains(&ObjectId::numbered(id)));
     let mut ids = scope.split('/').map(|id| id.parse::<u64>().ok());
     path.iter().all(|id| ids.next() == Some(Some(*id))) && (folder == "bodies" || group())
 }
