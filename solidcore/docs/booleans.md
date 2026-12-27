@@ -133,7 +133,7 @@ for a tongue on a larger face; two that cover each other have no boundary left, 
 the whole ball. Such a pair is never merged (`folds_back` and `only_meet_each_other`,
 `topology/edge.rs`). A solid whose faces all fold back onto one of them, on its surface within the
 clean-up's tolerance (a tenth of the smaller face tolerance), holds no material and is dropped
-before the clean-up (`hairline_solids`, `merge/p4.rs`; #41755). A thicker lens stays a solid of its
+before the clean-up (`hairline_solids`, `merge/p4.rs`). A thicker lens stays a solid of its
 own.
 
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
