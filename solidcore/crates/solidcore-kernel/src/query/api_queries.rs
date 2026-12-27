@@ -3089,6 +3089,35 @@ pub fn face_normal_at_point(
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
 }
 
+/// The line face `f`'s normal lies on at `point`, as a unit vector along it in either sense, or
+/// `None` when `point` is not on the trimmed face within `tolerance`: for a caller that steps off
+/// the face both ways. It is the evaluator's normal without [`face_normal_at_point`]'s proof, so
+/// it is there on the surfaces that proof refuses: a blend whose definition is not enclosed, and
+/// an offset surface. The latter's evaluator returns its base's normal `n`, and `S + d n` moves
+/// by `S_u + d n_u`, square to `n`, so a fold of the offset turns the sense and not the line.
+///
+/// # Errors
+///
+/// Those of [`face_parameters_at_point`] and of the surface evaluation;
+/// [`SolidError::InvalidInput`] for a zero normal.
+pub fn face_normal_line_at_point(
+    k: &Kernel,
+    brep: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Vec3>> {
+    let Some(uv) = face_parameters_at_point(k, brep, f, point, tolerance)? else {
+        return Ok(None);
+    };
+    let n = qbrep::evaluate_surface_normal(k, face::surface(brep, f)?, uv)?;
+    let len = n.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "zero normal"));
+    }
+    Ok(Some(n * (1.0 / len)))
+}
+
 /// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
 /// angle whose cosine is `max_cos`, either way round: |n · m| < `max_cos`, so the faces pass
 /// through each other there rather than touch or lie on one another. Cosines are compared; no
