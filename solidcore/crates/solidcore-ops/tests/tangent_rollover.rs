@@ -705,6 +705,122 @@ fn a_convex_round_past_a_strip_too_narrow_for_its_ball_rolls_onto_the_plane_beyo
     }
 }
 
+/// SolidCraft #41682. Two arcs, R20 and R3, meet on the line through their centres,
+/// 17 apart. The R3 ends at the wall x = 0. For the trim test replace the beginning
+/// of the R20 up to `start` degrees by its chord, leaving a sharp edge there.
+fn tangent_arc_plate(start: f64) -> (Body, [f64; 3]) {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_curves::{create_arc, create_line_segment};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let cy = (17.0_f64 * 17.0 - 9.5 * 9.5).sqrt();
+    let dy = (3.0_f64 * 3.0 - 2.5 * 2.5).sqrt();
+    let seam = det::atan2(cy, -9.5).to_degrees();
+    let wall = det::atan2(dy, -2.5).to_degrees();
+    let b = common::built(|k| {
+        let p = |x, y| Point3::new(x, y, 0.0);
+        let mut curves = vec![Curve::from(create_line_segment(p(0.0, 0.0), p(32.0, 0.0))?)];
+        if start > 0.0 {
+            let a = start.to_radians();
+            let end = p(12.0 + 20.0 * det::cos(a), 20.0 * det::sin(a));
+            curves.push(Curve::from(create_line_segment(p(32.0, 0.0), end)?));
+        }
+        curves.extend([
+            Curve::from(create_arc(p(12.0, 0.0), 20.0, start, seam)?),
+            Curve::from(create_arc(p(2.5, cy), 3.0, seam, wall)?),
+            Curve::from(create_line_segment(p(0.0, cy + dy), p(0.0, 0.0))?),
+        ]);
+        let refs: Vec<_> = curves.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, solidcore::Vec3::new(0.0, 0.0, 1.0), 6.0, true)
+    });
+    (b, [0.0, cy + dy, 3.0])
+}
+
+/// The wall and R3 offsets stop meeting at r = 2.75. The ball already rolls on
+/// the R20 there. Its centre (r, y) is 20 - r from (12, 0), so y² = 256 - 16r.
+/// The area is the two sectors of angles θ and π - θ and the trapezium under
+/// the line of centres, with bases 12 and r. At r = 4 the contact is at 120°.
+#[test]
+fn a_round_past_a_short_arc_rolls_onto_the_tangent_cylinder() {
+    fixes();
+    for r in [2.5_f64, 2.75, 2.8, 3.0, 4.0, 5.0] {
+        let (b, pick) = tangent_arc_plate(0.0);
+        let edge = edge_at(&b, pick);
+        blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        assert_eq!(
+            b.to_record().unwrap().1.faces.len(),
+            6,
+            "r {r}: R3 consumed"
+        );
+        let y = (256.0 - 16.0 * r).sqrt();
+        let theta = det::atan2(y, r - 12.0);
+        let expected = 3.0 * (400.0 * theta + r * r * (PI - theta) + (12.0 + r) * y);
+        let v = b.volume(1e-9).unwrap();
+        assert!(
+            (v - expected).abs() < 1e-6,
+            "r {r}: {v}, expected {expected}"
+        );
+        edge_at(&b, [0.0, y, 3.0]);
+        edge_at(&b, [8.0 * r / (20.0 - r), 20.0 * y / (20.0 - r), 3.0]);
+    }
+}
+
+/// The R4 contact at 120° must be on the trimmed face, as must the whole
+/// band from the seam to it. A slot away from both ends and the midsection
+/// can cut this band even when it misses the contact itself.
+#[test]
+fn a_round_past_a_short_arc_stays_on_the_trimmed_cylinder() {
+    use solidcore::blend::fillet_tangent_rollover::tangent_rollover_supports;
+    use solidcore::topology::edge;
+    fixes();
+    let rollovers = |b: &Body, pick| {
+        let (k, mut body) = common::kernel_copy(b);
+        let edge = body.edge_list()[edge_at(b, pick)];
+        let faces = edge::faces(&body, edge, None).unwrap();
+        let sides = tangent_rollover_supports(
+            &k,
+            &mut body,
+            edge,
+            [faces[0], faces[1]],
+            [-4.0, -4.0],
+            0.01,
+        )
+        .unwrap()
+        .unwrap();
+        sides.iter().flatten().count()
+    };
+    for (start, count) in [(118.0, 1), (120.0, 0), (122.0, 0)] {
+        let (b, pick) = tangent_arc_plate(start);
+        assert_eq!(rollovers(&b, pick), count, "start {start}");
+    }
+    // The band runs from x = 14/17 to x = 2. Cut only the R20 face.
+    for (x, count) in [(1.2, 0), (1.8, 0), (4.0, 1)] {
+        let (b, pick) = tangent_arc_plate(0.0);
+        let slot = make_box([x, 15.0, 0.9], [0.4, 5.0, 0.8]).unwrap();
+        let b = boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap();
+        assert_eq!(rollovers(&b, pick), count, "slot at x = {x}");
+    }
+}
+
+/// A chamfer's offsets refer to the original section. Using them unchanged
+/// on the R20 would cut much farther down the wall than the 4 mm requested.
+#[test]
+fn a_chamfer_past_a_short_arc_does_not_cut_at_a_rounds_contacts() {
+    fixes();
+    let (b, pick) = tangent_arc_plate(0.0);
+    let edge = edge_at(&b, pick);
+    match blend(&b, Blend::Chamfer, &[edge], &[4.0], &[], Corners::Filled) {
+        Err(Error::TooLarge { .. }) => {}
+        Ok(_) => {
+            edge_at(&b, [0.0, pick[1] - 4.0, 3.0]);
+        }
+        Err(err) => panic!("{err:?}"),
+    }
+}
+
 /// A convex round larger than the convex round beyond the top's flat cannot roll onto it: its
 /// ball, inside the material, would have to fit inside that round, and it does not (that round's
 /// offset by the ball folds). The rollover declines it, and it is refused as without the

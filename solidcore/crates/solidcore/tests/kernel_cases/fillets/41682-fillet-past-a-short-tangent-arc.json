@@ -1,0 +1,215 @@
+{
+  "area": "fillets",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 6.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                32.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                12.0,
+                0.0,
+                0.0
+              ],
+              "end": 2.1637627937671158,
+              "radius": 20.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                2.5,
+                14.097872179871684,
+                0.0
+              ],
+              "end": 2.555907110132642,
+              "radius": 2.9999999999999996,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 2.1637627937671153
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                15.756184575049385,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  0.0,
+                  15.756184575049385,
+                  0.0
+                ],
+                [
+                  0.0,
+                  15.756184575049385,
+                  6.0
+                ]
+              ],
+              "index": 8
+            }
+          ],
+          "points": [
+            [
+              0,
+              15.756184575049385,
+              3
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          4.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "41682-fillet-past-a-short-tangent-arc",
+  "expected": {
+    "area_mm2": 1627.814297424448,
+    "body_count": 1,
+    "edges": 12,
+    "faces": 6,
+    "method": "The R20 contact is (2, 10√3) and the wall contact (0, 8√3). Multiply the section area by 6 for volume. The two caps and the perimeter times 6 give the surface area. Two lines and two arcs give four sides and four vertices per cap.",
+    "outcome": "solid",
+    "seam_tolerance_basis": "The two contacts sweep straight lines along z. The outward normals coincide at each line, (-1, 0, 0) and (-1/2, √3/2, 0). Use the analytic seam bounds of the R5 over R2 plate (#17346), including the 8e-5 mm blend edge limit for a 2e-5 mm extrusion.",
+    "seams": [
+      {
+        "ends": [
+          [
+            0.0,
+            13.856406460551018,
+            0.0
+          ],
+          [
+            0.0,
+            13.856406460551018,
+            6.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            2.0,
+            17.32050807568877,
+            0.0
+          ],
+          [
+            2.0,
+            17.32050807568877,
+            6.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      }
+    ],
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#41682"
+    ],
+    "tolerance": {
+      "rel": 1e-08
+    },
+    "vertices": 8,
+    "volume_mm3": 3228.64711543572,
+    "what": "A 4 mm round on a 6 mm plate consumes the short R3 arc and meets the tangent R20 face. The new centre (4, 8√3) is 16 from (12, 0). The R20 and R4 sectors of 120° and 60° and the trapezium between the centres give area 136π + 64√3. The perimeter is 32 + 8√3 + 44π/3."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "result": [
+    {
+      "made": "b2"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#41682"
+  ],
+  "ungraded": [],
+  "what": "A 4 mm round on a 6 mm plate consumes the short R3 arc and meets the tangent R20 face. The new centre (4, 8√3) is 16 from (12, 0). The R20 and R4 sectors of 120° and 60° and the trapezium between the centres give area 136π + 64√3. The perimeter is 32 + 8√3 + 44π/3.",
+  "why_not": []
+}

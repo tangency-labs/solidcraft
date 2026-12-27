@@ -26,9 +26,9 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`tangent_rollover_supports`] | none (solidcore-native) |
-//! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
-//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
+//! | [`tangent_rollover_supports`], `blend_rollover_supports` (crate) | none (solidcore-native) |
+//! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `prismatic_support`, `PrismaticSupport`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
+//! | `supports_past_unmet_strip`, `cylinder_contact_drift`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
@@ -117,6 +117,21 @@ pub fn tangent_rollover_supports(
     offsets: [f64; 2],
     tangency_tol_rad: f64,
 ) -> Result<Option<[Option<Rollover>; 2]>> {
+    blend_rollover_supports(k, target, filleted, faces, offsets, tangency_tol_rad, false)
+}
+
+/// [`tangent_rollover_supports`] for the session, which also has linear sections.
+/// A round keeps its radius on a new cylinder. A chamfer's offsets were computed
+/// for the original section and need not give its setbacks on the new circle.
+pub(crate) fn blend_rollover_supports(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+    tangency_tol_rad: f64,
+    chamfer: bool,
+) -> Result<Option<[Option<Rollover>; 2]>> {
     let none = [None, None];
     let tol = target.tolerance();
     let Some(PlanarSection {
@@ -129,7 +144,15 @@ pub fn tangent_rollover_supports(
         centre,
     }) = planar_section(k, target, filleted, faces, offsets)?
     else {
-        return cylinder_rollover_supports(k, target, filleted, faces, offsets, tangency_tol_rad);
+        return cylinder_rollover_supports(
+            k,
+            target,
+            filleted,
+            faces,
+            offsets,
+            tangency_tol_rad,
+            chamfer,
+        );
     };
     let to2 = |p: Point3| {
         let v = p - m;
@@ -490,9 +513,10 @@ impl Profile {
 /// `offsets`: of the two points where the offset profiles meet (each pair of a line and a
 /// circle, or of two circles, meets in two points, mirror images across the line through the
 /// circles' centres, or square to the line through the circle's centre), the one on the
-/// origin's side of that mirror, which is the one nearer the origin (the edge's point, which
-/// both profiles hold: the branch that starts there at radius 0). `None` for two lines (the
-/// planes' closed form, [`planar_section`]), an offset circle of no radius above `tol`, offset
+/// origin's side of that mirror, which is the one nearer the origin (the edge's point).
+/// For the original supports this is the branch that starts there at radius 0. For a cylinder
+/// beyond a strip the caller also checks the sense and extent of the contact.
+/// `None` for two lines (see [`planar_section`]), an offset circle of no radius above `tol`, offset
 /// profiles that do not meet, and where the two points lie within `tol` of the same distance
 /// from the origin (the edge's point on the mirror: faces tangent there). With the centre, the
 /// sine of the angle the offset profiles cross at there (`None` where it is not above 0).
@@ -614,9 +638,23 @@ fn prismatic_profile(
     face: FaceId,
     at: Point3,
     m: Point3,
-    [d, x, y]: [Vec3; 3],
+    frame: [Vec3; 3],
     tol: f64,
 ) -> Result<Option<Profile>> {
+    Ok(prismatic_support(k, target, face, at, m, frame, tol)?.map(|s| s.profile))
+}
+
+/// As [`prismatic_profile`], retaining the defining plane or cylinder in space
+/// for the span check in [`cylinder_contact_drift`].
+fn prismatic_support(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    at: Point3,
+    m: Point3,
+    [d, x, y]: [Vec3; 3],
+    tol: f64,
+) -> Result<Option<PrismaticSupport>> {
     use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
     use crate::surface::surface::SurfaceKind;
     let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
@@ -699,10 +737,17 @@ fn prismatic_profile(
             return Ok(None);
         }
         q.side = alignment.signum();
-        return Ok(Some(Profile::Circle {
-            c: to2(q.point - m),
-            radius: q.radius,
-            side: q.side,
+        return Ok(Some(PrismaticSupport {
+            profile: Profile::Circle {
+                c: to2(q.point - m),
+                radius: q.radius,
+                side: q.side,
+            },
+            // is_cylinder() also accepts a cone with a tiny nonzero taper.
+            // The span proof needs a constant radius.
+            definition:
+                matches!(cylinder.kind(), SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0)
+                    .then_some((q.point, q.dir)),
         }));
     }
     let n = surface.evaluate_normal(k, dropped.result_uv, KnotSide::Left, KnotSide::Left)?;
@@ -717,10 +762,23 @@ fn prismatic_profile(
         return Ok(None);
     };
     let n = to2(n);
-    let foot = to2(surface.evaluate_point(k, dropped.result_uv)? - m);
-    Ok(Some(Profile::Line {
-        n,
-        h: n.0 * foot.0 + n.1 * foot.1,
+    let point = surface.evaluate_point(k, dropped.result_uv)?;
+    let foot = to2(point - m);
+    Ok(Some(PrismaticSupport {
+        profile: Profile::Line {
+            n,
+            h: n.0 * foot.0 + n.1 * foot.1,
+        },
+        // A surface planar within tolerance can still have a changing normal.
+        // Keep its line for the original section tests, but only a native plane
+        // supplies the defining equation for the plane/cylinder span proof.
+        definition: match surface.kind() {
+            SurfaceKind::Plane(plane) => {
+                let (origin, normal, _) = plane.is_planar();
+                Some((origin, normal))
+            }
+            _ => None,
+        },
     }))
 }
 
@@ -739,8 +797,8 @@ struct CylinderSection {
     x: Vec3,
     /// See `x`.
     y: Vec3,
-    /// Each face's profile ([`Profile`]), through the origin.
-    profiles: [Profile; 2],
+    /// Each face's support, with its profile through the origin.
+    supports: [PrismaticSupport; 2],
 }
 
 /// The section across the middle of the straight edge `filleted` whose faces are each a plane
@@ -786,20 +844,23 @@ fn cylinder_section(
         return Ok(None);
     };
     let y = d.cross(x);
-    let mut profiles = Vec::with_capacity(2);
+    let mut supports = Vec::with_capacity(2);
     for &face in &faces {
-        let Some(profile) = prismatic_profile(k, target, face, m, m, [d, x, y], tol)? else {
+        let Some(support) = prismatic_support(k, target, face, m, m, [d, x, y], tol)? else {
             return Ok(None);
         };
-        if !profile.holds((0.0, 0.0), tol) {
+        if !support.profile.holds((0.0, 0.0), tol) {
             return Ok(None);
         }
-        profiles.push(profile);
+        supports.push(support);
     }
-    let Ok(profiles) = <[Profile; 2]>::try_from(profiles) else {
+    let Ok(supports) = <[PrismaticSupport; 2]>::try_from(supports) else {
         return Ok(None);
     };
-    if profiles.iter().all(|p| matches!(p, Profile::Line { .. })) {
+    if supports
+        .iter()
+        .all(|s| matches!(s.profile, Profile::Line { .. }))
+    {
         return Ok(None);
     }
     Ok(Some(CylinderSection {
@@ -809,7 +870,7 @@ fn cylinder_section(
         t_mid,
         x,
         y,
-        profiles,
+        supports,
     }))
 }
 
@@ -841,6 +902,7 @@ fn cylinder_rollover_supports(
     faces: [FaceId; 2],
     offsets: [f64; 2],
     tangency_tol_rad: f64,
+    chamfer: bool,
 ) -> Result<Option<[Option<Rollover>; 2]>> {
     let none = [None, None];
     let tol = target.tolerance();
@@ -851,7 +913,7 @@ fn cylinder_rollover_supports(
         t_mid,
         x,
         y,
-        profiles,
+        supports,
     }) = cylinder_section(k, target, filleted, faces, tol)?
     else {
         return Ok(None);
@@ -865,6 +927,7 @@ fn cylinder_rollover_supports(
         y,
         tol,
     };
+    let profiles = supports.map(|s| s.profile);
     let Some((centre, sine)) = offset_meet(profiles, offsets, tol) else {
         // Rolling past the strip is a chance to build, never a new way to fail: where its
         // queries fail the round goes on as before, with no rollover; a cancel or a spent
@@ -875,9 +938,10 @@ fn cylinder_rollover_supports(
             &section,
             t_mid,
             faces,
-            profiles,
+            supports,
             offsets,
             tangency_tol_rad,
+            chamfer,
         ) {
             Ok(supports) => Ok(Some(supports)),
             Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
@@ -1073,16 +1137,15 @@ fn offset_lines_meet(q0: Profile, q1: Profile) -> Option<((f64, f64), f64)> {
 /// face beyond its far edge. A side rolls over when its face's nearest other edge that runs the
 /// filleted edge's whole length, along its profile in the sense of the face (its binormal at the
 /// filleted edge, [`face_binormal`]), is tangent to the face beyond
-/// (`sm_TestManifoldTangentRollover` within `tangency_tol_rad`), the face beyond is a plane
-/// parallel to the edge whose offset by the ball (signed by the normals across the edge) does not
-/// fold, the other face is a plane, and the ball between those two planes' offsets (where the
-/// offset lines meet, as [`planar_section`] solves it) touches the face beyond past the far edge
-/// by more than the body's tolerance and the other face on its side of the filleted edge, and
-/// the band between the far edge and that contact, all along the filleted edge, is proved
-/// within the face beyond as trimmed ([`band_within_plane_face`]: a lone round's rollover
-/// decided here is not proved again after the trace). The face rolled off then lies wholly
+/// (`sm_TestManifoldTangentRollover` within `tangency_tol_rad`). The other face must be a plane.
+/// The face beyond may be a plane or, for a round against a native plane, a circular
+/// cylinder parallel to the edge whose signed offset does not fold. The ball at the meet of
+/// their offsets must touch it past the far edge by more than the body's tolerance, and
+/// touch the plane on its side of the filleted edge. The band up to that contact must lie
+/// within the trimmed face beyond over the whole span ([`band_within_face`]). A lone round's
+/// rollover decided here is not proved again after the trace. The face rolled off then lies wholly
 /// inside the round's band, as for a contact past the far edge ([`cylinder_rollover_supports`]).
-/// Faces beyond or other faces that are cylinders, and a contact not proved on the face beyond
+/// A cylinder on the other side, and a contact not proved on the face beyond
 /// (past its own far edge: the ball would need a further face, which this closed form does not
 /// follow), are left as before (`None` on that side).
 ///
@@ -1097,9 +1160,10 @@ fn supports_past_unmet_strip(
     section: &FarEdgeSection,
     t_mid: f64,
     faces: [FaceId; 2],
-    profiles: [Profile; 2],
+    supports: [PrismaticSupport; 2],
     offsets: [f64; 2],
     tangency_tol_rad: f64,
+    chamfer: bool,
 ) -> Result<[Option<Rollover>; 2]> {
     let FarEdgeSection {
         filleted,
@@ -1112,16 +1176,17 @@ fn supports_past_unmet_strip(
     } = *section;
     let mut out = [None, None];
     for (side, other) in [(0usize, 1usize), (1, 0)] {
-        let (Some(&face), Some(&profile), Some(&offset)) =
-            (faces.get(side), profiles.get(side), offsets.get(side))
+        let (Some(&face), Some(&own), Some(&offset)) =
+            (faces.get(side), supports.get(side), offsets.get(side))
         else {
             continue;
         };
-        let (Some(&other_face), Some(&other_profile), Some(&other_offset)) =
-            (faces.get(other), profiles.get(other), offsets.get(other))
+        let (Some(&other_face), Some(&opposite), Some(&other_offset)) =
+            (faces.get(other), supports.get(other), offsets.get(other))
         else {
             continue;
         };
+        let (profile, other_profile) = (own.profile, opposite.profile);
         // the face's sense along its profile from the edge: its binormal there, into the face
         let Some(binormal) = face_binormal(k, target, filleted, face, t_mid)? else {
             continue;
@@ -1142,23 +1207,51 @@ fn supports_past_unmet_strip(
             continue;
         };
         let far_point = m + x * t.0 + y * t.1;
-        let Some(beyond_profile) =
-            prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?
+        let Some(support) = prismatic_support(k, target, beyond, far_point, m, [d, x, y], tol)?
         else {
             continue;
         };
+        let beyond_profile = support.profile;
         let offset_beyond = if opposite_normals { -offset } else { offset };
         if offset_folds(k, target, beyond, far_point, d, offset_beyond)? {
             continue;
         }
-        // the ball touching the other face and the face beyond
-        let Some((centre, sine)) = offset_lines_meet(
-            other_profile.offset(other_offset),
-            beyond_profile.offset(offset_beyond),
-        ) else {
+        // The strip's offset can miss the plane or collapse altogether while the
+        // cylinder beyond it still carries the ball (SolidCraft #41682).
+        let meet = match (other_profile, beyond_profile) {
+            (Profile::Line { .. }, Profile::Line { .. }) => offset_lines_meet(
+                other_profile.offset(other_offset),
+                beyond_profile.offset(offset_beyond),
+            ),
+            (Profile::Line { .. }, Profile::Circle { .. })
+                if !chamfer && beyond_profile.holds(t, tol) =>
+            {
+                offset_meet(
+                    [other_profile, beyond_profile],
+                    [other_offset, offset_beyond],
+                    tol,
+                )
+            }
+            _ => continue,
+        };
+        let Some((centre, sine)) = meet else {
             continue;
         };
-        let drift = section.drift(sine);
+        let drift = match beyond_profile {
+            Profile::Line { .. } => section.drift(sine),
+            Profile::Circle { .. } => {
+                let Some(bound) = cylinder_contact_drift(
+                    section,
+                    opposite,
+                    support,
+                    [other_offset, offset_beyond],
+                    centre,
+                ) else {
+                    continue;
+                };
+                bound
+            }
+        };
         // its contact on the face beyond lies past the far edge, into that face
         let Some(contact) = beyond_profile.contact(offset_beyond, centre) else {
             continue;
@@ -1168,20 +1261,33 @@ fn supports_past_unmet_strip(
             continue;
         };
         let (bx, by) = section.to2(m + into_beyond);
-        let past = (contact.0 - t.0) * bx + (contact.1 - t.1) * by;
-        if past.is_nan() || past <= tol + drift {
+        let (u, v) = (contact.0 - t.0, contact.1 - t.1);
+        let past = u * bx + v * by;
+        if !past.is_finite() || !drift.is_finite() || past <= tol + drift {
             continue;
         }
         // and within the face beyond as trimmed, all along the edge: a lone round's rollover
         // decided here is not proved again after the trace (`RolloverProof::ClosedForm`)
+        let (into, reach) = match beyond_profile {
+            Profile::Line { .. } => ((bx, by), past),
+            Profile::Circle { .. } => {
+                // Positive travel along the inward tangent selects the minor arc. Its
+                // projection along its chord increases from zero to the chord length.
+                let length = (u * u + v * v).sqrt();
+                if !length.is_finite() || length <= tol {
+                    continue;
+                }
+                ((u / length, v / length), length)
+            }
+        };
         let band = RolledBand {
             far_edge: e,
             far_point: t,
-            into: (bx, by),
-            reach: past,
+            into,
+            reach,
             margin: tol + drift,
         };
-        if !band_within_plane_face(k, target, section, beyond, &band)? {
+        if !band_within_face(k, target, section, beyond, beyond_profile, &band)? {
             continue;
         }
         // and its contact on the other face lies on that face's side of the filleted edge
@@ -1191,7 +1297,11 @@ fn supports_past_unmet_strip(
         let Some(other_binormal) = face_binormal(k, target, filleted, other_face, t_mid)? else {
             continue;
         };
-        if !other_profile.leads_into(other_contact, section.to2(m + other_binormal), tol) {
+        let margin = match beyond_profile {
+            Profile::Line { .. } => tol,
+            Profile::Circle { .. } => band.margin,
+        };
+        if !other_profile.leads_into(other_contact, section.to2(m + other_binormal), margin) {
             continue;
         }
         if let Some(slot) = out.get_mut(side) {
@@ -1207,43 +1317,127 @@ fn supports_past_unmet_strip(
     Ok(out)
 }
 
-/// The band a rolled rail sweeps on a plane face beyond a smooth far edge, in the section
-/// ([`band_within_plane_face`]).
+/// A section and, where proved, the plane's origin and normal or the
+/// cylinder's axis point and direction. A fitted line alone proves no plane.
+#[derive(Clone, Copy)]
+struct PrismaticSupport {
+    profile: Profile,
+    definition: Option<(Point3, Vec3)>,
+}
+
+/// Bound the change of both contacts from the section used to propose them.
+/// In a section normal to the cylinder's axis `v`, the offset circle of radius
+/// `rho` meets the offset plane at coordinates (a, ±sqrt(rho² - a²)). The
+/// signed distance `a` is affine in the station on the axis. Enclose it over
+/// the entire span before taking the root. A positive discriminant at the
+/// middle alone does not prove the two branches persist to both ends.
+fn cylinder_contact_drift(
+    section: &FarEdgeSection,
+    plane: PrismaticSupport,
+    cylinder: PrismaticSupport,
+    [plane_offset, cylinder_offset]: [f64; 2],
+    centre: (f64, f64),
+) -> Option<f64> {
+    use crate::blend::fillet_section::interval::{box3, Ivl};
+    use box3::{add, boxed, cross, dot, norm, scale, subtract};
+    let Profile::Circle { c, radius, side } = cylinder.profile else {
+        return None;
+    };
+    let xyz = |p: Point3| boxed([p.x, p.y, p.z]);
+    let unit = |u| scale(u, Ivl::from(1.0) / norm(u));
+    let (axis, v) = cylinder.definition?;
+    let (point, n) = plane.definition?;
+    let (v, n) = (unit(xyz(v)), unit(xyz(n)));
+    let (d, x, y) = (xyz(section.d), xyz(section.x), xyz(section.y));
+    let m = xyz(section.m);
+    let origin = subtract(xyz(axis), m);
+    let wall = subtract(xyz(point), xyz(axis));
+    let rho = Ivl::from(radius) + Ivl::from(side * cylinder_offset);
+    if !rho.is_positive() {
+        return None;
+    }
+
+    // Include every station where the centre or either contact can be between
+    // the ends. A radial vector's projection on d is at most |v × d| times
+    // its length. The plane contact also moves by the offset along n.
+    let [lo, hi] = section.ends.map(|p| dot(subtract(xyz(p), m), d));
+    let reach = norm(cross(v, d)) * rho.hull(Ivl::from(radius))
+        + Ivl::from(dot(n, d).mag()) * Ivl::from(plane_offset.abs());
+    let pad = reach.mag();
+    let station = (lo.hull(hi) + Ivl::new(-pad, pad) - dot(origin, d)) / dot(v, d);
+    let tangent = cross(v, n);
+    let a = (dot(n, wall) + Ivl::from(plane_offset) - station * dot(n, v)) / norm(tangent);
+    let disc = rho.square() - a.square();
+    if !disc.is_finite() || !disc.is_positive() {
+        return None;
+    }
+
+    // Follow the branch of the proposed centre. Project v before multiplying
+    // by the station so a long parallel edge adds no apparent transverse motion.
+    let t = unit(tangent);
+    let sign = dot(t, x) * (Ivl::from(centre.0) - Ivl::from(c.0))
+        + dot(t, y) * (Ivl::from(centre.1) - Ivl::from(c.1));
+    if !sign.is_finite() || sign.mig() <= 0.0 {
+        return None;
+    }
+    let b = disc.sqrt().mul_f64(sign.lo.signum());
+    let radial = add(scale(cross(t, v), a), scale(t, b));
+    let error = |shift, (px, py): (f64, f64)| {
+        let delta =
+            |axis, q| dot(origin, axis) + station * dot(v, axis) + dot(shift, axis) - Ivl::from(q);
+        (delta(x, px).square() + delta(y, py).square()).sqrt()
+    };
+    let on_cylinder = error(
+        scale(radial, Ivl::from(radius) / rho),
+        cylinder.profile.contact(cylinder_offset, centre)?,
+    );
+    let on_plane = error(
+        subtract(radial, scale(n, Ivl::from(plane_offset))),
+        plane.profile.contact(plane_offset, centre)?,
+    );
+    // The far edge can also drift from its middle at most tan(asin(DIR_TOL))
+    // per unit length along d.
+    let skew = Ivl::from(DIR_TOL);
+    let far = (hi - lo) * skew / (Ivl::from(1.0) - skew.square()).sqrt();
+    let total = on_cylinder.hull(on_plane) + Ivl::from(far.mag());
+    total.is_finite().then_some(total.hi)
+}
+
+/// The band a rolled rail sweeps beyond a smooth far edge, in the section
+/// ([`band_within_face`]).
 struct RolledBand {
     /// The far edge the ball rolls over, which spans the filleted edge.
     far_edge: EdgeId,
     /// The far edge's point in the section.
     far_point: (f64, f64),
-    /// The face beyond's direction away from the far edge, into the face, in the section (its
-    /// binormal there, a unit vector square to the edge).
+    /// The unit direction from the far edge to the contact in the section (on a
+    /// cylinder, along the chord).
     into: (f64, f64),
     /// How far into the face the ball's contact lies.
     reach: f64,
-    /// The margin a boundary must clear the contact by (the body's tolerance and the section's
-    /// drift, [`FarEdgeSection::drift`]).
+    /// The body's tolerance plus the possible motion of the contacts and far edge
+    /// ([`FarEdgeSection::drift`] on a plane, [`cylinder_contact_drift`] on a cylinder).
     margin: f64,
 }
 
-/// Whether the band of the plane `face` between its edge `band.far_edge` and the ball's
+/// Whether the band of `face` between its edge `band.far_edge` and the ball's
 /// contact `band.reach` into the face, over the filleted edge's whole span along `d`, lies in the
-/// face as trimmed. In the plane's coordinates (`a` along the edge, `s` from the far edge into
-/// the face) the band is the rectangle `[lo, hi] x [0, reach]`; it touches the face along the
-/// far edge, which spans `[lo, hi]` with the face on its `s > 0` side, and is connected, so it
-/// lies in the face where no other boundary edge of the face (outer or inner loop) enters it.
-/// Each other edge must be a line, and is clear of the rectangle where both its ends lie past
-/// one of the rectangle's sides (a segment lies on the side of a line its ends lie on): at or
-/// past `lo` or `hi` within `tol`, past the contact by `band.margin`, or behind the far edge by
-/// `tol`. Any other edge (not a line, or crossing the band) gives `false`: the contact is not
-/// proved on the face, and no rollover is proposed.
+/// face as trimmed. The band projects onto `[lo, hi] x [0, reach]` along the edge and the
+/// chord. On a cylinder the chord projection is monotone on the minor arc (its tangent
+/// turns by less than 90° either way from the chord). The band starts in the face along
+/// the whole far edge. It stays there if no other boundary, including an inner loop, can
+/// enter that rectangle. A line is clear when its ends clear the same side. On a cylinder
+/// the end edges can themselves be arcs, so check the whole control hull of each trim.
 ///
 /// # Errors
 ///
 /// Those of the topology queries, the curves' recogniser and the evaluations.
-fn band_within_plane_face(
+fn band_within_face(
     k: &Kernel,
     target: &Brep,
     section: &FarEdgeSection,
     face: FaceId,
+    profile: Profile,
     band: &RolledBand,
 ) -> Result<bool> {
     let FarEdgeSection {
@@ -1251,6 +1445,10 @@ fn band_within_plane_face(
     } = *section;
     let [a, b] = ends.map(|p| (p - m).dot(d));
     let (lo, hi) = (a.min(b), a.max(b));
+    let behind = match profile {
+        Profile::Line { .. } => tol,
+        Profile::Circle { .. } => band.margin,
+    };
     let into = |p: Point3| {
         let q = section.to2(p);
         (q.0 - band.far_point.0) * band.into.0 + (q.1 - band.far_point.1) * band.into.1
@@ -1259,24 +1457,50 @@ fn band_within_plane_face(
         if e == band.far_edge {
             continue;
         }
-        let Some(curve) = edge::curve(target, e)?.cloned() else {
+        let Some(curve) = edge::curve(target, e)? else {
             return Ok(false);
         };
-        if curve.is_line(k, 3, CURVE_TOL)?.is_none() {
-            return Ok(false);
-        }
         let ivl = edge::interval(target, e)?;
-        let ends = [
-            curve.evaluate_point(k, ivl.min())?,
-            curve.evaluate_point(k, ivl.max())?,
-        ];
-        let along = ends.map(|p| (p - m).dot(d));
-        let across = ends.map(into);
-        let clear = along.iter().all(|&v| v <= lo + tol)
-            || along.iter().all(|&v| v >= hi - tol)
-            || across.iter().all(|&v| v >= band.reach + band.margin)
-            || across.iter().all(|&v| v <= -tol);
-        if !clear {
+        let mut clear = [true; 4];
+        let mut include = |p: Point3, slack: f64| {
+            let a = (p - m).dot(d);
+            let s = into(p);
+            let [below, above, before, past] = &mut clear;
+            *below &= a + slack <= lo + tol;
+            *above &= a - slack >= hi - tol;
+            *before &= s + slack <= -behind;
+            *past &= s - slack >= band.reach + band.margin;
+        };
+        match profile {
+            Profile::Line { .. } => {
+                if curve.is_line(k, 3, CURVE_TOL)?.is_none() {
+                    return Ok(false);
+                }
+                include(curve.evaluate_point(k, ivl.min())?, 0.0);
+                include(curve.evaluate_point(k, ivl.max())?, 0.0);
+            }
+            Profile::Circle { .. } => {
+                use crate::geom::certified::{gamma, next_up};
+                let Some(hull) = curve.piece_hull_points(&ivl) else {
+                    return Ok(false);
+                };
+                if hull.is_empty() {
+                    return Ok(false);
+                }
+                for (p, error) in hull {
+                    // A per-coordinate hull error moves a projection by at most
+                    // sqrt(3) times that error. Count the frame subtraction, two
+                    // three-term dots, chord subtraction and dot and comparisons
+                    // in the section's frame.
+                    let scale = (p - m).length()
+                        + band.far_point.0.abs()
+                        + band.far_point.1.abs()
+                        + band.reach;
+                    include(p, next_up(2.0 * error + gamma(16) * scale));
+                }
+            }
+        }
+        if !clear.into_iter().any(|side| side) {
             return Ok(false);
         }
     }
@@ -1549,6 +1773,122 @@ mod tests {
     use crate::primitive::api_curves::{create_arc, create_ellipse, create_line_segment};
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, FaceId};
+
+    /// A nearly parallel cylinder can lose the offset intersection at one end.
+    /// The R4 offset of R20 has radius 16. Its midsection clearance from the
+    /// offset plane x = 4 is 2e-8. Over ±100 mm a tilt of 5e-10 moves the axis
+    /// by 5e-8 either way. Over ±10 mm it only moves by 5e-9.
+    #[test]
+    fn a_round_past_a_short_arc_needs_two_real_roots_over_the_whole_span() {
+        use super::{cylinder_contact_drift, offset_meet, FarEdgeSection, PrismaticSupport};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::surface::Surface;
+        let plane = PrismaticSupport {
+            profile: Profile::Line {
+                n: (1.0, 0.0),
+                h: 0.0,
+            },
+            definition: Some((Point3::ZERO, Vec3::X)),
+        };
+        let cx = 20.0 - 2.0e-8;
+        let axis = Point3::new(cx, -10.0, 0.0);
+        let cylinder = PrismaticSupport {
+            profile: Profile::Circle {
+                c: (cx, -10.0),
+                radius: 20.0,
+                side: 1.0,
+            },
+            definition: Some((axis, Vec3::new(5.0e-10, 0.0, 1.0))),
+        };
+        let offsets = [4.0, -4.0];
+        let (centre, _) = offset_meet([plane.profile, cylinder.profile], offsets, 1.0e-7).unwrap();
+        let bound = |half: f64, wall, support| {
+            let section = FarEdgeSection {
+                filleted: EdgeId::from_index(0),
+                d: Vec3::Z,
+                ends: [Vec3::Z * -half, Vec3::Z * half],
+                m: Point3::ZERO,
+                x: Vec3::X,
+                y: Vec3::Y,
+                tol: 1.0e-7,
+            };
+            cylinder_contact_drift(&section, wall, support, offsets, centre)
+        };
+        assert!(bound(100.0, plane, cylinder).is_none());
+        // At the near end of the shorter span, clearance drops from 2e-8
+        // to 1.5e-8. The half-chord sqrt(h (32 - h)), scaled by 20/16 back
+        // to the cylinder, changes by more than 0.000133 mm.
+        assert!(bound(10.0, plane, cylinder).unwrap() > 0.000133);
+        let parallel = PrismaticSupport {
+            definition: Some((axis, Vec3::Z)),
+            ..cylinder
+        };
+        assert!(bound(100.0, plane, parallel).is_some());
+
+        // A bilinear wall x = 4e-11 yz has the same tangent plane at the
+        // middle. At y = -10, z = 100 its departure of -4e-8 exceeds the
+        // clearance. Classifying this as a line within tolerance must not
+        // let that tangent plane stand in for the wall in the span proof.
+        let mut k = Kernel::default();
+        let p = |y, z| Point3::new(4.0e-11 * y * z, y, z);
+        let wall = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                p(-20.0, -125.0),
+                p(20.0, -125.0),
+                p(-20.0, 125.0),
+                p(20.0, 125.0),
+            )
+            .unwrap(),
+        );
+        // A cone with a radius change of 5e-12 over 1000 mm has a
+        // semi-angle below EFF_ZERO degrees. Its radius still changes.
+        let frame = crate::geom::axis2_placement::Axis2Placement::new(
+            axis - Vec3::Z * 500.0,
+            Vec3::X,
+            Vec3::Y,
+        );
+        let cone = crate::surface::cone::Cone::create_canonical(
+            &k,
+            &frame,
+            20.0,
+            20.0 + 5.0e-12,
+            1000.0,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(cone.is_cylinder() && cone.semi_angle_deg() > 0.0);
+
+        let mut support = |surface: Surface, at| {
+            let mut body = crate::topology::brep::p3::new_brep(
+                &mut k,
+                crate::geom::tol::USE_DEFAULT,
+                crate::geom::tol::USE_DEFAULT,
+            )
+            .unwrap();
+            let face = crate::blend::fillet_executive::api::create_face_from_surface(
+                &mut k, &mut body, &surface,
+            )
+            .unwrap();
+            super::prismatic_support(
+                &k,
+                &body,
+                face,
+                at,
+                Point3::ZERO,
+                [Vec3::Z, Vec3::X, Vec3::Y],
+                1.0e-6,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let fitted = support(wall, Point3::ZERO);
+        assert!(matches!(fitted.profile, Profile::Line { .. }));
+        assert!(bound(100.0, fitted, parallel).is_none());
+        let tapered = support(Surface::from(cone), axis - Vec3::X * 20.0);
+        assert!(matches!(tapered.profile, Profile::Circle { .. }));
+        assert!(bound(100.0, plane, tapered).is_none());
+    }
 
     /// The R3 arc's extrusion is the same exact cylinder as a cylinder-kind support,
     /// although arc sweeps keep their extrusion kind by default. An ellipse's extrusion

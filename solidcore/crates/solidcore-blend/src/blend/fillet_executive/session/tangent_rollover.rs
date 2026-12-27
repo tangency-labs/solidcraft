@@ -5,7 +5,7 @@
 //! each side where the ball's contact lies past the face's smooth far edge all along the
 //! round's edge. A lone round is decided in closed form, along a straight edge between faces
 //! each a plane or a circular cylinder parallel to it only
-//! ([`crate::blend::fillet_tangent_rollover::tangent_rollover_supports`]), and so is a round of
+//! ([`crate::blend::fillet_tangent_rollover::blend_rollover_supports`]), and so is a round of
 //! several along such an edge that no other round meets (#18411), another round's edge on
 //! the face it rolls onto counting only at the rolled edge's ends or where that round rolls
 //! over the same edge (#18830: the two sides of a slot beside a hole's seam; the bands' check
@@ -52,7 +52,7 @@ use crate::blend::fillet_solver::p1::{
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
-use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
+use crate::blend::fillet_tangent_rollover::{blend_rollover_supports, Rollover};
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -95,7 +95,7 @@ const SOLVER_OFFSETS: &str = "a round's solver has no offset surface on a side: 
 
 /// Whether `edge` is geometrically curved along its interval (rather than a straight line
 /// segment, regardless of curve kind or parameterization speed), so the closed-form straight-edge
-/// rollover [`tangent_rollover_supports`] does not cover it.
+/// rollover [`blend_rollover_supports`] does not cover it.
 ///
 /// # Errors
 /// Those of the curve lookup, interval lookup, and evaluations.
@@ -153,7 +153,7 @@ fn face_vertices(target: &Brep, face: FaceId) -> Result<Vec<VertexId>> {
     Ok(out)
 }
 
-/// A round's closed-form decision ([`tangent_rollover_supports`]): the face it rolls onto on
+/// A round's closed-form decision ([`blend_rollover_supports`]): the face it rolls onto on
 /// each side, or `None` for a round outside the sections it decides.
 type Decision = Option<[Option<Rollover>; 2]>;
 
@@ -200,7 +200,7 @@ impl FilletSession<'_> {
     /// normals across the edge) on the face beyond's surface, owned by that face, in the solver
     /// and in its fillet geometries, so the rail is traced, classified and trimmed on the face it
     /// lies on. A lone round is decided in closed form, along a straight edge between faces each
-    /// a plane or a circular cylinder parallel to it only ([`tangent_rollover_supports`]). So is
+    /// a plane or a circular cylinder parallel to it only ([`blend_rollover_supports`]). So is
     /// a round of several along such an edge that no other round meets ([`Self::round_apart`];
     /// #18411: both rims of a pocket; #18830: the two sides of a slot beside a hole's seam,
     /// one rolling onto the wall the other stands on), its rollover not proved again after the trace
@@ -210,7 +210,7 @@ impl FilletSession<'_> {
     /// is left to the rollover recovery after the trace (`ProcessRollOver`).
     ///
     /// # Errors
-    /// Those of the topology queries, of the tangency test, of [`tangent_rollover_supports`] and
+    /// Those of the topology queries, of the tangency test, of [`blend_rollover_supports`] and
     /// of [`rails_wholly_past`].
     pub(super) fn roll_over_tangent_edges(&mut self, k: &Kernel) -> Result<()> {
         let lone = self.executive.solvers.len() == 1;
@@ -252,13 +252,14 @@ impl FilletSession<'_> {
             .iter()
             .map(|own| {
                 own.as_ref().map(|own| {
-                    tangent_rollover_supports(
+                    blend_rollover_supports(
                         k,
                         &mut *self.objects.target,
                         own.edge,
                         own.faces,
                         own.offsets,
                         own.tangency,
+                        own.chamfer,
                     )
                 })
             })
@@ -437,7 +438,7 @@ impl FilletSession<'_> {
     /// may roll onto) another round's edge may have a vertex only where that round touches the
     /// face beyond as a face of its own, away from T: it has no vertex at T's ends, where this
     /// round's rolled rail ends, and `decided` (each round's closed-form decision,
-    /// [`tangent_rollover_supports`]) shows it does not roll over T itself. Nothing of another
+    /// [`blend_rollover_supports`]) shows it does not roll over T itself. Nothing of another
     /// round then lies at its ends or on the face it may roll off, and another round's band
     /// on the face beyond is a band on a face both rounds' rails lie on, which the bands'
     /// check (`geometry_bands_clear_other_rails`) compares with this round's rolled rail.
@@ -3229,7 +3230,7 @@ impl SessionObjects<'_> {
     /// trimmed ([`rail_within_face`]): the acceptance of that rollover, which the sections
     /// [`rails_wholly_past`] solves only propose. `false` where a rail is not proved so, also
     /// where its proof fails ([`probe`]). A rollover decided in closed form
-    /// ([`tangent_rollover_supports`], [`RolloverProof::ClosedForm`]) is not taken again here.
+    /// ([`blend_rollover_supports`], [`RolloverProof::ClosedForm`]) is not taken again here.
     ///
     /// # Errors
     /// [`SolidError::Unported`] and a cancellation from the proofs; those of the lookups.

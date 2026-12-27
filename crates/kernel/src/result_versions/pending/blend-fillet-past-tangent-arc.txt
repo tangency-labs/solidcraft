@@ -1,0 +1,1 @@
+blend: A fillet that consumes a short tangent arc reaches the next cylinder at the requested radius even when Reduce to fit used to make it smaller (#41682).
