@@ -48,6 +48,42 @@ pub(crate) fn item_index<'a>(cmd: &str, kind: &str, key: &Value, items: impl Ite
     Ok(unique_reference(cmd, kind, &key, named)?.or(by_id))
 }
 
+/// Why `v` holds a real number a design file cannot hold (more than
+/// [`solidcraft_doc::format::MAX_REAL`] either way), naming where in `v` it is, or `None` when it
+/// holds none. Whole numbers (ids, paths, counters) are not real numbers and are left. For a saved
+/// reference that a command takes whole: a point in it that is far out is taken, saved into the
+/// feature, and the design then does not open again.
+pub(crate) fn real_beyond_the_file(v: &Value) -> Option<String> {
+    fn walk(v: &Value, at: &mut String) -> Option<String> {
+        match v {
+            Value::Number(n) => n.as_f64().filter(|x| n.is_f64() && !(x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL)).map(|x| {
+                format!(
+                    "`{}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    at.trim_start_matches('.'),
+                    solidcraft_doc::format::MAX_REAL
+                )
+            }),
+            Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| {
+                let n = at.len();
+                at.push_str(&format!("[{i}]"));
+                let found = walk(x, at);
+                at.truncate(n);
+                found
+            }),
+            Value::Object(o) => o.iter().find_map(|(k, x)| {
+                let n = at.len();
+                at.push('.');
+                at.push_str(k);
+                let found = walk(x, at);
+                at.truncate(n);
+                found
+            }),
+            _ => None,
+        }
+    }
+    walk(v, &mut String::new())
+}
+
 pub fn finite(x: f64) -> Option<f64> {
     (x.is_finite() && x.abs() < 1e9).then_some(x)
 }
