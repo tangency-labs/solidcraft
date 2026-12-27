@@ -6679,9 +6679,11 @@ fn a_cut_only_section_says_why_it_has_nothing_to_show() {
 
 /// What #32740 does to a cutting line works on a section of its cut face alone (#37702). On the bar's front
 /// view, whose middle is at 210 on the sheet, a revolved section's picture follows its line: slid from 230
-/// to 215, a note on it goes the same 15 mm; flipped, both stay; turned level, the picture turns with it;
-/// lined up through the parent's middle, it sits there. A removed one stays where it was put, with its
-/// letter. Each is one undo step, and an edit refuses a line with a corner in the drawing's own words.
+/// to 215, a note on it goes the same 15 mm; flipped, the picture stays and its note is mirrored with it, by
+/// the same point of the bar; turned level, the picture turns with it; lined up through the parent's middle,
+/// it sits there. A line on a slant takes the note with it too, flipped and slid in one edit. A removed one
+/// stays where it was put, with its letter, and its note is mirrored by a flip alone. Each is one undo step,
+/// and an edit refuses a line with a corner in the drawing's own words.
 #[test]
 fn a_cut_only_sections_picture_follows_its_edited_line() {
     let (mut s, front) = bar_drawing();
@@ -6691,8 +6693,14 @@ fn a_cut_only_sections_picture_follows_its_edited_line() {
     let mut removed = cut_only_at(front, 230.0, "removed");
     removed["place"] = json!({"at": [300.0, 60.0]});
     let (_, removed) = create(&mut s, SECTION, removed);
-    run(&mut s, "drawing.note.add", json!({"anchor": {"view": ids::encode(revolved)}, "at": [30, 12], "content": "RIB"}));
-    let note = |s: &Session| Vec2::from(s.drawing("test").unwrap().notes[0].at);
+    let [rib, web] = [(revolved, [30, 12]), (removed, [12, 6])].map(|(view, at)| {
+        let added = run(&mut s, "drawing.note.add", json!({"anchor": {"view": ids::encode(view)}, "at": at, "content": "RIB"}));
+        ids::decode(added["note"].as_str().unwrap()).unwrap()
+    });
+    let noted = |s: &Session, note: u64, x: f64, y: f64, what: &str| {
+        let at = Vec2::from(s.drawing("test").unwrap().notes.by_id(note).unwrap().at);
+        assert!((at - Vec2::new(x, y)).len() < 1e-9, "{what}: {at:?}");
+    };
     let letter = saved(&s, removed).label.map(|label| label.letter);
     let step = |s: &mut Session, view: u64, set: Value| {
         let steps = s.undo.len();
@@ -6702,15 +6710,27 @@ fn a_cut_only_sections_picture_follows_its_edited_line() {
 
     step(&mut s, revolved, upright(5.0, "right"));
     assert_outline(&s, revolved, [207.0, 143.5], [223.0, 153.5]);
-    assert!((note(&s) - Vec2::new(15.0, 12.0)).len() < 1e-9, "slid with the picture: {:?}", note(&s));
+    noted(&s, rib, 15.0, 12.0, "slid with the picture");
     step(&mut s, revolved, upright(5.0, "left"));
     assert_outline(&s, revolved, [207.0, 143.5], [223.0, 153.5]);
-    assert!((note(&s) - Vec2::new(15.0, 12.0)).len() < 1e-9, "flipped in its place: {:?}", note(&s));
+    // From 10 mm right of the picture's middle, which is 5 mm right of the parent's, to 10 mm left of it.
+    noted(&s, rib, -5.0, 12.0, "mirrored with the picture in its place");
     step(&mut s, revolved, line(json!([[-60.0, 0.0], [60.0, 0.0]]), "right"));
     assert_outline(&s, revolved, [170.0, 140.5], [250.0, 156.5]);
+    noted(&s, rib, -10.0, 12.0, "as far from the picture's middle, turned level");
     step(&mut s, revolved, upright(5.0, "right"));
     step(&mut s, revolved, json!({"line_align": "parent_centre"}));
     assert_outline(&s, revolved, [202.0, 143.5], [218.0, 153.5]);
+    noted(&s, rib, -10.0, 12.0, "slid to the parent's middle");
+    step(&mut s, revolved, upright(5.0, "left"));
+    noted(&s, rib, 15.0, 12.0, "flipped and slid in one edit");
+    // Up 2 mm for each 1 across. Flipped, the note goes from (10, 12) to (3.6, 15.2) from its point of the bar,
+    // which is drawn square to the line from where it was: from (10, 0) to (18, -4).
+    let slanted = |x: f64, arrows: &str| line(json!([[x - 10.0, -20.0], [x + 10.0, 20.0]]), arrows);
+    step(&mut s, revolved, slanted(10.0, "left"));
+    noted(&s, rib, 20.0, 12.0, "as far from the picture's middle, on a slant");
+    step(&mut s, revolved, slanted(20.0, "right"));
+    noted(&s, rib, 21.6, 11.2, "flipped and slid in one edit, on a slant");
 
     for arrows in ["right", "left"] {
         step(&mut s, removed, upright(5.0, arrows));
@@ -6718,6 +6738,7 @@ fn a_cut_only_sections_picture_follows_its_edited_line() {
         let kept = saved(&s, removed);
         assert_eq!((kept.place, kept.label.map(|label| label.letter)), (ViewPlace::At([300.0, 60.0]), letter.clone()), "{arrows}");
         step(&mut s, removed, upright(-10.0, arrows));
+        noted(&s, web, if arrows == "right" { 12.0 } else { -12.0 }, 6.0, "mirrored by the flip alone");
     }
     for (view, only) in [(revolved, "revolved"), (removed, "removed")] {
         let half = cutting("half", json!([[-50.0, 0.0], [0.0, 0.0], [0.0, 20.0]]), "right");
@@ -7268,7 +7289,8 @@ fn a_cut_only_section_marks_the_holes_in_its_cut_faces() {
 /// A section of its cut faces alone marks the circle the cut leaves of a round wall, whose radius need not
 /// be a rim's: a countersink narrowing from radius 6 to 3 over 3 mm has 4.5 halfway down, and the point of
 /// its hole, 2 mm deep, has 1.5 halfway though its cone has only one rim. Center Mark names a model edge, so it
-/// is offered only the circle of a wall whose rims are the same circle.
+/// is offered only the circle of a wall whose rims are the same circle, by the wall's own round edge (#32741),
+/// which Diameter takes too.
 #[test]
 fn a_cut_only_section_marks_a_cone_with_its_radius_at_the_cut() {
     let mut s = block();
@@ -7300,7 +7322,23 @@ fn a_cut_only_section_marks_a_cone_with_its_radius_at_the_cut() {
         let picked = crate::drawing_scene::lines_at(&mut s, d.sheets[0].id, on_circle, 0.2, true).unwrap();
         let sources: Vec<_> = picked.iter().map(|line| (line.view, line.source)).collect();
         if x == 10.0 {
-            assert!(matches!(sources[..], [(view, solidcraft_kernel::hlr::Source::Silhouette { .. })] if view == id), "at {x}: {sources:?}");
+            // The wall's outline before #32741: a cut straight across a cylinder names its round edge now.
+            let &[(view, solidcraft_kernel::hlr::Source::Edge { edge, .. })] = &sources[..] else { panic!("at {x}: {sources:?}") };
+            assert_eq!(view, id, "at {x}");
+            let circle = solidcraft_kernel::edge_circle(&s.model.state().body("Block").unwrap().body, edge).expect("a circle");
+            let axis = Vec2::new(circle.center.y, circle.center.z);
+            assert!((axis - Vec2::new(20.0, 10.0)).len() < 1e-9 && (circle.radius - 3.0).abs() < 1e-9, "the bore's rim: {circle:?}");
+            let (view, edge) = (ids::encode(id), json!({"body": "Block", "index": edge, "path": []}));
+            let kind = json!({"radial": {"edge": edge, "diameter": true}});
+            let read = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+            assert_eq!((&read["status"], &read["text"]), (&json!("ok"), &json!("\u{2300}6.00")), "{read}");
+            let mark = run(&mut s, "drawing.center_mark.add", json!({"view": view, "edge": edge, "overshoot_mm": 2.0}))["mark"].clone();
+            let d = s.drawing(CMD).unwrap().clone();
+            let scene = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+            let drawn = scene.objects.iter().find(|o| json!(ids::encode(o.object)) == mark).expect("the mark is drawn").bounds_mm.center();
+            assert!((drawn - (on_circle - Vec2::new(0.0, 3.0))).len() < 1e-6, "about the circle clicked: {drawn:?}");
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
         } else {
             assert!(sources.is_empty(), "at {x}: {sources:?}");
         }

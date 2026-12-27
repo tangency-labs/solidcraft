@@ -1010,11 +1010,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 /// How far `edit`, a new cutting line, slides the picture of section view `id` on the sheet: the cut
 /// picture's middle stays on the view's place, so a line slid past a part of the model leaves the rest of
 /// the picture somewhere else, and what is placed on it must go with it ([`Drawing::slide_placed_on`],
-/// #32741). The view keeps its place, as whoever put it there left it. None when nothing is placed on the
-/// view, there is nothing to measure before or after, the section turns to look along another line, or
-/// the picture stays. A revolved section's picture is at its cutting line, not on the view's centre, so
-/// the way is measured from the picture's own middle. It cuts the section twice, so only when something
-/// would move.
+/// #32741). It stays by the same point of the model: a flip mirrors it with the picture
+/// ([`Drawing::keeping_children`]) about the view's centre, and a revolved section's picture is at its
+/// cutting line instead, so the way starts where the turn has put that point. A section turned to look
+/// along another line shows other points: what is placed on it keeps its place from the picture's middle,
+/// which only a revolved section's picture moves. The view keeps its place, as whoever put it there left
+/// it. None when nothing is placed on the view, there is nothing to measure before or after, or the picture
+/// stays. It cuts the section twice, so only when something would move.
 fn picture_slid(s: &Session, id: u64, edit: impl FnOnce(&mut Drawing) -> Result<()>) -> Result<Option<Vec2>> {
     let was = s.drawing(EDIT)?;
     let mut now = Drawing::clone(was);
@@ -1024,11 +1026,13 @@ fn picture_slid(s: &Session, id: u64, edit: impl FnOnce(&mut Drawing) -> Result<
     edit(&mut now)?;
     let on = |d: &Drawing| crate::drawing_view::view_on_sheet(s, d, id, false, EDIT).ok();
     let Some((was, now)) = on(was).zip(on(&now)) else { return Ok(None) };
-    // Where the middle of the picture before is drawn after.
-    let (middle, was, now) = (was.frame.basis().to_world(was.middle), was.frame, now.frame);
-    let by = now.to_paper(middle) - was.to_paper(middle);
-    let same_way = cad_geom::affine::directions_parallel(was.basis().normal().into(), now.basis().normal().into(), cad_geom::affine::PARALLEL_ANGLE);
-    Ok((same_way && by.len() > EPS).then_some(by))
+    let (before, after) = (was.frame.basis(), now.frame.basis());
+    let turned_round = |p: Vec2| after.dir_to_local(before.dir_to_world(p));
+    let middle = before.to_world(was.middle);
+    let stood = was.frame.to_paper(middle);
+    let same_way = cad_geom::affine::directions_parallel(before.normal().into(), after.normal().into(), cad_geom::affine::PARALLEL_ANGLE);
+    let by = if same_way { now.frame.to_paper(middle) - turned_round(stood) } else { now.frame.to_paper(after.to_world(now.middle)) - stood };
+    Ok((by.len() > EPS).then_some(by))
 }
 
 /// The display settings a linked view takes from its parent: every inheritable one but the scale,
