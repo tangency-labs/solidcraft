@@ -279,7 +279,7 @@ enum Note {
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -383,6 +383,7 @@ pub enum CornerEnds {
 /// differed. A clone notes into the same record, so what an operation's worker threads read is
 /// known to the caller that made it.
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent readings, not exclusive states
 pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])

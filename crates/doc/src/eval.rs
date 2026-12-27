@@ -16569,8 +16569,11 @@ fn absorb_sheet_cuts(
         // would hold as another shape (a leaning hole, which a sheet has square to it) it doesn't take.
         let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved)
             || matches!(&absorbed, crate::sheet_surface_cuts::Absorbed::Read(read) if read.0.side_moved);
+        // Nor does it take a piece Split Body left that it would hold as another shape: what a sheet
+        // squares off a slanted end is on neither piece (#38785).
+        let exact = stays || matches!(&f.kind, FeatureKind::Split { .. });
         let same = match (&absorbed, after.surface_sheets.get(i).and_then(|sk| after.body(&sk.body))) {
-            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if stays => {
+            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if exact => {
                 crate::sheet_surface_sides::same_solid(&read.1, &cut.body, crate::sheet_surface_cuts::tolerance(&cut.body))?
             }
             _ => true,
