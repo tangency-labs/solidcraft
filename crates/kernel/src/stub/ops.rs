@@ -151,12 +151,37 @@ pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: 
     refused("draft")
 }
 
+/// [`draft`] with the full rounds between the drafted walls kept as they are.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_keeping_full_rounds(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft")
+}
+
 /// Tilt the faces of `b` at indices `faces` by `angle` about their line on the neutral plane, as
 /// [`draft`] tilts the faces near points.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn draft_faces(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft faces")
+}
+
+/// What [`draft_faces`] of `faces` would do with the full rounds beside them: the rounds that
+/// follow the drafted walls, then those a hole through their tip keeps as they are.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_full_rounds(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    refused("draft full rounds")
+}
+
+/// [`draft_faces`], with the faces of the full rounds that followed the drafted walls.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_faces_reporting(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<(Body, Vec<usize>)> {
     refused("draft faces")
 }
 

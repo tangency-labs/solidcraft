@@ -700,6 +700,28 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
     }
 }
 
+/// [`draft`] with the full rounds between the drafted walls kept as they are rather than
+/// following the walls (tangency-labs/solidcore#3754): the draft a Draft saved before they
+/// followed was made with, so its design keeps its result. A body another kernel holds is
+/// drafted as [`draft`] drafts it.
+///
+/// # Errors
+/// The kernel's refusal (a face it cannot tilt).
+pub fn draft_keeping_full_rounds(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    if let Some(made) = held_body(b, OpKind::Draft, |k, h| k.draft(h, faces, neutral, pull, angle)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::draft(b, faces, neutral, pull, angle)) {
+        return made;
+    }
+    match which(OpKind::Draft) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_keeping_full_rounds(b, faces, neutral, pull, angle))
+        }
+    }
+}
+
 /// [`draft`] of the faces given by their numbers in `b`'s face order, as a feature that sorts
 /// the faces itself has them (Parting Draft): solidcore hands them to SMLib by index, as
 /// [`draft`] hands the faces it picks, so the faces drafted are exactly these. A body another
@@ -712,6 +734,35 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_faces(b, faces, neutral, pull, angle))
         }
+    }
+}
+
+/// [`draft_faces`], with the faces of `b` (by number in its face order) of the full rounds that
+/// followed the drafted walls: none where no round followed, or where the draft with them
+/// following failed and the one with them kept built the body. A caller that expected a round
+/// to follow ([`draft_full_rounds`]) reads here whether it did (Parting Draft).
+///
+/// # Errors
+/// Those of [`draft_faces`].
+pub fn draft_faces_reporting(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<(Body, Vec<usize>)> {
+    match which(OpKind::Draft) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_faces_reporting(b, faces, neutral, pull, angle))
+        }
+    }
+}
+
+/// What [`draft_faces`] of `faces` would do with the full rounds beside them, read without
+/// drafting: the faces of `b` (by number in its face order) of the rounds that follow the
+/// drafted walls, then those of the rounds a hole through their tip keeps as they are (Parting
+/// Draft decides by it).
+///
+/// # Errors
+/// A body the kernel can't read exactly; the kernel's refusal of the draft's arguments; a stop
+/// ([`crate::KernelError::Stopped`]).
+pub fn draft_full_rounds(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    match which(OpKind::Draft) {
+        Which::Solidcore => solidcraft_kernel_solidcore::draft_full_rounds(b, faces, neutral, pull, angle),
     }
 }
 

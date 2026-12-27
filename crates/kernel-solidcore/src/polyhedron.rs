@@ -295,6 +295,15 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: 
     Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle)?.inherit_split_lines(&[b]))
 }
 
+/// [`draft`] with the full rounds between the drafted walls kept as they are, not following the
+/// walls: a draft as builds before they followed made it, for a Draft saved then, so its design
+/// keeps its result (a later step on the creases beside the round).
+pub fn draft_keeping_full_rounds(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "draft");
+    b.require_brep("draft")?;
+    Ok(crate::offset_backend::draft_rounds(b, faces, neutral, pull, angle, false)?.inherit_split_lines(&[b]))
+}
+
 /// [`draft`] of the faces given by their numbers in `b`'s face order (Parting Draft), handed to
 /// SMLib by index.
 ///
@@ -304,6 +313,36 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
     crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
+}
+
+/// [`draft_faces`], with the faces of `b` (by number in its face order) of the full rounds that
+/// followed the drafted walls: none where no round followed, or where the draft with them
+/// following failed and the one with them kept built the body. A caller that expected a round
+/// to follow reads here whether it did (Parting Draft).
+///
+/// # Errors
+/// Those of [`draft_faces`].
+pub fn draft_faces_reporting(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<(Body, Vec<usize>)> {
+    let _span = solidcraft_profile::span("kernel", "draft");
+    b.require_brep("draft")?;
+    crate::offset_backend::draft_reporting(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
+}
+
+/// What [`draft_faces`] of `faces` would do with the full rounds beside them, read without
+/// drafting: the faces of `b` (by number in its face order) of the rounds that follow the
+/// drafted walls, then those of the rounds a hole through their tip keeps as they are
+/// (solidcore's reading; Parting Draft decides by it).
+///
+/// # Errors
+/// A mesh body; why solidcore can't take an exact body's record; solidcore's refusal of the
+/// draft's arguments and its failure, a stop passed on as one.
+pub fn draft_full_rounds(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    let form = b.ops_body_result("draft", || KernelError::Failed("draft: the body has no exact faces".into()))?;
+    let (body, order) = &*form;
+    let normal = neutral.normal();
+    let o = neutral.origin;
+    solidcore_ops::offset::draft_full_rounds(body, order, faces, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle)
+        .map_err(|e| crate::body::ops_failure("draft", e))
 }
 
 /// Move the faces at the given points along their outward normals by `distance` (negative: into

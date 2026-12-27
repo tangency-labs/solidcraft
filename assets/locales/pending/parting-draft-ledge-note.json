@@ -1,0 +1,34 @@
+{
+  "en": {
+    "parting_draft.ledge_kept": "{feature} is kept undrafted and flush with the drafted {walls}: the draft leaves a ledge under it ({count} faces, the largest {area} mm² at {at}).",
+    "parting_draft.ledge_left": "{feature} is left as drawn and flush with the drafted {walls}: the draft leaves a ledge under it ({count} faces, the largest {area} mm² at {at})."
+  },
+  "de": {
+    "parting_draft.ledge_kept": "{feature} bleibt ohne Formschräge und liegt bündig mit den {walls} mit Formschräge: Die Formschräge lässt darunter eine Stufe ({count} Flächen, die größte {area} mm² bei {at}).",
+    "parting_draft.ledge_left": "{feature} bleibt wie gezeichnet und liegt bündig mit den {walls} mit Formschräge: Die Formschräge lässt darunter eine Stufe ({count} Flächen, die größte {area} mm² bei {at})."
+  },
+  "ja": {
+    "parting_draft.ledge_kept": "{feature} は抜き勾配なしのまま、抜き勾配を付けた {walls} と面一です。抜き勾配によりその下に段差が残ります（{count} 面、最大 {area} mm²、位置 {at}）。",
+    "parting_draft.ledge_left": "{feature} は描いたままで、抜き勾配を付けた {walls} と面一です。抜き勾配によりその下に段差が残ります（{count} 面、最大 {area} mm²、位置 {at}）。"
+  },
+  "zh": {
+    "parting_draft.ledge_kept": "{feature} 保持不拔模，并与已拔模的 {walls} 齐平：拔模在其下方留下台阶（{count} 个面，最大 {area} mm²，位于 {at}）。",
+    "parting_draft.ledge_left": "{feature} 保持原样，并与已拔模的 {walls} 齐平：拔模在其下方留下台阶（{count} 个面，最大 {area} mm²，位于 {at}）。"
+  },
+  "ko": {
+    "parting_draft.ledge_kept": "{feature}은(는) 구배 없이 유지되며 구배된 {walls}과(와) 같은 면에 있습니다. 구배로 그 아래에 턱이 남습니다({count}개 면, 가장 큰 것 {area} mm², 위치 {at}).",
+    "parting_draft.ledge_left": "{feature}은(는) 그린 그대로 두며 구배된 {walls}과(와) 같은 면에 있습니다. 구배로 그 아래에 턱이 남습니다({count}개 면, 가장 큰 것 {area} mm², 위치 {at})."
+  },
+  "vi": {
+    "parting_draft.ledge_kept": "{feature} được giữ không vát và nằm ngang bằng với {walls} đã vát: phần vát để lại một gờ bên dưới nó ({count} mặt, lớn nhất {area} mm² tại {at}).",
+    "parting_draft.ledge_left": "{feature} được giữ nguyên như đã vẽ và nằm ngang bằng với {walls} đã vát: phần vát để lại một gờ bên dưới nó ({count} mặt, lớn nhất {area} mm² tại {at})."
+  },
+  "ar": {
+    "parting_draft.ledge_kept": "يبقى {feature} دون سحب ومستويًا مع {walls} المسحوبة: يترك السحب تحته حافة ({count} أوجه، أكبرها {area} مم² عند {at}).",
+    "parting_draft.ledge_left": "يبقى {feature} كما رُسم ومستويًا مع {walls} المسحوبة: يترك السحب تحته حافة ({count} أوجه، أكبرها {area} مم² عند {at})."
+  },
+  "he": {
+    "parting_draft.ledge_kept": "{feature} נשאר ללא שיפוע ובמישור אחד עם {walls} עם השיפוע: השיפוע משאיר מתחתיו מדרגה ({count} פאות, הגדולה {area} מ״מ² ב־{at}).",
+    "parting_draft.ledge_left": "{feature} נשאר כפי שצויר ובמישור אחד עם {walls} עם השיפוע: השיפוע משאיר מתחתיו מדרגה ({count} פאות, הגדולה {area} מ״מ² ב־{at})."
+  }
+}

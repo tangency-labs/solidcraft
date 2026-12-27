@@ -7947,6 +7947,39 @@ fn a_parting_draft_through_a_bore_s_axis_says_it_may_need_a_core() {
     assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d).as_deref(), Some(want));
 }
 
+/// A Parting Draft that leaves a ledge under a column flush with the walls it drafts builds, and
+/// its dialog says where (Bill's Q2, 12-26): QA's slot pad with a column R6.35 tangent to its
+/// flats, parted on YZ at 1° with Shrink. The pad alone says nothing of a ledge.
+#[test]
+fn a_parting_draft_that_leaves_a_ledge_under_a_flush_column_says_so() {
+    crate::i18n::install();
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S1"})).unwrap();
+    h.app.run("sketch.slot.overall", json!({"p0": [-22.225, 0], "p1": [22.225, 0], "width": 12.7})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "S1", "distance": 9.525, "operation": "new", "body_name": "Casting"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    if let Kind::PartingDraft { angle, enlarge, .. } = &mut d.kind {
+        *angle = "1 deg".into();
+        *enlarge = false;
+    }
+    let built = crate::preview::compute(&h.app.session, &preview_commands(&h.app, &d).unwrap(), colors).unwrap();
+    h.app.preview.report = built.report;
+    assert_eq!(crate::dialogs::parting_draft_ledge_note(&h.app, &d), None);
+    h.app
+        .run("solid.cylinder", json!({"radius": 6.35, "height": 20, "base": [0, 0, 9.525], "axis": "Z", "operation": "join", "targets": ["Casting"]}))
+        .unwrap();
+    let built = crate::preview::compute(&h.app.session, &preview_commands(&h.app, &d).unwrap(), colors).unwrap();
+    h.app.preview.report = built.report;
+    let note = crate::dialogs::parting_draft_ledge_note(&h.app, &d).unwrap_or_default();
+    assert!(note.starts_with("Cylinder1 is left as drawn and flush with the drafted ") && note.contains("ledge"), "{note}");
+    // a preview refused says nothing of a ledge
+    h.app.preview.error = Some("refused".into());
+    assert_eq!(crate::dialogs::parting_draft_ledge_note(&h.app, &d), None);
+}
+
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
 /// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
 /// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells

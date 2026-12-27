@@ -352,22 +352,29 @@ pub(crate) fn draft(
 }
 
 /// [`draft`] of `faces`, indices in the body's own order carried through the copy, for an
-/// application that already knows which faces it means: no point is picked again.
-pub(crate) fn draft_faces(
+/// application that already knows which faces it means: no point is picked again. The full
+/// rounds between the drafted walls follow them where `rounds`, or are kept as they are, as a
+/// draft did before they followed; with the faces of the full rounds that followed the walls, by
+/// their indices in the body's own order as `faces` gives the walls, none where no round
+/// followed or the rounds were kept (`solidcore_ops::offset::draft_rounds_reporting`).
+pub(crate) fn draft_faces_reporting(
     body: &Body,
     faces: &[usize],
-    neutral_origin: [f64; 3],
-    neutral_normal: [f64; 3],
-    pull: [f64; 3],
-    angle: f64,
-) -> Result<Body> {
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    rounds: bool,
+) -> Result<(Body, Vec<usize>)> {
     if faces.len() > crate::MAX_POINTS || !draft_ok(neutral_origin, neutral_normal, pull, angle) {
         return Err(Error::Argument);
     }
     if !super::is_manifold_solid(body)? {
         return Err(Error::Argument);
     }
-    drafted(body, faces, neutral_origin, neutral_normal, pull, angle)
+    const CALL: &str = "smlib_draft";
+    let (w, order) = ordered_copy(CALL, body)?;
+    let followed = ops_as(CALL, &[("brep", body)], offset_error, || {
+        solidcore_ops::offset::draft_rounds_reporting(&w, &order, faces, (neutral_origin, neutral_normal, pull, angle), rounds)
+    })?;
+    Ok((w, followed))
 }
 
 /// The capi's checks of a draft's plane, pull and angle, before any face is picked.

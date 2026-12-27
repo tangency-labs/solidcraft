@@ -35,13 +35,16 @@ pub static COMMANDS: &[CommandSpec] =
             "body? (default: the only body). ",
             "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), outside rounds the ",
             "plane cuts through the middle (they already draw from the sand), holes and inside rounds it cuts through their axis or centre (left as drawn, the reply's `note` naming ",
-            "the features that may need a core), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
+            "the features that may need a core), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; a full round between two walls that are both drafted follows them ",
+            "(a new round tangent to both, its tip kept); faces that ",
             "have negative draft, leaning back toward the plane by more than 0.01° (undercuts), other holes and inside rounds that may need a core, and faces with less than the angle ",
             "are refused, grouped by why and by the feature that made them, with what to do (a Fillet's rounds go after the draft). ",
             "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
             "parting face is `F<n>:parting`. ",
             "exclude?: [face picks] (Keep undrafted: faces left exactly as drawn, such as a cored bore; a kept face tangent to a drafted wall is refused). ",
-            "Replies with `faces`: the faces of the body before it by name, as `kept`, `drafted`, `kept_taper`, ",
+            "A feature left as drawn or kept undrafted that is flush with a drafted wall (a column whose side is tangent to a pad's flats) builds with ",
+            "the ledge the draft leaves under it, and `warning` names the feature, the walls and where the ledge is (filling it is later work). ",
+            "Replies with `faces`: the faces of the body before it by name, as `kept`, `drafted`, `followed`, `kept_taper`, ",
             "`natural_draft` and `left_alone`."
         ))];
 
@@ -136,6 +139,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|r| PartingDraftFaces {
             kept: r.kept,
             drafted: r.drafted,
+            followed: r.followed,
             kept_taper: r.kept_taper,
             natural_draft: r.natural_draft,
             left_alone: r.left_alone,

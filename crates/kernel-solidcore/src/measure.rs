@@ -469,6 +469,104 @@ mod tests {
         assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
+    /// The faces a face meets along a crease: a 10 mm cube with one top edge rounded (R2), and
+    /// with one corner's three edges rounded (a ball corner, R2). The
+    /// round meets the top and the side it rounds tangentially, and the two ends along creases;
+    /// each face it meets tangentially meets it so too, and its three other neighbours along
+    /// creases.
+    #[test]
+    fn crease_neighbours_leave_out_faces_met_tangentially() {
+        use solidcraft_kernel_api::pull_side::{Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let rounded = crate::fillet(&block, &[Vec3::new(10.0, 5.0, 10.0)], 2.0).unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Z, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&rounded, &pull).unwrap();
+        let round = facts.iter().position(|f| f.shape == Shape::Cylinder).expect("the round");
+        let beside = crate::surface_kind::face_neighbours(&rounded, round);
+        let creases = crate::pull_side::crease_neighbours(&rounded, round).unwrap();
+        assert_eq!((beside.len(), creases.len()), (4, 2), "{beside:?} {creases:?}");
+        let tangent: Vec<usize> = beside.iter().copied().filter(|g| !creases.contains(g)).collect();
+        assert_eq!(tangent.len(), 2, "{tangent:?}");
+        for &g in &tangent {
+            let back = crate::pull_side::crease_neighbours(&rounded, g).unwrap();
+            assert!(!back.contains(&round) && back.len() == 3, "face {g}: {back:?}");
+        }
+        assert!(creases.iter().all(|&g| crate::pull_side::crease_neighbours(&rounded, g).unwrap().contains(&round)));
+        // a ball corner: a corner's three edges rounded meet in a sphere, whose edges with the
+        // rounds solidcore's exact test leaves undecided on the horizontal ones; decided as a
+        // blend decides them, it meets all three tangentially
+        let picks = [Vec3::new(5.0, 10.0, 10.0), Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 10.0, 5.0)];
+        let ball = crate::fillet(&block, &picks, 2.0).unwrap();
+        let facts = crate::pull_side::pull_side_facts(&ball, &pull).unwrap();
+        let corner = facts.iter().position(|f| f.shape == Shape::Sphere).expect("the ball corner");
+        assert_eq!(crate::surface_kind::face_neighbours(&ball, corner).len(), 3);
+        assert_eq!(crate::pull_side::crease_neighbours(&ball, corner).unwrap(), Vec::<usize>::new());
+    }
+
+    /// A sphere faces back at the plane where its point with the normal against the pull lies on
+    /// the face: a whole ball (R3, centre 10 mm up) pulled up from z = 0 does, its upper half
+    /// (cut at its centre) doesn't, and the same half pulled down does.
+    #[test]
+    fn a_ball_faces_back_only_where_its_underside_is_on_the_face() {
+        use solidcraft_kernel_api::pull_side::{Catch, Pull, Shape};
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 10.0), 3.0).unwrap();
+        let below = crate::box_solid(Vec3::new(-5.0, -5.0, 5.0), Vec3::new(5.0, 5.0, 10.0)).unwrap();
+        let half = boolean(&ball, &below, BoolOp::Cut).unwrap().unwrap();
+        let catch = |body: &Body, direction: Vec3| {
+            let pull = Pull { origin: Vec3::ZERO, direction, on_plane: 1e-9 };
+            let facts = crate::pull_side::pull_side_facts(body, &pull).unwrap();
+            facts.iter().find(|f| f.shape == Shape::Sphere).map(|f| f.catch).expect("the sphere")
+        };
+        assert_eq!(catch(&ball, Vec3::Z), Catch::FacesBack);
+        assert_eq!(catch(&half, Vec3::Z), Catch::Free);
+        assert_eq!(catch(&half, -Vec3::Z), Catch::FacesBack);
+    }
+
+    /// A spherical pocket (R3, cut up into a block from its bottom face) faces back at the plane
+    /// where its point with the normal against the pull, its top, lies on the face: pulled up, it
+    /// does; pulled down, its point facing back is below the block, off the face, so it doesn't.
+    /// The same far from the origin.
+    #[test]
+    fn a_spherical_pocket_faces_back_where_its_top_is_on_the_face() {
+        use solidcraft_kernel_api::pull_side::{Catch, Pull, Shape};
+        for at in [Vec3::ZERO, Vec3::new(1000.0, -500.0, 250.0)] {
+            let block = crate::box_solid(Vec3::new(at.x - 10.0, at.y - 10.0, at.z), Vec3::new(at.x + 10.0, at.y + 10.0, at.z + 10.0)).unwrap();
+            let ball = crate::sphere(at, 3.0).unwrap();
+            let pocket = boolean(&block, &ball, BoolOp::Cut).unwrap().unwrap();
+            let catch = |direction: Vec3| {
+                let pull = Pull { origin: Vec3::new(at.x, at.y, at.z - 5.0), direction, on_plane: 1e-9 };
+                let facts = crate::pull_side::pull_side_facts(&pocket, &pull).unwrap();
+                facts.iter().find(|f| f.shape == Shape::Sphere).map(|f| f.catch).expect("the pocket")
+            };
+            assert_eq!(catch(Vec3::Z), Catch::FacesBack, "at {at:?}");
+            assert_eq!(catch(-Vec3::Z), Catch::Free, "at {at:?}");
+        }
+    }
+
+    /// A box with every edge rounded (R2), pulled up from its bottom: its 4 bottom ball corners
+    /// face back at the plane (each one's point facing straight down is its vertex on the bottom
+    /// face) and its 4 top ones don't, all four of each alike however each sphere was made;
+    /// pulled down from its top, the other way round.
+    #[test]
+    fn every_bottom_ball_corner_faces_back_alike() {
+        use solidcraft_kernel_api::pull_side::{Catch, Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let mut picks = Vec::new();
+        for z in [0.0, 20.0] {
+            picks.extend([Vec3::new(20.0, 0.0, z), Vec3::new(20.0, 30.0, z), Vec3::new(0.0, 15.0, z), Vec3::new(40.0, 15.0, z)]);
+        }
+        picks.extend([Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0), Vec3::new(40.0, 30.0, 10.0)]);
+        let rounded = crate::fillet(&block, &picks, 2.0).unwrap();
+        for (origin, direction) in [(Vec3::ZERO, Vec3::Z), (Vec3::new(0.0, 0.0, 20.0), -Vec3::Z)] {
+            let pull = Pull { origin, direction, on_plane: 1e-9 };
+            let facts = crate::pull_side::pull_side_facts(&rounded, &pull).unwrap();
+            let balls: Vec<Catch> = facts.iter().filter(|f| f.shape == Shape::Sphere).map(|f| f.catch).collect();
+            let back = balls.iter().filter(|c| **c == Catch::FacesBack).count();
+            assert_eq!((balls.len(), back), (8, 4), "pulled {direction:?}: {balls:?}");
+            assert!(balls.iter().all(|c| matches!(c, Catch::FacesBack | Catch::Free)), "{balls:?}");
+        }
+    }
+
     /// Whether a face's normals turn past an angle, through the adapter (#35612): the loft of
     /// #35612's issue, between ellipses 30 × 20 at x = 0 and 20 × 12 at x = 100 (each four
     /// quarter conics, as a sketch's ellipse goes to the loft), pulled along +y. Its side (one

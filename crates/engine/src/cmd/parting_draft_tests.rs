@@ -272,24 +272,339 @@ fn rounds_along_the_pull_are_drafted_with_the_walls() {
     assert!((v - want).abs() < 1e-3, "{v} against {want}");
 }
 
-/// A round along a top edge runs across the pull: refused by name before anything changes, with
-/// the way round it (a build without corner-round follow).
+/// The cut a round of radius `r` makes in a convex edge between a flat face at height `top` and a
+/// wall below it leaning in by `theta` toward that face (the corner's inside angle π/2 + θ), in
+/// the section square to the edge (`u` out from the wall, `z` up): its area, its first moment
+/// about z = 0, and its width out from the wall at height `z` (0 outside it).
+///
+/// From the corner C = (0, top), the flat face runs along (−1, 0) and the wall down along
+/// (sin θ, −cos θ); the round touches each at r·cot(α/2) from C, its center on the bisector at
+/// r / sin(α/2). The cut is the kite C, T1, O, T2 less the circle's sector between T1 and T2,
+/// of half-angle β = (π − α)/2, whose centroid lies 2r·sin β / 3β from O toward C.
+fn edge_round_cut(r: f64, theta: f64, top: f64) -> (f64, f64, impl Fn(f64) -> f64) {
+    use std::f64::consts::PI;
+    let alpha = PI / 2.0 + theta;
+    let half = alpha / 2.0;
+    let tangent = r * half.det_cos() / half.det_sin();
+    let (sin, cos) = (theta.det_sin(), theta.det_cos());
+    let (t1, t2) = ((-tangent, top), (sin * tangent, top - cos * tangent));
+    let (bx, bz) = (sin - 1.0, -cos);
+    let n = (bx * bx + bz * bz).sqrt();
+    let (bx, bz) = (bx / n, bz / n);
+    let o = (bx * r / half.det_sin(), top + bz * r / half.det_sin());
+    let beta = (PI - alpha) / 2.0;
+    let area = r * tangent - r * r * beta;
+    let sector_z = o.1 - bz * 2.0 * r * beta.det_sin() / (3.0 * beta);
+    let moment = 0.5 * r * tangent * (top + t1.1 + o.1) / 3.0 + 0.5 * r * tangent * (top + o.1 + t2.1) / 3.0 - r * r * beta * sector_z;
+    let width = move |z: f64| {
+        if z < t2.1 || z > top {
+            return 0.0;
+        }
+        let wall = (top - z) * sin / cos;
+        let arc = o.0 + (r * r - (z - o.1).det_powi(2)).max(0.0).sqrt();
+        (wall - arc).max(0.0)
+    };
+    (area, moment, width)
+}
+
+/// A round along a top edge runs across the pull, between a drafted wall and the top: the
+/// kernel's draft takes it off, drafts the wall and puts it back at its radius against it, and
+/// the reply lists it as followed. Each side is the box's sections less, on the top, the round's
+/// cut ([`edge_round_cut`], in the section square to the edge at x = 20) along the edge's length
+/// at each height, 2·(15 + g − z·tan) between the drafted ends.
+///
+/// Test change (C52): this test was `a_round_across_the_pull_is_refused_by_name_and_nothing_changes`;
+/// that round was refused before the kernel's draft could follow it, and now it builds.
 #[test]
-fn a_round_across_the_pull_is_refused_by_name_and_nothing_changes() {
-    let mut s = block(-15.0, 15.0);
-    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15]], "radius": 3}));
+fn a_round_across_the_pull_follows_its_drafted_wall_at_its_radius() {
+    let k = t(3.0);
+    for (method, g) in [("shrink", 0.0), ("enlarge", 15.0 * k)] {
+        let mut s = block(-15.0, 15.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15]], "radius": 3}));
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "method": method}));
+        let followed = r["faces"]["followed"].as_array().map(Vec::len);
+        assert_eq!(followed, Some(1), "{method}: {r}");
+        let (v, ..) = measure(&mut s);
+        let (area, moment, _) = edge_round_cut(3.0, 3f64.to_radians(), 15.0);
+        let want = 2.0 * integrate(|h| section(g - h * k), 0.0, 15.0) - (2.0 * (15.0 + g) * area - 2.0 * k * moment);
+        assert!((v - want).abs() < 1e-3, "{method}: {v} against {want}");
+        assert!(cylinder_radii(&mut s, "Part").iter().any(|r| (r - 3.0).abs() < 1e-9), "{method}: the round keeps its radius");
+    }
+}
+
+/// Rounds on the box's vertical edges, parted on YZ, run across the pull: each between a drafted
+/// side (y = ±15) and an end (x = ±20) the draft leaves as it is. They follow the sides at their
+/// radius: each side is the sections (30 + 2d)(20 + 2d) along x, less the four rounds' cuts
+/// along their length, 2·(10 + g − x·tan) between the drafted top and bottom.
+#[test]
+fn rounds_on_vertical_edges_across_the_pull_follow_the_drafted_sides() {
+    let k = t(3.0);
+    for (method, g) in [("shrink", 0.0), ("enlarge", 20.0 * k)] {
+        let mut s = block(-10.0, 10.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [-20, 15, 0], [20, -15, 0], [-20, -15, 0]], "radius": 5}));
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "YZ", "angle": "3 deg", "method": method}));
+        assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(4), "{method}: {r}");
+        let (v, ..) = measure(&mut s);
+        let d = |h: f64| g - h * k;
+        let (area, moment, _) = edge_round_cut(5.0, 3f64.to_radians(), 20.0);
+        let want = 2.0 * integrate(|h| (30.0 + 2.0 * d(h)) * (20.0 + 2.0 * d(h)), 0.0, 20.0) - 4.0 * (2.0 * (10.0 + g) * area - 2.0 * k * moment);
+        assert!((v - want).abs() < 1e-3, "{method}: {v} against {want}");
+        assert_eq!(cylinder_radii(&mut s, "Part").iter().filter(|r| (*r - 5.0).abs() < 1e-9).count(), 4, "{method}: the rounds keep their radius");
+    }
+}
+
+/// A loop of rounds round the top with sharp vertical corners (mitred where they meet): each
+/// follows its drafted wall at its radius. The top side loses each round's cut along its edge
+/// (2·(20 + g − z·tan) and 2·(15 + g − z·tan) between the drafted ends), and two neighbours' cuts
+/// overlap at each corner in a square as wide as either cut at that height ([`edge_round_cut`]'s
+/// width), counted once.
+#[test]
+fn a_top_loop_of_rounds_with_sharp_corners_follows_the_drafted_walls() {
+    let k = t(3.0);
+    for (method, g) in [("shrink", 0.0), ("enlarge", 10.0 * k)] {
+        let mut s = block(-10.0, 10.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10], [0, -15, 10], [20, 0, 10], [-20, 0, 10]], "radius": 3}));
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": "3 deg", "method": method}));
+        assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(4), "{method}: {r}");
+        let (v, ..) = measure(&mut s);
+        let (area, moment, width) = edge_round_cut(3.0, 3f64.to_radians(), 10.0);
+        let along = |half: f64| 2.0 * (2.0 * (half + g) * area - 2.0 * k * moment);
+        // ∫ width² dz over the round's height, with z = 10 − u² (smooth where the arc meets the top)
+        let corners = 4.0 * integrate(|u| 2.0 * u * width(10.0 - u * u).det_powi(2), 0.0, 3f64.sqrt());
+        let want = 2.0 * integrate(|h| section(g - h * k), 0.0, 10.0) - along(20.0) - along(15.0) + corners;
+        assert!((v - want).abs() < 1e-3, "{method}: {v} against {want}");
+        assert_eq!(cylinder_radii(&mut s, "Part").iter().filter(|r| (*r - 3.0).abs() < 1e-9).count(), 4, "{method}: the rounds keep their radius");
+    }
+}
+
+/// Two concave root rounds where a full-length rib meets its plate, parted through the plate:
+/// read as inside rounds across the pull, they follow the rib's drafted walls at their radius.
+/// The plate's sides (60 × 40) and the rib's (10 × 40, its ends flush with the plate's) are
+/// drafted from z = −5; each round adds the cut of a round between the plate's top and a wall
+/// leaning in going up, the convex cut mirrored about z = 0, along 2·(20 + g − (z + 5)·tan).
+#[test]
+fn root_rounds_on_a_rib_follow_its_drafted_walls() {
+    let k = t(3.0);
+    for (method, g) in [("shrink", 0.0), ("enlarge", 15.0 * k)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, -5], "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 10, "center": [0, 0, 5], "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0], [-5, 0, 0]], "radius": 2}));
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": plane_at(-5.0), "angle": "3 deg", "method": method}));
+        assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(2), "{method}: {r}");
+        let (v, ..) = measure(&mut s);
+        let d = |h: f64| g - h * k;
+        let plate = |h: f64| (60.0 + 2.0 * d(h)) * (40.0 + 2.0 * d(h));
+        let rib = |h: f64| (10.0 + 2.0 * d(h)) * (40.0 + 2.0 * d(h));
+        let (area, moment, _) = edge_round_cut(2.0, 3f64.to_radians(), 0.0);
+        // mirrored about z = 0: the same area, its moment negated
+        let added = 2.0 * (2.0 * (20.0 + g - 5.0 * k) * area + 2.0 * k * moment);
+        let want = 2.0 * integrate(plate, 0.0, 5.0) + integrate(rib, 5.0, 15.0) + added;
+        assert!((v - want).abs() < 1e-3, "{method}: {v} against {want}");
+        assert_eq!(cylinder_radii(&mut s, "Part").iter().filter(|r| (*r - 2.0).abs() < 1e-9).count(), 2, "{method}: the rounds keep their radius");
+    }
+}
+
+/// The torus radii of `body`'s faces: (major, minor).
+fn torus_radii(s: &mut Session, body: &str) -> Vec<(f64, f64)> {
+    let r = run(s, "model.faces", json!({"body": body}));
+    r["faces"].as_array().expect("faces").iter().filter_map(|f| Some((f["torus"]["major"].as_f64()?, f["torus"]["minor"].as_f64()?))).collect()
+}
+
+/// Rounds that are tori follow too: a boss's top round on a plate parted through the plate, and
+/// the root rounds either side of a flange on a pipe parted through the flange (the pull along
+/// the pipe). Each is listed as followed and comes back as a torus of its own minor radius.
+#[test]
+fn torus_rounds_follow_their_drafted_walls() {
+    for method in ["shrink", "enlarge"] {
+        let mut boss = Session::default();
+        run(&mut boss, "solid.box", json!({"length": 60, "width": 60, "height": 10, "center": [0, 0, -5], "body_name": "Part"}));
+        run(
+            &mut boss,
+            "solid.cylinder",
+            json!({"radius": 15, "height": 10, "base": [0, 0, 0], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+        );
+        run(&mut boss, "solid.fillet", json!({"edges": [[15, 0, 10]], "radius": 2}));
+        let mut flange = Session::default();
+        run(&mut flange, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [-20, 0, 0], "axis": "X", "body_name": "Part"}));
+        run(
+            &mut flange,
+            "solid.cylinder",
+            json!({"radius": 15, "height": 4, "base": [-2, 0, 0], "axis": "X", "operation": "join", "targets": ["Part"]}),
+        );
+        run(&mut flange, "solid.fillet", json!({"edges": [[2, 0, 10], [-2, 0, 10]], "radius": 2}));
+        for (what, mut s, plane, rounds) in [("boss", boss, plane_at(-5.0), 1), ("flange", flange, json!("YZ"), 2)] {
+            let r = run(&mut s, "solid.parting_draft", json!({"plane": plane, "angle": "3 deg", "method": method}));
+            assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(rounds), "{what}, {method}: {r}");
+            let tori = torus_radii(&mut s, "Part");
+            assert!(tori.len() >= rounds && tori.iter().all(|(_, minor)| (minor - 2.0).abs() < 1e-9), "{what}, {method}: {tori:?}");
+        }
+    }
+}
+
+/// A top round run round corners rounded first meets them only tangentially (a chain through
+/// tori), so it's left to the kernel's draft. On this kernel the draft can't put the chain back
+/// (the rounds' follow takes off one round at a time), so the chain is listed after it as rounds
+/// that can't follow, with the Fillet to move the draft before, and nothing changes.
+///
+/// Test change (meeting rounds read by tangency): this test was
+/// `rounds_that_meet_other_rounds_are_still_refused`, where the chain was refused before the
+/// draft for meeting other rounds. It's now sent to the kernel's draft and listed after its
+/// refusal. Its old assertions, kept below, still hold after the kernel's refusal:
+/// `assert_eq!(group.move_before, vec!["TopRound".to_string()], ...)`, nothing added, and the
+/// volume unchanged.
+#[test]
+fn a_tangent_chain_of_rounds_goes_to_the_kernel_s_draft() {
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [-20, 15, 0], [20, -15, 0], [-20, -15, 0]], "radius": 5, "name": "Corners"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 2, "name": "TopRound"}));
     let (before, ..) = measure(&mut s);
     let features = s.doc.features.len();
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 3})).expect_err("refused").to_string();
-    assert!(
-        e.contains("can't draft one face at 3°")
-            && e.contains("from Fillet")
-            && e.contains("move Parting Draft before Fillet")
-            && e.contains("blend"),
-        "{e}"
-    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused after the draft");
+    let group = group_of(&e, solidcraft_doc::RefusedWhy::TooLittle);
+    assert_eq!(group.move_before, vec!["TopRound".to_string()], "{group:?}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
     assert_eq!(measure(&mut s).0, before);
+}
+
+/// The same tangent chain and, on the same side, a post with a top round of its own: both go to
+/// the kernel's draft, so after its refusal every round sent on the side is listed, the post's
+/// round too.
+///
+/// Test change (meeting rounds read by tangency): this test was
+/// `only_the_rounds_that_meet_other_rounds_are_listed`, which asserted the chain was refused
+/// before the draft, so only TopRound was listed:
+/// `assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("TopRound")), ...)`.
+/// The chain now meets its rounds only tangentially and goes to the kernel's draft. A round
+/// refused before the draft for meeting a freeform corner patch is listed alone as before; that
+/// is tested on the facts in solidcraft-doc (`a_round_beside_a_corner_patch_is_refused_as_before_and_twins_sort_alike`).
+#[test]
+fn a_tangent_chain_is_listed_after_the_kernel_s_draft_with_the_side_s_other_rounds() {
+    let mut s = block(-10.0, 10.0);
+    // the post first, so no feature that shapes the body comes after the Fillets
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 4, "height": 5, "base": [-8, 0, 10], "axis": "Z", "operation": "join", "targets": ["Part"], "name": "Post"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [20, -15, 0]], "radius": 5, "name": "Corners"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 2, "name": "TopRound"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-4, 0, 15]], "radius": 1, "name": "PostRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused after the draft");
+    let group = group_of(&e, solidcraft_doc::RefusedWhy::TooLittle);
+    let from = |name: &str| group.faces.iter().any(|f| f.feature.as_deref() == Some(name));
+    assert!(from("TopRound") && from("PostRound"), "{group:?}");
+    assert!(group.move_before.contains(&"TopRound".to_string()), "{group:?}");
+}
+
+/// A box's top edges and vertical corners rounded in one Fillet (R2) meet in ball corners
+/// (spheres): the rounds meet each other and the corners only tangentially, so the corners go
+/// to the kernel's draft with their rounds instead of being refused before it as faces whose
+/// draft can't be checked. Where the draft builds, the corners and top rounds are listed as
+/// followed; where it can't put them back, they're listed after it as rounds that can't follow,
+/// the corners among them, and nothing changes.
+#[test]
+fn ball_corners_go_to_the_kernel_s_draft_with_their_rounds() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    for method in ["enlarge", "shrink"] {
+        let mut s = block(-10.0, 10.0);
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 15, 10], [0, -15, 10], [20, 0, 10], [-20, 0, 10], [20, 15, 0], [-20, 15, 0], [20, -15, 0], [-20, -15, 0]], "radius": 2, "name": "All"}),
+        );
+        let (before, ..) = measure(&mut s);
+        match s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg", "method": method})) {
+            Ok(r) => {
+                assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(8), "{method}: {r}");
+                // one closed body, grown by Enlarge (its walls lean out from the plane) and
+                // shrunk by Shrink
+                let m = run(&mut s, "inspect.measure", json!({"summary": true}));
+                assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{method}: {m}");
+                let (after, .., bodies) = measure(&mut s);
+                assert_eq!(bodies, 1, "{method}");
+                assert!(if method == "enlarge" { after > before } else { after < before }, "{method}: {after} against {before}");
+            }
+            Err(e) => {
+                let refused = e.refused_faces().unwrap_or_else(|| panic!("{method}: no faces listed: {e}"));
+                assert!(refused.groups.iter().all(|g| g.why != RefusedWhy::Unproved), "{method}: {refused:?}");
+                let rounds = group_of(&e, RefusedWhy::TooLittle);
+                assert_eq!(rounds.faces.iter().filter(|f| f.kind == RefusedKind::CornerRound).count(), 4, "{method}: {rounds:?}");
+                assert_eq!(rounds.move_before, vec!["All".to_string()], "{method}: {rounds:?}");
+                assert_eq!(measure(&mut s).0, before, "{method}");
+            }
+        }
+    }
+}
+
+/// A block with a shallow spherical dish in its top (R10, 2 deep), parted on its bottom face,
+/// builds as before: the dish already has the draft and keeps its shape, and the sides are
+/// drafted, so the volume is the drafted block's less the dish's cap.
+#[test]
+fn a_spherical_dish_that_has_the_draft_keeps_its_shape() {
+    let k = t(3.0);
+    let mut s = block(0.0, 20.0);
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 28], "operation": "cut", "targets": ["Part"]}));
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "method": "shrink"}));
+    let (v, _, _, n) = measure(&mut s);
+    assert_eq!(n, 1, "{r}");
+    let cap = std::f64::consts::PI * 2.0 * 2.0 * (3.0 * 10.0 - 2.0) / 3.0;
+    let want = integrate(|h| section(-h * k), 0.0, 20.0) - cap;
+    assert!((v - want).abs() < 1e-3, "{v} against {want}: {r}");
+}
+
+/// The Ell plate of the hole-group test with its wall left to the draft: the inside round drawn
+/// as an arc in the profile goes to the kernel's draft now, so the hole group lists only the
+/// hole drawn as a whole circle. Without that hole, the draft runs and puts the drawn arc back
+/// against the drafted wall: the arc is listed as followed.
+#[test]
+fn a_profile_arc_beside_a_drafted_wall_goes_to_the_kernel_s_draft() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    for hole in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ell"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 5], [20, 5], [20, 0], [-20, 0], [-20, 20], [-10, 20], [-10, 10]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-5, 10], "start": [-10, 10], "end": [-5, 5]}));
+        if hole {
+            run(&mut s, "sketch.circle.center", json!({"center": [-15, 14], "radius": 2}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"profiles": [{"point": [10, 2]}], "distance": 30, "direction": "symmetric", "name": "Plate", "operation": "new"}),
+        );
+        let r = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1}));
+        if hole {
+            let e = r.expect_err("refused");
+            let group = group_of(&e, RefusedWhy::HoleAcross);
+            assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.kind == RefusedKind::HoleWall), "{group:?}");
+        } else {
+            let r = r.unwrap_or_else(|e| panic!("refused: {e}"));
+            assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(1), "{r}");
+        }
+    }
+}
+
+/// Rounds let through to the kernel's draft that it can't put back (a top loop with two rounds
+/// along the pull and two across it, parted on YZ): listed after the draft as rounds that can't
+/// follow, with the Fillet to move the draft before, not as a cause of the walls' own (no "Try
+/// Shrink"), and nothing changes.
+#[test]
+fn rounds_the_kernel_s_draft_can_t_put_back_are_listed_after_it() {
+    for method in ["shrink", "enlarge"] {
+        let mut s = block(-10.0, 10.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10], [0, -15, 10], [20, 0, 10], [-20, 0, 10]], "radius": 3, "name": "Round"}));
+        let (before, ..) = measure(&mut s);
+        let features = s.doc.features.len();
+        let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": "3 deg", "method": method})).expect_err("refused");
+        let group = group_of(&e, solidcraft_doc::RefusedWhy::TooLittle);
+        assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{method}: {group:?}");
+        assert_eq!(group.move_before, vec!["Round".to_string()], "{method}: {group:?}");
+        assert!(!e.to_string().contains("Try Shrink"), "{method}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{method}: nothing was added");
+        assert_eq!(measure(&mut s).0, before, "{method}");
+    }
 }
 
 /// Pieces of walls the plane cuts are tagged by side; with Split, each side is a body of its own,
@@ -752,9 +1067,10 @@ fn a_hole_from_the_feature_that_made_the_body_gets_advice_it_can_follow() {
     assert!(e.contains("(1 from Plate: ") && e.contains("): keep undrafted") && !e.contains("before Plate"), "{e}");
 }
 
-/// Full-round ends drawn in the sketch that made the body: a full round must get smaller to
-/// follow the drafted walls, so no advice helps; it can't follow them yet, and no feature is
-/// named to draft before.
+/// Full-round ends drawn in the sketch that made the body, one wall kept undrafted: a full round
+/// follows only walls drafted on both sides of it, so these can't follow, and no feature is
+/// named to draft before. (Before full rounds could follow, the same slot was refused with no
+/// wall kept.)
 #[test]
 fn round_ends_from_the_feature_that_made_the_body_get_advice_it_can_follow() {
     let mut s = Session::default();
@@ -766,11 +1082,374 @@ fn round_ends_from_the_feature_that_made_the_body_get_advice_it_can_follow() {
     );
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": "8 mm", "name": "Pad", "operation": "new"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": "1 deg"})).expect_err("refused").to_string();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": "1 deg", "exclude": [[5, 6, 4]]})).expect_err("refused").to_string();
     assert!(
         e.contains("from Pad") && e.contains("): these can't follow the drafted walls yet") && !e.contains("square") && !e.contains("before Pad"),
         "{e}"
     );
+}
+
+/// A 30 × 12 slot 8 thick drawn as one sketch (ends r 6 about x = ±9), extruded as "Pad".
+fn slot_pad() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PadSketch"}));
+    run(
+        &mut s,
+        "sketch.draw.dimensioned",
+        json!({"command": "sketch.slot.overall", "params": {"p0": [-15, 0], "p1": [15, 0], "width": 12}, "dimensions": {"length": "30 mm", "width": "12 mm"}}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "8 mm", "name": "Pad", "operation": "new", "body_name": "Pad"}));
+    s
+}
+
+/// The slot parted on YZ at 1°. Each end is a full round between two walls
+/// drafted on its side, so it follows them: a new cylinder tangent to both drafted walls
+/// y = ±(g + 6 − |x| tan 1°) with its tip x = ±15 kept, radius (g + 6 − 15 tan 1°) / (sec 1° −
+/// tan 1°): g 0 for Shrink, and 15 tan 1° for Enlarge (the walls keep their size at the tips).
+#[test]
+fn full_round_ends_follow_their_drafted_walls() {
+    let (k, sec) = (t(1.0), 1.0 / 1f64.to_radians().det_cos());
+    for (method, g) in [("shrink", 0.0), ("enlarge", 15.0 * k)] {
+        let mut s = slot_pad();
+        run(&mut s, "solid.parting_draft", json!({"plane": "YZ", "angle": "1 deg", "method": method}));
+        let want = (g + 6.0 - 15.0 * k) / (sec - k);
+        let radii = cylinder_radii(&mut s, "Pad");
+        assert!(radii.len() == 2 && radii.iter().all(|r| (r - want).abs() < 1e-9 * want), "{method}: {radii:?} against {want}");
+    }
+}
+
+/// A pillow block: a 100 × 40 base 12 high, a 44 wide pedestal on it up to z = 40, and a housing
+/// cylinder r 22 along Y about z = 40 joined on top, with a bore r 12.5 through it when `bore`.
+/// The housing's top half is a full round between the pedestal's walls x = ±22, kept as two
+/// faces split at its seam, each tangent to one wall.
+fn pillow_block(bore: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 12, "corner": [-50, -20, 0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 44, "width": 40, "height": 28, "corner": [-22, -20, 12], "operation": "join", "targets": ["Block"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 22, "height": 40, "base": [0, -20, 40], "axis": "Y", "operation": "join", "targets": ["Block"]}));
+    if bore {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 12.5, "height": 50, "base": [0, -25, 40], "axis": "Y", "operation": "cut", "targets": ["Block"]}),
+        );
+    }
+    s
+}
+
+/// The pillow block parted on its bottom face (flat back) at 3°, its bore kept
+/// undrafted. The housing round's two pieces are one full round between the pedestal's walls,
+/// drafted to x = ±(g + 22 − z tan 3°), so both follow them: one new cylinder tangent to both,
+/// its tip z = 62 kept, radius (g + 22 − 62 tan 3°) / (sec 3° − tan 3°), g 0 for Shrink and
+/// 62 tan 3° for Enlarge (the walls keep their size at the tip's height).
+#[test]
+fn a_full_round_split_at_its_seam_follows_its_drafted_walls() {
+    let (k, sec) = (t(3.0), 1.0 / 3f64.to_radians().det_cos());
+    for bore in [false, true] {
+        for (method, g) in [("shrink", 0.0), ("enlarge", 62.0 * k)] {
+            let mut s = pillow_block(bore);
+            let mut p = json!({"plane": "XY", "body": "Block", "angle": "3 deg", "method": method});
+            if bore {
+                p["exclude"] = json!([[0, 0, 27.5]]);
+            }
+            run(&mut s, "solid.parting_draft", p);
+            let want = (g + 22.0 - 62.0 * k) / (sec - k);
+            let radii = cylinder_radii(&mut s, "Block");
+            let housing: Vec<f64> = radii.iter().copied().filter(|r| *r > 13.0).collect();
+            assert!(housing.len() == 2 && housing.iter().all(|r| (r - want).abs() < 1e-9 * want), "bore {bore}, {method}: {radii:?} against {want}");
+            if bore {
+                assert!(radii.iter().any(|r| (r - 12.5).abs() < 1e-9), "the kept bore: {radii:?}");
+            }
+        }
+    }
+    // one pedestal wall kept undrafted: the piece beside it has a wall that isn't drafted, so the
+    // round can't follow
+    let mut s = pillow_block(false);
+    let e = s
+        .execute("solid.parting_draft", &json!({"plane": "XY", "body": "Block", "angle": "3 deg", "exclude": [[22, 0, 30]]}))
+        .expect_err("refused")
+        .to_string();
+    assert!(e.contains("can't follow the drafted walls yet"), "{e}");
+}
+
+/// A mailbox: a 40 × 60 box 30 high (x ±20, y ±30) and a cylinder r 20 along Y about z = 30
+/// joined on top, "Cylinder1". Its top half is a full round between the box's sides x = ±20, kept
+/// as two faces split at its seam, as a cylinder joined on is.
+fn mailbox() -> Session {
+    mailbox_at([0.0, 0.0, 0.0])
+}
+
+/// [`mailbox`] moved by `at`.
+fn mailbox_at(at: [f64; 3]) -> Session {
+    let [x, y, z] = at;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 60, "height": 30, "corner": [x - 20.0, y - 30.0, z], "body_name": "Mailbox"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 20, "height": 60, "base": [x, y - 30.0, z + 30.0], "axis": "Y", "operation": "join", "targets": ["Mailbox"], "name": "Cylinder1"}),
+    );
+    s
+}
+
+/// The mailbox parted on XY (its bottom, flat back) at 3°, which v0.68.0 refuses as rounds that
+/// can't follow the drafted walls. Both pieces of the round follow the sides, drafted to
+/// x = ±(g + 20 − z tan 3°): one new cylinder tangent to both, its tip z = 50 kept, radius
+/// R = (g + 20 − 50 tan 3°) / (sec 3° − tan 3°), g 0 for Shrink and 50 tan 3° for Enlarge, and
+/// the reply lists them as followed. With its ends kept undrafted the Shrink result is a prism
+/// 60 long: its section is the walls' trapezoid up to the round's tangent lines, at
+/// z_t = 50 − R + R sin 3° (half-width R cos 3° there), and above it the round's segment,
+/// R² (π/2 − 3° − sin 3° cos 3°).
+#[test]
+fn a_cylinder_joined_on_a_box_follows_the_drafted_sides() {
+    let th = 3f64.to_radians();
+    let (k, sec, sin, cos) = (t(3.0), 1.0 / th.det_cos(), th.det_sin(), th.det_cos());
+    for (method, g) in [("shrink", 0.0), ("enlarge", 50.0 * k)] {
+        let mut s = mailbox();
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": "3 deg", "method": method}));
+        let want = (g + 20.0 - 50.0 * k) / (sec - k);
+        let radii = cylinder_radii(&mut s, "Mailbox");
+        assert!(radii.len() == 2 && radii.iter().all(|r| (r - want).abs() < 1e-9 * want), "{method}: {radii:?} against {want}");
+        let followed = listed(&r, "followed");
+        assert!(followed.len() == 2 && listed(&r, "kept_taper").is_empty(), "{method}: {r}");
+    }
+    let mut s = mailbox();
+    let ends = json!([[0, 30, 15], [0, 30, 40], [0, -30, 15], [0, -30, 40]]);
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": "3 deg", "method": "shrink", "exclude": ends}));
+    let r = (20.0 - 50.0 * k) / (sec - k);
+    let zt = 50.0 - r + r * sin;
+    let section = 2.0 * (20.0 * zt - 0.5 * k * zt * zt) + r * r * (std::f64::consts::FRAC_PI_2 - th - sin * cos);
+    let (volume, ..) = measure(&mut s);
+    assert!((volume - 60.0 * section).abs() < 1e-6 * volume, "{volume} against {}", 60.0 * section);
+}
+
+/// The mailbox far from the origin (moved by (100, −50, 25)), parted on its bottom at 3° with
+/// Shrink: its round follows to the same closed-form radius as at the origin.
+#[test]
+fn a_cylinder_joined_on_a_box_far_from_the_origin_follows_the_same() {
+    let th = 3f64.to_radians();
+    let (k, sec) = (t(3.0), 1.0 / th.det_cos());
+    let mut s = mailbox_at([100.0, -50.0, 25.0]);
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": plane_at(25.0), "angle": "3 deg", "method": "shrink"}));
+    let want = (20.0 - 50.0 * k) / (sec - k);
+    let radii = cylinder_radii(&mut s, "Mailbox");
+    assert!(radii.len() == 2 && radii.iter().all(|r| (r - want).abs() < 1e-9 * want), "{radii:?} against {want}");
+    assert_eq!(listed(&r, "followed").len(), 2, "{r}");
+}
+
+/// A parting plane through the mailbox's round, between its tangent lines (z = 30) and its top
+/// (z = 50): the round's pieces below the plane meet both drafted walls, but the kernel's draft
+/// would keep the round's top, which is above the plane, so the two sides would no longer meet.
+/// The round doesn't follow: it's refused by name, and nothing changes.
+#[test]
+fn a_full_round_the_parting_plane_cuts_doesn_t_follow() {
+    let mut s = mailbox();
+    let before = measure(&mut s).0;
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(40.0), "angle": "3 deg"})).expect_err("refused").to_string();
+    assert!(e.contains("from Cylinder1"), "{e}");
+    assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(40.0), "angle": "3 deg"})).expect_err("refused");
+    let group = group_of(&e, solidcraft_doc::RefusedWhy::Undercut);
+    assert!(group.faces.iter().any(|f| f.feature.as_deref() == Some("Cylinder1")), "{group:?}");
+}
+
+/// A rib on a plate with a hole down through its round top: the plate 60 × 40 × 10 (z −10 to
+/// 0), the rib 10 thick and 40 long, its walls y = ±5 up to z = 25 and its round top r 5 about
+/// the x axis at z = 25 (tip z = 30), and a hole r 2 along z through both.
+fn rib_with_a_tip_hole() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, -5], "body_name": "Rib"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": -20, "name": "RibSketch"}));
+    run(&mut s, "sketch.slot.overall", json!({"p0": [0, -5], "p1": [0, 30], "width": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RibSketch", "distance": 40, "operation": "join", "targets": ["Rib"], "name": "RibTop"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 60, "base": [0, 0, -20], "axis": "Z", "operation": "cut", "targets": ["Rib"]}));
+    s
+}
+
+/// The tip-hole rib parted on its bottom face (flat back), Shrink.
+/// The walls are drafted to y = ±(5 − (z + 10) tan θ), so the round's new radius is
+/// (5 − 40 tan θ) / (sec θ − tan θ), and its half-width at its tangent lines is that times
+/// cos θ; the hole, drafted too, is a cone widening up from r 2 at z = −10. At 1° the round
+/// (r 4.377541, half-width 4.376874) holds the hole (r 2.698 at the tip) and follows; at 3°
+/// (r 3.059850, half-width 3.055656, the hole r 4.096 at the tip) the hole is wider than the
+/// drafted round, so the round can't follow: it's listed with that reason, and nothing changes.
+#[test]
+fn a_round_whose_tip_hole_is_wider_than_the_drafted_round_is_listed_with_that_reason() {
+    use solidcraft_doc::RefusedWhy;
+    let sec = |deg: f64| 1.0 / deg.to_radians().det_cos();
+    let plane = json!({"origin": [0, 0, -10], "normal": [0, 0, 1]});
+    let mut s = rib_with_a_tip_hole();
+    run(&mut s, "solid.parting_draft", json!({"plane": plane, "angle": "1 deg", "method": "shrink"}));
+    let want = (5.0 - 40.0 * t(1.0)) / (sec(1.0) - t(1.0));
+    let radii = cylinder_radii(&mut s, "Rib");
+    assert!(radii.iter().any(|r| (r - want).abs() < 1e-9 * want), "{radii:?} against {want}");
+
+    let mut s = rib_with_a_tip_hole();
+    let before = measure(&mut s).0;
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane, "angle": "3 deg", "method": "shrink"})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::TipHole);
+    assert!(group.faces.len() == 1 && group.faces.iter().all(|f| f.name.contains(":side:a")), "{group:?}");
+    let words = e.to_string();
+    assert!(words.contains("the hole through its top is wider than the drafted round"), "{words}");
+    assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+}
+
+/// A rib 8 thick, 44 long and 30 high with a full round r 4 across its top (about the y axis
+/// at z = 30), and a hole r 2.81 along x through the walls and the round below its tip
+/// (tangency-labs/solidcraft#34515's review), parted on its bottom face at 5° with the hole kept
+/// as drawn: the round is let through to follow the drafted walls, and the kernel's draft with
+/// it fails, with either method. It's listed as a round that can't follow
+/// the drafted walls yet, as before full rounds followed, not in the kernel's own words, and
+/// nothing changes.
+#[test]
+fn a_full_round_the_draft_can_t_carry_is_listed_as_one_that_can_t_follow() {
+    use solidcraft_doc::RefusedWhy;
+    for method in ["shrink", "enlarge"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Rib"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Round"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [-9, 22, 28.838_700_477_890_015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"}),
+        );
+        let before = measure(&mut s).0;
+        let e = s
+            .execute("solid.parting_draft", &json!({"plane": "XY", "angle": "5 deg", "method": method, "exclude": [[0, 22, 31.648_700_477_890_014]]}))
+            .expect_err("refused");
+        let group = group_of(&e, RefusedWhy::TooLittle);
+        assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{method}: {group:?}");
+        let words = e.to_string();
+        assert!(words.contains("can't follow the drafted walls yet") && !words.contains("SMLib"), "{method}: {words}");
+        assert!((measure(&mut s).0 - before).abs() < 1e-9 * before, "{method}");
+    }
+}
+
+/// Two crossing ribs, each 8 thick, 44 long and 30 high with a full round r 4 across its top,
+/// crossing at the middle, parted on their bottom face, Shrink, at 1°. Each round is let through
+/// to follow the drafted walls; the kernel's draft with them fails, and its draft with them kept
+/// built the body, which Parting Draft listed with all 8 round faces as followed: 19,709.256 mm³,
+/// the rounds still r 4, their edges with the walls sharp (12-25). Now the kernel says no round
+/// followed, and they are listed as rounds that can't follow the drafted walls yet, nothing
+/// changed. A draft that does carry them (C34's build: 19,628.759, every round–wall edge
+/// tangent) is let through.
+#[test]
+fn a_full_round_the_kernel_kept_is_never_listed_as_followed() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Ribs"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Along"}));
+    run(&mut s, "solid.box", json!({"corner": [-22, 18, 0], "length": 44, "width": 8, "height": 30, "operation": "join"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-22, 22, 30], "radius": 4, "height": 44, "axis": [1, 0, 0], "operation": "join", "name": "Across"}),
+    );
+    let before = measure(&mut s).0;
+    match s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "1 deg", "method": "shrink"})) {
+        Ok(_) => {
+            let got = measure(&mut s).0;
+            assert!((got - 19_628.759).abs() < 1e-2, "built, so the rounds followed: {got} (19,709.256 has them kept)");
+        }
+        Err(e) => {
+            let group = group_of(&e, RefusedWhy::TooLittle);
+            let rounds = |f: &str| group.faces.iter().any(|g| g.feature.as_deref() == Some(f));
+            assert!(rounds("Along") && rounds("Across"), "{group:?}");
+            assert!(e.to_string().contains("can't follow the drafted walls yet"), "{e}");
+            assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+        }
+    }
+}
+
+/// The rib of [`a_full_round_the_draft_can_t_carry_is_listed_as_one_that_can_t_follow`], parted
+/// halfway up (z = 15), Shrink, 5° above and 3° below (#36394's two angles): the round on the
+/// upper side can't be carried, and it's listed as a round that can't follow at that side's 5°,
+/// the words naming the side as the sides' own refusals do where the angles differ.
+#[test]
+fn a_full_round_one_side_can_t_carry_is_listed_at_that_side_s_angle() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Rib"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Round"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-9, 22, 28.838_700_477_890_015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"}),
+    );
+    let before = measure(&mut s).0;
+    let e = s
+        .execute(
+            "solid.parting_draft",
+            &json!({"plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "angle": "5 deg", "angle2": "3 deg", "method": "shrink", "exclude": [[0, 22, 31.648_700_477_890_014]]}),
+        )
+        .expect_err("refused");
+    let group = group_of(&e, RefusedWhy::TooLittle);
+    assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{group:?}");
+    let words = e.to_string();
+    assert!(words.contains("pos side: ") && words.contains(" at 5°") && words.contains("can't follow the drafted walls yet"), "{words}");
+    assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+}
+
+/// QA's slot pad with a column on it (s04 "mini_tan", Bill's Q2 of 12-26): a slot 44.45 long
+/// and 12.7 wide along X, 9.525 high, and a column R6.35 on its top at the origin, 20 high, its
+/// side tangent to the pad's flats (y = ±6.35) at x 0.
+fn pad_with_a_flush_column() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.slot.overall", json!({"p0": [-22.225, 0], "p1": [22.225, 0], "width": 12.7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 9.525, "operation": "new", "body_name": "Casting"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6.35, "height": 20, "base": [0, 0, 9.525], "axis": "Z", "operation": "join", "targets": ["Casting"]}),
+    );
+    s
+}
+
+/// Bill's Q2 (12-26), for now: a column left as drawn, or kept undrafted, whose side is flush with
+/// a wall the draft tilts builds, and its warning says so. Parting Draft YZ with Shrink tilts the
+/// pad's flats about x 0, while the column across the pull stays, so just off x 0 it stands out
+/// past the drafted flat by up to r tan² / 2: a ledge under it, a face of the pad's top that now
+/// faces down. The volume is the draft with that ledge left (QA's closed form, oracle-1226
+/// `mini_tan_pd`, as built unfilled: 7,269.411448 at 1°, 6,674.497490 at 3°); filling it is the
+/// P2 work Bill asked for. The same pad without the column builds with no warning.
+#[test]
+fn a_column_flush_with_a_drafted_flat_builds_and_warns_of_the_ledge_it_leaves() {
+    for (angle, want) in [("1 deg", 7_269.411_448), ("3 deg", 6_674.497_490)] {
+        let mut s = pad_with_a_flush_column();
+        let r = run(&mut s, "solid.parting_draft", json!({"body": "Casting", "plane": "YZ", "angle": angle, "method": "shrink"}));
+        let got = measure(&mut s).0;
+        assert!((got - want).abs() < 1e-5, "{angle}: {got} against {want}");
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("Cylinder1 is left as drawn and flush with") && warning.contains("which are drafted") && warning.contains("ledge"),
+            "{angle}: {r}"
+        );
+    }
+    // the column's side picked in Keep undrafted: said as kept undrafted
+    let mut s = pad_with_a_flush_column();
+    let r = run(
+        &mut s,
+        "solid.parting_draft",
+        json!({"body": "Casting", "plane": "YZ", "angle": "1 deg", "method": "shrink", "exclude": [[0, 6.35, 19.525], [0, -6.35, 19.525]]}),
+    );
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("Cylinder1 is kept undrafted and flush with") && warning.contains("ledge"), "{r}");
+    // no column: nothing flush, no warning
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.slot.overall", json!({"p0": [-22.225, 0], "p1": [22.225, 0], "width": 12.7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 9.525, "operation": "new", "body_name": "Casting"}));
+    let r = run(&mut s, "solid.parting_draft", json!({"body": "Casting", "plane": "YZ", "angle": "1 deg", "method": "shrink"}));
+    assert!(r["warning"].is_null(), "{r}");
 }
 
 /// A plate drawn as one sketch, `outline` (closed line points, with an arc from `arc[0]` to
@@ -914,7 +1593,8 @@ fn split_on_a_flat_back_plane_says_it_made_one_body() {
 fn a_top_edge_round_gets_no_full_round_tip() {
     let mut s = block(0.0, 10.0);
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    // C52: the round would follow its drafted wall now; that wall kept undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused").to_string();
     assert!(e.contains("move Parting Draft before TopRound in the History") && !e.contains("full-round"), "{e}");
 }
 
@@ -965,7 +1645,8 @@ fn a_nearly_square_refusal_is_not_run_again_certified() {
         let mut s = block(0.0, 10.0);
         run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
         let before = builds(&s);
-        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+        // C52: the round would follow its drafted wall now; that wall kept undrafted keeps it refused
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused");
         let round = builds(&s) - before;
         assert!(e.refused_faces().is_some_and(|r| r.groups.iter().all(|g| g.why == RefusedWhy::TooLittle)), "{e}");
         assert_eq!(square + 1, round, "the round's refusal is run again certified, the square sides' isn't");
@@ -1497,7 +2178,8 @@ fn a_later_fillet_is_listed_as_rounds_to_move_the_draft_before() {
     use solidcraft_doc::{RefusedKind, RefusedWhy};
     let mut s = block(0.0, 10.0);
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    // C52: the round would follow its drafted wall now; that wall kept undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused");
     listed_faces_are_the_body_s(&s, &e, "Part");
     let refused = e.refused_faces().expect("listed");
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
@@ -1524,8 +2206,9 @@ fn a_boss_off_the_parting_plane_is_listed_as_undercuts() {
 }
 
 /// A full round of the body's main shape, made by a join (a barrel between a block's sides, like
-/// a pillow block's housing), must get smaller to follow the drafted walls: it can't follow them
-/// yet, and no feature is named to move before (F2). A later Fillet's round in the same group is
+/// a pillow block's housing), one side kept undrafted: it can't follow the drafted walls, and no
+/// feature is named to move before (F2). (Before full rounds could follow, the barrel was
+/// refused with no side kept; it follows two drafted sides now.) A later Fillet's round in the same group is
 /// still told to come after the draft, and the barrel's faces apart from it.
 #[test]
 fn a_joined_round_gets_no_advice_to_move_before_it() {
@@ -1535,11 +2218,11 @@ fn a_joined_round_gets_no_advice_to_move_before_it() {
         "solid.cylinder",
         json!({"radius": 20, "height": 30, "base": [0, -15, 10], "axis": "Y", "operation": "join", "targets": ["Part"], "name": "Barrel"}),
     );
-    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused").to_string();
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1, "exclude": [[20, 0, 8]]})).expect_err("refused").to_string();
     assert!(e.contains("from Barrel") && e.contains("): these can't follow the drafted walls yet"), "{e}");
     assert!(!e.contains("before Barrel") && !e.contains("square") && !e.contains("undrafted"), "{e}");
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2, "name": "BottomRound"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused").to_string();
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1, "exclude": [[20, 0, 8]]})).expect_err("refused").to_string();
     assert!(
         e.contains(
             "move Parting Draft before BottomRound in the History, so the rounds come after it; those from Barrel can't follow the drafted walls yet"
@@ -1611,7 +2294,9 @@ fn a_feature_aimed_at_a_body_split_renamed_names_the_choices() {
 fn a_sketch_corner_round_is_told_to_be_drawn_square() {
     let mut s =
         plate_with_arc(json!([[-20, 15], [-20, -15], [20, -15], [20, 13]]), [[20.0, 13.0], [18.0, 15.0], [18.0, 13.0]], json!([[18, 15], [-20, 15]]));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1})).expect_err("refused").to_string();
+    // the arc would follow its drafted wall now (the kernel's draft rebuilds it); that wall kept
+    // undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused").to_string();
     assert!(e.contains("from Plate") && e.contains("draw these corners square in Plate, then round them after the draft"), "{e}");
     assert!(!e.contains("before Plate") && !e.contains("can't follow the drafted walls yet;"), "{e}");
 }
@@ -1624,7 +2309,8 @@ fn a_fillet_before_a_join_is_not_named_to_move_before() {
     let mut s = block(0.0, 10.0);
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2, "name": "BottomRound"}));
     run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [0, 0, 10], "operation": "join", "targets": ["Part"], "name": "Post"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused").to_string();
+    // C52: the round would follow its drafted wall now; that wall kept undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1, "exclude": [[20, 0, 4]]})).expect_err("refused").to_string();
     assert!(e.contains("from BottomRound") && !e.contains("before BottomRound"), "{e}");
 }
 
@@ -1668,7 +2354,9 @@ fn a_profile_arc_is_listed_as_a_round_and_a_drawn_circle_as_a_hole_wall() {
         "solid.extrude",
         json!({"profiles": [{"point": [10, 2]}], "distance": 30, "direction": "symmetric", "name": "Plate", "operation": "new"}),
     );
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    // C52: the inside round would go to the kernel's draft beside its drafted wall (x = −10) now;
+    // that wall kept undrafted keeps it in the hole group
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "exclude": [[-10, 0, -15]]})).expect_err("refused");
     let group = group_of(&e, RefusedWhy::HoleAcross);
     let kinds: Vec<RefusedKind> = group.faces.iter().filter(|f| f.feature.as_deref() == Some("Plate")).map(|f| f.kind).collect();
     assert!(kinds.contains(&RefusedKind::Round) && kinds.contains(&RefusedKind::HoleWall), "{group:?}");
@@ -1737,8 +2425,8 @@ fn a_fillet_s_unchecked_faces_are_listed_with_the_fillet_to_move_before() {
 }
 
 /// Rounds that can't follow carry each part of their advice for the list: a later Fillet to move
-/// before, a joined full round that can't follow yet, and a corner round of the body's sketch to
-/// draw square there (F2).
+/// before, a joined full round that can't follow yet (one block side kept undrafted, as
+/// above), and a corner round of the body's sketch to draw square there (F2).
 #[test]
 fn rounds_that_can_t_follow_are_listed_with_each_part_of_their_advice() {
     use solidcraft_doc::RefusedWhy;
@@ -1749,7 +2437,7 @@ fn rounds_that_can_t_follow_are_listed_with_each_part_of_their_advice() {
         json!({"radius": 20, "height": 30, "base": [0, -15, 10], "axis": "Y", "operation": "join", "targets": ["Part"], "name": "Barrel"}),
     );
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2, "name": "BottomRound"}));
-    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused");
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1, "exclude": [[20, 0, 8]]})).expect_err("refused");
     let group = group_of(&e, RefusedWhy::TooLittle);
     assert_eq!(
         (group.move_before.clone(), group.draw_square.clone(), group.cannot_follow.clone()),
@@ -1758,7 +2446,8 @@ fn rounds_that_can_t_follow_are_listed_with_each_part_of_their_advice() {
 
     let mut s =
         plate_with_arc(json!([[-20, 15], [-20, -15], [20, -15], [20, 13]]), [[20.0, 13.0], [18.0, 15.0], [18.0, 13.0]], json!([[18, 15], [-20, 15]]));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1})).expect_err("refused");
+    // the arc would follow its drafted wall now; that wall kept undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused");
     let group = group_of(&e, RefusedWhy::TooLittle);
     assert_eq!((group.move_before.clone(), group.draw_square.clone(), group.cannot_follow.clone()), (Vec::new(), vec!["Plate".to_string()], None));
 }

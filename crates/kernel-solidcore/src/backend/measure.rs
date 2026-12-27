@@ -49,6 +49,10 @@ impl Measures for Solidcore {
         crate::pull_side::faces_on_pull_plane(body, pull)
     }
 
+    fn crease_neighbours(&self, body: &Body, face: usize) -> Result<Vec<usize>> {
+        crate::pull_side::crease_neighbours(body, face)
+    }
+
     fn normals_past(&self, body: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<solidcraft_kernel_api::pull_side::NormalsPast>> {
         crate::pull_side::normals_past(body, faces, pull, angle)
     }

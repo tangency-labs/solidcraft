@@ -1,0 +1,1 @@
+offset: a draft whose walls a full round (a half cylinder tangent to two of them) runs between gives the round a new cylinder tangent to both drafted walls with its tip kept, where the draft was refused or left the round in place with a crease (tangency-labs/solidcore#3754)

@@ -126,7 +126,8 @@ pub enum Shape {
 }
 
 /// What keeps a face from pulling free along the pull, where [`faces_on_side`] looks: a plane
-/// square to the pull, and a cylinder whose axis is square to it or at a slant to it.
+/// square to the pull, a cylinder whose axis is square to it or at a slant to it, and a sphere
+/// its centre isn't on the plane of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Catch {
     /// Nothing found.
@@ -146,7 +147,9 @@ pub enum Catch {
     Hole,
     /// An outside cylinder whose axis is square to the pull (a boss, a lug) with part of it
     /// facing straight back at the plane: the point of its surface whose normal is against the
-    /// pull, at the station of a point on the face, lies on the face.
+    /// pull, at the station of a point on the face, lies on the face. Or a sphere whose point
+    /// with its normal against the pull lies on the face (a ball's underside, or the top of a
+    /// spherical pocket).
     FacesBack,
 }
 
@@ -170,8 +173,8 @@ pub struct FaceFacts {
     /// The proved range `[lo, hi]` (radians, within `0..=pi`) of the angle between its outward
     /// normals and the pull ([`normal_angle_interval_on_arc`]); `None` where none is proved.
     pub normals: Option<[f64; 2]>,
-    /// What keeps it from pulling free along the pull, for a plane square to the pull or a
-    /// cylinder across it ([`Catch`]).
+    /// What keeps it from pulling free along the pull, for a plane square to the pull, a
+    /// cylinder across it, or a sphere whose centre is off the parting plane ([`Catch`]).
     pub catch: Catch,
     /// The faces it is tangent to: a cylinder and a plane along its side, a torus and the
     /// cylinder or the plane it rounds into.
@@ -638,6 +641,20 @@ pub fn normal_at(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<Optio
     Ok(answer(face_normal_at_uv(k, b, f, uv, fu))?.map(|n| n.value))
 }
 
+/// The point of face `f` of `b` nearest `near`, by the kernel's minimum-distance solve. `None`
+/// where the kernel can't say.
+fn point_near(k: &mut Kernel, b: &mut Brep, f: FaceId, near: Point3) -> Result<Option<Point3>> {
+    Ok(answer(closest_to_members(
+        k,
+        b,
+        BrepId::from_index(0),
+        &[f],
+        &[],
+        Probe::Point(near),
+    ))?
+    .map(|found| found.on_members))
+}
+
 /// A point of face `f` of `b` and the outward normal there, both exact: the face's point
 /// nearest `near`, by the kernel's minimum-distance solve. `None` where the kernel can't say.
 fn normal_near(
@@ -646,18 +663,9 @@ fn normal_near(
     f: FaceId,
     near: Point3,
 ) -> Result<Option<(Point3, Vec3)>> {
-    let Some(found) = answer(closest_to_members(
-        k,
-        b,
-        BrepId::from_index(0),
-        &[f],
-        &[],
-        Probe::Point(near),
-    ))?
-    else {
+    let Some(at) = point_near(k, b, f, near)? else {
         return Ok(None);
     };
-    let at = found.on_members;
     Ok(normal_at(k, b, f, at)?.map(|normal| (at, normal)))
 }
 
@@ -760,6 +768,67 @@ fn across_the_pull(
             Catch::Free
         },
     )
+}
+
+/// For face `f` on the sphere (`centre`, `radius`): [`Catch::FacesBack`] where the point of the
+/// sphere whose outward normal is against the pull `p` lies on the face, as for a cylinder
+/// across the pull ([`across_the_pull`]). That is the sphere's point along `-p` from the centre
+/// for an outside sphere (a ball), along `p` for an inside one (a spherical pocket). Which the
+/// face is, is read from its outward normal at a point of it away from those two (the
+/// surface's own pole, where the kernel gives no normal, may be one of them: a ball corner's
+/// vertex on a face it meets), and the point is then on the face where the face's point
+/// nearest it is it. A sphere's normals turn from the pull furthest there and nowhere else
+/// inside the face, so a face that doesn't hold it leans back furthest on its edges.
+fn sphere_faces_back(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (centre, radius): (Point3, f64),
+    p: Vec3,
+) -> Result<Catch> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(Catch::Free);
+    }
+    // Directions square to the pull and between it and them: the face's points nearest these
+    // points off the sphere are away from the two points along the pull, unless the face is no
+    // more than a patch round one of them, and the first with a normal says the face's sense.
+    let across = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]
+    .into_iter()
+    .filter_map(|a| unit(a - p * a.dot(p)))
+    .collect::<Vec<_>>();
+    let mut sense = None;
+    'probe: for a in &across {
+        for d in [*a, -*a, *a + p, -*a + p, *a - p, -*a - p] {
+            let Some(d) = unit(d) else { continue };
+            if let Some((at, n)) = normal_near(k, b, f, centre + d * (2.0 * radius))? {
+                let s = n.dot(at - centre);
+                if s.abs() > 1e-9 * radius {
+                    sense = Some(s > 0.0);
+                    break 'probe;
+                }
+            }
+        }
+    }
+    let Some(ball) = sense else {
+        return Ok(Catch::Free);
+    };
+    let back = if ball {
+        centre - p * radius
+    } else {
+        centre + p * radius
+    };
+    let Some(on) = point_near(k, b, f, back)? else {
+        return Ok(Catch::Free);
+    };
+    Ok(if (on - back).length() < 1e-7 * radius.max(1.0) {
+        Catch::FacesBack
+    } else {
+        Catch::Free
+    })
 }
 
 /// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
@@ -958,6 +1027,9 @@ pub fn faces_on_side(
             }
             Some(&Analytic::Sphere { centre, .. }) if lie == Lie::CutThroughAxis => {
                 inside_sphere(k, b, face.face, centre)?
+            }
+            Some(&Analytic::Sphere { centre, radius }) if lie != Lie::CutThroughAxis => {
+                sphere_faces_back(k, b, face.face, (centre, radius), p)?
             }
             _ => Catch::Free,
         };

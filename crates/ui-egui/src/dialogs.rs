@@ -7350,6 +7350,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     if let Some(note) = parting_draft_core_note(app, d) {
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
     }
+    // One that leaves a ledge under a feature left as drawn or kept undrafted, flush with walls
+    // it drafts, builds for now, and says where (Bill's Q2, 12-26).
+    if let Some(note) = parting_draft_ledge_note(app, d) {
+        render_region(ui, [Field::content("ledges", Content::Note(&note))]);
+    }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
@@ -7612,6 +7617,7 @@ pub(crate) fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'sta
         W::NearlySquare => ("refused_faces.nearly_square", "refused_faces.nearly_square_advice"),
         W::FreeformLess => ("refused_faces.freeform_less", "refused_faces.freeform_less_advice"),
         W::TooLittle => ("refused_faces.too_little", "refused_faces.too_little_advice"),
+        W::TipHole => ("refused_faces.tip_hole", "refused_faces.tip_hole_advice"),
         W::Unproved => ("refused_faces.unproved", "refused_faces.unproved_advice"),
         W::GrowsInto => ("refused_faces.grows_into", "refused_faces.grows_into_advice"),
         W::GrowsIntoOnFloor => ("refused_faces.grows_into", "refused_faces.grows_into_floor_advice"),
@@ -7733,6 +7739,38 @@ pub(crate) fn parting_draft_core_note(app: &SolveApp, d: &Dialog) -> Option<Stri
     let cores: Vec<String> =
         app.preview.report.as_ref()?.get("may_need_core")?.as_array()?.iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
     (!cores.is_empty()).then(|| tr!("parting_draft.may_need_core", features = &refused_feature_list(&cores)).to_string())
+}
+
+/// What a Parting Draft dialog says while its preview builds with a ledge left under a feature
+/// left as drawn or kept undrafted, flush with walls it drafts (the report's `ledges`, Bill's Q2
+/// of 12-26): "Cylinder1 is left as drawn and flush with the drafted F2:side:l1 and F2:side:l2:
+/// …", one sentence per feature. `None` for another dialog, a preview refused or not built, or no
+/// ledge.
+pub(crate) fn parting_draft_ledge_note(app: &SolveApp, d: &Dialog) -> Option<String> {
+    if !matches!(d.kind, Kind::PartingDraft { .. }) || d.error.is_some() || app.preview.error.is_some() {
+        return None;
+    }
+    let ledges = app.preview.report.as_ref()?.get("ledges")?.as_array()?;
+    let said: Vec<String> = ledges
+        .iter()
+        .filter_map(|l| {
+            let feature = l.get("feature")?.as_str()?;
+            let walls: Vec<String> = l.get("walls")?.as_array()?.iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
+            let walls = refused_feature_list(&walls);
+            let count = l.get("count")?.as_u64()?.to_string();
+            let a = l.get("largest_area")?.as_f64()?;
+            let area = if a >= 0.01 { format!("{a:.3}") } else { format!("{a:.1e}") };
+            let at = l.get("at")?.as_array()?;
+            let c = |i: usize| at.get(i).and_then(serde_json::Value::as_f64);
+            let at = format!("[{:.3}, {:.3}, {:.3}]", c(0)?, c(1)?, c(2)?);
+            Some(if l.get("kept")?.as_bool()? {
+                tr!("parting_draft.ledge_kept", feature = feature, walls = &walls, count = &count, area = &area, at = &at).to_string()
+            } else {
+                tr!("parting_draft.ledge_left", feature = feature, walls = &walls, count = &count, area = &area, at = &at).to_string()
+            })
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// Keep the reason and the advice together at the angle requested on this side.

@@ -15663,6 +15663,18 @@ fn direction(vals: &BTreeMap<String, Value>, d: &crate::DirExpr, field: &str) ->
     crate::unit_direction(v).ok_or_else(|| DocError::Invalid(format!("the {field} is zero: give it a direction [x, y, z] that isn't [0, 0, 0]")))
 }
 
+/// A Draft's tilt of the faces of `body` near `faces` (`kernel::draft`): the full rounds between
+/// the drafted walls follow them for a Draft that has the mark (`rounds_follow`), and are kept as
+/// they are for one saved before they followed, as it was built then
+/// (`kernel::draft_keeping_full_rounds`).
+fn draft_by(body: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64, rounds_follow: bool) -> kernel::Result<Body> {
+    if rounds_follow {
+        kernel::draft(body, faces, neutral, pull, angle)
+    } else {
+        kernel::draft_keeping_full_rounds(body, faces, neutral, pull, angle)
+    }
+}
+
 /// An expression's value. A length that comes out unit-less without being a bare number (a
 /// unit-less parameter used as a length) is in the design's units.
 pub(crate) fn val(vals: &BTreeMap<String, Value>, e: &str, k: Kind) -> Result<f64> {
@@ -35770,7 +35782,7 @@ fn replay_planned(
                     *p = *q;
                 }
             }
-            if let FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } = &found.kind {
+            if let FeatureKind::Draft { faces, angle, neutral, pull, tangent, body, rounds_follow } = &found.kind {
                 let a = val(vals, angle, Kind::Angle)?;
                 let pl = doc.resolve_plane_in(vals, neutral, 0, src.component, Some(st))?;
                 let picked: Vec<Vec3> = crate::plain(faces);
@@ -35792,7 +35804,7 @@ fn replay_planned(
                     let nb = if *tangent {
                         crate::tangent_draft::draft(&mb, &moved, &neutral, pull, a)?
                     } else {
-                        Traced::step(kernel::draft(&mb.body, &moved, &neutral, pull, a)?, &[&mb.traced()])
+                        Traced::step(draft_by(&mb.body, &moved, &neutral, pull, a, *rounds_follow)?, &[&mb.traced()])
                     };
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(nb);
@@ -40321,7 +40333,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } => {
+        FeatureKind::Draft { faces, angle, neutral, pull, tangent, body, rounds_follow } => {
             let a = val(vals, angle, Kind::Angle)?;
             let pl = doc.resolve_plane_in(vals, neutral, 0, f.component, Some(st))?;
             let i = body_at(st, body, &crate::plain(faces))?;
@@ -40330,7 +40342,7 @@ fn eval_feature_kind(
                 crate::tangent_draft::draft(&mb, &crate::plain(faces), &pl, pull.0, a)?
             } else {
                 // A face the kernel refuses is listed by the dialog and lit in the view.
-                let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| {
+                let drafted = draft_by(&mb.body, &crate::plain(faces), &pl, pull.0, a, *rounds_follow).map_err(|e| {
                     let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull.0, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
                     crate::refused_faces::of_kernel(doc, &mb, e, crate::RefusedHead::Draft { degrees: a.to_degrees() }, &along)
                 })?;
@@ -40342,7 +40354,25 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal, body, exclude } => {
-            crate::parting_draft::evaluate(doc, vals, st, f, plane, angle, angle2.as_deref(), *method, *split, normal.0, body, &crate::plain(exclude))
+            crate::parting_draft::evaluate(
+                doc,
+                vals,
+                st,
+                f,
+                plane,
+                angle,
+                angle2.as_deref(),
+                *method,
+                *split,
+                normal.0,
+                body,
+                &crate::plain(exclude),
+            )?;
+            // the ledges it leaves under a face it left as it is, built for now (Bill's Q2, 12-26)
+            if let Some(said) = st.parting_draft_report(f.id).and_then(crate::parting_draft::ledge_warning) {
+                append_warning(warning, said);
+            }
+            Ok(())
         }
         FeatureKind::ConstructionPlane { plane } => {
             // On a body face: follow the face as it is now, as a sketch on that face does.

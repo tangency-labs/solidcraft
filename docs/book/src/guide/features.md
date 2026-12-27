@@ -612,6 +612,23 @@ says which features may need a core ("Bore may need a core"). A groove round a p
 through its middle, doesn't draw: each half of it leans back at the parting plane, and no core
 along an axis frees it, so it's refused as a round that can't follow the drafted walls, with the
 advice to move Parting Draft before the groove in the History.
+A full round between two walls, such as the round end of a slot or a barrel joined on top of a
+block between its sides, follows the walls when both are drafted: it becomes a new round
+tangent to both drafted walls, with its top where it was. A full round the parting plane cuts
+through doesn't follow: the side whose walls would lean over it is refused as an undercut.
+Neither does one with a hole through its top that is wider than the new round would be; it is
+refused by name, with that reason.
+A round made by a Fillet across the pull, between a drafted wall and a top, an end or another
+wall, follows the drafted wall too where the kernel's draft can rebuild it: at its own radius
+against the drafted wall. That includes a round along a top edge, a loop of top rounds meeting
+at sharp corners, a root round where a rib meets a plate, and a boss's top round. Where the
+draft can't rebuild them, the rounds are refused as before. An inside corner drawn as an arc
+in the sketch goes to the draft the same way, and if it can't follow, the refusal says to draw
+the corner square and round it after the draft. Rounds that meet other rounds only
+tangentially, such as a top round carried round corners that were rounded first, or the corners
+where three rounded edges meet, go to the draft too; where it can't put them back, the refusal
+lists them as rounds that can't follow. Rounds that meet another round along a sharp edge, or
+run on into a freeform corner patch, can't follow yet, and are refused before the draft.
 Certain shapes are refused, including a face with negative draft
 (an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, off the parting plane),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
@@ -646,8 +663,8 @@ the plane and 12° below it. Omit `angle2` to use `angle` on both sides.
 ```json
 {"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 3, "angle2": 12}}
 ```
-The reply lists the body's faces by what was done with each: `kept`, `drafted`, `kept_taper`,
-`natural_draft` and `left_alone`.
+The reply lists the body's faces by what was done with each: `kept`, `drafted`, `followed`,
+`kept_taper`, `natural_draft` and `left_alone`.
 
 Feature references to faces and edges are stored by name, so an upstream edit that moves geometry
 keeps them on the right face (see [Persistent naming](../dev/naming.md)). When a reference can't

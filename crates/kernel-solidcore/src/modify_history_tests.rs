@@ -2044,6 +2044,22 @@ mod smlib {
         assert_eq!(fold_bound(&SmError::NotSolid, 3.0), None);
     }
 
+    /// The draft's report of the full rounds that followed, mapped back to the body's record faces
+    /// where SMLib numbers its faces apart (`offset_backend::record_faces_apart`, by each SMLib
+    /// face's own inside point), names each face of the cube as the record numbering does
+    /// (`offset_backend::record_face`), and leaves out a face SMLib doesn't have.
+    #[test]
+    fn a_followed_face_maps_back_to_its_record_face_by_its_inside_point() {
+        let b = cube();
+        let (sb, order) = crate::native::smlib_operand_ordered(&b).unwrap();
+        for f in 0..b.face_count() {
+            let want = offset_backend::record_face(order.as_ref(), f, b.face_count());
+            let got = offset_backend::record_faces_apart("draft", &b, &sb, &[f]).unwrap();
+            assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "SMLib face {f}");
+        }
+        assert!(offset_backend::record_faces_apart("draft", &b, &sb, &[b.face_count() + 3]).unwrap().is_empty());
+    }
+
     #[test]
     fn draft_tilts_a_side_and_keeps_its_name() {
         let b = cube();
