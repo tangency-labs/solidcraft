@@ -754,6 +754,70 @@ fn stopped_face_measurements_can_be_retried() {
     assert!((measured_area(&body, 0.01) - 52.0).abs() < 1e-8);
 }
 
+/// #42475: a Shell outward tries two ways to open a face. Stopped at any moment of either it stops:
+/// it never answers with one way's refusal, or with a body only half made.
+#[test]
+fn a_shell_outward_stops_wherever_it_is_cancelled() {
+    let mut doc = Document::new("stopped shell");
+    block(&mut doc, "P", Vec3::ZERO, [40.0, 30.0, 10.0]);
+    let upper = serde_json::json!({
+        "type": "box", "corner": [0, 0, 10], "length": "20", "width": "30", "height": "10", "operation": "join", "participants": ["P"],
+    });
+    doc.add_feature(serde_json::from_value(upper).unwrap(), Some("Upper")).unwrap();
+    let part = doc.clone();
+    // A model of its own each time: copies share a cache, and would take the Shell from it.
+    let before = || {
+        let mut model = Model::new();
+        model.evaluate(&part);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        model
+    };
+    // The side that ends in the inside corner: the push cuts the wall there, so both ways are tried.
+    let shell = serde_json::json!({"type": "shell", "faces": [[20, 15, 15]], "thickness": "2", "direction": "outside", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    let right = |model: &Model| {
+        let volume = kernel::measure(&model.state().bodies[0].body).unwrap().volume;
+        // (44 x 14 + 22 x 10) x 34 less the part, (40 x 10 + 20 x 10) x 30
+        assert!((volume - 10_424.0).abs() < 1e-6 * 10_424.0, "{volume}");
+    };
+    let mut whole = before();
+    let started = std::time::Instant::now();
+    whole.evaluate(&doc);
+    let whole_time = started.elapsed();
+    assert!(whole.result(shell).unwrap().error.is_none(), "{:?}", whole.results);
+    right(&whole);
+    let mut stopped = 0;
+    for part in 0..20 {
+        let stop = kernel::Stop::new();
+        let mut cut_short = before();
+        if part == 0 {
+            stop.stop();
+        }
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(whole_time * part / 20);
+                stop.stop();
+            });
+            stop.within(|| cut_short.evaluate(&doc));
+        });
+        // (how far it came by then differs from run to run; what it may answer does not)
+        match cut_short.result(shell).map(|r| r.error.clone()) {
+            // (stopped before its turn, the Shell has no answer yet)
+            None => assert!(cut_short.is_stale(), "stopped at {part} of 20: it is to be evaluated again"),
+            Some(Some(error)) => {
+                stopped += 1;
+                assert!(error.contains("cancelled") || error.contains("stopped"), "stopped at {part} of 20: {error}");
+                assert!(cut_short.is_stale(), "stopped at {part} of 20: it is to be evaluated again");
+            }
+            Some(None) => {
+                assert!(part > 0, "stopped before it began");
+                right(&cut_short);
+            }
+        }
+    }
+    assert!(stopped > 0, "no try was stopped");
+}
+
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
 /// uncached measurement does, a body keeps [`super::FACES_KEPT`] measurements however many
 /// tolerances it is asked at, and a dropped one is made again with the same answer.
