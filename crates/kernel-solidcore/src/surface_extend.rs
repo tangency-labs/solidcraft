@@ -6216,7 +6216,7 @@ mod tests {
         let (a, past) = up_to_whole(&end, Vec3::new(45.0, 17.5, 20.0), &bent);
         assert!(rel(a, 262.5) < 1e-9, "{a}");
         let (at, far, edges) = past.unwrap();
-        assert!(at.dist(Vec3::new(45.0, 17.5, 12.5)) < 1e-6 && (far - 31.25_f64.sqrt()).abs() < 1e-6 && edges == 1, "{at:?} {far} {edges}");
+        assert!(at.dist(Vec3::new(45.0, 17.5, 12.5)) < 1e-6 && (far - 5.5901699437494745).abs() < 1e-6 && edges == 1, "{at:?} {far} {edges}");
         let side = upright_from(Vec3::new(0.0, 40.0, 0.0), Vec3::X, 40.0, [20.0, 30.0]);
         let (a, past) = up_to_whole(&side, Vec3::new(20.0, 40.0, 20.0), &bent);
         assert!(rel(a, 1100.0) < 1e-9, "{a}");
@@ -6241,12 +6241,6 @@ mod tests {
         assert!(e.to_string().contains("on the face nearest there"), "{e}");
     }
 
-    /// The unit vector `degrees` from x toward y.
-    fn toward(degrees: f64) -> Vec3 {
-        let a = degrees.to_radians();
-        Vec3::new(a.det_cos(), a.det_sin(), 0.0)
-    }
-
     /// Past a corner of a sheet of two faces every place is as near one face as the other, and the
     /// extension ends on the first of their planes it meets, whichever face the sheet names first:
     /// - faces from (30, 25) at 60° and at 110°, up to them the sheet x 0…10, y 0…20: the plane at
@@ -6260,7 +6254,7 @@ mod tests {
     #[test]
     fn a_side_past_a_sheets_corner_does_not_depend_on_the_order_of_its_faces() {
         let short = floor(&[[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]]);
-        let faces = |a: f64, b: f64| [a, b].map(|d| upright_from(Vec3::new(30.0, 25.0, 0.0), toward(d), 10.0, [-2.0, 2.0]));
+        let faces = |a: Vec3, b: Vec3| [a, b].map(|along| upright_from(Vec3::new(30.0, 25.0, 0.0), along, 10.0, [-2.0, 2.0]));
         let turned =
             |b: &Body| crate::transform(b, Vec3::new(400.0, -300.0, 250.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0), 0.7).unwrap();
         // A sheet on the extended side's middle, turned along with the rest to find the pick.
@@ -6273,19 +6267,20 @@ mod tests {
             .map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))
             .find(|p| turned_short.face_at(*p, 1e-6).is_some())
             .unwrap();
-        let x = 30.0 - 15.0 / 3f64.sqrt();
-        let [a, b] = faces(60.0, 110.0);
+        let x = 21.33974596215561; // 30 − 15 / √3
+        // 60° and 110° from x toward y
+        let [a, b] = faces(Vec3::new(0.5, 0.8660254037844386, 0.0), Vec3::new(-0.3420201433256687, 0.9396926207859084, 0.0));
         for pair in [[&a, &b], [&b, &a]] {
             let v = crate::stitch(&pair, 0.0).unwrap();
             assert_eq!(v.face_count(), 2);
             let (got, past) = up_to_whole(&short, Vec3::new(10.0, 10.0, 0.0), &v);
             assert!(rel(got, 20.0 * x) < 1e-9, "{got}");
             let (at, far, edges) = past.unwrap();
-            assert!(at.dist(Vec3::new(x, 10.0, 0.0)) < 1e-6 && (far - 50.0 / 3f64.sqrt()).abs() < 1e-6 && edges == 1, "{at:?} {far} {edges}");
+            assert!(at.dist(Vec3::new(x, 10.0, 0.0)) < 1e-6 && (far - 28.86751345948129).abs() < 1e-6 && edges == 1, "{at:?} {far} {edges}");
             let (got, _) = up_to_whole(&turned_short, pick, &turned(&v));
             assert!(rel(got, 20.0 * x) < 1e-9, "turned: {got}");
         }
-        let [a, b] = faces(90.0, 0.0);
+        let [a, b] = faces(Vec3::Y, Vec3::X);
         for pair in [[&a, &b], [&b, &a]] {
             let l = crate::stitch(&pair, 0.0).unwrap();
             assert_eq!(l.face_count(), 2);
@@ -6318,7 +6313,7 @@ mod tests {
             assert!(past.is_some_and(|(_, far, edges)| (far - 10.0).abs() < 1e-6 && edges == count), "{want}: {past:?}");
         }
         // The bend turns by atan(1/2), so it starts 5 · tan(atan(1/2) / 2) = 5 · (√5 − 2) short of the corner.
-        let five = 5f64.sqrt();
+        let five = 2.23606797749979; // √5
         let x = 20.0 - 5.0 * (five - 2.0);
         let chain = vec![
             Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(x, 0.0) },
@@ -6375,12 +6370,12 @@ mod tests {
         let (p, far, edges) = past.unwrap();
         assert!(p.dist(Vec3::new(30.0, 13.5, 0.0)) < 1e-6 && (far - 0.5).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
 
-        let along = Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5f64.sqrt());
+        let along = Vec3::new(0.4472135954999579, 0.8944271909999159, 0.0); // (1, 2) / √5
         let part = upright_from(Vec3::new(20.0, 0.0, 0.0) + along * 8.0, along, 6.0, [-2.0, 2.0]);
         let (a, past) = up_to_whole(&s, at, &part);
         assert!(rel(a, 500.0) < 1e-9, "{a}");
         let (p, far, edges) = past.unwrap();
-        assert!(p.dist(Vec3::new(27.5, 15.0, 0.0)) < 1e-6 && (far - (500f64.sqrt() - 14.0)).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
+        assert!(p.dist(Vec3::new(27.5, 15.0, 0.0)) < 1e-6 && (far - 8.360679774997898).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
     }
 
     /// One free edge that crosses the end twice opens it between: the square up to an upright sheet at
