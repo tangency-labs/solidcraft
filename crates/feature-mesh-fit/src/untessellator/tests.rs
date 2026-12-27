@@ -566,3 +566,13 @@ fn a_shafts_straight_foot_under_a_ball_stays_a_cylinder() {
     let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
     assert_eq!((spheres, planes, made.brep.faces.len()), (1, 2, 3), "ball with cut-short last row");
 }
+
+/// A refusal keeps the point its words name beside them (decision 86), and a cancel names none.
+#[test]
+fn a_refusal_carries_the_point_its_words_name() {
+    use super::watch::Error;
+    let refused = Error::from("the facets at (1, 2, 3) mm do not meet".to_string()).at([1.0, 2.0, 3.0]);
+    assert_eq!(refused, Error::RefusedAt("the facets at (1, 2, 3) mm do not meet".into(), [1.0, 2.0, 3.0]));
+    assert_eq!(refused.to_string(), "the facets at (1, 2, 3) mm do not meet");
+    assert_eq!(Error::Cancelled.at([1.0, 2.0, 3.0]), Error::Cancelled);
+}

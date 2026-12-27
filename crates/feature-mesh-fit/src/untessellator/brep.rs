@@ -256,10 +256,10 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
                 if gone == 0 {
                     // facets alone meet on their own corners, so no mesh is known to get here
                     let [x, y, z] = sets.first().map_or([0.0; 3], |s| s.1);
-                    return Err(format!(
+                    return Err(Error::from(format!(
                         "the facets at ({x:.3}, {y:.3}, {z:.3}) mm do not meet: remesh them there, or convert with the Standard method"
-                    )
-                    .into());
+                    ))
+                    .at([x, y, z]));
                 }
             }
         }
