@@ -1,1 +1,0 @@
-offset: Shell keeps separate hollows when a bar crosses an edge and the inset walls part, leaving a bar thinner than two walls solid
