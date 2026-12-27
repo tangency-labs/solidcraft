@@ -1124,6 +1124,26 @@ fn the_gestures_of_a_presentation_not_drawn_end_from_the_context() {
     assert!(end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), Source { scope: 7, presentation: 0 }).is_empty(), "once");
 }
 
+/// A key counts with the modifiers it was pressed with, though they are let go of (or taken up)
+/// before the frame ends: a quick Shift+Down extends the selection and a quick Ctrl+Enter opens the
+/// row, once.
+#[test]
+fn a_key_keeps_the_modifiers_it_was_pressed_with() {
+    let press = |key, modifiers| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.click(rig.at("row:A"));
+    let quick = rig.frame_with(vec![press(egui::Key::ArrowDown, Modifiers::SHIFT)], Modifiers::NONE);
+    assert_eq!(quick, vec![Event::Select { id: 3, how: How::Range(vec![2, 3]) }], "Shift was held for the key");
+    let late = rig.frame_with(vec![press(egui::Key::ArrowDown, Modifiers::NONE)], Modifiers::SHIFT);
+    assert_eq!(late, vec![Event::Select { id: 4, how: How::Only }], "Shift came after the key");
+    let late = rig.frame_with(vec![press(egui::Key::ArrowUp, Modifiers::NONE)], Modifiers::COMMAND);
+    assert_eq!(late, vec![Event::Select { id: 3, how: How::Only }], "Ctrl came after the key");
+    let quick = rig.frame_with(vec![press(egui::Key::Enter, Modifiers::COMMAND)], Modifiers::NONE);
+    assert_eq!(quick, vec![Event::Open(3)], "Ctrl+Enter opens the row");
+    assert!(!rig.enter_left.get(), "and nothing after the panel sees that Enter");
+}
+
 /// Enter is the panel's only on an item while it has the keyboard, and a press while the panel is
 /// hidden takes the keyboard away; a hidden frame without one leaves it.
 #[test]
@@ -1132,11 +1152,11 @@ fn enter_is_the_panels_on_an_item_and_a_press_while_hidden_takes_the_keyboard() 
     rig.keyboard.set(true);
     rig.frame(Vec::new());
     let source = Source { scope: 7, presentation: 0 };
-    assert!(!rig.state.borrow().enter_opens_row(), "no row was clicked yet");
+    assert!(!rig.state.borrow().enter_opens_row(&rig.ctx), "no row was clicked yet");
     rig.click(rig.at("row:A"));
-    assert!(rig.state.borrow().focused() && rig.state.borrow().enter_opens_row(), "on an item");
+    assert!(rig.state.borrow().focused() && rig.state.borrow().enter_opens_row(&rig.ctx), "on an item");
     rig.click(rig.at("row:Bodies"));
-    assert!(rig.state.borrow().focused() && !rig.state.borrow().enter_opens_row(), "a folder is not opened by Enter");
+    assert!(rig.state.borrow().focused() && !rig.state.borrow().enter_opens_row(&rig.ctx), "a folder is not opened by Enter");
     rig.frame(Vec::new());
     end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), source);
     assert!(rig.state.borrow().focused(), "hidden for a frame, with nothing pressed");

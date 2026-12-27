@@ -176,6 +176,19 @@ impl Frame {
         self.owners.values().find(|owner| owner.presented && owner.viewport == viewport && owner.browser.focused()).map(|owner| &owner.browser)
     }
 
+    /// The `browser` or `history` panel was closed: its rows count as hidden from now on, not only
+    /// from the next drawing, so a key pressed in between is the view's.
+    pub(crate) fn panel_closed(&mut self, name: &str) {
+        let owner = match name {
+            "browser" => ContentOwner::BROWSER,
+            "history" => ContentOwner::HISTORY,
+            _ => return,
+        };
+        if let Some(state) = self.owners.get_mut(&owner) {
+            state.presented = false;
+        }
+    }
+
     /// Whether the Browser panel holds the keyboard: its last click was on one of its rows (#17931).
     #[cfg(test)]
     pub(crate) fn browser_focused(&self) -> bool {

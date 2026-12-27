@@ -453,10 +453,22 @@ impl BrowserState {
 
     /// Enter opens the row under the keyboard, with [`Browser::enter_opens`] on: the panel has the
     /// keyboard, no name editor is open, and the row is an item. The host leaves that Enter to it.
-    pub fn enter_opens_row(&self) -> bool {
-        self.focused
-            && self.editor.is_none()
-            && self.cursor.is_some_and(|c| self.keys.iter().any(|r| r.id == c && matches!(r.select, Selectable::Yes(_))))
+    /// The row is the one this frame's arrows lead to, as when the panel takes the keys.
+    pub fn enter_opens_row(&self, ctx: &egui::Context) -> bool {
+        if !self.focused || self.editor.is_some() {
+            return false;
+        }
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        let step = if pressed(Key::ArrowDown) { Some(true) } else { pressed(Key::ArrowUp).then_some(false) };
+        let at = self.cursor_row();
+        let at = step.and_then(|down| next_stop(&self.keys, at, down)).or(at);
+        let to = at.and_then(|at| sideways_stop(&self.keys, at, pressed(Key::ArrowLeft), pressed(Key::ArrowRight))).or(at);
+        to.and_then(|to| self.keys.get(to)).is_some_and(|row| matches!(row.select, Selectable::Yes(_)))
+    }
+
+    /// The place in the last frame's rows of the row under the keyboard.
+    fn cursor_row(&self) -> Option<usize> {
+        self.cursor.and_then(|c| self.keys.iter().position(|r| r.id == c))
     }
 }
 
@@ -1301,8 +1313,9 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
     if !state.focused || state.editor.is_some() || keyboard_elsewhere(ui.ctx()) {
         return out;
     }
-    let mods = ui.input(|i| i.modifiers);
-    let take = |ui: &mut egui::Ui, key: Key| ui.input_mut(|i| i.consume_key(mods, key));
+    // Each press with the modifiers it was made with: a quick Shift+Down or Ctrl+Enter can be let go
+    // of within the frame, so the modifiers held at its end are not the key's.
+    let take = |ui: &mut egui::Ui, key: Key| ui.input_mut(|i| take_key(&mut i.events, key));
     let selectable: Vec<(NodeId, u32)> = state
         .keys
         .iter()
@@ -1311,50 +1324,32 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
             Selectable::No => None,
         })
         .collect();
-    let step = if take(ui, Key::ArrowDown) {
-        Some(true)
-    } else if take(ui, Key::ArrowUp) {
-        Some(false)
-    } else {
-        None
-    };
-    if let Some(down) = step {
-        let at = state.cursor.and_then(|c| state.keys.iter().position(|r| r.id == c));
-        if let Some(to) = next_stop(&state.keys, at, down) {
-            // Shift takes the items from the anchor, as a Shift click does; a folder is no item.
-            let range = match state.keys.get(to).map(|r| (r.id, r.select)) {
-                Some((id, Selectable::Yes(class))) => state.anchor.filter(|_| mods.shift).and_then(|anchor| span(&selectable, anchor, id, class)),
-                _ => None,
-            };
-            out.extend(step_to(state, to, range));
-        }
+    let step = take(ui, Key::ArrowDown).map(|mods| (true, mods)).or_else(|| take(ui, Key::ArrowUp).map(|mods| (false, mods)));
+    if let Some((down, mods)) = step
+        && let Some(to) = next_stop(&state.keys, state.cursor_row(), down)
+    {
+        // Shift takes the items from the anchor, as a Shift click does; a folder is no item.
+        let range = match state.keys.get(to).map(|r| (r.id, r.select)) {
+            Some((id, Selectable::Yes(class))) => state.anchor.filter(|_| mods.shift).and_then(|anchor| span(&selectable, anchor, id, class)),
+            _ => None,
+        };
+        out.extend(step_to(state, to, range));
     }
-    let at = state.cursor.and_then(|c| state.keys.iter().position(|r| r.id == c));
-    if let Some(at) = at
+    if let Some(at) = state.cursor_row()
         && let Some(row) = state.keys.get(at).cloned()
     {
         // As in a file tree: Left closes an open row, else goes out to the row it sits in; Right
         // opens a closed row, else goes in to its first row (#27402).
-        let left = take(ui, Key::ArrowLeft);
+        let left = take(ui, Key::ArrowLeft).is_some();
         if left && row.fold == Some(true) {
             out.push(Event::Fold { id: row.id, open: false });
         }
-        let right = take(ui, Key::ArrowRight);
+        let right = take(ui, Key::ArrowRight).is_some();
         if right && row.fold == Some(false) {
             out.push(Event::Fold { id: row.id, open: true });
         }
-        let to = if left && row.fold != Some(true) {
-            parent_stop(&state.keys, at)
-        } else if right && !left && row.fold != Some(false) {
-            // Not with Left in the same frame: that closes the row, hiding its rows. A row with no
-            // fold that always shows its rows (the Render workspace's Output) is gone into too; a
-            // row with none has no first row to go to.
-            first_stop_inside(&state.keys, at)
-        } else {
-            None
-        };
         // Enter and F2 in the same frame act on the row just moved to.
-        let row = match to {
+        let row = match sideways_stop(&state.keys, at, left, right) {
             Some(to) => {
                 out.extend(step_to(state, to, None));
                 state.keys.get(to).cloned().unwrap_or(row)
@@ -1365,10 +1360,10 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
         // row that is no item they do nothing (Enter acts as a double click, and a folder's click
         // picks its contents).
         let item = matches!(row.select, Selectable::Yes(_));
-        if enter_opens && take(ui, Key::Enter) && item {
+        if enter_opens && take(ui, Key::Enter).is_some() && item {
             out.push(Event::Open(row.id));
         }
-        if take(ui, Key::F2) && item {
+        if take(ui, Key::F2).is_some() && item {
             match row.rename {
                 Rename::Never => {}
                 Rename::Inline => state.editor = Some(Editor::new(row.id, &row.name)),
@@ -1377,6 +1372,19 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
         }
     }
     out
+}
+
+/// Take every press of `key` out of `events`: the modifiers of the last one, or `None` with no press.
+fn take_key(events: &mut Vec<egui::Event>, key: Key) -> Option<egui::Modifiers> {
+    let mut held = None;
+    events.retain(|event| match event {
+        egui::Event::Key { key: pressed, pressed: true, modifiers, .. } if *pressed == key => {
+            held = Some(*modifiers);
+            false
+        }
+        _ => true,
+    });
+    held
 }
 
 /// The row of `keys` Up (`down` false) or Down moves to from row `at`: the next row that way. At
@@ -1391,6 +1399,22 @@ fn next_stop(keys: &[KeyRow], at: Option<usize>, down: bool) -> Option<usize> {
         (Some(at), false) => at.checked_sub(1),
     };
     found.or_else(|| at.filter(|at| keys.get(*at).is_some_and(|r| matches!(r.select, Selectable::Yes(_)))))
+}
+
+/// The row of `keys` Left or Right moves to from row `at`; `None` when it stays there, as when the
+/// key closes or opens the row.
+fn sideways_stop(keys: &[KeyRow], at: usize, left: bool, right: bool) -> Option<usize> {
+    let fold = keys.get(at)?.fold;
+    if left && fold != Some(true) {
+        parent_stop(keys, at)
+    } else if right && !left && fold != Some(false) {
+        // Not with Left in the same frame: that closes the row, hiding its rows. A row with no
+        // fold that always shows its rows (the Render workspace's Output) is gone into too; a
+        // row with none has no first row to go to.
+        first_stop_inside(keys, at)
+    } else {
+        None
+    }
 }
 
 /// The row of `keys` that row `at` sits in, for Left: the nearest row above it at a lower depth.

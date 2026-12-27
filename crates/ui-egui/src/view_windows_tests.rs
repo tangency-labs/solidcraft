@@ -384,14 +384,23 @@ fn a_view_windows_arrows_belong_to_its_own_browser_or_its_view() {
         assert_eq!(child_camera(&h), before, "the arrows are its Browser's now ({modifiers:?})");
     }
 
+    // The first arrow is the view's, with no frame drawn in between.
     h.app.run("tab.window.clean", json!({"window": window, "on": true})).unwrap();
-    for _ in 0..3 {
-        frame(&mut h, Vec::new());
-    }
-    assert!(!own(&h), "clean view shows no Browser");
     let before = child_camera(&h);
     arrow_in(&mut h, child, egui::Key::ArrowLeft, egui::Modifiers::NONE);
     assert!((child_camera(&h).yaw - before.yaw).abs() > 0.1, "Left turns the clean view");
+    assert!(!own(&h), "clean view shows no Browser");
+
+    h.app.run("tab.window.clean", json!({"window": window, "on": false})).unwrap();
+    for _ in 0..8 {
+        frame(&mut h, Vec::new());
+    }
+    assert!(click_a_row(&mut h, child, 100.0, own), "its Browser is back and takes the keyboard");
+    h.app.run("tab.window.set_options", json!({"window": window, "panels": false})).unwrap();
+    let before = child_camera(&h);
+    arrow_in(&mut h, child, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert!((child_camera(&h).yaw - before.yaw).abs() > 0.1, "Left turns the view of the window without panels");
+    assert!(!own(&h), "no panels, no Browser");
 }
 
 fn click(at: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {

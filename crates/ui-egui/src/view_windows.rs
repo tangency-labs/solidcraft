@@ -1579,7 +1579,6 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
         }
         app.shell.ribbon_overlay = None;
         app.shell.top_bar_overlays = [None; 3];
-        crate::panel_runtime::release_pop_out_keyboard(app);
         show_clean(app, ui);
         return;
     }
@@ -2065,6 +2064,8 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             app.view_windows.painting_panels = true;
             if !options.panels || is_clean(app) {
                 crate::panel_runtime::hide_app_host(app);
+                // Before this window's keys are read below: the first arrow is its view's.
+                crate::panel_runtime::release_pop_out_keyboard(app);
             }
             crate::workspace::sync_context(app);
             app.view_window_logic(ui.ctx());

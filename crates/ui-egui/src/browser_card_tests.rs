@@ -1853,6 +1853,11 @@ fn arrows_in_the_historys_bodies_rows_leave_the_view_alone() {
     h.frames(2);
     assert_eq!(h.app.session.selection.len(), 2, "Shift+Down adds the third body");
     assert_eq!(h.app.cam, before, "and does not turn the view");
+    // Closed, the History gives the arrows up at once, with no frame drawn in between.
+    h.app.run("view.timeline", json!({"visible": false})).unwrap();
+    h.step(&json!({"key": "ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert!((h.app.cam.yaw - before.yaw).abs() > 0.1, "Left turns the view once the History is closed");
 }
 
 #[test]

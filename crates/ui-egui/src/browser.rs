@@ -95,7 +95,9 @@ pub(crate) fn close_shared_panel(app: &mut SolveApp, name: &str) {
         return;
     }
     let mutation = Mutation::Close { instance: panel.id.clone() };
-    let _ = app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] });
+    if app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] }).is_ok() {
+        app.tree.content.panel_closed(name);
+    }
 }
 
 /// Find in Browser for a body: show the Browser and find the body there ([`find_in_tree`]). It
@@ -1652,7 +1654,7 @@ pub(crate) fn takes_key(app: &SolveApp, ctx: &egui::Context, key: egui::Key) -> 
     use egui::Key;
     match key {
         Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => has_keyboard(app, ctx),
-        Key::Enter => enter_opens(app) && keyboard_holder(app, ctx).is_some_and(panel::BrowserState::enter_opens_row),
+        Key::Enter => enter_opens(app) && keyboard_holder(app, ctx).is_some_and(|rows| rows.enter_opens_row(ctx)),
         _ => false,
     }
 }

@@ -9101,6 +9101,53 @@ mod view_key_tests {
         assert!(h.app.session.active_sketch.is_none());
     }
 
+    /// Enter in the same frame as an arrow is about the row the arrow leads to, for the Browser and
+    /// for the command bound to Enter alike: onto an item it only opens it, onto a folder it only runs
+    /// the command. Before, one direction did both and the other did nothing.
+    #[test]
+    fn enter_with_an_arrow_in_one_frame_is_about_the_row_moved_to() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.box", "Enter", false).unwrap();
+        h.frames(3);
+        let last = |h: &Harness| h.app.last_command.as_ref().map(|c| c.0.clone());
+        let together = |h: &mut Harness, arrow: egui::Key| {
+            let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            h.app.synthetic.extend([key(arrow, true), key(egui::Key::Enter, true), key(arrow, false), key(egui::Key::Enter, false)]);
+            h.frames(5);
+        };
+        h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key": "ArrowUp"})).unwrap();
+        h.frames(2);
+        assert!(crate::browser::has_keyboard(&h.app, &h.ctx) && !crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "on the folder");
+        together(&mut h, egui::Key::ArrowDown);
+        assert!(h.app.session.active_sketch.is_some(), "Down and Enter open the sketch");
+        assert_ne!(last(&h).as_deref(), Some("solid.box"), "and do not start Box");
+
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+        h.frames(2);
+        assert!(crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "on the sketch");
+        together(&mut h, egui::Key::ArrowUp);
+        assert_eq!(last(&h).as_deref(), Some("solid.box"), "Up onto the folder leaves Enter to its command");
+        assert!(h.app.session.active_sketch.is_none(), "and does not open the sketch");
+    }
+
+    /// The first arrow after a command closes the Browser is the view's, with no frame drawn between.
+    #[test]
+    fn the_first_arrow_after_the_browser_is_closed_turns_the_view() {
+        let mut h = browser_on_the_first_of_three_boxes();
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9, "the Browser has the arrows: {yaw}");
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "closed, the arrow turns the view: {yaw}");
+    }
+
     /// #33290: an open window keeps the view keys even with nothing in it focused (Preferences on
     /// General); a click in the view gives them back, and so does closing the window.
     #[test]
