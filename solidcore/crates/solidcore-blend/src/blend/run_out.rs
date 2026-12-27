@@ -38,6 +38,7 @@
 //! the face by its depth is the part with them carried on exactly ([`RunOut::backing_slabs`],
 //! tangency-labs/solidcraft#22821).
 
+use crate::blend::band_islands::islands_in_band;
 use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::straight_wedge::{straight_along, straight_wedge, StraightWedge};
 use crate::error::SolidError;
@@ -48,7 +49,7 @@ use crate::math::Vec2;
 use crate::math::EFF_ZERO;
 use crate::prism::profile::{halves, height, point_of, Region2, H2};
 use crate::prism::sheet::planar_face_regions;
-use crate::query::api_queries::face_bounding_box;
+use crate::query::api_queries::{edge_closest_point, face_bounding_box, face_get_boundary_loops};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
 use crate::topology::topology_traverser::face_edges;
@@ -1370,6 +1371,11 @@ fn plan_ending(
         if !fits(k, b, w, p.reach, tolerance, crosses)? {
             return Ok(None);
         }
+        // the fill would close a hole's mouth, or bury a boss, without a word: the executives
+        // refuse such a round
+        if crosses && kind == RunOutKind::Round && feature_in_band(k, b, w, d, p.reach)? {
+            return Ok(None);
+        }
         narrow |= crosses;
         plans.push(p);
     }
@@ -2322,6 +2328,42 @@ fn round_crosses_seam(
         }
     }
     Ok(false)
+}
+
+/// Whether a hole, a pocket, a boss or a rib stands in the band of the round of `radius` along
+/// `w`, `reach` wide on each of its faces: a loop of a face other than the one the edge is in
+/// comes nearer the edge than `reach` (a through hole's or a wide pocket's too, which are no
+/// islands), or an island does whose rim joins the edge's own loop ([`islands_in_band`]).
+/// [`fits`] has already found every loop clear of the contact line, so a loop reaching into the
+/// band lies wholly in it, and one point of each edge decides.
+fn feature_in_band(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    radius: f64,
+    reach: f64,
+) -> Result<bool> {
+    for face in w.faces {
+        let loops = face_get_boundary_loops(b, face)?;
+        let mut rest = loops.edges.as_slice();
+        for n in loops.edge_counts {
+            let (own, after) = rest.split_at_checked(n).unwrap_or((rest, &[]));
+            rest = after;
+            if own.contains(&w.edge) {
+                continue;
+            }
+            for &e in own {
+                let Some(curve) = edge::curve(b, e)? else {
+                    continue;
+                };
+                let p = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+                if edge_closest_point(k, b, w.edge, p)?.closest.distance < reach {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(!islands_in_band(k, b, &[(w.edge, radius)])?.is_empty())
 }
 
 /// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a

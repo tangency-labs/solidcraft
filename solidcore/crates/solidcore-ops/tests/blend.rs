@@ -7754,6 +7754,91 @@ fn chamfered_groove() -> Body {
     b
 }
 
+/// A pocket, a through hole or a boss on the upright face, inside the band of an inside round
+/// that runs on past an oblique end wall's tangent seam: refused, the body left as it was. The
+/// round carried on past the seam covered the pocket's mouth and filled it a tenth of the radius
+/// deep, with no error. The part is the notch `y < 0, z > 0` of a block along x, met with a wall
+/// that bends at (10, -3), rounded 5; without a feature both radii build, and add
+/// `(1 - pi/4) r^2` along the edge, a little more or less at the slanted end.
+#[test]
+fn an_inside_round_past_an_oblique_seam_is_refused_over_a_feature_in_its_band() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let prism = |pts: &[[f64; 3]], dir, length| {
+        let lines: Vec<_> = pts
+            .iter()
+            .zip(pts.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(&lines, dir, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let part = || {
+        let notch = prism(
+            &[
+                [-30., 0., 0.],
+                [-30., 0., -20.],
+                [-30., 12., -20.],
+                [-30., 12., 30.],
+                [-30., -16., 30.],
+                [-30., -16., 0.],
+            ],
+            [1., 0., 0.],
+            60.,
+        );
+        let wall = prism(
+            &[
+                [-9., -25., -40.],
+                [4.5, -25., -40.],
+                [10., -3., -40.],
+                [5.5, 15., -40.],
+                [-9., 15., -40.],
+            ],
+            [0., 0., 1.],
+            90.,
+        );
+        let bend = edge_at(&wall, [10., -3., 0.]);
+        blend(&wall, Blend::Round, &[bend], &[5.], &[], Corners::Filled).unwrap();
+        boolean(notch, wall, BooleanOp::Intersect).unwrap().unwrap()
+    };
+    for r in [5., 8.] {
+        let plain = part();
+        let before = volume(&plain);
+        let e = edge_at(&plain, [-3., 0., 0.]);
+        blend(&plain, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+        let per_length = (volume(&plain) - before) / ((1. - PI / 4.) * r * r);
+        assert!((17. ..20.).contains(&per_length), "{r}: {per_length}");
+        for (what, corner, size, op) in [
+            ("pocket", [2., -1., -4.], [2., 4., 2.], BooleanOp::Subtract),
+            (
+                "through hole",
+                [2., -1., -4.],
+                [2., 14., 2.],
+                BooleanOp::Subtract,
+            ),
+            (
+                "wide pocket",
+                [-8., -1., -3.],
+                [15., 4., 1.],
+                BooleanOp::Subtract,
+            ),
+            ("boss", [2., -1., -4.], [2., 2., 2.], BooleanOp::Union),
+        ] {
+            let b = boolean(part(), make_box(corner, size).unwrap(), op)
+                .unwrap()
+                .unwrap();
+            let before = volume(&b);
+            let e = edge_at(&b, [-3., 0., 0.]);
+            let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+            assert!(
+                made.is_err(),
+                "{what}, {r}: built, {} added",
+                volume(&b) - before
+            );
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{what}, {r}");
+        }
+    }
+}
+
 /// Two prisms meet. The notch at y=z=0 runs along x and its upper side
 /// climbs at 45 degrees. The upright wall bends at y=-3, rounded R10.
 /// Its first tangent point is at y=-3+10*tan((atan(1/8)+atan(1/4))/2)
