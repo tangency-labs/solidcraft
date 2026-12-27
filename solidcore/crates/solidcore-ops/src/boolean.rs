@@ -1269,8 +1269,9 @@ impl Witnesses {
     /// reached 2e-5 into a coil round it came back whole as what the two share: only an arc of the
     /// sliver's rim was found, which parts no face, and the whole ball took the side that one of
     /// the arc's edge uses tells of. Asked where the result has the faces of one operand alone
-    /// ([`one_operand_whole`]), so the operand has one side, and at most [`KEPT_ASKED`] of its
-    /// vertices, spread over it, are asked: a plate of 1600 holes inside a ball took 10 s with all.
+    /// ([`one_operand_whole`]), so an operand in one piece has one side, and at most [`KEPT_ASKED`]
+    /// of its vertices, spread over it, are asked: a plate of 1600 holes inside a ball took 10 s
+    /// with all. A small piece of an operand in several pieces can go unasked.
     fn kept_beyond(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
         for check in &self.0 {
             let points: Vec<([f64; 3], f64)> = check
