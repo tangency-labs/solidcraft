@@ -9628,7 +9628,7 @@ fn closed_circle_gap(
         };
         (w > 0.0).then_some((point_of([x, y, z, w])?, w))
     };
-    let mut pairs = Vec::with_capacity(cn.n);
+    let mut pairs = Vec::new();
     let mut size = origin;
     for (c, w) in cn.pw.chunks(4).zip(wn.pw.chunks(4)) {
         let (Some((c, c_weight)), Some((w, w_weight))) = (point(c), point(w)) else {
