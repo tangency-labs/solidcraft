@@ -2062,20 +2062,33 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, order: Option<&solidcr
 /// ([`solidcore_ops::curve::runs_along`]); none where it does not. Read at points, not proved: the proof
 /// of [`solidcore_ops::Body::curve_on_edges`] is not found for every rim that was in two pieces (one
 /// that ends a rounding off the closed edge's seam, a spline within a ten-millionth of the size).
-/// A failure to read is not a "no": stopped work is passed on at once, any other failure where no
-/// other edge of `now` answers.
+/// A failure to read is not a "no" ([`first_along`]).
 fn on_one_edge(edge: &brep::Edge, now: &brep::Brep, slack: f64) -> Result<Option<Vec3>> {
+    let along = |e: &brep::Edge| solidcore_ops::curve::runs_along(edge.parameters(), edge.interval, e.parameters(), e.interval, slack);
+    first_along(now.edges.iter().map(along))
+}
+
+/// The first point in `answers`, each edge's own in turn ([`on_one_edge`]); none where every edge
+/// says no. Stopped work is passed on at once, any other failure where no edge answers: the first
+/// internal one, else the first ([`kept_refusal`]).
+fn first_along(answers: impl Iterator<Item = std::result::Result<Option<[f64; 3]>, solidcore_ops::Error>>) -> Result<Option<Vec3>> {
     let mut unread = None;
-    for e in &now.edges {
-        match solidcore_ops::curve::runs_along(edge.parameters(), edge.interval, e.parameters(), e.interval, slack) {
+    for answer in answers {
+        match answer {
             Ok(Some([x, y, z])) => return Ok(Some(Vec3::new(x, y, z))),
             // not along this one, or a curve that can't be asked
             Ok(None) | Err(solidcore_ops::Error::Argument) => {}
-            Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("reading where a picked edge went", e)),
-            Err(e) => unread = unread.or(Some(e)),
+            Err(e) => {
+                let stopped = crate::body::ops_stopped(&e);
+                let e = crate::body::ops_failure("reading where a picked edge went", e);
+                if stopped {
+                    return Err(e);
+                }
+                unread = kept_refusal(unread, &e);
+            }
         }
     }
-    unread.map_or(Ok(None), |e| Err(crate::body::ops_failure("reading where a picked edge went", e)))
+    unread.map_or(Ok(None), Err)
 }
 
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
@@ -3538,8 +3551,8 @@ fn noted(refused: &mut Option<KernelError>, e: KernelError, stopped: bool) -> Ke
     e
 }
 
-/// The stop's refusal kept of `saved` and a new one `e`: the first internal failure, else the
-/// first refusal ([`law_up_to_body`]).
+/// The refusal kept of `saved` and a new one `e`: the first internal failure, else the first
+/// refusal ([`law_up_to_body`], [`first_along`]).
 fn kept_refusal(saved: Option<KernelError>, e: &KernelError) -> Option<KernelError> {
     match saved {
         Some(s @ KernelError::Internal(_)) => Some(s),
@@ -3998,6 +4011,24 @@ mod tests {
         let token = stop.within(solidcraft_smlib::stop::token).unwrap();
         let got = solidcore_ops::cancel::within(&token, || on_one_edge(edge, &others, 1e-6));
         assert!(matches!(got, Err(KernelError::Stopped(_))), "{got:?}");
+    }
+
+    /// Of several edges that can't be read an internal failure is the one told, in whichever order
+    /// they come, so the search for a length halts on it ([`halts`]); of ordinary ones the first. An
+    /// edge that answers stands over both.
+    #[test]
+    fn an_internal_failure_is_told_over_an_ordinary_one_before_it() {
+        use solidcore_ops::Error;
+        let ordinary = || Err(Error::Unsupported("first"));
+        let internal = || Err(Error::Internal("boom".into()));
+        for answers in [vec![ordinary(), Ok(None), internal()], vec![internal(), ordinary()]] {
+            let got = first_along(answers.into_iter());
+            assert!(matches!(&got, Err(e @ KernelError::Internal(m)) if m.contains("boom") && halts(e)), "{got:?}");
+        }
+        let got = first_along([ordinary(), Err(Error::Unsupported("second"))].into_iter());
+        assert!(matches!(&got, Err(KernelError::Failed(m)) if m.contains("first")), "{got:?}");
+        let got = first_along([ordinary(), internal(), Ok(Some([1.0, 2.0, 3.0]))].into_iter());
+        assert_eq!(got, Ok(Some(Vec3::new(1.0, 2.0, 3.0))));
     }
 
     fn rel(a: f64, b: f64) -> f64 {
