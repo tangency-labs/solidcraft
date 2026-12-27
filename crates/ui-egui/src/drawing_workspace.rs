@@ -2338,12 +2338,12 @@ mod tests {
         let typed_over = |h: &Harness| h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides.clone();
         let before = typed_over(&h);
 
-        assert!(edit_title_cell(&mut h.app, sheet, point("document_type"), egui::Pos2::ZERO));
+        assert!(edit_title_cell(&mut h.app, sheet, point("created_by"), egui::Pos2::ZERO));
         assert!(no_body_measured(&h), "the double-click measures none");
-        crate::dim_view::enter_sheet_box(&mut h.app, Some("Released"));
-        assert_eq!(typed_over(&h).get("document_type").map(String::as_str), Some("Released"));
+        crate::dim_view::enter_sheet_box(&mut h.app, Some("R. Example"));
+        assert_eq!(typed_over(&h).get("created_by").and_then(|text| text.typed_text()), Some("R. Example"));
         assert!(no_body_measured(&h), "Enter measures none");
-        assert!(edit_title_cell(&mut h.app, sheet, point("document_type"), egui::Pos2::ZERO));
+        assert!(edit_title_cell(&mut h.app, sheet, point("created_by"), egui::Pos2::ZERO));
         let steps = h.app.session.undo.len();
         crate::dim_view::enter_sheet_box(&mut h.app, None);
         assert_eq!(h.app.session.undo.len(), steps, "left as it was, nothing changes");
