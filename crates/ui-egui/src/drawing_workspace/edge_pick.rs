@@ -2,10 +2,13 @@
 //! Center Mark, Center Line): what is under the pointer ([`pick`]), shaded before the click and looked up once
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
+use std::rc::Rc;
+
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
+    Session,
     doc::drawing::{
         dimension::{EdgePick, ModelEdge, RoundFace},
         flat_ref::FlatRef,
@@ -23,6 +26,24 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen};
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
 /// (and the Dimension tool's preview, or a dragged dimension, laid out again).
 pub(crate) const RELAYOUT_PX: f64 = 1.0;
+
+/// The design view `view` draws, read once for each design revision; none for a view that draws
+/// the design as it stands.
+pub(super) struct PicksOn {
+    revision: u64,
+    view: u64,
+    design: Option<ViewDesign>,
+}
+
+/// A view's own design: another configuration's, whose edges and faces can be numbered otherwise.
+#[derive(Clone)]
+pub(crate) struct ViewDesign(Rc<Session>);
+
+impl std::fmt::Debug for ViewDesign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ViewDesign")
+    }
+}
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.
@@ -89,6 +110,8 @@ pub(crate) struct Picked {
     /// For the outline of a torus or of part of a cylinder, the edge it traces where it was clicked
     /// ([`Picked::traced_edge`]), read once at the click ([`with_traced`]).
     pub(super) traced: Option<usize>,
+    /// The design its view draws, which its indices number, when that isn't the design as it stands.
+    pub(super) on: Option<ViewDesign>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -175,6 +198,11 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
+    /// The design this pick was made on, where its body, edge and face indices are read.
+    pub(crate) fn design<'a>(&'a self, app: &'a SolveApp) -> &'a Session {
+        self.on.as_ref().map_or(&app.session, |on| &on.0)
+    }
+
     /// Whether the engine finds this edge's centre: it is a circle or an arc in the model, or, on
     /// `view`, the view draws it as a whole circle, by the same `whole_arc` test with the view's
     /// basis that `drawing.dimension.add` falls back to for a `{centre}` pick (#35510), such as a
@@ -183,7 +211,8 @@ impl Picked {
     pub(super) fn has_centre(&self, app: &SolveApp, view: Option<u64>) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
         let resolved = view.and_then(|view| app.session.drawing("drawing.inspect").ok()?.resolve_view(view).ok());
-        app.session.doc.edge_has_centre(&app.session.model, &pick, &self.path, resolved.as_ref().map(|r| &r.basis))
+        let on = self.design(app);
+        on.doc.edge_has_centre(&on.model, &pick, &self.path, resolved.as_ref().map(|r| &r.basis))
     }
 
     /// The outermost point of this pick's circle or arc along `axis`, a direction on `view`'s own
@@ -191,7 +220,7 @@ impl Picked {
     /// dimension measured along `axis`: named by the edge and the side, so another corner or arc
     /// at that point doesn't take its place. `None` when the edge doesn't reach it.
     pub(super) fn extreme(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool) -> Option<Value> {
-        solidcraft_engine::cmd::drawing_picked_extreme(&app.session, view, &self.body, self.index(), &self.path, axis, high)?;
+        solidcraft_engine::cmd::drawing_picked_extreme(self.design(app), view, &self.body, self.index(), &self.path, axis, high)?;
         let side = if high { "high" } else { "low" };
         Some(json!({"extreme": {"body": self.body, "index": self.index()}, "side": side, "path": self.path}))
     }
@@ -199,7 +228,7 @@ impl Picked {
     /// The flat face beside this pick's edge that is square to `axis`, a direction on `view`'s own
     /// axes, as `drawing.dimension.add` takes a face.
     pub(super) fn face_across(&self, app: &SolveApp, view: u64, axis: Vec2) -> Option<Value> {
-        let face = solidcraft_engine::cmd::drawing_picked_face_across(&app.session, view, &self.body, self.index(), &self.path, axis)?;
+        let face = solidcraft_engine::cmd::drawing_picked_face_across(self.design(app), view, &self.body, self.index(), &self.path, axis)?;
         Some(json!({"body": self.body, "index": face, "path": self.path}))
     }
 
@@ -207,7 +236,8 @@ impl Picked {
     /// as one edge.
     pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
+        let on = self.design(app);
+        on.doc.edge_reference(&on.model, &pick, &self.path).ok()
     }
 
     /// Its shape on the view's own axes, before the view's turn on the sheet: what
@@ -256,13 +286,14 @@ impl Picked {
     /// a round edge seen edge-on (#25581), or one `view` draws round ([`Picked::has_centre`]). In
     /// detail view `view`, an end its region shows (#37054).
     pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
-        let ends = solidcraft_engine::cmd::drawing_ends_to_measure(&app.session, view, &self.body, self.index(), &self.path);
+        let ends = solidcraft_engine::cmd::drawing_ends_to_measure(self.design(app), view, &self.body, self.index(), &self.path);
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path, &ends) {
+        let on = self.design(app);
+        if let Ok(edges) = on.doc.edge_corner_edges(&on.model, &pick, &self.path, &ends) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
         }
-        if let Ok(line) = app.session.doc.edge_line(&app.session.model, &pick, &self.path)
+        if let Ok(line) = on.doc.edge_line(&on.model, &pick, &self.path)
             && let Some(at) = ends.first().and_then(|&end| line.get(end))
         {
             return Some(json!({"point": [at.x, at.y, at.z], "path": self.path}));
@@ -301,7 +332,8 @@ fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool,
     } else {
         drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
     };
-    Ok(line.map_err(|error| error.to_string())?.map(picked))
+    let found = line.map_err(|error| error.to_string())?.map(picked);
+    Ok(found.map(|(view, line)| (view, Picked { on: view_design(app, view, draw), ..line })))
 }
 
 /// The view a line was found on, and the line as the drawing tools name it.
@@ -323,8 +355,25 @@ fn picked(hit: drawing_scene::LineHit) -> (u64, Picked) {
             round: None,
             ends: None,
             traced: None,
+            on: None,
         },
     )
+}
+
+/// The design view `view` draws, when it rebuilds it. A click (`read`) reads it, once for each
+/// revision; a hover only takes what a click read, so moving the pointer never rebuilds a design.
+fn view_design(app: &mut SolveApp, view: u64, read: bool) -> Option<ViewDesign> {
+    let revision = app.session.revision;
+    if let Some(kept) = app.drawing_workspace.picks_on.as_ref().filter(|p| p.revision == revision && p.view == view) {
+        return kept.design.clone();
+    }
+    if !read {
+        return None;
+    }
+    let drawing = app.session.drawing("drawing.inspect").ok()?;
+    let design = solidcraft_engine::drawing_view::rebuilt_design(&app.session, drawing, view).map(|s| ViewDesign(Rc::new(s)));
+    app.drawing_workspace.picks_on = Some(PicksOn { revision, view, design: design.clone() });
+    design
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
@@ -347,6 +396,7 @@ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
             round: None,
             ends: None,
             traced: None,
+            on: None,
         };
         (hit.view, picked)
     }))
@@ -359,7 +409,7 @@ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
 pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
     let Of::Outline(face) = picked.of else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
-    let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
+    let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(picked.design(app), view, &picked.body, face, &picked.path, at));
     Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
 }
 
@@ -372,7 +422,8 @@ pub(super) fn with_traced(app: &SolveApp, view: u64, picked: Picked, point: Vec2
     if picked.round != Some(RoundFace::Torus) && !picked.is_part_of_cylinder() {
         return picked;
     }
-    let traced = solidcraft_engine::cmd::drawing_traced_edge(&app.session, view, &picked.body, face, &picked.path, &picked.stroke, point, false);
+    let traced =
+        solidcraft_engine::cmd::drawing_traced_edge(picked.design(app), view, &picked.body, face, &picked.path, &picked.stroke, point, false);
     Picked { traced, ..picked }
 }
 

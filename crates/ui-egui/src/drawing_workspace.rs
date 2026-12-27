@@ -71,6 +71,8 @@ pub struct State {
     /// The centre annotation shaded under the pointer while the Dimension tool could pick one.
     centre_hover: Option<dimension::CentreHover>,
     edge_hover: Option<edge_pick::Hover>,
+    /// The design the last click's view draws, when the view rebuilds it.
+    picks_on: Option<edge_pick::PicksOn>,
     dimension_edit: Option<panels::DimensionEdit>,
     /// Only applies while the Dimension tool is in hand.
     prefer_hidden_dimension: bool,

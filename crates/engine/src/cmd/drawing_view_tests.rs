@@ -8440,3 +8440,64 @@ fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
     assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
     assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }
+
+/// A plate in a component with three holes, drawn by a view of the configuration that has them
+/// while the design is in the one that doesn't. A pick on that view names the view's own edges:
+/// the design has no edge of a hole's number.
+#[test]
+fn a_pick_on_a_view_of_another_configuration_names_that_configurations_edges() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate"}));
+    let mut holes = Vec::new();
+    for [x, z] in [[10, 5], [30, 15], [50, 5]] {
+        run(&mut s, "solid.hole", json!({"position": [x, 0, z], "direction": [0, 1, 0], "diameter": 4}));
+        holes.push(s.doc.features.last().unwrap().name.clone());
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "config.configure", json!({"features": holes}));
+    let off: serde_json::Map<String, Value> = holes.iter().map(|hole| (format!("suppress:{hole}"), json!(true))).collect();
+    run(&mut s, "config.row", json!({"name": "Plain", "values": off}));
+    // The front rims' numbers, as the drilled configuration has them.
+    let rims: Vec<usize> = {
+        let state = s.model.state();
+        let edges = &state.body("Plate").unwrap().mesh().edges;
+        [[10.0, 5.0], [30.0, 15.0], [50.0, 5.0]]
+            .map(|[x, z]: [f64; 2]| {
+                let on_rim = |p: &Vec3| p.y.abs() < 1e-9 && ((p.x - x).det_hypot(p.z - z) - 2.0).abs() < 1e-3;
+                edges.iter().position(|line| line.iter().all(on_rim)).unwrap()
+            })
+            .to_vec()
+    };
+    run(&mut s, "config.activate", json!({"row": "Plain"}));
+    run(&mut s, "drawing.create", json!({}));
+    let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150], "configuration": "Default"});
+    let view = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let edge = |rim: usize| json!({"body": "Plate", "index": rims[rim], "path": [part]});
+
+    let radial = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": edge(0), "diameter": true}}}));
+    assert_eq!(radial["status"], "ok", "{radial}");
+    assert!((radial["value"].as_f64().unwrap() - 4.0).abs() < 1e-9, "{radial}");
+    let pick = json!({"edge": edge(1)});
+    let moved = run(&mut s, "drawing.dimension.attach", json!({"dimension": radial["dimension"], "slot": "edge", "pick": pick}));
+    assert_eq!(moved["status"], "ok", "{moved}");
+    run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": edge(0), "at": [-50, -40]}));
+    let lost = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": edge(0)}}}))["dimension"].clone();
+    // With the first hole gone its records are lost, and a repair picks on the view too.
+    run(&mut s, "timeline.delete", json!({"feature": holes[0]}));
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let rim = {
+        let state = s.model.state();
+        let edges = &state.body("Plate").unwrap().mesh().edges;
+        let on_rim = |p: &Vec3| p.y.abs() < 1e-9 && ((p.x - 50.0).det_hypot(p.z - 5.0) - 2.0).abs() < 1e-3;
+        edges.iter().position(|line| line.iter().all(on_rim)).unwrap()
+    };
+    run(&mut s, "config.activate", json!({"row": "Plain"}));
+    let pick = json!({"edge": {"body": "Plate", "index": rim}});
+    let balloon = s.drawing("test").unwrap().balloons.iter().map(|b| ids::encode(b.id)).next().unwrap();
+    let repaired = run(&mut s, "drawing.balloon.repair", json!({"balloon": balloon, "pick": pick.clone()}));
+    assert_eq!(repaired["status"], "ok", "{repaired}");
+    let repaired = run(&mut s, "drawing.dimension.repair", json!({"dimension": lost, "slot": "edge", "pick": pick}));
+    assert_eq!(repaired["status"], "ok", "{repaired}");
+    assert_eq!(s.doc.configs.active_row().map(|row| row.name.as_str()), Some("Plain"), "the design stays as it was");
+}
