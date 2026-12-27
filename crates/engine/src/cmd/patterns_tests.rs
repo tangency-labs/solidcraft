@@ -5055,6 +5055,97 @@ fn copies_of_a_join_that_merged_its_targets_join_the_merged_body() {
     }
 }
 
+/// A 40 x 40 x 10 floor, and `command` along a 24 mm line on a plane at z = 24, 2 mm thick, as the
+/// body `Wall`: 24 x 2 x 14 = 672 mm3 above the floor. `y` is the line's distance from the middle.
+fn floor_with_separate_wall(command: &str, direction: &str, y: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Floor"}));
+    let up = if direction == "normal" { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 24], "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 0], [12, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wall =
+        json!({"sketch": "R", "curves": ["l1"], "direction": direction, "thickness": 2, "operation": "new", "name": "Div", "body_name": "Wall"});
+    run(&mut s, command, wall);
+    s
+}
+
+/// The bodies' volumes in the order they were made, against `want`.
+fn check_body_volumes(s: &Session, want: &[f64], what: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+    let got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| rel(*g, *w) < 1e-9), "{what}: {got:?} for {want:?}");
+}
+
+/// #38232: four walls 8 mm from the middle cross at four corners, 2 x 2 x 14 = 56 mm3 each. The
+/// earlier body has each crossing: the wall is whole (672), the copies at 90 and 180 degrees give
+/// one to the body before them (616), and the last gives one to the copy before it and one to the
+/// wall (560). Together they are 4 x 672 - 4 x 56 = 2464, as when each wall is made by hand after
+/// the others. A pattern that joins its copies makes one body of that volume.
+#[test]
+fn copies_of_a_separate_wall_that_cross_share_no_material() {
+    let around = json!({"features": ["Div"], "axis": "Z", "count": 4});
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = floor_with_separate_wall(command, "normal", -8.0);
+        run(&mut s, "solid.pattern.circular", around.clone());
+        check_body_volumes(&s, &[16_000.0, 672.0, 616.0, 616.0, 560.0], command);
+
+        let mut s = floor_with_separate_wall(command, "normal", -8.0);
+        let mut joined = around.clone();
+        joined["join"] = json!(true);
+        run(&mut s, "solid.pattern.circular", joined);
+        check_body_volumes(&s, &[16_000.0, 2464.0], "joined");
+    }
+    let mut s = floor_with_separate_wall("solid.rib", "normal", -8.0);
+    let by_hand = [("R2", [8, 0, 24], [0, 1, 0], [-1, 0, 0]), ("R3", [0, 8, 24], [-1, 0, 0], [0, -1, 0]), ("R4", [-8, 0, 24], [0, -1, 0], [1, 0, 0])];
+    for (name, origin, x_dir, y_dir) in by_hand {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, 0], [12, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch": name, "curves": ["l1"], "direction": "normal", "thickness": 2, "operation": "new"}));
+    }
+    check_body_volumes(&s, &[16_000.0, 672.0, 616.0, 616.0, 560.0], "by hand");
+}
+
+/// #38232 in the sketch's plane: no two of the bodies share material.
+#[test]
+fn copies_of_a_separate_wall_in_its_sketch_plane_share_no_material() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = floor_with_separate_wall(command, "in_plane", -8.0);
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Div"], "axis": "Z", "count": 4}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}: {:?}", s.model.results);
+        assert_eq!(s.model.state().bodies.len(), 5, "{command}");
+        let overlaps = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(overlaps["count"], 0, "{command}: {overlaps}");
+        assert_eq!(overlaps["unchecked"], json!([]), "{command}: {overlaps}");
+    }
+}
+
+/// A wall through the middle, patterned four times with the half turn skipped: the copies at 90
+/// and 270 degrees are the same wall. Nothing of the second would be left beside the first, so it
+/// stays, as before #38232: each is 672 less the 56 where it crosses the wall itself.
+#[test]
+fn a_copy_of_a_separate_wall_that_an_earlier_copy_fills_stays() {
+    let mut s = floor_with_separate_wall("solid.rib", "normal", 0.0);
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Div"], "axis": "Z", "count": 4, "skip": [3]}));
+    check_body_volumes(&s, &[16_000.0, 672.0, 616.0, 616.0], "half turn skipped");
+}
+
+/// A cut patterned with the separate wall it cuts changes only its own instance's wall, though a
+/// copy now ends on the copy before it (#38232). The notch, x 6 to 10, y -10 to -6, 2 deep, takes
+/// 4 x 2 x 2 = 16 from the wall: 656. It opens the crossing with the copy at 90 degrees, which
+/// keeps 2 x 2 x 2 = 8 more there: 616 + 8 - 16 = 608. The next is 616 - 16 = 600. At the last
+/// one's notch the wall already has half the width: 560 - 8 = 552. A notch that also cut the
+/// next copy would take 1 x 2 x 2 = 4 more from it.
+#[test]
+fn a_cut_patterned_with_a_separate_wall_cuts_only_its_own_copy() {
+    let mut s = floor_with_separate_wall("solid.rib", "normal", -8.0);
+    let notch = json!({"corner": [6, -10, 22], "length": 4, "width": 4, "height": 2, "operation": "cut", "targets": ["Wall"], "name": "Notch"});
+    run(&mut s, "solid.box", notch);
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Div", "Notch"], "axis": "Z", "count": 4}));
+    check_body_volumes(&s, &[16_000.0, 656.0, 608.0, 600.0, 552.0], "notched");
+}
+
 /// A separate rib is not a support for its own seed. Markers use its fitted height,
 /// and skipped placements reserve their numbers even for a newly fitted copy.
 #[test]
@@ -10097,6 +10188,50 @@ fn a_refused_copy_of_a_scale_names_only_a_single_body_that_is_still_there() {
             assert!(e.contains(&refusal), "{copy}: {e}");
         }
     }
+}
+
+/// #38964: a pattern or mirror of an import, STEP or mesh, is refused, saying that it is one and to
+/// take its body or the feature to repeat. Both work: the hole cut in an imported block, and the
+/// block itself.
+#[test]
+fn a_refused_copy_of_an_import_says_what_to_pick() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-38964-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, insert) in [("block.step", "file.insert_step"), ("block.stl", "file.insert_mesh")] {
+        let path = dir.join(file);
+        let mut made = Session::default();
+        run(&mut made, "solid.box", json!({"length": 100, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut made, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut s = Session::default();
+        run(&mut s, insert, json!({"path": path.to_string_lossy()}));
+        let import = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+        let bodies = body_names(&s);
+        let [body] = bodies.as_slice() else { panic!("{file}: {bodies:?}") };
+        for (copy, params) in three_copies(json!([import])) {
+            let e = s.execute(copy, &params).unwrap_err().to_string();
+            let refusal = format!("{import} cannot be patterned or mirrored yet: it is an import. Pattern or mirror the body `{body}` instead");
+            assert!(e.contains(&refusal) && e.contains("pick the feature to repeat"), "{file}, {copy}: {e}");
+        }
+        if insert == "file.insert_mesh" {
+            continue;
+        }
+        // The file came in as a component of its own.
+        run(&mut s, "component.activate", json!({"component": "block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "diameter": 6, "height": 10, "operation": "cut", "name": "Hole"}));
+        let along = |what: &str, of: &str, spacing: i64| {
+            let mut params = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": spacing});
+            params[what] = json!([of]);
+            params
+        };
+        let r = run(&mut s, "solid.pattern.rectangular", along("features", "Hole", 20));
+        assert!(r["error"].is_null(), "{r}");
+        let (v, closed) = closed_body(&s, body);
+        assert!(closed && rel(v, 20000.0 - 3.0 * 90.0 * PI) < 1e-9, "{v}");
+        let r = run(&mut s, "solid.pattern.rectangular", along("bodies", body, 200));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(body_names(&s).len(), 3);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #13278: a mirror of a Thread repeats it on the mirrored hole, whether the hole was mirrored
@@ -15346,6 +15481,76 @@ fn combining_the_placement_a_pattern_copies_takes_it_out_of_the_pattern() {
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == screw_first).map(|o| o.transform), Some(first_at));
 }
 
+/// #41887: once the placement a pattern copied, the part's first, is deleted or made a part of its
+/// own by Combine, the copies stay where they are: through Compute All, an edit that has nothing
+/// to do with them, saving and opening, and suppressing the pattern and back. The pattern stays in the timeline
+/// and says why its copies no longer follow it, and deleting it takes them. Before, the pattern
+/// copied its own first copy, so every edit moved all of them on.
+#[test]
+fn the_copies_of_a_pattern_stay_where_they_are_when_its_original_goes() {
+    let row = json!({"components": ["Latch"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15, "name": "Copies"});
+    let ring = json!({"components": ["Latch"], "axis": {"origin": [-40, 0, 0], "dir": [0, 0, 1]}, "count": 4, "name": "Copies"});
+    for (command, params) in [("solid.pattern.rectangular", row), ("solid.pattern.circular", ring)] {
+        for combine in [false, true] {
+            let when = format!("{command}, combine {combine}");
+            let mut s = Session::default();
+            placed_box_component(&mut s, "Latch");
+            let latch = s.doc.components.iter().find(|c| c.name == "Latch").map(|c| c.id).expect("Latch");
+            let first = s.doc.occurrence_of(latch).unwrap().id;
+            let pattern = run(&mut s, command, params.clone())["feature"].as_u64().expect("a timeline feature");
+            let copies = pattern_copies(&s.doc, pattern);
+            let stand = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == latch).map(|o| (o.id, o.transform)).collect::<Vec<_>>();
+            let mut before = stand(&s);
+            before.retain(|(id, _)| *id != first);
+            assert_eq!(before.iter().map(|(id, _)| *id).collect::<Vec<_>>(), copies, "{when}");
+
+            if combine {
+                // Overlaps the first placement alone: x -5 to 5, y 5 to 15.
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 5, 0], "body_name": "Base", "operation": "new"}),
+                );
+                let tool = super::combine_frames(&s).into_iter().find(|f| f.2 == latch && f.3 == [first]).map(|f| f.0).expect("the original's body");
+                run(&mut s, "solid.combine", json!({"target": "Base", "tools": [tool], "operation": "join"}));
+            } else {
+                run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+            }
+            assert_eq!(stand(&s), before, "{when}: the original gone");
+            let says = |s: &Session| s.model.result(pattern).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert!(says(&s).contains("the placement this pattern copied is gone"), "{when}: {}", says(&s));
+
+            run(&mut s, "parameters.add", json!({"name": "k", "expression": "5 mm"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": "k", "corner": [0, 200, 0], "operation": "new"}));
+            assert_eq!(stand(&s), before, "{when}: a box elsewhere");
+            run(&mut s, "parameters.change", json!({"name": "k", "expression": "6 mm"}));
+            assert_eq!(stand(&s), before, "{when}: a parameter of the box");
+            run(&mut s, "timeline.compute_all", json!({}));
+            assert_eq!(stand(&s), before, "{when}: Compute All");
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+            s.refresh();
+            assert_eq!(stand(&s), before, "{when}: saved and opened");
+            for suppressed in [true, false] {
+                run(&mut s, "timeline.suppress", json!({"feature": pattern, "suppressed": suppressed}));
+                assert_eq!(stand(&s), before, "{when}: suppressed {suppressed}");
+                assert_eq!(
+                    s.doc.active_occurrences().filter(|o| copies.contains(&o.id)).count(),
+                    if suppressed { 0 } else { copies.len() },
+                    "{when}"
+                );
+            }
+            // They are placements like any other now: one moved stays where it is put.
+            run(&mut s, "occurrence.move", json!({"occurrence": copies[0], "translate": [0, 0, 50], "capture": true}));
+            run(&mut s, "parameters.change", json!({"name": "k", "expression": "7 mm"}));
+            let z = |s: &Session| stand(s).iter().map(|(_, m)| m[3][2]).collect::<Vec<_>>();
+            assert_eq!(z(&s)[0], 50.0, "{when}");
+            assert!(z(&s)[1..].iter().all(|z| *z == 0.0), "{when}");
+            run(&mut s, "timeline.delete", json!({"feature": pattern}));
+            assert!(stand(&s).is_empty(), "{when}: the copies go with their pattern");
+        }
+    }
+}
+
 /// A pattern's copies are not other placements of the part they copy: with a pattern from the
 /// part's second placement and the first placement deleted, deleting the second deletes the part,
 /// as deleting the last placement of a part does, with the pattern and its copies. Before, the
@@ -16159,6 +16364,445 @@ fn invalid_component_pattern_reports_transform_reason() {
     assert!(warning.contains("no copy was placed:"), "{reply}");
     assert!(warning.contains(&format!("component pattern {id}:")), "{reply}");
     assert!(warning.contains("the pattern's extent must be greater than zero"), "{reply}");
+}
+
+fn mat_point(m: &solidcraft_doc::Mat, p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+fn body_names_in(reply: &Value) -> Vec<String> {
+    let mut names: Vec<String> = reply["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str().map(str::to_string)).collect();
+    names.sort();
+    names
+}
+
+fn placed_body_box(s: &Session, own_name: &str, path: &[u64]) -> ([f64; 3], [f64; 3]) {
+    let st = s.model.state();
+    let (_, _, _, _, m) = s
+        .doc
+        .body_frames_with_source(&st)
+        .into_iter()
+        .find(|(_, own, _, p, _)| own == own_name && p.as_slice() == path)
+        .unwrap_or_else(|| panic!("body `{own_name}` not shown at {path:?}"));
+    let mb = st.body(own_name).unwrap_or_else(|| panic!("no body `{own_name}`"));
+    let placed = solidcraft_kernel::transform_matrix(&mb.body, m).unwrap();
+    let bb = solidcraft_kernel::measure(&placed).unwrap().bbox;
+    ([bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z])
+}
+
+fn assert_box_near(got: ([f64; 3], [f64; 3]), want: ([f64; 3], [f64; 3]), label: &str) {
+    for i in 0..3 {
+        assert!((got.0[i] - want.0[i]).abs() < 1e-5 && (got.1[i] - want.1[i]).abs() < 1e-5, "{label}: got {got:?}, want {want:?}");
+    }
+}
+
+fn assert_no_timeline_errors(s: &Session, label: &str) {
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "{label}: feature `{}` failed: {:?}", r.name, r.error);
+    }
+}
+
+/// Authoring a templated rectangular pattern of a component's own bare body while another
+/// occurrence is moved must leave `placements` empty so copies stay inside the component when
+/// additional occurrences are placed and rotated.
+#[test]
+fn component_pattern_with_template_keeps_copies_in_component_across_occurrences() {
+    let mut s = Session::default();
+    let fixture = run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
+    let fixture_occ = fixture["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": fixture_occ, "translate": [200, 0, 0]}));
+    assert!(crate::frames::placed(&s), "precondition: another occurrence is moved");
+
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [10, 0, 0], "body_name": "Pin"}));
+    let pat = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "body_name_template": "Pin_{i}"}),
+    );
+    assert!(pat["warning"].is_null(), "{pat}");
+    let pat_id = pat["feature"].as_u64().unwrap();
+    assert!(
+        matches!(&s.doc.feature(pat_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements.is_empty()),
+        "bare pick of active component's own body must leave placements empty"
+    );
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ1, "translate": [40, 0, 0]}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "axis": [0, 0, 1], "angle": "180 deg"}));
+
+    for stage in ["before compute_all", "after compute_all"] {
+        if stage == "after compute_all" {
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+        assert_no_timeline_errors(&s, stage);
+        let comp_props = run(&mut s, "component.properties", json!({"component": bracket_comp, "descendants": false}));
+        assert_eq!(body_names_in(&comp_props), ["Pin", "Pin_1", "Pin_2"], "{stage}");
+        for occ in [occ1, occ2] {
+            let occ_props = run(&mut s, "occurrence.properties", json!({"occurrence": occ}));
+            assert_eq!(body_names_in(&occ_props), ["Pin", "Pin_1", "Pin_2"], "{stage} occ {occ}");
+        }
+        let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+        assert_eq!(root_props["body_count"], 0, "{stage}: root must own no bodies: {root_props}");
+        let st = s.model.state();
+        for name in ["Pin", "Pin_1", "Pin_2"] {
+            let mb = st.body(name).unwrap();
+            assert_eq!(s.doc.model_body_component(mb), bracket_comp, "{stage} {name}");
+            assert!(!mb.transferred, "{stage} {name}");
+        }
+    }
+}
+
+/// Designs already saved with `f.component == C` and `placements: [[occ1]]` on a component's
+/// Pattern or Mirror lift their copies to root `0` when `C` gains a second occurrence so an
+/// operation on that saved copy affects only that occurrence, and a top-level mirror of that copy
+/// still builds.
+#[test]
+fn saved_component_pattern_and_mirror_with_pinned_placement_lift_to_root() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [10, 0, 0], "body_name": "Pin"}));
+    let pat_id = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Pin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "body_name_template": "PatPin_{i}"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": ["Pin"], "plane": "YZ", "name": "PinMirror"}));
+    let mir_id = mir["feature"].as_u64().unwrap();
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+
+    // Simulate a saved design that pinned `placements: [[occ1]]` while `Bracket` had one occurrence.
+    for id in [pat_id, mir_id] {
+        let f = Arc::make_mut(&mut s.doc).feature_mut(id).unwrap();
+        match &mut f.kind {
+            solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. } => {
+                *placements = vec![vec![occ1]];
+            }
+            other => panic!("unexpected feature {other:?}"),
+        }
+    }
+    s.refresh();
+    for name in ["PatPin_1", mir_copy.as_str()] {
+        let st = s.model.state();
+        let mb = st.body(name).unwrap();
+        assert_eq!(s.doc.model_body_component(mb), bracket_comp, "single occurrence {name}");
+        assert!(!mb.transferred, "single occurrence {name}");
+    }
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "axis": [0, 0, 1], "angle": "180 deg"}));
+    let top_mir = run(&mut s, "solid.mirror", json!({"bodies": ["PatPin_1"], "plane": "YZ", "name": "TopMirrorOfCopy"}));
+    let top_mir_copy = top_mir["created_bodies"][0].as_str().unwrap().to_string();
+
+    let expected_box = |m: &solidcraft_doc::Mat, center: [f64; 3]| {
+        let c = mat_point(m, center);
+        ([c[0] - 3.0, c[1] - 3.0, c[2] - 5.0], [c[0] + 3.0, c[1] + 3.0, c[2] + 5.0])
+    };
+    let (_, m1) = s.doc.path_placement(&[occ1]).unwrap();
+    let (_, m2) = s.doc.path_placement(&[occ2]).unwrap();
+    assert!((m2[0][0] + 1.0).abs() < 1e-6, "precondition: second occurrence rotated 180 deg about Z: {m2:?}");
+
+    let mut expected_root = vec!["PatPin_1".to_string(), mir_copy.clone(), top_mir_copy.clone()];
+    expected_root.sort();
+
+    for stage in ["before compute_all", "after compute_all"] {
+        if stage == "after compute_all" {
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+        assert_no_timeline_errors(&s, stage);
+        let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+        assert_eq!(body_names_in(&root_props), expected_root, "{stage}: saved copies and top-level mirror live in root: {root_props}");
+        let st = s.model.state();
+        let pin = st.body("Pin").unwrap();
+        assert_eq!(s.doc.model_body_component(pin), bracket_comp, "{stage} Pin");
+        assert!(!pin.transferred, "{stage} Pin");
+        assert_box_near(placed_body_box(&s, "Pin", &[occ1]), expected_box(&m1, [10.0, 0.0, 5.0]), &format!("{stage} occ1 Pin"));
+        assert_box_near(placed_body_box(&s, "Pin", &[occ2]), expected_box(&m2, [10.0, 0.0, 5.0]), &format!("{stage} occ2 Pin"));
+
+        for (name, center) in [("PatPin_1", [10.0, 20.0, 5.0]), (mir_copy.as_str(), [-10.0, 0.0, 5.0]), (top_mir_copy.as_str(), [-10.0, 20.0, 5.0])] {
+            let mb = st.body(name).unwrap();
+            assert_eq!(s.doc.model_body_component(mb), 0, "{stage} {name} in root");
+            assert_box_near(placed_body_box(&s, name, &[]), expected_box(&m1, center), &format!("{stage} root {name}"));
+        }
+    }
+}
+
+/// Top-level consumers (pattern/mirror, combine join/cut, hole, box cut, fillet, move/copy) on a
+/// component pattern copy pinned to one placement operate on that lifted copy in root without
+/// affecting sibling placements, while a newly authored pattern inside the component appears at
+/// every placement.
+#[test]
+fn top_level_consumers_on_saved_component_pattern_copy_and_new_component_pattern() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 10, "body_name": "BracketPin"}));
+    let pat_id = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["BracketPin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "body_name_template": "SavedCopy_{i}"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+
+    // Pin placements to [occ1] like a saved pre-fix design.
+    let f = Arc::make_mut(&mut s.doc).feature_mut(pat_id).unwrap();
+    if let solidcraft_doc::FeatureKind::Pattern { placements, .. } = &mut f.kind {
+        *placements = vec![vec![occ1]];
+    }
+    s.refresh();
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after placing second Bracket");
+    assert_eq!(s.doc.model_body_component(s.model.state().body("SavedCopy_1").unwrap()), 0);
+
+    // 1) Mirror & rectangular pattern of the saved copy at root.
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": ["SavedCopy_1"], "plane": "YZ", "name": "TopMir"}));
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+    let pat = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["SavedCopy_1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "body_name_template": "TopPat_{i}", "name": "TopPat"}),
+    );
+    let pat_copy = pat["created_bodies"][0].as_str().unwrap().to_string();
+    assert_box_near(placed_body_box(&s, &mir_copy, &[]), ([-16.0, 20.0, 0.0], [-10.0, 26.0, 10.0]), "top mirror");
+    assert_box_near(placed_body_box(&s, &pat_copy, &[]), ([40.0, 20.0, 0.0], [46.0, 26.0, 10.0]), "top pattern");
+
+    // 2) Combine join and cut on the saved copy.
+    run(&mut s, "solid.box", json!({"corner": [14, 20, 0], "length": 6, "width": 6, "height": 10, "operation": "new", "body_name": "JoinLug"}));
+    run(&mut s, "solid.combine", json!({"target": "SavedCopy_1", "tools": ["JoinLug"], "operation": "join", "name": "TopJoin"}));
+    assert_box_near(placed_body_box(&s, "SavedCopy_1", &[]), ([10.0, 20.0, 0.0], [20.0, 26.0, 10.0]), "after combine join");
+
+    run(&mut s, "solid.box", json!({"corner": [18, 22, 2], "length": 4, "width": 6, "height": 10, "operation": "new", "body_name": "CutTool"}));
+    run(&mut s, "solid.combine", json!({"target": "SavedCopy_1", "tools": ["CutTool"], "operation": "cut", "name": "TopCut"}));
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let vol_after_combine_cut = vol(&s, "SavedCopy_1");
+    assert!((vol_after_combine_cut - 536.0).abs() < 1e-4, "combine cut volume: {vol_after_combine_cut}");
+
+    // 3) Box cut & hole on the saved copy.
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [16, 19, -1], "length": 2, "width": 3, "height": 5, "operation": "cut", "targets": ["SavedCopy_1"], "name": "TopBoxCut"}),
+    );
+    let vol_after_box_cut = vol(&s, "SavedCopy_1");
+    assert!((vol_after_box_cut - 520.0).abs() < 1e-4, "box cut volume: {vol_after_box_cut}");
+
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [13, 23, 10], "direction": [0, 0, -1], "diameter": 2, "depth": 5, "targets": ["SavedCopy_1"], "name": "TopHole"}),
+    );
+    let vol_after_hole = vol(&s, "SavedCopy_1");
+    assert!(vol_after_hole < vol_after_box_cut - 15.0, "hole must remove material: {vol_after_hole} vs {vol_after_box_cut}");
+
+    // 4) Fillet & Move/Copy on the saved copy.
+    run(&mut s, "solid.fillet", json!({"body": "SavedCopy_1", "edges": [[10, 23, 10]], "radius": 1, "name": "TopFillet"}));
+    assert!(vol(&s, "SavedCopy_1") < vol_after_hole - 0.5, "fillet must round edge");
+
+    let mv = run(&mut s, "solid.move", json!({"bodies": ["SavedCopy_1"], "copy": true, "translate": [0, 0, 25], "name": "TopMoveCopy"}));
+    let moved_copy = mv["created_bodies"][0].as_str().unwrap().to_string();
+    assert_box_near(placed_body_box(&s, &moved_copy, &[]), ([10.0, 20.0, 25.0], [20.0, 26.0, 35.0]), "move/copy body");
+    run(&mut s, "solid.move", json!({"bodies": [moved_copy.clone()], "copy": false, "translate": [5, 0, 0], "name": "TopMove"}));
+    assert_box_near(placed_body_box(&s, &moved_copy, &[]), ([15.0, 20.0, 25.0], [25.0, 26.0, 35.0]), "moved copy");
+
+    assert_no_timeline_errors(&s, "top-level consumers");
+    // Sibling occurrences of Bracket remain unaffected by root-level consumers on SavedCopy_1.
+    assert_box_near(placed_body_box(&s, "BracketPin", &[occ1]), ([10.0, 0.0, 0.0], [16.0, 6.0, 10.0]), "occ1 BracketPin");
+    assert_box_near(placed_body_box(&s, "BracketPin", &[occ2]), ([10.0, 100.0, 0.0], [16.0, 106.0, 10.0]), "occ2 BracketPin");
+
+    // A newly authored pattern inside Bracket uses empty placements and appears at every occurrence.
+    run(&mut s, "component.activate", json!({"component": bracket_comp}));
+    let fresh = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["BracketPin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 12, "body_name_template": "FreshPin_{i}", "name": "FreshPat"}),
+    );
+    let fresh_id = fresh["feature"].as_u64().unwrap();
+    assert!(
+        matches!(&s.doc.feature(fresh_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements.is_empty()),
+        "new bare pick inside component must keep empty placements"
+    );
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after new component pattern");
+    let st = s.model.state();
+    let fresh_mb = st.body("FreshPin_1").unwrap();
+    assert_eq!(s.doc.model_body_component(fresh_mb), bracket_comp);
+    assert!(!fresh_mb.transferred);
+    assert_box_near(placed_body_box(&s, "FreshPin_1", &[occ1]), ([22.0, 0.0, 0.0], [28.0, 6.0, 10.0]), "occ1 FreshPin_1");
+    assert_box_near(placed_body_box(&s, "FreshPin_1", &[occ2]), ([22.0, 100.0, 0.0], [28.0, 106.0, 10.0]), "occ2 FreshPin_1");
+}
+
+/// Editing a pattern or mirror saved with a placement, with the bare body name its window refills,
+/// keeps that placement: the copy stays in the top level, where a later mirror still finds it.
+#[test]
+fn editing_a_saved_component_pattern_or_mirror_keeps_its_placement() {
+    for (command, saved, edited, copy_box, mirror_box) in [
+        (
+            "solid.pattern.rectangular",
+            json!({"bodies": ["BracketPin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}),
+            json!({"bodies": ["BracketPin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 25}),
+            ([10.0, 25.0, 0.0], [16.0, 31.0, 10.0]),
+            ([10.0, 25.0, -10.0], [16.0, 31.0, 0.0]),
+        ),
+        (
+            "solid.mirror",
+            json!({"bodies": ["BracketPin"], "plane": "YZ"}),
+            json!({"bodies": ["BracketPin"], "plane": "XZ"}),
+            ([10.0, -6.0, 0.0], [16.0, 0.0, 10.0]),
+            ([10.0, -6.0, -10.0], [16.0, 0.0, 0.0]),
+        ),
+    ] {
+        let mut s = Session::default();
+        let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+        let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 10, "body_name": "BracketPin"}));
+        let made = run(&mut s, command, saved);
+        let id = made["feature"].as_u64().unwrap();
+        let copy = made["created_bodies"][0].as_str().unwrap().to_string();
+        match &mut Arc::make_mut(&mut s.doc).feature_mut(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. } => {
+                *placements = vec![vec![occ1]];
+            }
+            other => panic!("unexpected feature {other:?}"),
+        }
+        s.refresh();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 100, 0]}));
+        let top = run(&mut s, "solid.mirror", json!({"bodies": [copy.clone()], "plane": "XY", "name": "TopMirror"}));
+        let top_copy = top["created_bodies"][0].as_str().unwrap().to_string();
+
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": edited}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_no_timeline_errors(&s, command);
+        assert!(
+            matches!(
+                &s.doc.feature(id).unwrap().kind,
+                solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. }
+                    if placements == &[vec![occ1]]
+            ),
+            "{command}: the edit keeps the saved placement"
+        );
+        for (name, expected) in [(&copy, copy_box), (&top_copy, mirror_box)] {
+            assert_eq!(s.doc.model_body_component(s.model.state().body(name).unwrap()), 0, "{command} {name} in the top level");
+            assert_box_near(placed_body_box(&s, name, &[]), expected, &format!("{command} {name}"));
+        }
+    }
+}
+
+/// In a nested sub-assembly `Sub` containing `Housing`, a cross-component pattern or mirror authored
+/// inside `Sub` lifts copies to `Sub` when `Housing` repeats inside a single-placed `Sub`, and
+/// lifts all the way to root once `Sub` itself is placed twice.
+#[test]
+fn nested_subassembly_pattern_lifts_to_innermost_single_placed_ancestor() {
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    let (sub_comp, occ_sub1) = (sub["component"].as_u64().unwrap(), sub["occurrence"].as_u64().unwrap());
+    let housing = run(&mut s, "component.create", json!({"name": "Housing", "grounded": false}));
+    let (housing_comp, occ_h1) = (housing["component"].as_u64().unwrap(), housing["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 4, "body_name": "Block"}));
+
+    run(&mut s, "component.activate", json!({"component": sub_comp}));
+    let pat =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 15, "name": "SubPat"}));
+    let pat_id = pat["feature"].as_u64().unwrap();
+    let pat_copy = pat["created_bodies"][0].as_str().unwrap().to_string();
+    assert!(
+        matches!(&s.doc.feature(pat_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements == &[vec![occ_sub1, occ_h1]]),
+        "cross-component pick inside Sub must keep placement path [occ_sub1, occ_h1]"
+    );
+
+    // Mirror `pat_copy` inside `Sub` referencing `[occ_sub1, occ_h1]`, then copy `Housing` inside `Sub`.
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": [pat_copy.clone()], "placements": [[occ_sub1, occ_h1]], "plane": "YZ", "name": "SubMir"}));
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+    let _occ_h2 = run(&mut s, "occurrence.copy", json!({"component": housing_comp, "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after copying Housing inside single Sub");
+
+    {
+        let st = s.model.state();
+        for name in [pat_copy.as_str(), mir_copy.as_str()] {
+            let mb = st.body(name).unwrap();
+            assert_eq!(s.doc.model_body_component(mb), sub_comp, "{name} must lift to single-placed Sub");
+            assert!(!mb.transferred, "{name} belongs directly to Sub");
+        }
+    }
+    let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+    assert_eq!(root_props["body_count"], 0, "root must own no bodies while Sub has one placement");
+
+    // Now copy `Sub` itself: `SubPat` and `SubMir` pinned `[occ_sub1, occ_h1]` lift to root `0`.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let _occ_sub2 = run(&mut s, "occurrence.copy", json!({"component": sub_comp, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after copying Sub");
+
+    let st = s.model.state();
+    for name in [pat_copy.as_str(), mir_copy.as_str()] {
+        let mb = st.body(name).unwrap();
+        assert_eq!(s.doc.model_body_component(mb), 0, "{name} must lift to root once Sub repeats");
+    }
+    assert_box_near(placed_body_box(&s, &pat_copy, &[]), ([10.0, 15.0, 0.0], [16.0, 21.0, 4.0]), "root pat");
+    assert_box_near(placed_body_box(&s, &mir_copy, &[]), ([-16.0, 15.0, 0.0], [-10.0, 21.0, 4.0]), "root mir");
+}
+
+/// Root-level patterns and mirrors (`f.component == 0`) of a body in component `Bracket` still
+/// lift their copies to root `0` when `Bracket` gains a second occurrence.
+#[test]
+fn root_pattern_and_mirror_still_lift_copies_to_root_when_component_repeats() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 4, "body_name": "Pin"}));
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pat = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Pin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "name": "RootPat"}));
+    let pat_id = pat["feature"].as_u64().unwrap();
+    let pat_copy = pat["created_bodies"][0].as_str().unwrap().to_string();
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": ["Pin"], "plane": "YZ", "name": "RootMir"}));
+    let mir_id = mir["feature"].as_u64().unwrap();
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+
+    assert_eq!(s.doc.feature(pat_id).unwrap().component, 0);
+    assert_eq!(s.doc.feature(mir_id).unwrap().component, 0);
+    assert!(
+        matches!(&s.doc.feature(pat_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements == &[vec![occ1]]),
+        "root pick of component body must keep placement path"
+    );
+    assert!(
+        matches!(&s.doc.feature(mir_id).unwrap().kind, solidcraft_doc::FeatureKind::Mirror { placements, .. } if placements == &[vec![occ1]]),
+        "root pick of component body must keep placement path"
+    );
+    {
+        let st = s.model.state();
+        for name in [pat_copy.as_str(), mir_copy.as_str()] {
+            assert_eq!(s.doc.model_body_component(st.body(name).unwrap()), bracket_comp, "single occurrence {name}");
+        }
+    }
+
+    let _occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after copying Bracket");
+
+    let st = s.model.state();
+    for name in [pat_copy.as_str(), mir_copy.as_str()] {
+        let mb = st.body(name).unwrap();
+        assert_eq!(s.doc.model_body_component(mb), 0, "{name} must lift to root when authored at root");
+    }
+    assert_box_near(placed_body_box(&s, &pat_copy, &[]), ([10.0, 20.0, 0.0], [16.0, 26.0, 4.0]), "root pat copy");
+    assert_box_near(placed_body_box(&s, &mir_copy, &[]), ([-16.0, 0.0, 0.0], [-10.0, 6.0, 4.0]), "root mir copy");
 }
 
 /// A round side (r 20, 10 high) with 18 round pockets (r 2.5) cut through it 20° apart by a
