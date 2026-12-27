@@ -547,6 +547,58 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
     assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-6, "{end:?}");
 }
 
+/// Round the cylinder of radius 5 from ten degrees before its seam, ten past it, and on it: the
+/// geodesic along its circle, 20 long (4 radians), meets the seam and, a period on, the lines
+/// between its quarters. A step that starts on one of them reads the quarter it runs into, so the
+/// steps' doubling settles; reading the one behind, it is first order there and does not.
+#[test]
+fn a_geodesic_along_a_circle_settles_past_the_seam_and_the_quarters_beyond_it() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    for (from, way) in [(350.0, 1.0), (10.0, -1.0), (0.0, 1.0), (0.0, -1.0)] {
+        let from = f64::to_radians(from);
+        let at = |th: f64| Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 5.0);
+        let along = Vec3::new(-det::sin(from), det::cos(from), 0.0) * way;
+        let g = geodesic_from(&k, &s, &dom, at(from), along, 20.0, 1e-6)
+            .unwrap_or_else(|e| panic!("{from} {way}: {e:?}"));
+        assert!(g.worst <= 1e-6, "{from} {way}: {}", g.worst);
+        for i in 0..=32 {
+            let long = 20.0 * f64::from(i) / 32.0;
+            let p = g.curve.evaluate_point(&k, long).unwrap();
+            let want = at(from + way * long / 5.0);
+            assert!(p.distance(want) <= 2e-6, "{from} {way} {long}: {p:?}");
+        }
+    }
+}
+
+/// A copy of a knot is read at the knot itself, though taking the period off again gives another
+/// number; a state a rounding short of a knot or of its copy starts on it, one farther off than
+/// the margin of its step does not, nor one that does not move.
+#[test]
+fn a_knots_copy_is_read_at_the_knot() {
+    let period = 20.0 * std::f64::consts::PI;
+    let knots: Vec<f64> = (0..=4).map(|i| 0.25 * f64::from(i) * period).collect();
+    let mut rounded = 0;
+    for &kn in &knots {
+        for turns in [-3.0, -2.0, -1.0, 1.0, 2.0, 3.0] {
+            let copy = kn + turns * period;
+            rounded += usize::from(copy - turns * period != kn);
+            // a period's own start and end are one line
+            let read = base_knot(copy, &knots, period);
+            let off = (read - kn).abs();
+            assert!(off == 0.0 || off == period, "{kn} {turns}: {read}");
+            assert!(knot_at(copy * (1.0 - 1e-15), 0.1, &knots, period).is_some());
+        }
+    }
+    assert!(rounded > 0);
+    let kn = knots[1];
+    assert_eq!(knot_at(kn, 0.0, &knots, period), Some(kn));
+    assert_eq!(knot_at(kn - 1e-12, 0.1, &knots, 0.0), Some(kn));
+    assert_eq!(knot_at(kn - 1e-9, 0.1, &knots, 0.0), None);
+    assert_eq!(knot_at(kn - 1e-12, 0.0, &knots, 0.0), None);
+    assert_eq!(knot_at(kn + period, 0.1, &knots, 0.0), None);
+}
+
 /// The circle at z = 5 round the cylinder of radius 5: the geodesic 2 across it at its point
 /// at angle `th` ends at `(5 cos th, 5 sin th, 5 +- 2)` (a ruling), and the circle's tangent
 /// carried there is still `(-sin th, cos th, 0)`, the offset circle's own direction.

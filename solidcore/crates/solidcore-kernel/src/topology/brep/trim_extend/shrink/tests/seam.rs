@@ -160,7 +160,7 @@ fn a_whole_cone_s_rims_are_pulled_back_along_its_rulings() {
 
 /// The curve on the cylinder of radius 10 about z, from (10, 0) round to it again, whose heights at
 /// the nine points of the circle's rational quadratic net (its four quarters) are `z`.
-fn round_at(z: [f64; 9]) -> Curve {
+pub(super) fn round_at(z: [f64; 9]) -> Curve {
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let xy = [
         (10.0, 0.0),

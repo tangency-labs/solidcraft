@@ -92,7 +92,10 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::loopuse::notify_ref;
 use crate::topology::{Brep, EdgeId, FaceId};
 
-use super::curved::{geodesic, grown, normal_at, offset_by_pieces, overran, winds_left, GROWTH};
+use super::curved::{
+    breaks_of, end_to_end, geodesic, grown, normal_at, offset_by_pieces, overran, winds_left,
+    GROWTH,
+};
 use super::{
     build_into, is_straight, loops_of, offset, segment, Built, Grown, NewCurve, TrimExtension, Use,
 };
@@ -596,7 +599,8 @@ impl Ground {
 
     /// The curve leaving `from` along `along` straight on across the surface, [`Self::size`] and
     /// `more` long: a line on a plane, else the surface's geodesic, up to the side of the
-    /// continued surface's box where it meets one before that.
+    /// continued surface's box where it meets one before that, or shorter where it does not settle
+    /// ([`settled`]).
     fn carry(&self, k: &Kernel, from: Point3, along: Vec3, more: f64) -> Result<Curve> {
         let reach = self.size + more;
         if self.plane {
@@ -605,7 +609,14 @@ impl Ground {
                 from + along * reach,
             )?))
         } else {
-            geodesic(k, &self.on, &self.on_dom, from, along, reach, self.tol)
+            let least = GROWTH * self.distance + more;
+            settled(
+                k,
+                (&self.on, &self.on_dom),
+                (from, along),
+                [least, reach],
+                self.tol,
+            )
         }
     }
 
@@ -631,6 +642,68 @@ fn up_to(k: &Kernel, c: &Curve, to: f64) -> Result<Curve> {
     let mut ivl = Extent1d::from_raw(c.natural_interval().min(), to);
     piece.trim(k, &mut ivl, TrimMode::Silent)?;
     Ok(piece)
+}
+
+/// The geodesic on `s` over `dom` leaving `from` along `along`, `reach` long: a moved edge carried
+/// on past its end. One many times round a tall narrow face does not settle; it is made shorter
+/// then, down to `least`, for it meets the edge it is cut by near its start.
+///
+/// # Errors
+///
+/// Those of [`geodesic`].
+fn settled(
+    k: &Kernel,
+    (s, dom): (&Surface, &Extent2d),
+    (from, along): (Point3, Vec3),
+    [least, reach]: [f64; 2],
+    tol: f64,
+) -> Result<Curve> {
+    let mut long = reach;
+    loop {
+        match geodesic(k, s, dom, from, along, long, tol) {
+            Err(SolidError::NotConverged { .. }) if long > least => {
+                long = (0.25 * long).max(least);
+            }
+            made => return made,
+        }
+    }
+}
+
+/// The plane curve `c` offset `distance` to its right seen from `normal`, within `tol`
+/// ([`offset`]). An edge of several spans (lines and arcs in one B-spline) can run on smoothly and
+/// still change its bend, or its pace, at the knots between them; the one approximation of the
+/// whole does not get near its offset there. Such an edge is offset span by span, its arcs exactly,
+/// and the spans joined.
+///
+/// # Errors
+///
+/// `ExtendRefused` ([`ExtendRefusal::Folds`]) for an arc's span that closes to its centre;
+/// `NotConverged` where a span's own offset is not within `tol`; those of [`offset`].
+fn offset_in_plane(k: &Kernel, c: &Curve, normal: Vec3, distance: f64, tol: f64) -> Result<Curve> {
+    let whole = offset(k, c, normal, distance, tol);
+    if !matches!(whole, Err(SolidError::NotConverged { .. })) {
+        return whole;
+    }
+    let breaks = breaks_of(k, c, &c.natural_interval(), tol)?;
+    if breaks.len() <= 2 {
+        return whole;
+    }
+    let mut pieces: Vec<BSplineCurve> = Vec::new();
+    for w in breaks.windows(2) {
+        let [a, z] = w else { continue };
+        let mut span = c.copy(k)?;
+        span.trim(k, &mut Extent1d::from_raw(*a, *z), TrimMode::Silent)?;
+        let piece = offset(k, &span, normal, distance, tol)?;
+        if piece.is_degenerate(k, tol, None)? {
+            return Err(too_far(ExtendRefusal::Folds));
+        }
+        let piece = piece
+            .bspline_part(k)?
+            .ok_or_else(|| unsupported("an edge whose offset has no B-spline form"))?;
+        pieces.push(piece.into_owned());
+    }
+    // (`tol` is a tenth of the body's, which its ends may part by)
+    end_to_end(pieces, 10.0 * tol)
 }
 
 /// The use `picked` moved as `g` says (module docs), not yet cut at its corners.
@@ -700,7 +773,7 @@ fn moved_edge(k: &Kernel, g: &Ground, picked: &Use) -> Result<Moved> {
         let toward = if curve_left { -normal } else { normal };
         // an arc or spline moved past its radius of curvature folds (its offset turns over or
         // closes to nothing): too far, as on a curved surface
-        let c = match offset(k, &picked.curve, toward, distance, 0.1 * tol) {
+        let c = match offset_in_plane(k, &picked.curve, toward, distance, 0.1 * tol) {
             Ok(c) => c,
             Err(e)
                 if matches!(
@@ -1586,7 +1659,7 @@ fn runs_along(k: &Kernel, c: &NewCurve, at_end: bool) -> Result<Vec3> {
 
 /// The pieces `a` and `b`, which follow one another in the loop, as one edge (a conic as its
 /// B-spline) running as `a` does, the edge `from`.
-fn joined(k: &Kernel, a: NewCurve, b: NewCurve, from: Option<EdgeId>) -> Result<NewCurve> {
+fn joined(k: &Kernel, a: &NewCurve, b: &NewCurve, from: Option<EdgeId>) -> Result<NewCurve> {
     let part = |c: &NewCurve| -> Result<BSplineCurve> {
         Ok(c.curve
             .bspline_part(k)?
@@ -1596,9 +1669,9 @@ fn joined(k: &Kernel, a: NewCurve, b: NewCurve, from: Option<EdgeId>) -> Result<
     let orientation = a.orientation;
     let as_a = b.orientation == orientation;
     let (mut pieces, senses) = if orientation == OrientType::Same {
-        (vec![part(&a)?, part(&b)?], [true, as_a])
+        (vec![part(a)?, part(b)?], [true, as_a])
     } else {
-        (vec![part(&b)?, part(&a)?], [as_a, true])
+        (vec![part(b)?, part(a)?], [as_a, true])
     };
     Ok(NewCurve {
         from,
@@ -1657,7 +1730,7 @@ fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCu
         };
     if earlier.is_empty() && later.is_empty() {
         let from = crossed.from;
-        return Ok(vec![joined(k, tail, head, from)?]);
+        return Ok(vec![joined(k, &tail, &head, from)?]);
     }
     if earlier.is_empty() {
         // the first crossed: its head now follows the last
@@ -1666,7 +1739,7 @@ fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCu
                 let from = last.from;
                 let mut out = vec![tail];
                 out.append(&mut later);
-                out.push(joined(k, last, head, from)?);
+                out.push(joined(k, &last, &head, from)?);
                 return Ok(out);
             }
             later.push(last);
@@ -1679,7 +1752,7 @@ fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCu
         };
         if smooth(&tail, &first)? {
             let from = first.from;
-            let mut out = vec![joined(k, tail, first, from)?];
+            let mut out = vec![joined(k, &tail, &first, from)?];
             out.extend(others);
             out.push(head);
             return Ok(out);

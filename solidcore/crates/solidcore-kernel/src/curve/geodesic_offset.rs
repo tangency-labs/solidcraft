@@ -656,6 +656,40 @@ fn knot_on_way(
     Ok(best)
 }
 
+/// The knot of `knots` that `at` is a copy of, whole periods away on a periodic parameter
+/// (`period` more than 0): where the surface is read for `at`. Taken back into the box by
+/// subtracting the periods instead, it can come out a rounding short of the knot, on the span
+/// behind it.
+fn base_knot(at: f64, knots: &[f64], period: f64) -> f64 {
+    if period > 0.0 && !knots.contains(&at) {
+        for &kn in knots {
+            let turns = ((at - kn) / period).round();
+            if kn + turns * period == at {
+                return kn;
+            }
+        }
+    }
+    at
+}
+
+/// The knot of `knots` (or a copy of it, a whole number of `period`s on) that `x` lies on, within
+/// [`CUT_MARGIN`] of the step whose first-order `way` it is: too near for the step to be cut there
+/// ([`knot_on_way`]). `None` where there is none, and for no way.
+fn knot_at(x: f64, way: f64, knots: &[f64], period: f64) -> Option<f64> {
+    if knots.contains(&x) {
+        return Some(x);
+    }
+    let near = CUT_MARGIN * way.abs();
+    knots.iter().copied().find(|&kn| {
+        let turns = if period > 0.0 {
+            ((x - kn) / period).round()
+        } else {
+            0.0
+        };
+        (kn + turns * period - x).abs() <= near
+    })
+}
+
 /// One offset's geodesics: what each shot needs.
 struct Shoot<'a> {
     k: &'a Kernel,
@@ -918,14 +952,23 @@ impl Shoot<'_> {
     }
 
     /// The geodesic equation's right-hand side at state `(u, v, a, b)`: `(a, b, a', b')`, for a
-    /// step from state `from`; `None` where the state lies outside the box. A step lives in one
-    /// span (it is cut at knot lines): a stage rounded past a knot line from `from` is read on
-    /// the line, on `from`'s side.
-    fn rate(&self, s: [f64; 4], from: [f64; 4]) -> Result<Option<[f64; 4]>> {
+    /// step of length `h` from state `from`; `None` where the state lies outside the box. A step
+    /// lives in one span (it is cut at knot lines): a stage rounded past a knot line from `from` is
+    /// read on the line, on `from`'s side; and the step's first stage, where it starts on a knot
+    /// line or a rounding short of one (a foot dropped there, a seam met again a turn later), on
+    /// the line, on the side it runs into. Read on the span behind, that one stage would leave the
+    /// rule first order there, and the steps' doubling would not settle.
+    fn rate(&self, s: [f64; 4], from: [f64; 4], h: f64) -> Result<Option<[f64; 4]>> {
         let [u, v, a, b] = s;
         let read = |x: f64, x0: f64, velocity: f64, knots: &[f64], period: f64| -> Result<_> {
+            if x == x0 {
+                let at = knot_at(x, velocity * h, knots, period).unwrap_or(x);
+                return Ok((at, velocity));
+            }
             Ok(knot_on_way(x0, x, 1.0, knots, period)?
-                .map_or((x, velocity), |(_, at)| (at, x0 - x)))
+                .map_or((x, velocity), |(_, at)| {
+                    (base_knot(at, knots, period), x0 - x)
+                }))
         };
         let (ue, ua) = read(u, from[0], a, &self.knots.0, self.periods.0)?;
         let (ve, vb) = read(v, from[1], b, &self.knots.1, self.periods.1)?;
@@ -994,16 +1037,16 @@ impl Shoot<'_> {
         // where a stage lies outside the box
         let step = |s: [f64; 4], h: f64| -> Result<Option<[f64; 4]>> {
             let hold = self.held(s);
-            let Some(k1) = self.rate(s, s)? else {
+            let Some(k1) = self.rate(s, s, h)? else {
                 return Ok(None);
             };
-            let Some(k2) = self.rate(pin(add(s, k1, 0.5 * h), hold), s)? else {
+            let Some(k2) = self.rate(pin(add(s, k1, 0.5 * h), hold), s, h)? else {
                 return Ok(None);
             };
-            let Some(k3) = self.rate(pin(add(s, k2, 0.5 * h), hold), s)? else {
+            let Some(k3) = self.rate(pin(add(s, k2, 0.5 * h), hold), s, h)? else {
                 return Ok(None);
             };
-            let Some(k4) = self.rate(pin(add(s, k3, h), hold), s)? else {
+            let Some(k4) = self.rate(pin(add(s, k3, h), hold), s, h)? else {
                 return Ok(None);
             };
             let mut next = s;
