@@ -100,7 +100,7 @@ use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
 use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
-use crate::kernel::Kernel;
+use crate::kernel::{GapClosing, Kernel};
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
@@ -2352,48 +2352,18 @@ impl OffsetExecutive {
 
                 // Stitch lamina edges, for 4 progressively larger tolerances (or up
                 // to half the offset distance). SER_DELETE drops the shell.
-                let mut lamina = 1;
-                let mut stitch_tol_3d = tolerance / 10.0;
-                let mut ii = 0;
-                while ii < 4 && lamina > 0 {
-                    kernel.check_cancelled(OP_SHELL)?;
-                    // pBrepShell->StitchFaces(dStitchTol3d): the glues notify the shell's
-                    // own objects, whose attributes the MergeBrep above left in the
-                    // caller's stores, so the stitch runs on those (#1973)
-                    let key_of = notifications.result_key_of;
-                    let curve_ref = notifications.result_curve_ref;
-                    let (records, attributes) =
-                        (&mut *notifications.records, &mut *notifications.attributes);
-                    lamina = crate::geom::context::Context::with_notification_context(
+                let distance = options.offset.distance;
+                let lamina =
+                    stitch_sheet_to_offset(kernel, &mut shell, tolerance, distance, notifications)?;
+                if lamina > 0 {
+                    // (refused as it is: nothing that closes comes here)
+                    take_out_walls_inside(
                         kernel,
-                        |kernel, context| {
-                            let mut env = crate::topology::edge::NotifyEnv {
-                                records,
-                                attributes,
-                                context: Some(context),
-                                key_of,
-                            };
-                            let mut edits = BorrowedStitchEdits {
-                                env: &mut env,
-                                curve_identity: CurveIdentity::Legacy(curve_ref),
-                            };
-                            stitch_faces_with_context(
-                                kernel,
-                                &mut shell,
-                                stitch_tol_3d,
-                                None,
-                                false,
-                                None,
-                                Some(&mut edits),
-                            )
-                        },
-                    )??
-                    .lamina_edges;
-                    stitch_tol_3d *= 10.0;
-                    if stitch_tol_3d > options.offset.distance.abs() / 2.0 {
-                        break;
-                    }
-                    ii += 1;
+                        &mut shell,
+                        &sheet_faces,
+                        [tolerance, distance],
+                        notifications,
+                    )?;
                 }
                 // SER_DELETE: an error drops the shell
                 merge_sheet_side_walls(
@@ -2722,6 +2692,7 @@ impl OffsetExecutive {
         // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
         if self.operation() == OffsetOperation::LocalOperation {
             self.find_covered_recesses(kernel, original)?;
+            self.find_left_recesses(kernel, original)?;
         }
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -2857,6 +2828,9 @@ impl OffsetExecutive {
                 };
 
             if self.extend_convex_edges() {
+                // (not upstream, solidcraft#39735) an inside edge whose faces' insets part ends
+                // on its rails, which its neighbours are cut at as at a tangent edge's offset
+                self.find_parted_edges(kernel, original, notifications)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2873,14 +2847,17 @@ impl OffsetExecutive {
                     if is_shell_tangent(kernel, original, edgeuse, radial)? {
                         continue;
                     }
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        edgeuse,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    if self.parted_edges.contains(&edge)
+                        || eu2::is_tangent_sector(
+                            kernel,
+                            original,
+                            edgeuse,
+                            self.tangency_tol_degrees(),
+                            false,
+                            true,
+                        )?
+                    {
                         self.mapped_edge_prefix(
                             kernel,
                             original,
@@ -3073,6 +3050,8 @@ impl OffsetExecutive {
                 }
             }
 
+            // Separate surviving walls before closing gaps or extracting solids.
+            self.remove_empty_attachments(kernel, original, notifications)?;
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
@@ -3084,6 +3063,7 @@ impl OffsetExecutive {
             self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
+            self.rebuild_left_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -3438,13 +3418,21 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
+            // (solidcraft#38155) So is an inset with a face of several loops rebuilt beside its
+            // seam, one of whose loops can still cross itself: the one region the merge closed
+            // could then be a sliver outside the body, and the difference gave the body back
+            // unhollowed. Refused, the shell is tried again with the seam turned clear of the
+            // holes (`shell_trying_clearances`). `merge::leaves_doubled_edge` is not asked there:
+            // it reads the merge before `make_manifold` drops the loose pieces, and could refuse a
+            // sound cavity.
             //
             // A pocket the merge did not close leaves its pieces with one region on both sides,
             // and they are dropped: any shell that drops a piece looks behind it.
             let along_walls = self.rebuilt_with_seam
                 || self.outer_loop_cut
                 || self.inset()
-                    && (!self.round_ends.faces.is_empty()
+                    && (self.rebuilt_beside_seam
+                        || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
@@ -3468,7 +3456,9 @@ impl OffsetExecutive {
                 for tried in [Some(behind), Some(under), None] {
                     let look = tried
                         .as_ref()
-                        .map_or(along_walls, |points| !points.is_empty());
+                        // (the pieces dropped can all lie beside a corner, where they show
+                        // nothing, so the walls' own points are tried as well)
+                        .is_none_or(|points| !points.is_empty());
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
@@ -5524,11 +5514,22 @@ impl OffsetExecutive {
                     }
                     None => (&trim_domain, &kept_trims),
                 };
-                let _ = choose_extended_domain(
+                // Keep EFF_ZERO when deciding whether a trim fits the original surface (so a
+                // face with a wider extension still upgrades when a trim strays past the original
+                // domain), while tolerating domain-scaled floating-point ULP rounding
+                // (`extension_domain.scaled_zero()`) before refusing TrimPastExtension (#34865).
+                // Only in an operation run again after a refusal (`Kernel::with_exact_plane_lift`).
+                let extension_tol = if kernel.lifts_exactly_onto_planes() {
+                    crate::geom::tol::ScaledZero::scaled_zero(&extension_domain)
+                } else {
+                    crate::math::EFF_ZERO
+                };
+                let _ = choose_extended_domain_with_extension_tol(
                     trim_domain,
                     &original_domain,
                     &extension_domain,
                     crate::math::EFF_ZERO,
+                    extension_tol,
                     || {
                         let restored = crate::geom::context::Context::with_notification_context(
                             kernel,
@@ -6126,6 +6127,27 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.parted_edges.set_rounded(false);
+    let first = shell_cutting_zone_ends(kernel, original, options, faces);
+    let met = kernel.parted_edges.set_rounded(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.parted_edges.set_rounded(true);
+    let again = shell_trying_splits(kernel, original, options, faces);
+    kernel.parted_edges.set_rounded(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with a face through the end of a ball's zone
+/// taken as touching it, then cut.
+fn shell_cutting_zone_ends(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.zone_crossings.set_cut(false);
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
@@ -6249,6 +6271,14 @@ fn shell_trying_splits(
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     kernel.work_counters.add_shell();
+    if faces.is_empty() && options.create_offset_solid && options.offset.merge_results {
+        if let Some(shell) = super::patch_solid::build(kernel, original, options.offset.distance)? {
+            return Ok(SimpleShell {
+                shell,
+                seams: SeamReport::default(),
+            });
+        }
+    }
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
@@ -6660,6 +6690,8 @@ fn shell_cutting_necks(
 /// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
+/// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
+/// them come first, as each run is a whole offset.
 ///
 /// # Errors
 ///
@@ -6672,18 +6704,30 @@ fn run_shell_offset(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
 ) -> Result<Brep> {
-    let refused = match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::default(),
-    ) {
+    let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
+        run_shell_offset_closing(
+            kernel,
+            original,
+            options,
+            faces,
+            notifications,
+            splits,
+            gaps,
+        )
+    };
+    let sharp_inward = options.offset.distance < 0.0 && options.offset.extend_convex_edges;
+    let closing = kernel.narrow_gaps.closing();
+    if closing == GapClosing::First && sharp_inward && brep_is_manifold_solid(original)? {
+        let made = run(kernel, original, LoopGaps::PastTolerance)?;
+        if brep_is_manifold_solid(&made)? {
+            return Ok(made);
+        }
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+    }
+    let refused = match run(kernel, original, LoopGaps::default()) {
         Err(e)
-            if options.offset.distance < 0.0
-                && options.offset.extend_convex_edges
+            if sharp_inward
                 && matches!(
                     e.boolean_failure(),
                     Some(BooleanFailure::MergedVertexReaches { .. })
@@ -6694,15 +6738,11 @@ fn run_shell_offset(
         }
         made => return made,
     };
-    match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::PastTolerance,
-    ) {
+    if closing == GapClosing::Never {
+        kernel.narrow_gaps.note();
+        return Err(refused);
+    }
+    match run(kernel, original, LoopGaps::PastTolerance) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
@@ -6739,7 +6779,21 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        // (not upstream, solidcraft#40880) an open rim that the wall covers: its two outlines pass
+        // each other as they move
+        if let Some(cavity) =
+            super::covered_opening::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
+        // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
+        // cavity is its core's
+        let clipped =
+            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
+            {
+                Some(core) => Some(core),
+                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
+            };
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
@@ -7145,6 +7199,118 @@ fn collapse_offset_status<T>(result: Result<T>) -> Result<T> {
     })
 }
 
+/// The stitch of a sheet and its offset, merged into `shell` (cpp:300–325): from a tenth of the
+/// input's `tolerance`, ten times as wide each pass, at most four passes and never past half the
+/// `distance`, while an edge is free. Gives the number of edges left free.
+///
+/// # Errors
+///
+/// Those of the stitch; cancellation.
+fn stitch_sheet_to_offset(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    tolerance: f64,
+    distance: f64,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<u32> {
+    let mut lamina = 1;
+    let mut stitch_tol_3d = tolerance / 10.0;
+    let mut ii = 0;
+    while ii < 4 && lamina > 0 {
+        kernel.check_cancelled(OP_SHELL)?;
+        // pBrepShell->StitchFaces(dStitchTol3d): the glues notify the shell's
+        // own objects, whose attributes the MergeBrep above left in the
+        // caller's stores, so the stitch runs on those (#1973)
+        let key_of = notifications.result_key_of;
+        let curve_ref = notifications.result_curve_ref;
+        let (records, attributes) = (&mut *notifications.records, &mut *notifications.attributes);
+        lamina = crate::geom::context::Context::with_notification_context(
+            kernel,
+            |kernel, context| {
+                let mut env = crate::topology::edge::NotifyEnv {
+                    records,
+                    attributes,
+                    context: Some(context),
+                    key_of,
+                };
+                let mut edits = BorrowedStitchEdits {
+                    env: &mut env,
+                    curve_identity: CurveIdentity::Legacy(curve_ref),
+                };
+                stitch_faces_with_context(
+                    kernel,
+                    shell,
+                    stitch_tol_3d,
+                    None,
+                    false,
+                    None,
+                    Some(&mut edits),
+                )
+            },
+        )??
+        .lamina_edges;
+        stitch_tol_3d *= 10.0;
+        if stitch_tol_3d > distance.abs() / 2.0 {
+            break;
+        }
+        ii += 1;
+    }
+    Ok(lamina)
+}
+
+/// Not upstream (solidcraft#41784): takes out the walls of a thickened sheet that lie inside
+/// it, for a `shell` its stitch leaves open.
+///
+/// Where a crease of the sheet ends partway along a straight rim (a wall on a part of a floor's
+/// side), the offsets leave the triangle between the corner and the ends of the two faces'
+/// offset rims there, and `cap_vertex_gaps` fills it. Outward the triangle bounds the solid.
+/// Inward it lies in the floor's material, and the wall's own side runs over it too: merged
+/// with that side it is left as a face with one free edge, from the corner to the crease's
+/// offset. It also holds the edge up from the corner, which the sheet's wall is then not
+/// stitched to.
+///
+/// A face with a free edge has the same region on both its sides, so it bounds nothing. All
+/// such faces but the sheet's own (`sheet_faces`) go, and the stitch runs again (at
+/// `[tolerance, distance]`, as [`stitch_sheet_to_offset`] has them), up to four times. A shell
+/// that stays open is refused by the caller as before.
+///
+/// # Errors
+///
+/// Those of the topology queries, of the faces' removal and of the stitch; cancellation.
+fn take_out_walls_inside(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    sheet_faces: &[FaceId],
+    [tolerance, distance]: [f64; 2],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    for _ in 0..4 {
+        let mut inside = Vec::new();
+        for f in bp1::faces(shell, None)? {
+            if !sheet_faces.contains(&f)
+                && crate::topology::topology_traverser::has_lamina_edge(shell, f)?
+            {
+                inside.push(f);
+            }
+        }
+        if inside.is_empty() {
+            return Ok(());
+        }
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of: notifications.result_key_of,
+        };
+        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |kernel, env| {
+            crate::topology::brep::p5::remove_faces_notified(kernel, shell, true, &inside, env)
+        })?;
+        if stitch_sheet_to_offset(kernel, shell, tolerance, distance, notifications)? == 0 {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// The SolidCraft fork's sheet-thicken wall merge (`ShellBrep`'s sheet branch after the
 /// stitch, tangency-labs/solidcore#978; opt-in [`ShellOptions::merge_sheet_side_walls`]):
 /// the walls are the faces other than the sheet's own (`sheet_faces`, the sheet's copies)
@@ -7455,6 +7621,7 @@ enum ExtendedDomainChoice {
     Extension,
 }
 
+#[cfg(test)]
 fn choose_extended_domain(
     trim: &Extent2d,
     original: &Extent2d,
@@ -7462,10 +7629,28 @@ fn choose_extended_domain(
     tolerance: f64,
     restore_original: impl FnOnce() -> Result<()>,
 ) -> Result<ExtendedDomainChoice> {
-    if trim.is_contained_by(original, tolerance) {
+    choose_extended_domain_with_extension_tol(
+        trim,
+        original,
+        extension,
+        tolerance,
+        tolerance,
+        restore_original,
+    )
+}
+
+fn choose_extended_domain_with_extension_tol(
+    trim: &Extent2d,
+    original: &Extent2d,
+    extension: &Extent2d,
+    original_tolerance: f64,
+    extension_tolerance: f64,
+    restore_original: impl FnOnce() -> Result<()>,
+) -> Result<ExtendedDomainChoice> {
+    if trim.is_contained_by(original, original_tolerance) {
         restore_original()?;
         Ok(ExtendedDomainChoice::Original)
-    } else if trim.is_contained_by(extension, tolerance) {
+    } else if trim.is_contained_by(extension, extension_tolerance) {
         Ok(ExtendedDomainChoice::Extension)
     } else {
         restore_original()?;
@@ -8214,6 +8399,53 @@ mod tests {
             }),
             Err(SolidError::Unported { .. })
         ));
+
+        // #34865: on a large domain [0, 20000]^2 where 1 ULP (3.64e-12) exceeds EFF_ZERO, a
+        // 1-ULP overshoot past a zero-margin extension stays accepted under extension.scaled_zero(),
+        // while a genuine overshoot past extension.scaled_zero() still refuses TrimPastExtension,
+        // and a trim 9e-12 past a smaller original with a wider extension still upgrades.
+        let large = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0);
+        let large_tol = crate::geom::tol::ScaledZero::scaled_zero(&large);
+        let one_ulp_past = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0_f64.next_up());
+        assert_eq!(
+            choose_extended_domain_with_extension_tol(
+                &one_ulp_past,
+                &large,
+                &large,
+                tolerance,
+                large_tol,
+                || Ok(()),
+            )
+            .unwrap(),
+            ExtendedDomainChoice::Extension
+        );
+        let far_past = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0 + 10.0 * large_tol);
+        assert_status(
+            choose_extended_domain_with_extension_tol(
+                &far_past,
+                &large,
+                &large,
+                tolerance,
+                large_tol,
+                || Ok(()),
+            ),
+            SM_ERR,
+        );
+        let box_orig = Extent2d::from_bounds(0.0, 0.0, 60.0, 40.0);
+        let box_ext = Extent2d::from_bounds(-10.0, -10.0, 70.0, 50.0);
+        let slight_over = Extent2d::from_bounds(0.0, 0.0, 60.0 + 9e-12, 40.0);
+        assert_eq!(
+            choose_extended_domain_with_extension_tol(
+                &slight_over,
+                &box_orig,
+                &box_ext,
+                tolerance,
+                crate::geom::tol::ScaledZero::scaled_zero(&box_ext),
+                || Ok(()),
+            )
+            .unwrap(),
+            ExtendedDomainChoice::Extension
+        );
     }
 
     #[test]
