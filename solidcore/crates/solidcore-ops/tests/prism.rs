@@ -2204,23 +2204,31 @@ fn line_family_record_admission_bounds_conversion_before_geometry() {
         Err(Invalid("input piece budget exhausted")),
         "the exact ceiling remains inclusive"
     );
-    let circle = Loop2::circle(v(0.0, 0.0), 5.0);
+    let outer_circle = Loop2::circle(v(0.0, 0.0), 5.0);
     region = Region2 {
-        outer: circle.clone(),
-        holes: vec![circle.clone(), circle],
+        outer: outer_circle.clone(),
+        holes: vec![
+            Loop2::circle(v(-2.0, 0.0), 1.0),
+            Loop2::circle(v(2.0, 0.0), 1.0),
+        ],
+    };
+    assert!(
+        clip_line_family(&families, &region).is_ok_and(|marks| !marks.is_empty()),
+        "multiple disjoint circular holes inside a circular outer boundary must hatch"
+    );
+    region = Region2 {
+        outer: outer_circle,
+        holes: vec![Loop2::default(); solidcore::prism::profile::line_family::MAX_INPUT_PIECES + 1],
     };
     assert_eq!(
         clip_line_family(&families, &region),
-        Err(Invalid("not supported yet: multiple circular hatch holes"))
+        Err(Invalid("too many region holes"))
     );
     region = Region2 {
         outer: Loop2 {
             segs: vec![line; 3],
         },
-        holes: vec![
-            Loop2::default();
-            solidcore::prism::profile::line_family::MAX_INPUT_PIECES / 3 + 1
-        ],
+        holes: vec![Loop2::default(); solidcore::prism::profile::line_family::MAX_INPUT_PIECES + 1],
     };
     assert_eq!(
         clip_line_family(&families, &region),
