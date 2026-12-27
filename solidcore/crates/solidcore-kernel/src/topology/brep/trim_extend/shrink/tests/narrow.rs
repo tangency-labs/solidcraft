@@ -93,6 +93,12 @@ impl Sheet {
     /// The face to the left of `edge`, or of it and the sides from its end through `sides` back to
     /// its start.
     fn face(&self, k: &mut Kernel, edge: Curve, sides: &[[f64; 2]]) -> (Brep, FaceId) {
+        let (surface, curves) = self.bounded(edge, sides);
+        face_on(k, surface, curves)
+    }
+
+    /// What bounds [`Sheet::face`], and its plane.
+    fn bounded(&self, edge: Curve, sides: &[[f64; 2]]) -> (Surface, Vec<(Curve, OrientType)>) {
         let far = 100.0 * self.unit;
         let domain = Extent2d::from_bounds(-far, -far, far, far);
         let one = Vec2::new(1.0, 1.0);
@@ -102,7 +108,7 @@ impl Sheet {
             let c = create_line_segment(self.at(w[0]), self.at(w[1])).unwrap();
             curves.push((Curve::from(c), OrientType::Same));
         }
-        face_on(k, surface, curves)
+        (surface, curves)
     }
 
     /// The edge of `b` through the point drawn at `p`.
@@ -349,9 +355,12 @@ fn an_edge_along_both_sides_of_a_neck_on_a_cylinder_is_pulled_back_half_its_widt
         ],
     );
     let e = edge_at(&k, &s.0, side(0.0, 19.0));
-    let edge = s.0.edge(e).unwrap();
-    let long = edge.curve.as_ref().unwrap();
-    let long = long.length(&k, &edge.interval, 1e-9).unwrap();
+    let long = crate::topology::edge::evaluation_curve(&s.0, e)
+        .unwrap()
+        .unwrap();
+    let long = long
+        .length(&k, &s.0.edge(e).unwrap().interval, 1e-9)
+        .unwrap();
     let whole = area(&k, &mut s.0, s.1);
     let mut out = shrink_trim(&mut k, &s.0, s.1, &[e], 0.8).unwrap();
     let a = area(&k, &mut out.brep, out.face);
@@ -437,7 +446,8 @@ fn an_edge_with_a_corner_within_it_is_refused_for_it() {
         [0.0, 10.0],
     ];
     let sides = [[0.0, 10.0], [0.0, 0.0], [20.0, 0.0], [20.0, 10.0]];
-    let s = LEVEL.face(&mut k, LEVEL.curve(&roof.map(|p| (p, false))), &sides);
+    let (surface, curves) = LEVEL.bounded(LEVEL.curve(&roof.map(|p| (p, false))), &sides);
+    let s = face_unchecked(&mut k, surface, curves);
     let e = LEVEL.edge(&k, &s.0, [15.0, 12.5]);
     for d in [1.0, 60.0] {
         let why = not_supported(&mut k, &s, e, d);

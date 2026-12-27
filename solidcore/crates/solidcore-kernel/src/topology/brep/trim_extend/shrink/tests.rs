@@ -364,6 +364,21 @@ fn half_cylinder(k: &Kernel) -> Surface {
 /// The face on `surface` bounded by `curves` (one loop, each with its orientation), built and
 /// checked valid as the growth's tests build theirs.
 fn face_on(k: &mut Kernel, surface: Surface, curves: Vec<(Curve, OrientType)>) -> (Brep, FaceId) {
+    let (mut b, f) = face_unchecked(k, surface, curves);
+    assert!(
+        check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref)
+            .unwrap()
+            .is_valid()
+    );
+    (b, f)
+}
+
+/// [`face_on`] not checked: for an edge with a corner within it, which the check does not pass.
+fn face_unchecked(
+    k: &mut Kernel,
+    surface: Surface,
+    curves: Vec<(Curve, OrientType)>,
+) -> (Brep, FaceId) {
     let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
     let g = Grown {
         surface,
@@ -382,11 +397,6 @@ fn face_on(k: &mut Kernel, surface: Surface, curves: Vec<(Curve, OrientType)>) -
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
     b.set_tolerance(TOL);
     let built = build_into(k, &mut b, g).unwrap();
-    assert!(
-        check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref)
-            .unwrap()
-            .is_valid()
-    );
     (b, built.face)
 }
 
@@ -1018,6 +1028,52 @@ fn an_arc_at_an_inner_corner_of_a_cylinder_is_refused() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Half a tube of radius 10, 400 high, cut at a slant by z = 400 + 0.3 y: its rim is half the
+/// ellipse of semiaxes 10 and sqrt(109), unrolled z = 400 + 3 sin(s / 10), which meets both rulings
+/// at the slope 0.3. Pulled back 1 the moved edge is short of either ruling and carried on to it,
+/// 0.3 along its own line. With a = atan(0.3) the strip's area is the edge's length, less a for its
+/// turn of 2 a, and 0.3 / 2 more at either end. The ruling is met near by: a geodesic as long as
+/// the face's outline would run 80 radians round, and does not settle.
+#[test]
+fn a_slanted_end_of_a_tall_half_tube_is_pulled_back() {
+    let mut k = Kernel::default();
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&k, &pl, 10.0, 10.0, 410.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 410.0))
+        .unwrap();
+    let mut rim = seam::round_at([
+        400.0, 403.0, 403.0, 403.0, 400.0, 397.0, 397.0, 397.0, 400.0,
+    ]);
+    // its first two quarters
+    rim.trim(&k, &mut Extent1d::from_raw(0.0, 2.0), TrimMode::Silent)
+        .unwrap();
+    let curves = vec![
+        (arc_at(0.0, 10.0), OrientType::Same),
+        (
+            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 400.0]),
+            OrientType::Same,
+        ),
+        (rim, OrientType::Opposite),
+        (line([10.0, 0.0, 400.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let (mut b, f) = face_on(&mut k, Surface::from(c), curves);
+    let whole = area(&k, &mut b, f);
+    let e = edge_at(&k, &b, [0.0, 10.0, 403.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 1.0).unwrap();
+    assert_eq!(out.added.len(), 2);
+    let lost = whole - area(&k, &mut out.brep, out.face);
+    // the ellipse's half: the mean over even steps of a period is the integral's to rounding
+    let long: f64 = (0..64)
+        .map(|i| {
+            let c = det::cos(f64::from(i) * PI / 32.0);
+            (100.0 + 9.0 * c * c).sqrt()
+        })
+        .sum::<f64>()
+        * (PI / 64.0);
+    let want = long - det::atan2(0.3, 1.0) + 0.3;
+    assert!((lost - want).abs() < 1e-3, "{lost} against {want}");
 }
 
 /// Three hundred degrees of the cylinder (R 10, 15 high), its ruling x = 10 pulled back 35 along
