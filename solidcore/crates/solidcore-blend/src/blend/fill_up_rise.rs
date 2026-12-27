@@ -22,6 +22,7 @@ use crate::math::det;
 use crate::query::api_queries::edge_closest_point;
 use crate::query::api_queries::{closest_on_faces, face_reach_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::query::face::p1::linear_face_surface_box;
 use crate::topology::{BrepId, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
@@ -473,8 +474,15 @@ fn stands_clear(
     let mut parts: Vec<(FaceId, [Point3; 4])> = Vec::new();
     for f in b.face_list().to_vec() {
         k.check_cancelled(OP)?;
-        if !own.contains(&f) && face_reach_box(k, b, f)?.min_distance_squared(&bounds) <= tol * tol
-        {
+        if own.contains(&f) {
+            continue;
+        }
+        let mut reach = face_reach_box(k, b, f)?;
+        // a face straight one way can bulge between its edges, out of the box they give
+        if let Some(surface) = linear_face_surface_box(k, b, f)? {
+            reach = reach.union(&surface);
+        }
+        if reach.min_distance_squared(&bounds) <= tol * tol {
             parts.push((f, corners));
         }
     }
