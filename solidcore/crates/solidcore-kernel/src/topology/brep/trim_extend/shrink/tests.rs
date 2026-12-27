@@ -774,7 +774,7 @@ fn a_stop_in_the_search_is_passed_on() {
     let count = CancelToken::after_polls(u64::MAX);
     k.set_cancel_token(count.clone());
     assert!(matches!(
-        all_runs(&mut k, &b, f, &[vec![top]], 15.0, Way::IntoFace),
+        all_runs(&mut k, &b, f, &[vec![top]], 15.0, Way::IntoFace, Proof::Now),
         Ok(Err(ExtendRefusal::PastFarSide))
     ));
     let first = count.polls().unwrap();
@@ -1765,6 +1765,7 @@ fn a_corner_missed_is_named_by_the_curves_that_missed_it() {
                 distance: distance * s,
                 size: 60.0 * distance * s,
                 tol: TOL,
+                proof: Proof::Now,
             };
             let lengths = std::cell::RefCell::new(Vec::new());
             let from = Point3::new(0.0, 10.0 * s, 10.0 * s);

@@ -7,7 +7,7 @@
 //! - The picked edge moves `distance` across the surface: on a plane to its in-plane offset
 //!   ([`super::offset`]: a line's and an arc's exact, a spline's within a tenth of the tolerance;
 //!   a straight edge exactly along its in-plane normal), on a curved surface to its geodesic
-//!   offset ([`super::curved`]'s `offset_by_pieces`), each point the end of the geodesic of length
+//!   offset ([`super::curved`]'s `offset_measured`), each point the end of the geodesic of length
 //!   `distance` leaving the edge square to it, toward the face or away from it.
 //! - Picked edges that follow one another in a loop (a run) move together: two next to each
 //!   other end where their moved edges meet, end to end at a smooth corner, else where they cross,
@@ -94,7 +94,7 @@ use crate::topology::loopuse::notify_ref;
 use crate::topology::{Brep, EdgeId, FaceId};
 
 use super::curved::{
-    breaks_of, end_to_end, geodesic, grown, normal_at, offset_by_pieces, overran, winds_left,
+    breaks_of, end_to_end, geodesic, grown, normal_at, offset_measured, overran, winds_left, Proof,
     GROWTH,
 };
 use super::{
@@ -247,7 +247,7 @@ fn moved_trim(
         }
     }
     let runs = runs_of(&loops_of(k, b, f)?, edges)?;
-    let refusal = match all_runs(k, b, f, &runs, distance, way)? {
+    let refusal = match all_runs(k, b, f, &runs, distance, way, Proof::Now)? {
         Ok(made) => return Ok(made),
         Err(refusal) => refusal,
     };
@@ -255,24 +255,34 @@ fn moved_trim(
     // bracket's low end always one that built (none past the tolerance names none)
     let tol = b.tolerance();
     let (mut lo, mut hi) = (0.0_f64, distance);
-    let mut steps = 0;
     // to the body's tolerance, or a millionth of the least distance known not to build where that is
     // coarser (never of the distance asked: one far past the face would hide a small one that
     // builds): about 20 constructions from where the first builds
-    while hi - lo > tol.max(SEARCH_STEP * hi) && steps < MAX_HALVINGS {
-        steps += 1;
-        let mid = 0.5 * (lo + hi);
-        // the longest that builds: a distance whose construction fails does not (a face left
-        // narrower than the kernel's shortest edge fails its validity check); a stop (a
-        // cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
-        if matches!(
-            native_failure(all_runs(k, b, f, &runs, mid, way))?,
-            Some(Ok(_))
-        ) {
-            lo = mid;
-        } else {
-            hi = mid;
+    // the longest that builds: a distance whose construction fails does not (a face left
+    // narrower than the kernel's shortest edge fails its validity check); a stop (a
+    // cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
+    let builds = |k: &mut Kernel, at: f64, proof: Proof| -> Result<bool> {
+        let made = native_failure(all_runs(k, b, f, &runs, at, way, proof))?;
+        Ok(matches!(made, Some(Ok(_))))
+    };
+    // proving the moved edge on a curved surface is most of a construction: the search leaves it
+    // out and the distance found is built with it; where that fails, searched again below it, each
+    // proved
+    for proof in [Proof::Later, Proof::Now] {
+        let mut steps = 0;
+        while hi - lo > tol.max(SEARCH_STEP * hi) && steps < MAX_HALVINGS {
+            steps += 1;
+            let mid = 0.5 * (lo + hi);
+            if builds(k, mid, proof)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
+        if proof == Proof::Now || lo <= tol || builds(k, lo, Proof::Now)? {
+            break;
+        }
+        (lo, hi) = (0.0, lo);
     }
     Err(SolidError::ExtendRefused {
         operation: OP,
@@ -332,6 +342,7 @@ fn all_runs(
     runs: &[Vec<EdgeId>],
     distance: f64,
     way: Way,
+    proof: Proof,
 ) -> Result<std::result::Result<TrimExtension, ExtendRefusal>> {
     // each original edge and the edge it is now, and the edges added so far
     let mut now: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
@@ -339,14 +350,14 @@ fn all_runs(
     let mut made: Option<TrimExtension> = None;
     for run in runs {
         let step = match &made {
-            None => once(k, b, f, run, distance, way),
+            None => once(k, b, f, run, distance, way, proof),
             Some(m) => {
                 let cur: Option<Vec<EdgeId>> = run.iter().map(|e| now.get(e).copied()).collect();
                 let Some(cur) = cur else {
                     // an edge an earlier step cut away entirely is refused there, as too far
                     return Ok(Err(ExtendRefusal::PastFarSide));
                 };
-                once(k, &m.brep, m.face, &cur, distance, way)
+                once(k, &m.brep, m.face, &cur, distance, way, proof)
             }
         };
         let step = match step {
@@ -582,6 +593,8 @@ struct Ground {
     /// moved edge's end.
     size: f64,
     tol: f64,
+    /// Whether a moved edge is proved on a curved surface.
+    proof: Proof,
 }
 
 /// A picked edge moved ([`moved_edge`]).
@@ -884,7 +897,7 @@ fn moved_edge(k: &Kernel, g: &Ground, picked: &Use) -> Result<Moved> {
         } else {
             Side::Left
         };
-        let c = offset_by_pieces(
+        let (c, _) = offset_measured(
             k,
             on,
             on_dom,
@@ -893,6 +906,7 @@ fn moved_edge(k: &Kernel, g: &Ground, picked: &Use) -> Result<Moved> {
             distance,
             side,
             tol,
+            g.proof,
         )?;
         let end = |t: f64| {
             geodesic_end(k, on, on_dom, &picked.curve, t, distance, side, 0.1 * tol)
@@ -2156,6 +2170,7 @@ fn once(
     run: &[EdgeId],
     distance: f64,
     way: Way,
+    proof: Proof,
 ) -> Result<TrimExtension> {
     let surf: Surface = b
         .face(f)?
@@ -2229,6 +2244,7 @@ fn once(
         distance,
         size,
         tol,
+        proof,
     };
     let new_loop = moved_loop(k, &g, uses, at, run.len())?;
     let others: Vec<&Use> = loops

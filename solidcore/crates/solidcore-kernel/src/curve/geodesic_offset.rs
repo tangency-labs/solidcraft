@@ -39,6 +39,9 @@
 //! offset's own point and direction there), as the construction shoots them; [`geodesic_from`]
 //! one geodesic from a point along a direction, as a curve, built the same way.
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
 use crate::curve::curve::Curve;
 use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
@@ -208,6 +211,22 @@ pub fn geodesic_offset(
     if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
         return Err(invalid("an interval of the curve finite and increasing"));
     }
+    // The geodesics shot, by their parameters' bits: the stations doubled hold those before them
+    // and most of the middles read between those, each a geodesic settled once.
+    let shot: Cell<BTreeMap<u64, (Point3, Vec3)>> = Cell::new(BTreeMap::new());
+    let end_at = |t: f64| -> Result<(Point3, Vec3)> {
+        let mut ends = shot.take();
+        let known = ends.get(&t.to_bits()).copied();
+        let end = match known {
+            Some(end) => end,
+            None => shoot.end_at(t)?,
+        };
+        if known.is_none() {
+            ends.extend([(t.to_bits(), end)]);
+        }
+        shot.set(ends);
+        Ok(end)
+    };
     fitted(
         k,
         |count| {
@@ -215,7 +234,7 @@ pub fn geodesic_offset(
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
-                let (end, tangent) = shoot.end_at(t)?;
+                let (end, tangent) = end_at(t)?;
                 ends.push(end);
                 tangents.push(tangent);
             }
@@ -239,7 +258,7 @@ pub fn geodesic_offset(
             }
             Ok((params, ends))
         },
-        |t| Ok(shoot.end_at(t)?.0),
+        |t| Ok(end_at(t)?.0),
         tolerance,
     )
 }

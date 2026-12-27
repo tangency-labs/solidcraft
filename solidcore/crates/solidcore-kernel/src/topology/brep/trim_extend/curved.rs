@@ -801,12 +801,21 @@ pub(super) fn offset_by_pieces(
     side: Side,
     tol: f64,
 ) -> Result<Curve> {
-    offset_measured(k, s, dom, curve, ivl, distance, side, tol).map(|(c, _)| c)
+    offset_measured(k, s, dom, curve, ivl, distance, side, tol, Proof::Now).map(|(c, _)| c)
 }
 
-/// [`offset_by_pieces`], with the farthest it measured the offset from the geodesics' own ends.
+/// Whether a moved edge is proved on its surface as it is made ([`offset_by_pieces`]) or is only
+/// tried: read at its spans' middles and no more, for a search that proves what it settles on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Proof {
+    Now,
+    Later,
+}
+
+/// [`offset_by_pieces`], with the farthest it measured the offset from the geodesics' own ends;
+/// with [`Proof::Later`], neither read between the middles nor proved on the surface.
 #[allow(clippy::too_many_arguments)]
-fn offset_measured(
+pub(super) fn offset_measured(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
@@ -815,6 +824,7 @@ fn offset_measured(
     distance: f64,
     side: Side,
     tol: f64,
+    proof: Proof,
 ) -> Result<(Curve, f64)> {
     let breaks = breaks_of(k, curve, ivl, tol)?;
     let mut pieces: Vec<BSplineCurve> = Vec::new();
@@ -829,9 +839,12 @@ fn offset_measured(
         let off =
             geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
-        let between =
+        let between = if proof == Proof::Now {
             geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
-                .map_err(overran)?;
+                .map_err(overran)?
+        } else {
+            0.0
+        };
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
@@ -848,7 +861,7 @@ fn offset_measured(
         // all along, not only where it was measured (a bump of the surface between the
         // stations and the points read leaves an interpolant through them off it there);
         // where the gap cannot be enclosed, taken on the measured gaps as before
-        if moved_edge_gap(k, s, dom, piece, tol)?.is_some_and(|g| g > tol) {
+        if proof == Proof::Now && moved_edge_gap(k, s, dom, piece, tol)?.is_some_and(|g| g > tol) {
             return Err(unsupported(
                 "a moved edge proved farther than the body's tolerance from the surface",
             ));
@@ -969,7 +982,17 @@ fn trimmed(
         Side::Right
     };
     let ivl = picked.interval;
-    let (moved, worst) = offset_measured(k, on, &dom, &picked.curve, &ivl, distance, side, tol)?;
+    let (moved, worst) = offset_measured(
+        k,
+        on,
+        &dom,
+        &picked.curve,
+        &ivl,
+        distance,
+        side,
+        tol,
+        Proof::Now,
+    )?;
     // the moved edge's parameters at the loop's start and end of it, and the loop's sense on it
     let (t_start, t_end, sense) = if picked.same {
         (ivl.min(), ivl.max(), 1.0)
