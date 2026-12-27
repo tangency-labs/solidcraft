@@ -28,7 +28,7 @@ use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
-use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
+use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles, find_profiles_without_closing_lines};
 
 use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
@@ -2535,6 +2535,7 @@ impl GrownFaces {
     pub fn notice(&self) -> String {
         let n = self.faces.len();
         let why = match (self.growth, n) {
+            (kernel::Growth::Continued, _) => "the rest of the same curved face",
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
             (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
@@ -24340,7 +24341,14 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     // private sketch so Extrude and other consumers still exclude construction geometry.
     // Only when the sketch has no closed profile without it: a sketch that already has
     // profiles keeps its saved profile numbers, so existing designs revolve as before.
-    if ss.profiles.is_empty()
+    // Profiles that a construction line or centerline closes don't count as such: they are
+    // offered to every feature, and with them an outline that another helper line closes would
+    // be turned as well.
+    let helpers: std::collections::HashSet<&str> =
+        ss.sketch.curves.iter().filter(|c| c.construction || c.centerline).map(|c| c.id.as_str()).collect();
+    let by_helper = |p: &Profile| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()).any(|id| helpers.contains(id.as_str()));
+    let none_drawn = ss.profiles.iter().all(by_helper);
+    if none_drawn
         && let AxisRef::SketchLine { curve, sketch: owner } = axis
         && owner.is_none_or(|owner| owner == sketch.0)
         && let Some(line) = ss.sketch.curves.iter_mut().find(|c| c.id == *curve)
@@ -24350,7 +24358,10 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     {
         line.centerline = false;
         line.construction = false;
-        ss.profiles = find_profiles(&ss.sketch);
+        let by_axis = find_profiles_without_closing_lines(&ss.sketch);
+        if !by_axis.is_empty() {
+            ss.profiles = by_axis;
+        }
     }
 }
 
