@@ -2008,12 +2008,17 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
         of.filter(|(name, _)| now.body(&now_called(name)).is_some()).map(|(name, why)| edited_before_known(&now_called(name), why)).collect()
     };
     let bodies: Vec<(String, String)> = unchanged.iter().map(|(name, why)| (now_called(name), why.clone())).collect();
-    // A body a refused step had used up, or one the saved model does not have, stays when the edit
-    // changed it, or when one that came out differently is shown as edited: then not every such body
-    // is as it was saved.
+    // A body a refused step had used up stays when the edit changed it, or when one that came out
+    // differently is shown as edited: then not every such body is as it was saved.
     let left_alone = |name: &String| early.rebuilt.bodies.iter().any(|b| now_called(&b.name) == *name && !edit_changed(&b.name));
+    let mut stay: BTreeSet<String> = spent.iter().filter(|name| !changed.is_empty() || !left_alone(name)).cloned().collect();
+    // One the saved model does not have stays when the edit changed it, or when its material is of a
+    // body shown as edited. That of any other body goes with that one, as without the edit.
+    let steps = built_steps(&early.saved, &early.opened, &s.doc);
+    let of_saved = made_of_saved(&s.doc, &steps, &saved, &now, &made_by_steps(&s.model.results), &[]);
+    let of_edited = |name: &str| of_saved.get(name).is_some_and(|from| changed.iter().any(|(body, _)| now_called(body) == from.holder));
     let not_saved = now.bodies.iter().map(|body| &body.name).filter(|name| saved.body(name).is_none());
-    let stay: BTreeSet<String> = spent.iter().chain(not_saved).filter(|name| !changed.is_empty() || !left_alone(name)).cloned().collect();
+    stay.extend(not_saved.filter(|name| of_edited(name) || !left_alone(name)).cloned());
     // The hardware of a body the edit changed differs from the saved one by the edit.
     saved.surface_sheets.retain(|sheet| !changed.iter().any(|(name, _)| now_called(name) == sheet.body));
     let marked = s.doc.clone();
