@@ -778,3 +778,169 @@ fn a_turn_about_an_edge_of_a_body_in_a_turned_component_is_taken() {
         assert!(after.max.z > 11.0 || after.min.z < -1.0, "{with_root_box}: {after:?}");
     }
 }
+
+#[test]
+fn filleted_spline_extrusion_moved_far_from_origin_still_measures() {
+    // Regression for #29322: a small extruded closed fit-point spline with a closed-form
+    // plane-and-wall round moved >= 9000 mm (with or without rotation) must still recertify
+    // and measure identically to the unmoved body.
+    let cases = [
+        json!({"bodies": ["Part"], "translate": [9000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [-10000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [0.0, 10000.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [10000.0, -5000.0, 3000.0], "axis": [1, 2, 3], "angle": "37 deg"}),
+    ];
+    let mut base_vol = None;
+    let mut base_area = None;
+    for move_params in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({
+                "periodic": true,
+                "points": [[2.0, 0.0], [1.51, 1.14], [0.0, 1.35], [-1.51, 1.14], [-2.0, 0.0], [-1.31, -0.986], [0.0, -1.65], [1.31, -0.986]]
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 2.0, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0.0, -1.65, 2.0]], "radius": 0.17}));
+        if base_vol.is_none() {
+            let m = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
+            assert_eq!((m.faces, m.edges), (4, 5));
+            base_vol = Some(m.volume);
+            base_area = Some(m.area);
+        }
+        run(&mut s, "solid.move", move_params.clone());
+        let moved = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body)
+            .unwrap_or_else(|e| panic!("moved body should measure for {move_params}: {e}"));
+        assert_eq!((moved.faces, moved.edges), (4, 5), "{move_params}");
+        let bv = base_vol.unwrap();
+        let ba = base_area.unwrap();
+        assert!((moved.volume - bv).abs() < 1e-5, "{move_params}: volume {} != {bv}", moved.volume);
+        assert!((moved.area - ba).abs() < 1e-5, "{move_params}: area {} != {ba}", moved.area);
+    }
+}
+
+/// A move of a part in a component turned 90 degrees about Z, welded to a block in the root, takes
+/// the block along, both by the world vector given (#24180): the move is split by frame once, not
+/// mapped into the part's frame first and then split again.
+#[test]
+fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world_vector() {
+    let mut s = Session::default();
+    let (_, occurrence) = part_with_cube(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+    cube20_at(&mut s, "Block", [0, 0, -20]);
+    let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0, 0.0, 0.0]),
+        body: Some(body.into()),
+        index: Some(0),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let mut settings = solidcraft_doc::weld::WeldSettings::default();
+    settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
+    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
+    let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+    let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));
+    let reply = run(&mut s, "solid.move", json!({"bodies": [peg.clone()], "translate": [10, 0, 0]}));
+    assert!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), "{reply}");
+    let ten = Vec3::new(10.0, 0.0, 0.0);
+    assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "the part: {:?} from {peg_was:?}", min(&s, &peg));
+    assert!(min(&s, "Block").dist(block_was + ten) < 1e-6, "the welded block: {:?} from {block_was:?}", min(&s, "Block"));
+}
+
+/// The x extent of a body's exact box.
+fn x_extent(s: &Session, body: &str) -> [f64; 2] {
+    let b = s.model.state().body(body).expect("the body is in the model").body.exact_bounds().unwrap();
+    [b.min.x, b.max.x]
+}
+
+fn assert_x(s: &Session, body: &str, want: [f64; 2]) {
+    let got = x_extent(s, body);
+    assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{body}: {got:?}, not {want:?}");
+}
+
+/// A 40 x 20 x 10 box moved 250 along X, then copied with a half turn about the line along Z
+/// through `origin` and a move of -100. Returns the first move's id and the copy's name.
+fn turned_copy(s: &mut Session, origin: [&str; 3], follow: bool) -> (u64, String) {
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "A"}));
+    let first = run(s, "solid.move", json!({"bodies": ["A"], "translate": [250, 0, 0]}))["feature"].as_u64().unwrap();
+    let p = json!({"bodies": ["A"], "copy": true, "origin": origin, "axis": [0, 0, 1], "angle": "180 deg",
+        "translate": ["-100 mm", "0 mm", "0 mm"], "follow_bodies": follow});
+    let copy = created(&run(s, "solid.move", p));
+    (first, copy)
+}
+
+fn move_to(s: &mut Session, feature: u64, x: &str) {
+    run(s, "timeline.edit", json!({"feature": feature, "set": {"translate": [x, "0 mm", "0 mm"]}}));
+}
+
+/// #36706: the box stands at x 250..290, centre (270, 10, 5). A half turn about that centre keeps
+/// the extent and -100 puts the copy at 150..190. With the box moved to 280..320 the centre is
+/// (300, 10, 5), so the copy is at 180..220. A turn left at (270, 10) would give
+/// 540 - [280, 320] - 100 = 120..160.
+#[test]
+fn a_turn_about_the_bodies_centre_follows_them() {
+    let mut s = Session::default();
+    let (first, copy) = turned_copy(&mut s, ["270 mm", "10 mm", "5 mm"], true);
+    assert_x(&s, &copy, [150.0, 190.0]);
+    move_to(&mut s, first, "280 mm");
+    assert_x(&s, "A", [280.0, 320.0]);
+    assert_x(&s, &copy, [180.0, 220.0]);
+
+    // A turn point given by an edit stays where it is given: about (300, 10) the copy stays at
+    // 180..220, and after the box goes back to 250..290 it is at 600 - [250, 290] - 100.
+    let turn = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": turn, "set": {"origin": ["300 mm", "10 mm", "5 mm"]}}));
+    move_to(&mut s, first, "250 mm");
+    assert_x(&s, &copy, [210.0, 250.0]);
+}
+
+/// A point off the centre keeps its place from it: (250, 0) is 20 and 10 short of (270, 10).
+/// 500 - [250, 290] - 100 = 110..150, then about (280, 0): 560 - [280, 320] - 100 = 140..180.
+/// Without `follow_bodies` the point stays: 500 - [280, 320] - 100 = 80..120.
+#[test]
+fn an_origin_follows_the_bodies_only_when_asked() {
+    for (follow, after) in [(true, [140.0, 180.0]), (false, [80.0, 120.0])] {
+        let mut s = Session::default();
+        let (first, copy) = turned_copy(&mut s, ["250 mm", "0 mm", "0 mm"], follow);
+        assert_x(&s, &copy, [110.0, 150.0]);
+        move_to(&mut s, first, "280 mm");
+        assert_x(&s, &copy, after);
+    }
+    let mut s = Session::default();
+    cube20(&mut s, "A");
+    assert!(s.execute("solid.move", &json!({"bodies": ["A"], "angle": "90 deg", "follow_bodies": true})).is_err());
+}
+
+/// 0.69.0 saved this turned copy with its point as plain numbers, (270, 10, 5). It opens with the
+/// copy at 150..190 and, the point staying there, the box moved to 280..320 gives 120..160, as
+/// 0.69.0 builds it.
+#[test]
+fn a_turned_copy_saved_by_0_69_0_keeps_its_turn_point() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/move-copy-turned-about-centre-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let first = s.doc.features.iter().find(|f| f.name == "Move 1").expect("the first move").id;
+    let copy = s.model.state().bodies.iter().find(|b| b.name != "A").expect("the copy").name.clone();
+    assert_x(&s, &copy, [150.0, 190.0]);
+    move_to(&mut s, first, "280 mm");
+    assert_x(&s, "A", [280.0, 320.0]);
+    assert_x(&s, &copy, [120.0, 160.0]);
+}

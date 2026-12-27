@@ -103,6 +103,13 @@ impl DependencyGraph {
                 }
             }
 
+            // Upstream features referenced dynamically as body, tool, or target inputs.
+            for feat_id in f.feature_body_ids() {
+                if feat_id.0 != f.id && id_to_index.contains_key(&feat_id.0) {
+                    prereqs.insert(feat_id.0);
+                }
+            }
+
             // 2. Persistent face and edge references (e.g. F<id>:face)
             for name in &f.face_names {
                 if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name)
@@ -158,7 +165,7 @@ impl DependencyGraph {
                 FeatureKind::ConstructionPlane { plane } => {
                     collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
                 }
-                FeatureKind::ConstructionAxis { def } => {
+                FeatureKind::ConstructionAxis { def, .. } => {
                     collect_axis_prereqs(def, &mut prereqs, &name_to_id, &body_producers);
                 }
                 FeatureKind::ConstructionPoint { def } => {
@@ -180,13 +187,16 @@ impl DependencyGraph {
                         collect_link_source_prereqs(&link.source, &mut prereqs, &name_to_id, &body_producers);
                     }
                 }
-                FeatureKind::Split { body, plane, sketch, .. } => {
+                FeatureKind::Split { body, plane, plane_trim, sketch, .. } => {
                     if let Some(&creator) = body_producers.get(body.as_ref())
                         && creator != f.id
                     {
                         prereqs.insert(creator);
                     }
-                    collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
+                    let planes = plane_trim.as_ref().map_or(std::slice::from_ref(plane), |trim| trim.planes.as_slice());
+                    for plane in planes {
+                        collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
+                    }
                     if let Some(sk) = sketch
                         && sk.0 != f.id
                         && id_to_index.contains_key(&sk.0)
@@ -448,6 +458,28 @@ impl DependencyGraph {
         false
     }
 
+    /// The ids whose first feature in the document is suppressed: `contains` equals
+    /// `doc.feature(id).is_some_and(|f| f.suppressed)` for any id, duplicates included.
+    pub fn suppressed_ids(doc: &Document) -> HashSet<u64> {
+        #[cfg(test)]
+        SUPPRESSED_VISITS.with(|c| c.set(c.get() + doc.features.len()));
+        let mut set = HashSet::new();
+        // Walking backwards lets the first feature of a duplicated id decide last.
+        for f in doc.features.iter().rev() {
+            if f.suppressed {
+                set.insert(f.id);
+            } else {
+                set.remove(&f.id);
+            }
+        }
+        set
+    }
+
+    /// Same answer as [`Self::is_suppressed`] from a set built once by [`Self::suppressed_ids`].
+    pub fn is_suppressed_in(&self, suppressed: &HashSet<u64>, id: u64) -> bool {
+        suppressed.contains(&id) || self.all_prereqs.get(&id).is_some_and(|prereqs| prereqs.iter().any(|p| suppressed.contains(p)))
+    }
+
     /// Collects `id` and all of its downstream dependent features that must be suppressed along with it.
     pub fn collect_suppression_cascade(&self, id: u64) -> Vec<u64> {
         self.collect_suppression_cascade_for_set(&[id])
@@ -600,7 +632,9 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
     )
@@ -634,9 +668,16 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(c, prereqs, name_to_id, body_producers);
         }
-        PlaneRef::Tangent { face, .. } | PlaneRef::AlongPath { path: face, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
+            for r in [reference, point].into_iter().flatten() {
+                collect_geo_prereqs(r, prereqs, name_to_id, body_producers);
+            }
         }
+        PlaneRef::Sketch { sketch } => {
+            prereqs.insert(sketch.0);
+        }
+        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
         _ => {}
     }
 }
@@ -644,13 +685,11 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
 /// Collects prerequisites from a `GeoRef`.
 fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match geo {
-        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             prereqs.insert(*sketch);
         }
-        GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
-            if let Some(&id) = name_to_id.get(name.as_ref()) {
-                prereqs.insert(id);
-            }
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+            prereqs.insert(feature.0);
         }
         GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => {
             if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
@@ -666,6 +705,9 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
         }
         GeoRef::Plane { plane } => {
             collect_plane_prereqs(plane, prereqs, name_to_id, body_producers);
+        }
+        GeoRef::Snap { of, .. } => {
+            collect_geo_prereqs(of, prereqs, name_to_id, body_producers);
         }
         _ => {}
     }
@@ -694,7 +736,7 @@ fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id
         PointDef::At { point } | PointDef::Center { of: point } | PointDef::AlongPath { path: point, .. } => {
             collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
         }
-        PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b } => {
+        PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b, .. } => {
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
         }
@@ -728,11 +770,15 @@ fn collect_link_source_prereqs(
                 prereqs.insert(id);
             }
         }
+        LinkSource::ConstructionPlane { feature } => {
+            prereqs.insert(*feature);
+        }
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(&id) = body_producers.get(body.as_str()) {
                 prereqs.insert(id);
@@ -753,6 +799,16 @@ fn collect_link_source_prereqs(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Document features visited while building suppressed-id sets (test counter).
+    pub(super) static SUPPRESSED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "deps_suppressed_tests.rs"]
+mod suppressed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -760,7 +816,7 @@ mod tests {
     /// the feature keeps a corridor wider than its own step and is nobody's dependent.
     #[test]
     fn a_feature_is_never_its_own_prerequisite() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (cmd, p) in [
             ("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})),
             ("construct.plane.offset", serde_json::json!({"base": "XY", "offset": 5})),
@@ -785,7 +841,7 @@ mod tests {
     /// join with no participants comes after the body it may join: no corridor lets either swap.
     #[test]
     fn an_edge_between_two_features_and_a_join_keep_their_order() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for corner in [[0, 0, 0], [0, 0, 10], [40, 0, 0]] {
             s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": corner})).unwrap();
         }
@@ -921,5 +977,91 @@ mod tests {
         let lip_corridor = graph.corridor_for(lip_id).expect("corridor for lip");
         assert_eq!(lip_corridor.min_slot, 2);
         assert_eq!(lip_corridor.max_slot, 6);
+    }
+
+    /// Construction features placed on a snap point depend on the sketch or body behind that snap
+    /// point, so the history view keeps them after their source in every movable corridor (#36369).
+    #[test]
+    fn snap_point_keeps_its_source_sketch_and_body_as_prerequisites() {
+        let mut s = solidcraft_engine_app::session();
+        let sk = s.execute("sketch.create", &serde_json::json!({"plane": "XY"})).expect("sketch.create");
+        let sketch_id = sk["sketch"].as_u64().expect("sketch id");
+        let line = s.execute("sketch.line", &serde_json::json!({"points": [[0, 0], [10, 0]]})).expect("sketch.line");
+        let curve = line["curves"][0].as_str().expect("curve id").to_string();
+        s.execute("sketch.finish", &serde_json::json!({})).expect("sketch.finish");
+
+        let sketch_snap = serde_json::json!({
+            "type": "snap",
+            "of": {"type": "sketch_curve", "sketch": sketch_id, "curve": curve},
+            "kind": "middle",
+            "at": [5.0, 0.0, 0.0],
+        });
+        s.execute("construct.point.vertex", &serde_json::json!({"point": sketch_snap, "name": "MidPt"})).expect("point on sketch snap");
+        s.execute(
+            "construct.plane.three_points",
+            &serde_json::json!({"a": sketch_snap, "b": {"point": [0, 10, 0]}, "c": {"point": [0, 0, 10]}, "name": "MidPlane"}),
+        )
+        .expect("plane on sketch snap");
+
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).expect("solid.box");
+        let edge_snap = serde_json::json!({
+            "type": "snap",
+            "of": {"type": "edge", "at": [5.0, 0.0, 10.0]},
+            "kind": "middle",
+            "at": [5.0, 0.0, 10.0],
+        });
+        s.execute("construct.point.vertex", &serde_json::json!({"point": edge_snap, "name": "EdgeMidPt"})).expect("point on edge snap");
+
+        let graph = DependencyGraph::from_doc(&s.doc);
+        let point_id = s.doc.find_feature("MidPt").expect("MidPt").id;
+        let plane_id = s.doc.find_feature("MidPlane").expect("MidPlane").id;
+        let box_id = s.doc.features[3].id;
+        let edge_point_id = s.doc.find_feature("EdgeMidPt").expect("EdgeMidPt").id;
+
+        let sketch_slot = graph.id_to_index[&sketch_id];
+        let point_slot = graph.id_to_index[&point_id];
+        let box_slot = graph.id_to_index[&box_id];
+
+        assert!(graph.is_prerequisite(point_id, sketch_id));
+        assert!(graph.is_dependent(sketch_id, point_id));
+        assert!(graph.corridor_for(point_id).expect("point corridor").min_slot > sketch_slot);
+        assert!(graph.corridor_for(sketch_id).expect("sketch corridor").max_slot < point_slot);
+
+        assert!(graph.is_prerequisite(plane_id, sketch_id));
+        assert!(graph.corridor_for(plane_id).expect("plane corridor").min_slot > sketch_slot);
+
+        assert!(graph.is_prerequisite(edge_point_id, box_id));
+        assert!(graph.corridor_for(edge_point_id).expect("edge point corridor").min_slot > box_slot);
+    }
+
+    /// Features referencing upstream features via `tool_features`, `body_features`, or
+    /// `target_features` record those upstream features as prerequisites in the 2D timeline graph.
+    #[test]
+    fn feature_body_selection_links_dependencies_and_corridors() {
+        let mut s = solidcraft_engine_app::session();
+        for (cmd, p) in [
+            ("solid.box", serde_json::json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base", "name": "BaseBox"})),
+            (
+                "solid.box",
+                serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 10], "operation": "new", "body_name": "Boss", "name": "BossBox"}),
+            ),
+            ("solid.pattern.rectangular", serde_json::json!({"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "BossPat"})),
+            ("solid.combine", serde_json::json!({"target": "Base", "tool_features": ["BossPat"], "operation": "join", "name": "JoinBosses"})),
+            ("solid.move", serde_json::json!({"body_features": ["JoinBosses"], "translate": [0, 5, 0], "name": "MoveJoined"})),
+        ] {
+            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let pat_id = s.doc.find_feature("BossPat").unwrap().id;
+        let combine_id = s.doc.find_feature("JoinBosses").unwrap().id;
+        let move_id = s.doc.find_feature("MoveJoined").unwrap().id;
+
+        let graph = DependencyGraph::from_doc(&s.doc);
+        assert!(graph.is_prerequisite(combine_id, pat_id), "Combine must depend on its tool_features");
+        assert!(graph.is_prerequisite(move_id, combine_id), "Move must depend on its body_features");
+        assert!(graph.is_dependent(pat_id, move_id), "Transitive dependency must flow through feature_body_ids");
+
+        let move_corridor = graph.corridor_for(move_id).expect("corridor for MoveJoined");
+        let combine_slot = graph.id_to_index[&combine_id];
+        assert!(move_corridor.min_slot > combine_slot, "MoveJoined cannot reorder before JoinBosses: {move_corridor:?}");
     }
 }

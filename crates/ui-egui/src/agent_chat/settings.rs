@@ -479,13 +479,10 @@ pub(super) fn follow_url_edit(s: &mut AddState) {
 /// for its models).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
-    let (tx, rx) = std::sync::mpsc::channel();
-    match e.kind {
+    let test: Box<dyn FnOnce() -> Result<String, TestError> + Send> = match e.kind {
         Kind::Acp => {
             let argv = e.argv.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(super::acp_client::test_agent(&argv, &working_dir()));
-            });
+            Box::new(move || super::acp_client::test_agent(&argv, &working_dir()))
         }
         Kind::Api => {
             let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
@@ -493,27 +490,32 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
             let allow_insecure_http = e.allow_insecure_http;
             let responses = e.openai_responses;
             let effort = e.reasoning_effort.clone();
-            std::thread::spawn(move || {
+            Box::new(move || {
                 let result = if responses {
                     super::api_client::test_responses_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http, &effort)
                 } else {
                     super::api_client::test_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http)
                 };
-                let _ = tx.send(result.map_err(TestError::Other));
-            });
+                result.map_err(TestError::Other)
+            })
         }
         Kind::Anthropic => {
             let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
             let (url, model) = (e.base_url.clone(), e.model.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other));
-            });
+            Box::new(move || super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other))
         }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // No thread to test on: the test ends with that failure now, rather than run forever.
+    match crate::worker::spawn("agent connection test", move || {
+        let _ = tx.send(test());
+    }) {
+        Ok(_) => Test::Running(rx),
+        Err(err) => Test::Done(Err(TestError::Other(err.to_string()))),
     }
-    Test::Running(rx)
 }
 
-/// An endpoint's request timeout field: seconds, 30 s to an hour.
+/// An endpoint's request timeout field: seconds, 30 s to a day.
 fn timeout_field(ui: &mut egui::Ui, secs: &mut u64, handle: &str) -> bool {
     let r = ui_kit::number_field(ui, secs, agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S, 5.0, "")
         .backing_on_hover_text(tr!("ui.ai_request_timeout_hint"));
@@ -569,7 +571,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
                 let response =
                     crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ui.ai_toolbar_button"), &mut app.preferences.ai_toolbar_button))
-                        .backing_on_hover_text(tr!("ui.ai_toolbar_button_note"));
+                        .backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), tr!("ui.ai_toolbar_button_note")));
                 solidcraft_ui_registry::publish_handle("prefs:ai_toolbar_button", response.rect.center());
             });
             if cfg!(target_arch = "wasm32") {
@@ -773,7 +775,8 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             .fold(0.0, f32::max);
         ui_kit::settings_form(ui, label_width, |ui| {
             ui_kit::row(ui, tr!("ui.assistant"), |ui| {
-                ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
+                ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped)
+                    .backing_on_hover_text(tr!("ui.agent_chat_own_window_tip"));
             });
             ui_kit::row(ui, tr!("ui.agent_chat_tabs"), |ui| {
                 let was = app.preferences.agent_shared_session;
@@ -1024,7 +1027,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             edit = Some(entry.id.clone());
                                         }
                                     }
-                                    let button = ui_kit::button(ui, tr!("ui.ai_remove"), ui_kit::Button::Ghost);
+                                    let button = ui_kit::button(ui, tr!("ui.ai_remove"), ui_kit::Button::Small);
                                     solidcraft_ui_registry::publish_target(&format!("prefs:ai_remove:{}", entry.id), button.rect);
                                     if button.clicked() {
                                         remove = Some(entry.id.clone());
@@ -1091,6 +1094,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         for option in options {
                                             crate::ui_kit::settings_search::follow(ui, option, response.rect);
                                         }
+                                        response.backing_on_hover_text(tr!("ai.prefs.permission_override_tip", global = tr!("ui.ai_mode_global")));
                                         match pick {
                                             Some(Some(mode)) => {
                                                 app.preferences.agent_permissions.insert(entry.id.clone(), mode);
@@ -1161,6 +1165,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     ui.add_space(t.space_4);
                                     let filter_w = (t.space_24 * 8.5 + t.space_4).min(ui.available_width().max(t.space_24 * 5.0));
                                     let popup_w = filter_w.clamp(240.0, 300.0);
+                                    let mut visible_models_changed = false;
                                     let filter_resp = ui_kit::settings_control_width(ui, filter_w, |ui| {
                                         ui_kit::dropdown_menu_with_close_behavior(
                                             ui,
@@ -1175,6 +1180,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     .clicked()
                                                 {
                                                     app.preferences.agent_visible_models.remove(&entry.id);
+                                                    visible_models_changed = true;
                                                 }
                                                 ui.separator();
                                                 if known.is_empty() {
@@ -1193,6 +1199,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                                 } else {
                                                                     list.push(id.clone());
                                                                 }
+                                                                visible_models_changed = true;
                                                             }
                                                         }
                                                     });
@@ -1216,6 +1223,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                             list.push(trimmed);
                                                         }
                                                         draft.clear();
+                                                        visible_models_changed = true;
                                                     }
                                                 });
                                                 solidcraft_ui_registry::publish_rect(
@@ -1225,6 +1233,9 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             },
                                         )
                                     });
+                                    if visible_models_changed {
+                                        super::sync_visible_model_selection(app, &entry.id);
+                                    }
                                     solidcraft_ui_registry::publish_target(&format!("prefs:ai_visible_models:{}", entry.id), filter_resp.rect);
                                     filter_resp.backing_on_hover_text(tr!("ui.ai_visible_models_tip"));
                                 });
@@ -1447,7 +1458,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 super::probe_missing_agents(app);
             }
             if !app.preferences.agent_hidden_discovered.is_empty()
-                && ui_kit::button(ui, tr!("ui.ai_restore_discovered"), ui_kit::Button::Small).clicked()
+                && ui_kit::button(ui, tr!("ui.ai_restore_discovered"), ui_kit::Button::Normal).clicked()
             {
                 app.preferences.agent_hidden_discovered.clear();
                 refresh(app, &ui.ctx().clone());
@@ -1523,6 +1534,7 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
         app.preferences.agent_permissions.remove(id);
         app.preferences.agent_always_allow.remove(id);
         app.preferences.agent_model_cache.remove(id);
+        app.preferences.agent_visible_models.remove(id);
         app.preferences.agent_config_cache.remove(id);
         app.preferences.agent_config_values.remove(id);
         app.preferences.agent_service_tiers.remove(id);
@@ -2300,6 +2312,42 @@ mod card_tests {
         assert!(!h.app.agent_chat.login_results.contains_key("api-public"));
         assert!(h.app.preferences.agent_last.is_empty());
         assert_eq!(keys.values.get("api-public").unwrap(), None);
+    }
+
+    /// #38953: buttons that stand in one row have one height: Remove in an agent's card, and
+    /// Restore removed agents under the cards.
+    #[test]
+    fn agent_buttons_in_one_row_have_one_height() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.agent_chat.detection = Some(Default::default());
+        h.app.preferences.agents = vec![AgentConfig {
+            id: "acp-public".into(),
+            name: "Public ACP".into(),
+            command: "solidcraft-fixture-agent --acp".into(),
+            ..Default::default()
+        }];
+        h.app.preferences.agent_hidden_discovered.insert("removed-agent".to_owned());
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.call("ui.prefs", json!({"open":"Assistant"}));
+        h.app.prefs_window.shell.filter = "Agents".into();
+        h.frames(4);
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let heights = |labels: &[&str]| -> Vec<f64> {
+            let height = |label: &&str| {
+                let button = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(*label));
+                let bounds = button.unwrap_or_else(|| panic!("no button {label}")).1.bounds().unwrap();
+                bounds.y1 - bounds.y0
+            };
+            labels.iter().map(height).collect()
+        };
+        for row in [
+            &[tr!("ui.ai_test"), tr!("ui.ai_edit"), tr!("ui.ai_remove")][..],
+            &[tr!("ui.ai_add_agent"), tr!("ui.agent_chat_refresh"), tr!("ui.ai_restore_discovered")],
+        ] {
+            let got = heights(row);
+            assert!(got.iter().all(|h| (h - got[0]).abs() < 0.5), "{row:?}: {got:?}");
+        }
     }
 
     #[test]
@@ -3243,5 +3291,34 @@ mod card_tests {
         h.step(&json!({"click":{"handle":"prefs:ai_service_tier:openai-custom:ultrafast"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.preferences.agent_service_tiers.get("openai-custom").copied(), Some(agents::ServiceTier::Ultrafast));
+    }
+
+    /// #26214: a connection test the operating system has no thread for ends with that reason at
+    /// once. Started with `std::thread::spawn`, it ended the app; and a test that waits on a thread
+    /// that never ran would read "testing" forever.
+    #[test]
+    fn a_connection_test_without_a_thread_ends_with_why() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let entry = agents::Entry {
+            id: "custom-agent".into(),
+            name: "Custom".into(),
+            kind: Kind::Acp,
+            argv: vec!["custom-agent-that-never-starts".into()],
+            version: None,
+            login: "",
+            found: false,
+            base_url: String::new(),
+            model: String::new(),
+            key: false,
+            allow_insecure_http: false,
+            request_timeout_s: agents::MIN_REQUEST_TIMEOUT_S,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            problem: None,
+            install: "",
+        };
+        let test = crate::worker::refused(|| super::start_test(&app, &entry, None));
+        let Test::Done(Err(error)) = test else { panic!("still running, or passed, with no thread to test on") };
+        assert!(error.message().contains("failed to spawn thread"), "{}", error.message());
     }
 }

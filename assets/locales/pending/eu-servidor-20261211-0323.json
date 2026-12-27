@@ -1,0 +1,27 @@
+{
+  "eu": {
+    "file_menu.iges": "IGES…",
+    "help.occurrence.align": "Osagaien kokapenak mugitzen ditu, haietako puntu, ertz, aurpegi edo plano bat beste nonbaiteko batekin bat etor dadin, osagaiak berak aldatu gabe. Bi aurpegi lauren kasuan, aurpegiak berdinduta eta elkarri begira geratzen dira; «Irauli» aukerak bizkarrez bizkar jartzen ditu. Muntaketa-moduaren fitxan, hautatu mugitu beharreko piezaren aurpegi bat, eta gero harekin elkartu behar duen aurpegia: pieza lehen hautapenetik aurkitzen da. Erabili piezak zehatz lerrokatzeko, junturaz lotu aurretik.",
+    "ui.align_faces_not_a_part": "Aurpegi hori ez dago mugi daitekeen inongo piezatan: pieza finkatuta dago, edo aurpegia ez dago inongo osagaitan",
+    "ui.align_faces_same_part": "Hautatu bigarren aurpegia beste pieza batean: bi aurpegiak mugitzen den piezan daude",
+    "ui.assemble_snap_faces": "Aurpegiak",
+    "ui.drawing_panel.angle_invalid": "Sartu angelu bat gradutan.",
+    "ui.drawing_panel.custom_orientation": "Orientazio pertsonalizatua — aukeratu goiko bat hura ordezkatzeko.",
+    "ui.drawing_panel.iso_back_left": "Iso atzean-ezkerrean",
+    "ui.drawing_panel.iso_back_right": "Iso atzean-eskuinean",
+    "ui.drawing_panel.iso_front_left": "Iso aurrean-ezkerrean",
+    "ui.drawing_panel.iso_front_right": "Iso aurrean-eskuinean",
+    "ui.drawing_panel.title_reads_design": "Errotulu-koadroak diseinutik irakurtzen du",
+    "ui.drawing_panel.title_reads_design_help": "Diseinuaren pieza-zenbakiak, materialak, masak eta «Diseinuaren propietateak» atalak errotulu-koadroa betetzen dute",
+    "ui.drawing_parts_list.number": "Idatzi milimetro-kopuru bat.",
+    "ui.drawing_parts_list.place": "Egin klik orrian pieza-zerrenda kokatzeko. Ertzaren izkina batetik hurbil, izkina horri atxikitzen zaio.",
+    "ui.drawing_parts_list.renumber": "Oraindik ezin da planotik berzenbakitu.",
+    "ui.drawing_template.built_in": "Barneko txantiloiak",
+    "ui.drawing_template.changes": "{sheet} aldatu egiten da txantiloiarekin bat etortzeko.",
+    "ui.drawing_template.file": "Txantiloi-fitxategia…",
+    "ui.drawing_template.lost": "Idatzitako testua kendu egiten da hemendik: {cells}",
+    "ui.drawing_template.saved": "Txantiloia gordeta: {path}",
+    "ui.drawing_template.stay": "Bistak dauden lekuan geratzen dira.",
+    "ui.drawing_template.unchanged": "Plano honek txantiloi hau erabiltzen du dagoeneko."
+  }
+}

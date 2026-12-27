@@ -7,11 +7,18 @@
 //!
 //! | Rust              | Upstream |
 //! |-------------------|----------|
+//! | [`arrangement`]   | none (S3: cell complex arrangement of `∂B ∪ Σ` and coincident multiplicities) |
 //! | [`bernstein`]     | none     |
+//! | [`extract`]       | none (S5: boundary extraction of `∂M`, plane canonicalization, and exact analytic edges) |
+//! | [`extract_sheet`] | none (the joined sheet offset: the `d` side of a one-sided thicken, #32027) |
+//! | [`labels`]        | none (S4: winding-number cavity rule, sealed voids, and `NO_ROOM` / `WALLS_TOUCH`) |
+//! | [`mitres`]        | none (S2: per-edge mitres, per-vertex mitre graphs, `build_raw_offset_surface`) |
 //! | [`sheets`]        | none (S1; replaces `N_SrfOffset` and the fold check) |
 //!
-//! Built so far: S1. The stages after it (S2 to S5) are not built; until they are,
-//! S1 runs inside today's executive. For every offset but the local operation, B-spline
+//! Built so far: S1 ([`sheets`]), S2 ([`mitres`]), S3 ([`arrangement`]), S4 ([`labels`]), and
+//! S5 ([`extract`]). Switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
+//! over while deleting its legacy mitre/step-wall/vertex-cap code follows in this series.
+//! Until then, S1 runs inside today's executive. For every offset but the local operation, B-spline
 //! faces whose offset is not proved regular are refused, naming the largest wall that works
 //! where a radius bounds it ([`crate::error::offset::OffsetFailure::Folds`],
 //! [`crate::error::offset::OffsetFailure::NotCertified`]). Where the shell and the thicken
@@ -20,6 +27,12 @@
 //! implicit offset surfaces.
 //!
 //! Deviations: not upstream.
+
+pub mod arrangement;
+pub mod extract;
+pub mod extract_sheet;
+pub mod labels;
+pub mod mitres;
 
 pub use solidcore_kernel::offset::construction::bernstein;
 pub use solidcore_kernel::offset::construction::sheets;

@@ -92,7 +92,7 @@ pub fn describe(r: &k::Refusal) -> String {
             distance,
             length,
         } => format!(
-            "the distance {distance} reaches the end of an edge at the vertex at {} ({length} long)",
+            "the distance {distance} is longer than an edge at the vertex at {} ({length} long)",
             at(*p)
         ),
         k::Refusal::Flat { at: p } => format!(
@@ -104,7 +104,7 @@ pub fn describe(r: &k::Refusal) -> String {
             distances: [d, e],
             length,
         } => format!(
-            "the cuts at the vertices at {} and {} meet on the edge between them ({d} + {e} reaches its length {length})",
+            "the cuts at the vertices at {} and {} overlap on the edge between them ({d} + {e} exceeds its length {length})",
             at(*p),
             at(*q)
         ),

@@ -1,7 +1,8 @@
 use crate::dialogs::{Dialog, Kind, apply_commands};
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{AxisRef, FeatureKind};
 use solidcraft_engine::geom::prelude::*;
@@ -61,15 +62,15 @@ fn to_object_noop_preserves_cut_targets_and_untargeted_body() {
         state.bodies.iter().filter(|b| b.name != "B").map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum()
     };
     let before_a = cut_volume(&state);
-    let removed = 0.5 * (15.0f64.powi(2) - 10.0f64.powi(2)) * 5.0 * std::f64::consts::FRAC_PI_2;
+    let removed = 0.5 * (15.0f64.det_powi(2) - 10.0f64.det_powi(2)) * 5.0 * std::f64::consts::FRAC_PI_2;
     assert!((before_a - (2000.0 - removed)).abs() < 0.2, "cut results {:?}: {before_a}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
     let in_cut_stock =
         |p| state.bodies.iter().filter(|b| b.name != "B").any(|b| b.body.classify_point(p).unwrap() == solidcraft_engine::kernel::PointClass::Inside);
-    assert!(in_cut_stock(solidcore_record::Vec3::new(2.0, 2.0, 2.0)));
-    assert!(in_cut_stock(solidcore_record::Vec3::new(18.0, 2.0, 18.0)));
-    assert!(!in_cut_stock(solidcore_record::Vec3::new(9.0, 2.0, 9.0)));
+    assert!(in_cut_stock(cad_values::Vec3::new(2.0, 2.0, 2.0)));
+    assert!(in_cut_stock(cad_values::Vec3::new(18.0, 2.0, 18.0)));
+    assert!(!in_cut_stock(cad_values::Vec3::new(9.0, 2.0, 9.0)));
     assert_eq!(
-        state.body("B").unwrap().body.classify_point(solidcore_record::Vec3::new(9.0, 2.0, 9.0)).unwrap(),
+        state.body("B").unwrap().body.classify_point(cad_values::Vec3::new(9.0, 2.0, 9.0)).unwrap(),
         solidcraft_engine::kernel::PointClass::Inside
     );
     let before_bounds: Vec<_> = state.bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect();
@@ -124,7 +125,7 @@ fn second_active_occurrence_noop_preserves_definition_axis_target_and_instances(
     h.app.run("component.activate", json!({"component":owner["component"],"occurrence":second,"path":[second]})).unwrap();
     let original = serde_json::to_value(&h.app.session.doc.find_feature("Turn").unwrap().kind).unwrap();
     let frame = h.app.session.active_component_frame();
-    let expected_origin = solidcraft_engine::doc::apply_point(&frame, solidcore_record::Vec3::ZERO);
+    let expected_origin = solidcraft_engine::doc::apply_point(&frame, cad_values::Vec3::ZERO);
     let before: Vec<_> = h.app.session.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect();
     open(&mut h);
     let (origin, _) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
@@ -211,11 +212,274 @@ fn rotated_owner_explicit_axis_is_lossless_with_another_component_active() {
     let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert!((origin.x - 100.0).abs() < 1e-8 && (origin.z - 20.0).abs() < 1e-8);
     let angle = 17.0f64.to_radians();
-    assert!((direction.x + angle.sin()).abs() < 1e-8 && (direction.y - angle.cos()).abs() < 1e-8);
+    assert!((direction.x + angle.det_sin()).abs() < 1e-8 && (direction.y - angle.det_cos()).abs() < 1e-8);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(axis(&h), original);
     assert_eq!(h.app.session.active_component, active);
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds(), bounds);
+}
+
+/// The design's Y axis picked for a revolve in a moved component: the handles, the command and the
+/// body all turn about the world's Y (#37646).
+#[test]
+fn a_picked_world_axis_is_the_worlds_in_a_moved_component() {
+    let mut h = Harness::new();
+    let owner = h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+    let mut h = make(h, json!("Y"));
+    h.app.run("occurrence.move", json!({"occurrence":owner["occurrence"],"translate":[-4,0,0]})).unwrap();
+    open(&mut h);
+    let mut dialog = h.app.dialog.take().unwrap();
+    // The saved axis is the component's own Y, shown as the line it is; the world's is picked.
+    assert!(dialog.inputs[1].items.is_empty(), "{:?}", dialog.inputs[1].items);
+    dialog.active = 1;
+    dialog.pick(&h.app.session, Sel::Axis { name: "Y".into(), feature: None });
+    h.app.dialog = Some(dialog);
+    h.frames(4);
+    let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(origin.len() < 1e-9 && direction.dist(Vec3::Y) < 1e-9, "{origin:?} {direction:?}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    // A quarter turn of the profile, now 6 to 11 mm from the world's Y and 5 mm high.
+    let state = h.app.session.world_state().unwrap();
+    let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
+    let expected = std::f64::consts::FRAC_PI_4 * (121.0 - 36.0) * 5.0;
+    assert!((volume - expected).abs() < 0.3, "{volume} != {expected}");
+}
+
+/// Edit Feature shows the design as it was at the revolve, OK runs on all of it. A component moved
+/// and captured after the revolve stands in two places then: the axis stays the component's own,
+/// left alone or picked again, and another one picked is the one that was shown (#37646).
+#[test]
+fn a_revolves_axis_stays_when_its_component_was_moved_and_captured_later() {
+    let capture = |h: &mut Harness, by: [f64; 3]| {
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":by,"axis":[0,0,1],"angle":"90 deg","capture":false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+    };
+    for command in ["solid.revolve", "surface.revolve"] {
+        // Moved before the revolve as well, or not; and the axis picked, or left alone.
+        for (before, pick) in [(false, None), (false, Some("Y")), (false, Some("X")), (true, None)] {
+            let what = format!("{command}, moved before {before}, picked {pick:?}");
+            let mut h = Harness::new();
+            h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            if before {
+                capture(&mut h, [30.0, 0.0, 0.0]);
+            }
+            let own = json!({"type":"world","axis":"Y"});
+            let line = json!({"origin":[30,0,0],"dir":[-1,0,0]});
+            let mut params = json!({"sketch":"Profile","profiles":[0],"axis":if before { line } else { json!("Y") },"angle":"90 deg","name":"Turn","body_name":"Main"});
+            if command == "solid.revolve" {
+                params["operation"] = json!("new");
+            }
+            h.app.run(command, params.clone()).unwrap();
+            if before {
+                // As a design saved before #37646 has it: by name in a moved component.
+                params["axis"] = own.clone();
+                h.app.run("timeline.redefine", json!({"feature":"Turn","command":command,"params":params})).unwrap();
+            }
+            let saved = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+                FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => serde_json::to_value(axis).unwrap(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(saved(&h), own, "{what}: the premise");
+            capture(&mut h, [0.0, 40.0, 0.0]);
+            let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+            let was = bounds(&h);
+            h.frames(4);
+            open(&mut h);
+            if let Some(name) = pick {
+                let mut dialog = h.app.dialog.take().unwrap();
+                dialog.active = 1;
+                dialog.pick(&h.app.session, Sel::Axis { name: name.into(), feature: None });
+                if dialog.inputs[1].items.is_empty() {
+                    // Picking the one that was there took it off.
+                    dialog.pick(&h.app.session, Sel::Axis { name: name.into(), feature: None });
+                }
+                h.app.dialog = Some(dialog);
+                h.frames(4);
+            }
+            h.step(&json!({"widget":"OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_eq!(saved(&h), json!({"type":"world","axis":pick.unwrap_or("Y")}), "{what}");
+            if pick != Some("X") {
+                let now = bounds(&h);
+                assert!(now.min.dist(was.min) < 1e-9 && now.max.dist(was.max) < 1e-9, "{what}: {was:?} -> {now:?}");
+            }
+        }
+    }
+}
+
+/// A revolve about the design's Y in a component that was moved before it, moved and captured again
+/// after it, or moved back: Edit Feature with OK turns about the line that was shown, with the axis
+/// left alone or Y picked again (#37646).
+#[test]
+fn a_revolves_line_axis_stays_when_its_component_is_moved_again_and_captured() {
+    let capture = |h: &mut Harness, by: [f64; 3], angle: &str| {
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":by,"axis":[0,0,1],"angle":angle,"capture":false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+    };
+    let mut wrong = Vec::new();
+    for command in ["solid.revolve", "surface.revolve"] {
+        for back in [false, true] {
+            for (pick, angle) in [(false, None), (false, Some("45 deg")), (true, None)] {
+                let what = format!("{command}, moved back {back}, Y picked again {pick}, angle {angle:?}");
+                let mut h = Harness::new();
+                h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+                h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+                h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                capture(&mut h, [30.0, 0.0, 0.0], "90 deg");
+                let mut params = json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","name":"Turn","body_name":"Main"});
+                if command == "solid.revolve" {
+                    params["operation"] = json!("new");
+                }
+                h.app.run(command, params).unwrap();
+                let turn = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+                    FeatureKind::Revolve { axis, angle, .. } | FeatureKind::SurfaceRevolve { axis, angle, .. } => {
+                        (serde_json::to_value(axis).unwrap(), angle.to_string())
+                    }
+                    other => panic!("{other:?}"),
+                };
+                let axis = turn(&h).0;
+                assert!(axis.get("origin").is_some(), "{what}: the premise, a line: {axis}");
+                if back {
+                    capture(&mut h, [0.0, 30.0, 0.0], "-90 deg");
+                    let owner = h.app.session.doc.find_feature("Turn").unwrap().component;
+                    assert!(solidcraft_engine::doc::is_identity(&h.app.session.doc.component_transform(owner)), "{what}: the premise, moved back");
+                } else {
+                    capture(&mut h, [0.0, 40.0, 0.0], "90 deg");
+                }
+                let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+                let was = bounds(&h);
+                h.frames(4);
+                open(&mut h);
+                let mut dialog = h.app.dialog.take().unwrap();
+                if pick {
+                    dialog.active = 1;
+                    dialog.pick(&h.app.session, Sel::Axis { name: "Y".into(), feature: None });
+                    assert_eq!(dialog.inputs[1].items.len(), 1, "{what}");
+                }
+                if let Some(angle) = angle {
+                    match &mut dialog.kind {
+                        Kind::Revolve { angle: typed, .. } | Kind::Surface(crate::dialogs_surface::Surf::Revolve { angle: typed, .. }) => {
+                            *typed = angle.into();
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                h.app.dialog = Some(dialog);
+                h.frames(4);
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+                let (now, turned) = turn(&h);
+                if angle.is_some() {
+                    assert!(turned.starts_with("45"), "{what}: {turned}");
+                }
+                if !pick && now != axis {
+                    wrong.push(format!("{what}: {axis} -> {now}"));
+                }
+                let after = bounds(&h);
+                if angle.is_none() && (after.min.dist(was.min) > 1e-6 || after.max.dist(was.max) > 1e-6) {
+                    wrong.push(format!("{what}: {was:?} -> {after:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The part is also moved by a parameter, for the whole history or in a step after the revolve, and
+/// the parameter is changed while Edit Feature is open: OK leaves the revolve's axis as it was saved
+/// (#37646).
+#[test]
+fn a_revolves_line_axis_stays_when_a_moves_parameter_changes_in_the_editor() {
+    let mut wrong = Vec::new();
+    for (command, step) in [("solid.revolve", false), ("solid.revolve", true), ("surface.revolve", false), ("surface.revolve", true)] {
+        let what = format!("{command}, moved in a step {step}");
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+        h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":[20,0,0]})).unwrap();
+        let mut params = json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","name":"Turn","body_name":"Main"});
+        if command == "solid.revolve" {
+            params["operation"] = json!("new");
+        }
+        h.app.run(command, params).unwrap();
+        let axis = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+            FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => serde_json::to_value(axis).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+        let saved = axis(&h);
+        assert!(saved.get("origin").is_some(), "{what}: the premise, a line: {saved}");
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":["station",0,0],"capture":!step})).unwrap();
+        if step {
+            h.app.run("component.capture_position", json!({})).unwrap();
+        }
+        let was = bounds(&h);
+        h.frames(4);
+        open(&mut h);
+        h.app.run("parameters.change", json!({"name":"station","expression":"30 mm"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        if axis(&h) != saved {
+            wrong.push(format!("{what}: {saved} -> {}", axis(&h)));
+        }
+        // The part goes 20 mm further with its parameter, and the revolve with it.
+        let (now, further) = (bounds(&h), Vec3::new(20.0, 0.0, 0.0));
+        if now.min.dist(was.min + further) > 1e-6 || now.max.dist(was.max + further) > 1e-6 {
+            wrong.push(format!("{what}: {was:?} -> {now:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A revolve in the root of a sketch in a part that is moved and not captured: X picked in Edit
+/// Feature gives what the command gives with X (#37646).
+#[test]
+fn a_root_revolves_picked_axis_is_the_worlds_while_its_sketchs_part_is_moved() {
+    let made = || {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("solid.revolve", turn_about("Y")).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":[0,20,0],"capture":false})).unwrap();
+        assert!(!h.app.session.pending_moves.is_empty(), "the move is not captured");
+        h
+    };
+    fn turn_about(axis: &str) -> serde_json::Value {
+        json!({"sketch":"Profile","profiles":[0],"axis":axis,"angle":"90 deg","operation":"new","name":"Turn","body_name":"Main"})
+    }
+    let axis = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+        FeatureKind::Revolve { axis, .. } => serde_json::to_value(axis).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+    let mut script = made();
+    script.app.run("timeline.redefine", json!({"feature":"Turn","command":"solid.revolve","params":turn_about("X")})).unwrap();
+    let mut h = made();
+    h.frames(4);
+    open(&mut h);
+    let mut dialog = h.app.dialog.take().unwrap();
+    dialog.active = 1;
+    dialog.pick(&h.app.session, Sel::Axis { name: "X".into(), feature: None });
+    assert_eq!(dialog.inputs[1].items, vec![Sel::Axis { name: "X".into(), feature: None }]);
+    h.app.dialog = Some(dialog);
+    h.frames(4);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (window, command) = (bounds(&h), bounds(&script));
+    assert_eq!(axis(&h), axis(&script));
+    assert!(window.min.dist(command.min) < 1e-9 && window.max.dist(command.max) < 1e-9, "{window:?}, by command {command:?}");
 }
 
 #[test]
@@ -230,7 +494,7 @@ fn world_and_sketch_axis_handles_follow_authoring_occurrence() {
         let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         let angle = 17.0f64.to_radians();
         assert!((origin.x - 100.0).abs() < 1e-8 && (origin.z - 20.0).abs() < 1e-8);
-        assert!((direction.x + angle.sin()).abs() < 1e-8 && (direction.y - angle.cos()).abs() < 1e-8);
+        assert!((direction.x + angle.det_sin()).abs() < 1e-8 && (direction.y - angle.det_cos()).abs() < 1e-8);
         h.step(&json!({"widget":"OK"})).unwrap();
         assert_eq!(axis(&h), original);
     }
@@ -396,7 +660,7 @@ fn segment(app: &crate::SolveApp, sketch: u64, id: &str) -> (Vec3, Vec3) {
 fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
     let dx = point_x - axis_x;
     let t = 80.0_f64.to_radians();
-    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+    Vec3::new(axis_x + dx * t.det_cos(), 5.0, dx.abs() * t.det_sin())
 }
 
 fn assert_pivots_on(preview: &solidcraft_engine::Preview, on_axis: Vec3, on_other: Vec3, what: &str) {
@@ -597,7 +861,7 @@ fn spin(normal: Vec3, origin: Vec3, dir: Vec3, point: Vec3, deg: f64) -> Vec3 {
     }
     let t = deg.to_radians();
     let v = point - origin;
-    origin + v * t.cos() + axis.cross(v) * t.sin() + axis * (axis.dot(v) * (1.0 - t.cos()))
+    origin + v * t.det_cos() + axis.cross(v) * t.det_sin() + axis * (axis.dot(v) * (1.0 - t.det_cos()))
 }
 
 /// #6548: the axis line lives in another sketch and shares its id with a line of the profile
@@ -643,6 +907,70 @@ fn dialog_axis_from_another_sketch_keeps_its_sketch() {
     assert!((volume - expected).abs() / expected < 1e-4, "{volume} != {expected}");
 }
 
+/// #21969: Edit Feature on a Surface Revolve saved before `stays_surface`, whose closed full turn
+/// made a solid, offers Keep as Surface. Left alone, an edit keeps the solid; ticked, the feature
+/// saves `stays_surface` and the ring is a surface body. A new surface revolve, and a legacy one
+/// that does not close, never show it.
+#[test]
+fn a_legacy_closed_surface_revolve_offers_keep_as_surface() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[10,-10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let turn = |name: &str, body: &str, angle: &str, stays: bool| json!({"sketch":"S","axis":{"origin":[0,0,0],"dir":[0,0,1]},"angle":angle,"name":name,"body_name":body,"stays_surface":stays});
+    h.app.run("surface.revolve", turn("Turn", "Ring", "360 deg", false)).unwrap();
+    h.app.run("surface.revolve", turn("Half", "Arc", "180 deg", false)).unwrap();
+    h.app.run("surface.revolve", turn("New", "NewRing", "360 deg", true)).unwrap();
+    h.frames(4);
+    let offered = |h: &mut Harness, feature: &str| {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":feature}})).unwrap();
+        h.frames(8);
+        let offered = h.app.dialog.as_ref().unwrap().legacy_closed_sheet;
+        assert_eq!(offered, crate::scenario::rect_of("dialog:checkbox:ui.keep_as_surface").is_some(), "{feature}");
+        offered
+    };
+    let stays = |h: &Harness| matches!(h.app.session.doc.find_feature("Turn").unwrap().kind, FeatureKind::SurfaceRevolve { stays_surface: true, .. });
+    let ring = |h: &Harness| {
+        let st = h.app.session.world_state().unwrap();
+        let b = st.body("Ring").unwrap();
+        (b.is_surface(), b.is_closed())
+    };
+    for (feature, want) in [("New", false), ("Half", false)] {
+        assert_eq!(offered(&mut h, feature), want);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+    }
+    assert!(offered(&mut h, "Turn"));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(!stays(&h), "an edit left alone keeps the legacy solid");
+    assert_eq!(ring(&h), (false, true));
+    assert!(offered(&mut h, "Turn"));
+    h.step(&json!({"widget":"Keep as surface"})).unwrap();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(stays(&h), "Keep as surface saves stays_surface");
+    assert_eq!(ring(&h), (true, false), "the ring is a closed surface body");
+    // Saved, it is no longer a legacy feature, so the option is gone.
+    assert!(!offered(&mut h, "Turn"));
+}
+
+/// #36288: a closed Surface Sweep along a body's edge that 0.69.0 saved says `stays_surface` and
+/// is a solid, so its edit offers Keep as Surface. Redefined with the setting it is a surface
+/// body, and the option is gone.
+#[test]
+fn a_closed_sweep_along_an_edge_saved_by_0_69_0_offers_keep_as_surface() {
+    let mut h = Harness::new();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    let offered = |h: &Harness| crate::dialogs::legacy_closed_sheet(&h.app, h.app.session.doc.find_feature("RingSweep").unwrap());
+    assert!(offered(&h));
+    // The cut after it needs a solid, so it goes first.
+    h.app.run("timeline.delete", json!({"feature": "Groove"})).unwrap();
+    let params = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]], "stays_surface": true});
+    h.app.run("timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": params})).unwrap();
+    assert!(!offered(&h));
+}
+
 /// The bodies the open window's Target Bodies hold.
 fn target_bodies(h: &Harness) -> Option<Vec<String>> {
     crate::dialogs::targets::bodies(h.app.dialog.as_ref()?)
@@ -654,7 +982,7 @@ fn start_join(h: &mut Harness, sketch: u64, axis: &str) {
     h.frames(4);
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    d.inputs[1].items = vec![Sel::Axis { name: axis.into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: axis.into(), feature: None }];
     let Kind::Revolve { operation, .. } = &mut d.kind else { panic!("revolve") };
     *operation = 1;
     h.app.dialog.as_mut().unwrap().op_auto.manual = true;
@@ -738,4 +1066,195 @@ fn a_revolve_from_a_bodys_face_shows_that_body_in_target_bodies() {
     let FeatureKind::Revolve { targets, .. } = &f.kind else { panic!("revolve") };
     assert!(targets.is_empty() && f.participants.is_empty(), "All: {targets:?}, {:?}", f.participants);
     assert!(crate::open_meshing::session_world(&h.app.session).body("Under").is_none(), "All joins Under too");
+}
+
+fn choose_operation(h: &mut Harness, chosen: usize) {
+    let Some(Kind::Revolve { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Revolve") };
+    *operation = chosen;
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(4);
+}
+
+fn operation_shown(h: &Harness) -> usize {
+    let Some(Kind::Revolve { operation, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Revolve") };
+    *operation
+}
+
+fn shows_component_name(h: &Harness) -> bool {
+    let label = tr!("ui.component_name");
+    h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label))
+}
+
+fn component_of(h: &Harness, body: &str) -> u64 {
+    let state = h.app.session.model.state();
+    h.app.session.doc.model_body_component(state.body(body).unwrap())
+}
+
+#[test]
+fn editing_a_revolve_moves_it_into_a_new_component_and_back() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = make(Harness::new(), json!("Y"));
+    open(&mut h);
+    assert_eq!(operation_shown(&h), 0);
+    assert!(!shows_component_name(&h));
+    choose_operation(&mut h, NEW_COMPONENT);
+    assert!(shows_component_name(&h));
+    h.app.dialog.as_mut().unwrap().extra.insert("component_name".into(), json!(" Washer "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let component = h.app.session.doc.find_component("Washer").unwrap();
+    assert_eq!(component_of(&h, "Main"), component);
+    assert_eq!(h.app.session.active_component, 0);
+
+    // Edited again, the window opens on New Component with the component's name.
+    open(&mut h);
+    assert_eq!(operation_shown(&h), NEW_COMPONENT);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("component_name").and_then(Value::as_str), Some("Washer"));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(component_of(&h, "Main"), component, "OK without a change keeps the component");
+    assert!(h.app.dialog.is_none(), "unchanged OK left the window open");
+    open(&mut h);
+    choose_operation(&mut h, 0);
+    assert!(!shows_component_name(&h));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(component_of(&h, "Main"), 0);
+    assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
+}
+
+#[test]
+fn revolve_dialog_centreline_closes_profile_and_edits_angle() {
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [0.0, 0.0], [10.0, 20.0]);
+    let axis = vertical_id(&h.app, sketch, 0.0);
+    h.app.run("sketch.edit", json!({"sketch":"Profile"})).unwrap();
+    h.app.run("sketch.centerline", json!({"curves":[axis], "value":true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // The centreline side closes the outline for every command (#3905).
+    let profiles = h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles.clone();
+    assert!(profiles.len() == 1 && profiles[0].outer_curves.contains(&axis), "{profiles:?}");
+    h.app.session.selection = vec![Sel::Feature { id: sketch }, Sel::SketchCurve { id: axis.clone(), sketch: Some(sketch) }];
+    let mut d = Dialog::for_command(&h.app, "solid.revolve").unwrap();
+    if let Kind::Revolve { angle, .. } = &mut d.kind {
+        *angle = "150 deg".into();
+    }
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["profiles"], json!([0]));
+    h.app.dialog = Some(d);
+    h.frames(4);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let turn = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Revolve { .. })).unwrap().name.clone();
+    let volume = |h: &Harness| {
+        h.app.session.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+    };
+    assert!((volume(&h) - std::f64::consts::PI * 100.0 * 20.0 * 150.0 / 360.0).abs() < 0.1);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":turn}})).unwrap();
+    h.frames(4);
+    if let Kind::Revolve { angle, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *angle = "90 deg".into();
+    }
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!((volume(&h) - std::f64::consts::PI * 100.0 * 20.0 * 90.0 / 360.0).abs() < 0.1);
+}
+
+/// The Profile and Axis picks of a Revolve started while `sketch` is open.
+fn revolve_started_in(h: &mut Harness, sketch: u64) -> (Vec<Sel>, Vec<Sel>, usize) {
+    h.app.edit_sketch(sketch);
+    h.frames(2);
+    h.app.start("solid.revolve");
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    (d.inputs[0].items.clone(), d.inputs[1].items.clone(), d.active)
+}
+
+/// Adds lines to a sketch as centrelines, each from its first point to its second.
+fn add_centrelines(h: &mut Harness, sketch: &str, lines: &[(&str, [[f64; 2]; 2])]) {
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    for (id, points) in lines {
+        h.app.run("sketch.line", json!({"points": points, "ids": [id], "infer": false})).unwrap();
+        h.app.run("sketch.centerline", json!({"curves": [id], "value": true})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+}
+
+#[test]
+fn revolve_from_a_sketch_takes_its_only_centreline_as_the_axis() {
+    // One centreline beside one profile: both are picked, and OK builds the ring.
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [10.0, 0.0], [15.0, 5.0]);
+    add_centrelines(&mut h, "Profile", &[("mid", [[0.0, 0.0], [0.0, 20.0]])]);
+    let (profile, axis, _) = revolve_started_in(&mut h, sketch);
+    assert_eq!(profile, vec![Sel::Profile { sketch, index: 0 }]);
+    assert_eq!(axis, vec![Sel::SketchCurve { id: "mid".into(), sketch: Some(sketch) }]);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let volume: f64 =
+        h.app.session.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((volume - std::f64::consts::PI * (15.0 * 15.0 - 10.0 * 10.0) * 5.0).abs() < 0.1, "{volume}");
+
+    // Several profiles: the axis is taken, and the next pick goes to Profile.
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [10.0, 0.0], [15.0, 5.0]);
+    h.app.run("sketch.edit", json!({"sketch": "Profile"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [25, 5]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    add_centrelines(&mut h, "Profile", &[("mid", [[0.0, 0.0], [0.0, 20.0]])]);
+    let (profile, axis, active) = revolve_started_in(&mut h, sketch);
+    assert!(profile.is_empty());
+    assert_eq!(axis, vec![Sel::SketchCurve { id: "mid".into(), sketch: Some(sketch) }]);
+    assert_eq!(active, 0);
+}
+
+/// The outline is a profile like any drawn one, so it is picked as one. The solid is the whole
+/// outline's, is the same in the saved design, and follows a side moved afterwards.
+#[test]
+fn revolve_from_a_sketch_takes_the_profile_its_only_centreline_closes() {
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [0.0, 0.0], [10.0, 20.0]);
+    let side = vertical_id(&h.app, sketch, 0.0);
+    h.app.run("sketch.edit", json!({"sketch": "Profile"})).unwrap();
+    h.app.run("sketch.centerline", json!({"curves": [side], "value": true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let (profile, axis, _) = revolve_started_in(&mut h, sketch);
+    assert_eq!(profile, vec![Sel::Profile { sketch, index: 0 }]);
+    assert_eq!(axis, vec![Sel::SketchCurve { id: side, sketch: Some(sketch) }]);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let volume = |s: &solidcraft_engine::Session| {
+        s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+    };
+    let turned = |radius: f64| std::f64::consts::PI * radius * radius * 20.0;
+    assert!((volume(&h.app.session) - turned(10.0)).abs() < 0.1, "{}", volume(&h.app.session));
+
+    let path = h.dir.join("turned.sc").to_string_lossy().into_owned();
+    h.app.run("file.save_as", json!({"path": path})).unwrap();
+    let mut opened = solidcraft_engine::Session::default();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!((volume(&opened) - turned(10.0)).abs() < 0.1, "{}", volume(&opened));
+    let far = opened.world_state().unwrap().sketch(sketch).unwrap().sketch.points.iter().find(|p| (p.pos.x - 10.0).abs() < 1e-6).unwrap().clone();
+    opened.execute("sketch.edit", &json!({"sketch": "Profile"})).unwrap();
+    opened.execute("sketch.move_point", &json!({"point": far.id, "to": [12.0, far.pos.y]})).unwrap();
+    opened.execute("sketch.finish", &json!({})).unwrap();
+    assert!((volume(&opened) - turned(12.0)).abs() < 0.1, "{}", volume(&opened));
+}
+
+#[test]
+fn revolve_from_a_sketch_with_no_or_several_centrelines_leaves_the_axis_empty() {
+    for lines in [&[][..], &[("a", [[0.0, 0.0], [0.0, 20.0]]), ("b", [[-5.0, 0.0], [-5.0, 20.0]])][..]] {
+        let mut h = Harness::new();
+        let sketch = xy_rectangle(&mut h, "Profile", [10.0, 0.0], [15.0, 5.0]);
+        add_centrelines(&mut h, "Profile", lines);
+        let (profile, axis, active) = revolve_started_in(&mut h, sketch);
+        assert_eq!(profile, vec![Sel::Profile { sketch, index: 0 }]);
+        assert!(axis.is_empty(), "{axis:?}");
+        assert_eq!(active, 1, "the next pick goes to Axis");
+    }
 }

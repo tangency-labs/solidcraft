@@ -30,11 +30,15 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if let Some(device) = &device {
                             ui_kit::text(ui, device, ui_kit::Text::Inline);
                             ui_kit::settings_state_badge(ui, tr!(app, "ui.nav_bridge_connected"), ui_kit::SettingsBadgeTone::Success);
-                            ui_kit::settings_state_badge(
-                                ui,
-                                if saved { tr!(app, "ui.3d_mouse_calibrated") } else { tr!(app, "ui.3d_mouse_not_calibrated") },
-                                if saved { ui_kit::SettingsBadgeTone::Success } else { ui_kit::SettingsBadgeTone::Warning },
-                            );
+                            // A device app sends calibrated motion: no warning that it isn't calibrated here.
+                            let from_app = crate::space_mouse::read_by_device_app(device);
+                            if saved || !from_app {
+                                ui_kit::settings_state_badge(
+                                    ui,
+                                    if saved { tr!(app, "ui.3d_mouse_calibrated") } else { tr!(app, "ui.3d_mouse_not_calibrated") },
+                                    if saved { ui_kit::SettingsBadgeTone::Success } else { ui_kit::SettingsBadgeTone::Warning },
+                                );
+                            }
                         } else {
                             let status = app.tr_by_id(if denied {
                                 "ui.3d_mouse_denied_short"
@@ -486,7 +490,7 @@ fn advanced(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The calibrated device moving as it does, with the test model beside it, then its dead zones.
         let (device, raw) = (app.space_mouse.device.clone(), app.space_mouse.raw.into());
         let horizon_lock = app.preferences.space_mouse_horizon_lock;
-        let (boat, motion, free_orbit) = (&mut app.space_mouse.boat, app.space_mouse.motion, app.preferences.free_orbit);
+        let (boat, motion, free_orbit) = (&mut app.space_mouse.boat, app.space_mouse.motion, app.preferences.navigation.free_orbit);
         if let Some(calibration) = device.as_ref().and_then(|device| app.preferences.space_mouse_calibrations.get_mut(device)) {
             ui_kit::divider(ui, "space_mouse_picture");
             // Under each circle's axes, what the view does with them: the rows' own labels.

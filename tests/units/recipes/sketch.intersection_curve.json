@@ -96,7 +96,7 @@
       }
     },
     "field": ".b<IntersectionSideB>.face",
-    "note": "tried face/face, body/face with boxes on XY, XZ and YZ sketch planes (also 3D sketch): always 'projects to nothing'; body/body works, so the face forms were not exercised",
+    "note": "face/face of two boxes: the number form meets now that an edge the imprint places inside a face counts (solidcore#3563; before, always 'projects to nothing'); the text and unit forms are not projected",
     "read": {
       "path": "dof",
       "query": {
@@ -105,13 +105,14 @@
       }
     },
     "recorded": {
-      "number": "rejected",
+      "number": "taken",
       "reads": {
-        "number": "refused",
+        "number": 0.0,
         "text": "refused",
         "unit": "refused"
       },
-      "text": "rejected",
+      "text": "refused",
+      "units": "takes no units",
       "why": "call step 1 (sketch.intersection_curve): invalid parameters for `sketch.intersection_curve`: cannot project {\"face\":[\"0.25 in\",50.8,50.8]}"
     },
     "setup": [

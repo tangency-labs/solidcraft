@@ -1,0 +1,16 @@
+[package]
+name = "solidcore-weld-values"
+description = "The plain values of a weld bead operation a kernel gives its applications: sizes, end shapes, the edges and joints a bead runs along, and what a joint reads as. Belongs to no kernel; computes nothing."
+edition = "2024"
+license.workspace = true
+version.workspace = true
+rust-version = "1.88"
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "weld"]
+categories = ["data-structures"]
+
+# Layers §3: a kernel-neutral crate depends on no kernel, no geometry and no maths crate.
+[dependencies]
+
+[lints]
+workspace = true

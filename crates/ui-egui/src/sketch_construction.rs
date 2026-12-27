@@ -1,10 +1,10 @@
 //! Interactive construction-line family: reference picks, shared analytic previews and commits.
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::{construction_line_choice, construction_line_mode, construction_line_solutions, construction_segment};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -341,9 +341,9 @@ pub fn place_point(app: &mut SolveApp, t: &mut Tool, at: (Vec2, Option<String>))
     if let Ok(reply) = app.run(t.cmd, p) {
         if centerline {
             // Part of the line's own undo step, as the palette's drawing line type is.
-            let depth = app.session.undo.len();
+            let start = crate::undo_merge::GestureStart::of(&app.session.undo);
             let _ = app.session.execute("sketch.centerline", &json!({ "curves": reply["curves"], "value": true }));
-            app.session.undo.truncate(depth);
+            start.join(&mut app.session.undo);
         }
         if !t.pts.is_empty() && length_box_at_start(mode) {
             app.set_tool_hint(hint(t.cmd));
@@ -447,13 +447,8 @@ fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2,
     if !app.preferences.sketch_cursor_coordinates {
         return;
     }
-    let shown = painter.text(
-        crate::tool_cursor::readout_at(painter, proj.rect, at),
-        egui::Align2::LEFT_TOP,
-        crate::sketch_cursor_readout::text(app, point),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-        solidcraft_theme::Tokens::view().text_dim,
-    );
+    let start = crate::tool_cursor::readout_at(painter, proj.rect, at);
+    let shown = crate::sketch_cursor_readout::paint(painter, start, crate::sketch_cursor_readout::text(app, point));
     crate::scenario::publish_rect("viewport:readout", shown);
 }
 

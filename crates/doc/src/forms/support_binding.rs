@@ -3,7 +3,7 @@ use super::{BoundarySupport, invalid};
 use crate::forms::association::{NamedEdge, SupportRef};
 use crate::{ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,11 +66,11 @@ impl IntrinsicCurve {
         if !first.is_finite() || !last.is_finite() || last <= first {
             return Err(invalid("invalid intrinsic knot interval"));
         }
-        let source = body.body.record().edges.get(index).ok_or_else(|| invalid("missing intrinsic source edge"))?;
+        let source = body.body.edge_exact(index).ok_or_else(|| invalid("missing intrinsic source edge"))?;
         let value = serde_json::to_value(source.parameters()).map_err(|e| invalid(e.to_string()))?;
         let kind = value.get("kind").and_then(serde_json::Value::as_str).ok_or_else(|| invalid("missing intrinsic source curve kind"))?.to_owned();
-        let (points, weights) = crate::kernel::form_curves::rational_controls_in_frame(controls, &inverse)
-            .ok_or_else(|| invalid("invalid intrinsic rational control"))?;
+        let (points, weights) =
+            crate::kernel::form_maths::rational_controls_in_frame(controls, &inverse).ok_or_else(|| invalid("invalid intrinsic rational control"))?;
         let out = Self {
             kind,
             degree: curve.curve.degree,
@@ -92,7 +92,7 @@ impl IntrinsicCurve {
         {
             return false;
         }
-        crate::kernel::form_curves::controls_follow(&self.points, &current.points)
+        crate::kernel::form_maths::controls_follow(&self.points, &current.points)
     }
 }
 /// Knot normalization subtracts and divides native size-dependent parameters.
@@ -196,22 +196,46 @@ impl BoundaryBinding {
             }
         }
     }
-    pub(crate) fn capture(body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
-        // Existing topological names are the same contract ordinary named edge references use.
-        // Curve positions never choose which source edge a persisted binding follows.
-        let record = body.body.record();
-        if record.vertices.len() > 100_000 || record.edges.len() > 100_000 {
+    /// Whether `body` is small enough for its edges to be named: asked before they are.
+    fn check_identity_budget(body: &ModelBody) -> Result<()> {
+        let topology = body.body.topology();
+        if topology.vertex_count() > 100_000 || topology.edge_count() > 100_000 {
             return Err(invalid("support edge identity budget exceeded"));
         }
-        let names = crate::naming::edge_names(body);
-        if names.len() != record.edges.len() {
+        Ok(())
+    }
+    pub(crate) fn capture(body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
+        Self::check_identity_budget(body)?;
+        Self::capture_named(body, support, &crate::naming::edge_names(body), crate::naming::vertex_names)
+    }
+    /// The binding as [`Self::capture`] makes it, in the names `saved` is written in: the ones the
+    /// body's faces give today, or the ones their numbers gave where it was saved with those.
+    fn capture_as(saved: &Self, body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
+        Self::check_identity_budget(body)?;
+        let names = crate::naming::edge_name_index(body);
+        let by_numbers = !names.by_numbers.is_empty() && saved.curves.iter().any(|c| names.by_numbers.contains(&c.edge.name));
+        if !by_numbers {
+            return Self::capture(body, support);
+        }
+        Self::capture_named(body, support, &names.by_numbers, |body| crate::naming::vertex_name_index(body).by_numbers.clone())
+    }
+    fn capture_named(
+        body: &ModelBody,
+        support: &BoundarySupport,
+        names: &[String],
+        named_vertices: impl Fn(&ModelBody) -> Vec<String>,
+    ) -> Result<Self> {
+        // Existing topological names are the same contract ordinary named edge references use.
+        // Curve positions never choose which source edge a persisted binding follows.
+        let topology = body.body.topology();
+        if names.len() != topology.edge_count() {
             return Err(invalid("support names disagree with exact edge identities"));
         }
         // Keep indices while visiting the body: cloning long names into every
         // incident vertex would multiply untrusted record storage before validation.
-        let mut vertices: Vec<Vec<usize>> = vec![Vec::new(); record.vertices.len()];
-        for (index, edge) in record.edges.iter().enumerate() {
-            for &vertex in &edge.vertices {
+        let mut vertices: Vec<Vec<usize>> = vec![Vec::new(); topology.vertex_count()];
+        for index in 0..topology.edge_count() {
+            for vertex in topology.edge_vertices(index).ok_or_else(|| invalid("support edge has no endpoint"))? {
                 let key = vertices.get_mut(vertex as usize).ok_or_else(|| invalid("support edge has no endpoint"))?;
                 if !key.contains(&index) {
                     if key.len() >= 64 {
@@ -242,16 +266,17 @@ impl BoundaryBinding {
             .iter()
             .zip(&support.curves)
             .map(|(&index, curve)| {
-                let edge = record.edges.get(index).ok_or_else(|| invalid("missing exact bound edge"))?;
-                let forward = if curve.range == edge.interval {
+                let interval = body.body.edge_exact(index).ok_or_else(|| invalid("missing exact bound edge"))?.interval;
+                let ends = topology.edge_vertices(index).ok_or_else(|| invalid("missing exact bound edge"))?;
+                let forward = if curve.range == interval {
                     true
-                } else if curve.range == [edge.interval[1], edge.interval[0]] {
+                } else if curve.range == [interval[1], interval[0]] {
                     false
                 } else {
                     return Err(invalid("support curve interval lost its edge orientation"));
                 };
-                let start = edge.vertices[usize::from(!forward)];
-                let end = edge.vertices[usize::from(forward)];
+                let start = ends[usize::from(!forward)];
+                let end = ends[usize::from(forward)];
                 let start_key = endpoint_key(start)?;
                 let end_key = endpoint_key(end)?;
                 let intrinsic = (start == end).then(|| IntrinsicCurve::capture(body, curve, index)).transpose()?;
@@ -261,7 +286,7 @@ impl BoundaryBinding {
                         None => {
                             let inverse = crate::mat_inverse(&body.support_frame()).ok_or_else(|| invalid("support source transform is singular"))?;
                             let local = crate::ModelState::default().body_in_frame(body, &inverse)?;
-                            vertex_names.insert(crate::naming::vertex_names(&local))
+                            vertex_names.insert(named_vertices(&local))
                         }
                     };
                     Some([start, end].map(|id| names.get(id as usize).cloned().unwrap_or_default()))
@@ -359,10 +384,12 @@ impl SupportRef {
     ) -> Result<(BoundarySupport, BoundaryBinding)> {
         let support = self.resolve_with(state, adjacent_faces)?;
         let body = state.body(self.body()).ok_or_else(|| invalid("named support body is missing"))?;
-        let current = BoundaryBinding::capture(body, &support)?;
         match binding {
-            Some(binding) => Ok((binding.apply(&current, &support, body)?, binding.clone())),
-            None => Ok((support, current)),
+            Some(binding) => Ok((binding.apply(&BoundaryBinding::capture_as(binding, body, &support)?, &support, body)?, binding.clone())),
+            None => {
+                let current = BoundaryBinding::capture(body, &support)?;
+                Ok((support, current))
+            }
         }
     }
     pub(crate) fn bind_support(&self, state: &ModelState, support: &BoundarySupport) -> Result<BoundaryBinding> {

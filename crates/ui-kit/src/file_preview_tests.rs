@@ -43,15 +43,15 @@ fn a_blur_spreads_the_footprint_without_moving_it() {
 #[test]
 fn a_shrunk_picture_keeps_its_shape_and_averages_its_pixels() {
     let mut image = ColorImage::filled([512, 384], Color32::TRANSPARENT);
-    for (i, p) in image.pixels.iter_mut().enumerate() {
+    for (i, p) in image.pixels_mut().iter_mut().enumerate() {
         if i % 2 == 0 {
             *p = Color32::from_rgba_premultiplied(200, 100, 0, 200);
         }
     }
     let small = shrink(&image, 128);
-    assert_eq!(small.size, [128, 96]);
-    assert_eq!(small.pixels[0], Color32::from_rgba_premultiplied(100, 50, 0, 100));
-    assert_eq!(shrink(&small, 384).size, [128, 96], "never enlarged");
+    assert_eq!(small.resolution(), [128, 96]);
+    assert_eq!(small.pixels()[0], Color32::from_rgba_premultiplied(100, 50, 0, 100));
+    assert_eq!(shrink(&small, 384).resolution(), [128, 96], "never enlarged");
 }
 
 #[test]
@@ -75,11 +75,12 @@ fn the_grid_keeps_its_screen_coordinates_in_a_cropped_preview() {
     let ctx = Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 360.));
     let slot = Rect::from_min_size(pos2(350., 150.), vec2(160., 120.));
-    let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+    let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         file_preview(ui, Id::unique("part"), slot, None, false, 1.);
     });
     let mut textures = std::collections::HashMap::new();
     crate::test_support::textures_update(&mut textures, &frame.textures_delta);
+    frame.textures_delta.clear();
     let full = crate::test_support::raster(&ctx, frame.shapes.clone(), frame.pixels_per_point, screen, &textures);
     let crop = crate::test_support::raster(&ctx, frame.shapes, frame.pixels_per_point, slot, &textures);
     let mut mismatches = 0;

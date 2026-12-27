@@ -382,8 +382,8 @@ its contents, and an open group that loses every member stays until it closes.
 `Sketch::close_group` captures the new shape into the same group:
 
 - **Members:** the members still there, then every curve not in `outside` (and not the axis), in
-  sketch order. A curve that can't be a member (text, a projection, an offset output, pattern
-  geometry) stays in the sketch outside the group and is reported as `left_out`, and the UI says so;
+  sketch order. A curve that can't be a member (a projection, an offset output, pattern
+  geometry, text on a path outside the group) stays in the sketch outside the group and is reported as `left_out`, and the UI says so;
   the curves of a group made while it was open stay that group's and are not reported. Splines
   bring their guide lines. A point on no curve made while it was open joins as a member on its own
   (`SketchGroup::loose`). A group left with no curve goes with its axis.
@@ -461,8 +461,8 @@ drive, which is what an open group already does, so saving the state costs older
   long (rounded), however far the file origin is from the drawing. The reply's `group` gives the
   group's id, axis and origin. Making the group looks every curve up once, so a 20,000-curve
   drawing takes no per-curve search of the sketch.
-- **Text.** `sketch.group.make` refuses text, so the drawing's text comes in beside the group, and the
-  reply warns that it is not part of it. A drawing with only text makes no group (and says so).
+- **Text.** The drawing's text joins the group with its curves (a drawing with only text also makes
+  a group).
 - **With `fixed`.** `group: true, fixed: true` fixes only the axis: two Fix constraints on its
   ends, plus one on any point the drawing adds outside every curve (a DXF `POINT`). With the
   axis length row the two Fixes are one row more than a rigid group's 3 degrees of freedom, but
@@ -521,7 +521,7 @@ drive, which is what an open group already does, so saving the state costs older
 
 ## Design format
 
-`crates/doc/src/format/pending/sketch-groups.rs` holds a `//!` note only, with no `step`. It
+`crates/doc/src/format/v78/sketch-groups.rs` holds a `//!` note only, with no `step`. It
 records what each side of the change sees:
 
 - **What is saved:** `groups` on the sketch, plus one construction line per group, and `open` on
@@ -537,11 +537,11 @@ records what each side of the change sees:
 | What | File |
 |---|---|
 | Frame rows, DOF 3/4, held constraints, Free + one length, refusal of a second length | `crates/sketch/src/tests.rs` (beside the pattern tests at 2565-2744), `crates/sketch/tests/analysis_levels.rs` |
-| Redundancy never names the group; held constraints restored on ungroup | `crates/sketch/src/redundancy_tests.rs`, `crates/engine/src/cmd/sketch_redundant_tests.rs` |
+| Redundancy never names the group; held constraints restored on ungroup | `crates/sketch/src/redundancy_tests.rs`, `crates/engine/tests/unit/cmd/sketch_redundant_tests.rs` |
 | Drag one member, the group moves rigidly; cursor fallback component | `crates/sketch/src/least_motion_tests.rs`, `crates/engine/src/cmd/sketch_drag_live_tests.rs` |
 | Commands, refusals, delete/prune, move as a unit, clipboard | `crates/engine/src/cmd/sketch_constraints_tests.rs`, `sketch_pattern_tests.rs` (as the model for the prune tests) |
 | Insert as group | the existing insert tests beside `sketch_import.rs` |
-| A 300-point group solves within the existing budget | `crates/engine/src/cmd/sketch_perf_tests.rs` |
+| A 300-point group solves within the existing budget | `crates/engine/tests/unit/cmd/sketch_perf_tests.rs` |
 | Hostile params (empty lists, unknown ids, an axis as a member, NaN origin) never panic | the existing `hostile_params_never_panic` coverage |
 | Seed: frame ties, rigid pair cluster | `crates/sketch/src/construct_tests.rs`, `decompose_tests.rs` |
 | Edit Group Contents: open, edit, close; curves joining and leaving; a free group; undo and redo; leaving the sketch and opening a design with a group open; refusals | `crates/sketch/src/tests.rs`, `crates/engine/src/cmd/sketch_constraints_tests.rs` |

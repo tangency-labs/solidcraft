@@ -7,7 +7,7 @@
 //! model dropped onto its lowest level, as a small grey mask in a private PNG chunk. Other
 //! readers skip the chunk, and a picture without one simply casts no shadow.
 use crate::Session;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::{Mesh, Vec3Geom};
 use solidcraft_viewport::{Camera, Footprint, Rgb, Scene, SceneLine, SceneMesh, StandardView};
 use std::sync::Arc;
@@ -52,12 +52,26 @@ pub struct Picture {
     pub shadow: Option<Vec<u8>>,
 }
 
+/// The renderer failed while it drew a picture (a graphics driver was reset, say). That says
+/// nothing about the design: the same picture may well be drawn later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawFailed;
+
 /// The design's picture: the shown bodies, or the shown sketches of a design without bodies.
-/// `None` for a design with neither, or one too large to draw.
+/// `None` for a design with neither, or one too large to draw, and where drawing failed.
 pub fn render(s: &Session) -> Option<Picture> {
-    let (scene, camera) = scene(s, SIZE, None)?;
+    try_render(s).ok().flatten()
+}
+
+/// [`render`], with a design that has no picture told from one whose drawing failed.
+///
+/// # Errors
+///
+/// The installed renderer gave an error or panicked.
+pub fn try_render(s: &Session) -> Result<Option<Picture>, DrawFailed> {
+    let Some((scene, camera)) = scene(s, SIZE, None) else { return Ok(None) };
     let shadow = solidcraft_viewport::footprint(&scene, &camera, FOOTPRINT);
-    Some(Picture { rgba: draw(scene, &camera, SIZE)?, shadow })
+    Ok(draw(scene, &camera, SIZE)?.map(|rgba| Picture { rgba, shadow }))
 }
 
 /// The same picture of `meshes` that are not a session's: a file previewed while it loads, from
@@ -71,7 +85,7 @@ pub fn render_meshes(meshes: Vec<SceneMesh>, fits: impl FnOnce(&Scene, &Camera) 
         return None;
     }
     let shadow = solidcraft_viewport::footprint(&scene, &camera, FOOTPRINT);
-    Some(Picture { rgba: draw(scene, &camera, SIZE)?, shadow })
+    Some(Picture { rgba: draw(scene, &camera, SIZE).ok()??, shadow })
 }
 
 /// [`render`] as the PNG a save keeps.
@@ -141,23 +155,37 @@ fn read_grey(bytes: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn exported(s: &Session, bodies: &[String]) -> Option<Vec<u8>> {
     let size = [EXPORT_SIZE; 2];
     let (scene, camera) = scene(s, size, Some(bodies))?;
-    solidcraft_viewport::png(EXPORT_SIZE, EXPORT_SIZE, draw(scene, &camera, size)?)
+    solidcraft_viewport::png(EXPORT_SIZE, EXPORT_SIZE, draw(scene, &camera, size).ok()??)
 }
 
 /// `scene` over transparent pixels, by the renderer the host installed (the GPU), or by the CPU
 /// rasterizer in a process with none (a headless run), so that every save has its picture. A GPU
 /// picture that fails, even by a panic inside wgpu, only leaves the save
-/// without its picture (#24983).
-fn draw(mut scene: Scene, camera: &Camera, [width, height]: [usize; 2]) -> Option<Vec<u8>> {
-    let rgba = match crate::capture::installed() {
+/// without its picture (#24983). `None` where nothing shows in it.
+fn draw(scene: Scene, camera: &Camera, size: [usize; 2]) -> Result<Option<Vec<u8>>, DrawFailed> {
+    draw_with(crate::capture::installed().as_deref(), scene, camera, size)
+}
+
+/// [`draw`] with `renderer` instead of the installed one.
+fn draw_with(
+    renderer: Option<&crate::capture::Renderer>,
+    mut scene: Scene,
+    camera: &Camera,
+    [width, height]: [usize; 2],
+) -> Result<Option<Vec<u8>>, DrawFailed> {
+    // Not supersampled: every save draws one, and saving must not take longer for it. The GPU
+    // still multisamples it as every picture.
+    scene.supersample = Some(1);
+    let rgba = match renderer {
         Some(renderer) => {
-            let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-            let picture = || crate::capture::rgba_transparent_with(Some(&*renderer), &mut scene, camera, w, h);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(picture)).ok()?.ok()?.rgba
+            let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else { return Ok(None) };
+            let picture = || crate::capture::rgba_transparent_with(Some(renderer), &mut scene, camera, w, h);
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(picture));
+            drawn.ok().and_then(Result::ok).ok_or(DrawFailed)?.rgba
         }
         None => solidcraft_viewport::render_transparent(&scene, camera, width, height).rgba,
     };
-    rgba.iter().skip(3).step_by(4).any(|alpha| *alpha != 0).then_some(rgba)
+    Ok(rgba.iter().skip(3).step_by(4).any(|alpha| *alpha != 0).then_some(rgba))
 }
 
 /// What the picture shows and the camera that frames it. `exported` names the bodies a mesh
@@ -181,15 +209,16 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
     if bodies.len() > MAX_BODIES {
         return None;
     }
-    let mut scene = Scene::default();
+    // A picture of the design shows it as the view does; one of an export, as it is exported.
+    let bodies: Vec<_> = bodies.into_iter().map(|b| (b, if exported.is_some() { 1.0 } else { s.display_opacity(&b.name) as f32 })).collect();
     let began = Instant::now();
+    warm_meshes(&bodies, began);
+    let mut scene = Scene::default();
     let mut triangles = 0usize;
-    for body in bodies {
+    for (body, shown) in bodies {
         if began.elapsed() > MESHING {
             return None;
         }
-        // A picture of the design shows it as the view does; one of an export, as it is exported.
-        let shown = if exported.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
         if shown <= 0.0 {
             continue;
         }
@@ -242,9 +271,30 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
     Some((scene, camera))
 }
 
+/// Mesh the shown `bodies` that have no mesh yet on all cores, before [`scene`] takes them one
+/// by one: a design opened or put together without being drawn (an assembly file a STEP split
+/// writes) has none, and meshing its parts one after another held up its save (#29801). Each
+/// body's mesh is the one [`scene`] would make, kept as it keeps it, so the picture is the same.
+/// No body is started once meshing has run past [`MESHING`] or the meshes made hold more than
+/// [`MAX_TRIANGLES`]: [`scene`] gives the picture up then anyway.
+fn warm_meshes(bodies: &[(&solidcraft_doc::ModelBody, f32)], began: Instant) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cold: Vec<_> = bodies.iter().filter(|(body, shown)| *shown > 0.0 && !body.mesh_in_place_made()).map(|(body, _)| *body).collect();
+    // One body is meshed as soon here as on a thread started for it.
+    if cold.len() < 2 {
+        return;
+    }
+    let triangles = AtomicUsize::new(0);
+    solidcraft_kernel::for_each_on_threads(&cold, 16, |body| {
+        if began.elapsed() <= MESHING && triangles.load(Ordering::Relaxed) <= MAX_TRIANGLES {
+            triangles.fetch_add(body.mesh_in_place().0.triangle_count(), Ordering::Relaxed);
+        }
+    });
+}
+
 /// The shown sketches' curves, for a design with no body to show.
 fn sketch_lines(s: &Session) -> Option<Vec<SceneLine>> {
-    let guides = crate::view::Guides { grid: false, axes: false };
+    let guides = crate::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: crate::view::GridLadder::DEFAULT };
     let mut lines = crate::view::scene_with_guides(s, &Camera::default(), &[], guides).ok()?.lines;
     for line in &mut lines {
         line.width = SKETCH_WIDTH;
@@ -309,6 +359,27 @@ mod tests {
             }
         }
         b
+    }
+
+    /// (#36829 review) A renderer that gives an error, or panics, is told from a picture with nothing in it: only
+    /// the second says that the design has none.
+    #[test]
+    fn a_failed_renderer_is_not_an_empty_picture() {
+        use crate::capture::{Picture as Drawn, Renderer};
+        let by = |renderer: &Renderer| {
+            let (scene, camera) = scene(&boxed(10, 20, 30), [4, 2], None).unwrap();
+            draw_with(Some(renderer), scene, &camera, [4, 2])
+        };
+        let error: &Renderer = &|_, _, _, _| Err("the device was lost".into());
+        let panic: &Renderer = &|_, _, _, _| panic!("inside the driver");
+        assert_eq!((by(error), by(panic)), (Err(DrawFailed), Err(DrawFailed)));
+        // Black over black and white over white: nothing is drawn.
+        let empty: &Renderer = &|scene, _, w, h| {
+            let backdrop = scene.background.map_or(0, |(top, _)| top.0);
+            let pixel = [backdrop, backdrop, backdrop, 255];
+            Ok(Drawn { rgba: pixel.repeat((w * h) as usize), renderer: "test" })
+        };
+        assert_eq!(by(empty), Ok(None));
     }
 
     #[test]
@@ -396,6 +467,45 @@ mod tests {
     }
 
     /// #9449: a selected-body export pictures only those bodies.
+    /// Bodies no view has drawn are meshed for the picture on all cores, and the picture is the
+    /// one drawn from bodies meshed one by one (#29801). A hidden body is not meshed for it.
+    #[test]
+    fn a_picture_meshes_its_bodies_at_once_and_draws_what_one_by_one_would() {
+        let design = || {
+            let mut session = Session::default();
+            for (i, size) in [8, 12, 20, 30].into_iter().enumerate() {
+                let corner = [i as f64 * 40.0, 0.0, 0.0];
+                session.execute("solid.box", &json!({"length":size,"width":size,"height":size,"corner":corner,"body_name":format!("B{i}")})).unwrap();
+            }
+            session.execute("solid.cylinder", &json!({"radius":6,"height":50,"body_name":"Hidden"})).unwrap();
+            session.execute("browser.visibility", &json!({"items":["Hidden"],"visible":false})).unwrap();
+            session
+        };
+        let made = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), b.mesh_in_place_made())).collect::<Vec<_>>();
+
+        let one_by_one = design();
+        for body in &one_by_one.world_state().unwrap().bodies {
+            if body.name != "Hidden" {
+                body.mesh_in_place();
+            }
+        }
+        let at_once = design();
+        assert!(made(&at_once).iter().all(|(_, made)| !made), "nothing is meshed before the picture");
+        assert_eq!(draw_cpu(&at_once), draw_cpu(&one_by_one));
+        for (name, made) in made(&at_once) {
+            assert_eq!(made, name != "Hidden", "{name}");
+        }
+
+        // Warming alone makes the shown bodies' meshes, and those of no body shown at 0.
+        let warmed = design();
+        let world = warmed.world_state().unwrap();
+        let bodies: Vec<_> = world.bodies.iter().map(|b| (b, if b.name == "B0" { 0.0 } else { 1.0 })).collect();
+        warm_meshes(&bodies, Instant::now());
+        for (body, shown) in bodies {
+            assert_eq!(body.mesh_in_place_made(), shown > 0.0, "{}", body.name);
+        }
+    }
+
     #[test]
     fn an_export_thumbnail_shows_only_the_exported_bodies() {
         let mut session = Session::default();

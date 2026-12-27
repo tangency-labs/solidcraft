@@ -295,12 +295,13 @@ struct Found {
 
 /// What a trim cuts to: a side of a member, a plane, a point or a line (its point and unit
 /// direction), or a body a member's end is coped to.
+#[allow(clippy::large_enum_variant)] // Cope holds a whole body; a trim reads a few tools once per rebuild
 enum Tool {
     Member { at: Found, side: Option<Side> },
     Plane(Plane),
     Point(Vec3),
     Line(Vec3, Vec3),
-    Cope(Cope),
+    Cope(Box<Cope>),
 }
 
 /// A body an end is coped to: cut by the surface of its face `face` (extended), or, with no
@@ -333,6 +334,9 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     if !(0.0..=frame::MAX_TRIM_GAP).contains(&gap) {
         return Err(DocError::Invalid(format!("the gap must be 0…{} mm", frame::MAX_TRIM_GAP)));
     }
+    // Copes (to a body or a face's surface) move their target by the gap only when the trim
+    // offsets at all: the one test a saved trim's offset family is required by.
+    let offset_by = frame::trim_offsets(to, gap).then_some(gap);
     // Each member feature laid out once.
     let mut layouts: BTreeMap<u64, Layout> = BTreeMap::new();
     // Points and lines are found as a Frame Member's pairs find theirs: in this feature's frame.
@@ -368,14 +372,19 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ctx = ctx.as_ref().ok_or_else(|| DocError::Invalid("trim reference state".into()))?;
                     let (b, face) = crate::construct::face_pick(ctx.st, &surface.0)
                         .map_err(|e| DocError::Invalid(format!("the face to trim to is gone ({e})")))?;
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: Some(face), source: b.name.clone(), name: format!("the face of `{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope {
+                        body: b.body.clone(),
+                        face: Some(face),
+                        source: b.name.clone(),
+                        name: format!("the face of `{}`", b.name),
+                    })))
                 }
                 TrimTarget::Body { body } => {
                     let b = st.body(&body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", body.0)))?;
                     if b.body.is_mesh() {
                         return Err(DocError::Invalid(format!("not supported yet: trimming to the mesh body `{}`", b.name)));
                     }
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) })))
                 }
             })
             .collect::<Result<Vec<_>>>()?
@@ -383,12 +392,12 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     let mut seen = HashSet::new();
     for r in members {
         if !seen.insert(r) {
-            return Err(DocError::Invalid(format!("member `{}` of {} is listed twice", r.line, r.feature)));
+            return Err(DocError::Invalid(format!("member `{}` of {} is listed twice", r.line, doc.feature_label(r.feature.0))));
         }
         let m = find(doc, vals, f, st, &mut layouts, r)?;
         let rec = st.frame_members.get(m.record).cloned().ok_or_else(|| DocError::Invalid("member record".into()))?;
         let lay = layouts.get(&m.feature).ok_or_else(|| DocError::Invalid("member layout".into()))?;
-        let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, r.feature)))?;
+        let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, doc.feature_label(r.feature.0))))?;
         let current = current_ends(st, &rec, laid);
         // Its own ends are checked before its targets, as they always were.
         laid.axis(&current)?;
@@ -466,7 +475,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
             }
         }
-        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c) } else { None }).collect();
+        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c.as_ref()) } else { None }).collect();
         // Each coped end is run on past its target, then cut there ([`cope`]). The record keeps the
         // ends as they were before: a coped end is no plane.
         let before = ends;
@@ -516,7 +525,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             body
         };
         for (c, run) in &runs {
-            body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
+            body = cope(body, c, offset_by, run.cut.normal, run.keep, run.past, &m.name)?;
         }
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
@@ -542,12 +551,13 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 /// `member` coped to `c`: cut by its face's surface (extended), or by the whole body (a solid cut
 /// out, a surface body cutting it), keeping the piece that holds `keep`. Refused when the target
 /// does not cut across the member (the piece kept still holds `past`, in the run-on material past
-/// the target) or leaves nothing at `keep`.
-fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
+/// the target) or leaves nothing at `keep`. `offset_by` is the weld gap when the trim offsets its
+/// targets ([`frame::trim_offsets`]), `None` otherwise.
+fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
     let across = || DocError::Invalid(format!("{} doesn't cut across `{name}`: it must reach across the member's whole section", c.name));
     // With a gap, the target moved `gap` towards the member: a face's or a surface body's offset
     // sheet on the side of the piece kept, a solid grown all round.
-    let offset = || -> Result<(Body, Option<usize>)> {
+    let offset = |gap: f64| -> Result<(Body, Option<usize>)> {
         if c.face.is_none() && !c.body.is_surface() {
             return Ok((kernel::offset_tool(&c.body, None, gap, None)?, None));
         }
@@ -569,8 +579,8 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
     // More solids cut from the member with the target (a solid's fallback below).
     let mut also = Vec::new();
     let grown;
-    let (body, face) = if gap > 0.0 {
-        let offset = match offset() {
+    let (body, face) = if let Some(gap) = offset_by {
+        let offset = match offset(gap) {
             Ok(g) => Some(g),
             // A solid that can't be grown (a channel's root rounds) is cut again by copies of
             // itself moved out off its flat faces and the corners between them
@@ -606,8 +616,18 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
             (member, pieces)
         }
         None if body.is_surface() => {
-            let pieces = kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0)?.ok_or_else(across)?;
-            (member, pieces)
+            // Offset across a sharp corner, a surface body's faces move apart into two separate sheets that the
+            // kernel's split refuses (#35163): the target moved back along the member cuts instead, when that
+            // gives the gap. The kernel gives no typed error to tell this refusal from another, so otherwise
+            // the first error is the one returned.
+            let split = match kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0) {
+                Err(first) => match offset_by {
+                    Some(gap) if c.face.is_none() => Some(split_moved_back(&member.body, &c.body, out, keep, gap).ok_or(first)?),
+                    _ => return Err(first.into()),
+                },
+                Ok(split) => split,
+            };
+            (member, split.ok_or_else(across)?)
         }
         None => {
             let mut left = member;
@@ -637,6 +657,38 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
         }
     }
     Err(DocError::Invalid(format!("coping to {} leaves nothing of `{name}` near its other end", c.name)))
+}
+
+/// `member` split by the flat-faced sheet `target` moved back along `out` far enough that a face the
+/// member is cut by stands `gap` off it: `gap / |cos a|`, `a` between `out` and the face's normal. None
+/// unless every face the piece holding `keep` is cut by gets exactly the gap that way.
+fn split_moved_back(member: &Body, target: &Body, out: Vec3, keep: Vec3, gap: f64) -> Option<Vec<Body>> {
+    let planes = (0..target.face_count()).map(|f| target.planar_face(f)).collect::<Option<Vec<_>>>()?;
+    let cosine = |n: Vec3| kernel::direction_cosine(n.into(), out.into()).map_or(0.0, f64::abs);
+    let mut cosines: Vec<f64> = planes.iter().map(|p| cosine(p.normal())).filter(|c| *c > 0.1).collect();
+    cosines.sort_by(|a, b| b.total_cmp(a));
+    cosines.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    cosines.into_iter().find_map(|cos| {
+        let back = out * (-gap / cos);
+        let moved = kernel::transform(target, back, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).ok()?;
+        let pieces = kernel::split_body_by_sheet_where_it_cuts(member, &moved, 0).ok()??;
+        let kept = pieces.iter().find(|p| p.classify_point(keep).is_ok_and(|c| c == kernel::PointClass::Inside))?;
+        let mut cut = false;
+        for face in (0..kept.face_count()).filter_map(|f| kept.planar_face(f)) {
+            for p in &planes {
+                let n = p.normal();
+                if cad_geom::affine::directions_parallel(face.normal().into(), n.into(), 1e-6)
+                    && kernel::affine::distance_along((p.origin + back).into(), n.into(), face.origin.into()).abs() < 1e-4
+                {
+                    if (gap / cos * cosine(n) - gap).abs() > 1e-4 {
+                        return None;
+                    }
+                    cut = true;
+                }
+            }
+        }
+        cut.then_some(pieces)
+    })
 }
 
 /// A plane a member is trimmed to, where it is now: a body face's plane follows the face, as a
@@ -674,25 +726,27 @@ fn find(
     layouts: &mut BTreeMap<u64, Layout>,
     r: &TrimMemberRef,
 ) -> Result<Found> {
-    let mf = doc.find_feature(&r.feature).ok_or_else(|| DocError::Unknown(format!("feature `{}`", r.feature)))?;
+    // Named as the design knows it (#28953): a deleted member feature by the name it had.
+    let label = doc.feature_label(r.feature.0);
+    let mf = doc.feature(r.feature.0).ok_or_else(|| DocError::Unknown(format!("feature `{label}`")))?;
     if !matches!(mf.kind, FeatureKind::FrameMember { .. }) {
-        return Err(DocError::Invalid(format!("`{}` is not a frame member feature", r.feature)));
+        return Err(DocError::Invalid(format!("`{label}` is not a frame member feature")));
     }
     if mf.component != f.component {
-        return Err(DocError::Invalid(format!("not supported yet: trimming members of another component (`{}`)", r.feature)));
+        return Err(DocError::Invalid(format!("not supported yet: trimming members of another component (`{label}`)")));
     }
     let record = st
         .frame_members
         .iter()
         .position(|m| m.feature == mf.id && m.line == r.line)
-        .ok_or_else(|| DocError::Unknown(format!("member on line `{}` of `{}` (it must come earlier in the timeline)", r.line, r.feature)))?;
+        .ok_or_else(|| DocError::Unknown(format!("member on line `{}` of `{label}` (it must come earlier in the timeline)", r.line)))?;
     let rec = st.frame_members.get(record).ok_or_else(|| DocError::Invalid("member record".into()))?;
     {
         // A later feature may have removed the member's body and given its name to another.
         let body = st
             .body(&rec.body)
             .filter(|b| b.feature == rec.feature)
-            .ok_or_else(|| DocError::Unknown(format!("body `{}` (member on line `{}` of `{}`)", rec.body, r.line, r.feature)))?;
+            .ok_or_else(|| DocError::Unknown(format!("body `{}` (member on line `{}` of `{label}`)", rec.body, r.line)))?;
         if body.component != mf.component || body.transferred || !rec.is_unchanged(&body.body) {
             return Err(DocError::Invalid(format!("`{}` was changed after it was made: trim it before the features that change it", rec.body)));
         }

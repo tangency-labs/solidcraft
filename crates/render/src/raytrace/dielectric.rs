@@ -2,8 +2,8 @@
 //! Air is 1.0. Distances and absorption coefficients use millimetres.
 use super::{Bounds, Result, TraceError, Triangle, unit};
 use crate::{ProductScene, job::DielectricOptions};
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 
 pub const MAX_OVERRIDES: usize = 8;
 pub const MAX_BOUNDARIES: u8 = 8;

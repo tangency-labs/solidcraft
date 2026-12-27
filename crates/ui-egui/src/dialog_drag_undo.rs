@@ -4,8 +4,12 @@
 //! open dialog, not the design. So Ctrl+Z takes back the last drag or pick first, the way it takes
 //! back a spline's last point; with none left to take back it undoes the design as before.
 //!
-//! Only drags and picks made one after another go back: typing, or a click that drags no handle
-//! and picks nothing, forgets them, so Undo never throws away a value typed or chosen after them.
+//! Only drags and picks made one after another go back: typing, or a click that drags no handle,
+//! picks nothing and counts no component whole (As-Built, Rigid Group), forgets them, so Undo never
+//! throws away a value typed or chosen after them. While Align keeps matches (Cumulative snap,
+//! #37728), or a step goes back or on to one, nothing forgets: each of its buttons is a step of its
+//! own, and the dialog shows no other value a step back could throw away, so Undo reaches the design
+//! only after the last match.
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -28,8 +32,13 @@ struct Values {
     /// Profiles picked by hand: an edited Extrude on all of a sketch's profiles keeps "all" until
     /// they are, so taking that pick back takes this back too.
     profile_selection_changed: bool,
+    /// The sketches whose profiles were picked by hand: a feature's default pick of any other
+    /// sketch is kept, so taking a pick back takes this back too (#33362).
+    profiles_picked_in: std::collections::BTreeSet<u64>,
     /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
     auto: Option<crate::dialogs::Auto>,
+    /// Align's Cumulative snap: the matches kept so far, and the pending pair's flip and axis.
+    align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
 }
 
 impl Values {
@@ -42,7 +51,9 @@ impl Values {
             picked_edges: d.picked_edges.clone(),
             chain_applied: d.chain_applied,
             profile_selection_changed: d.profile_selection_changed,
+            profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
+            align_matches: d.align_matches.clone(),
         }
     }
 
@@ -56,7 +67,9 @@ impl Values {
             picked_edges: std::mem::replace(&mut d.picked_edges, self.picked_edges),
             chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
+            profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
+            align_matches: std::mem::replace(&mut d.align_matches, self.align_matches),
         }
     }
 }
@@ -90,7 +103,8 @@ impl DragUndo {
     }
 
     /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
-    /// History, or a box): the click it ends goes back with Undo.
+    /// History, or a box), or a Browser row starts or stops counting a component whole: the click
+    /// it ends goes back with Undo.
     pub(crate) fn picked(&mut self) {
         self.picked = true;
     }
@@ -104,19 +118,39 @@ impl DragUndo {
     }
 }
 
-/// Decide what the last click without a handle drag was: one that picked something goes back with
-/// Undo; one that picked nothing (a choice in the dialog, a click on empty space) forgets the drags
-/// and picks. A pick outside any click forgets them too, as the values before it are not known.
+/// Align keeps matches, or did before Clear matches, Undo last match or an Undo: what else is
+/// clicked or pressed does not forget the steps to them.
+fn keeps_matches(d: &Dialog) -> bool {
+    let Some(now) = d.align_matches.as_deref() else { return false };
+    let steps = d.drag_undo.undo.iter().chain(&d.drag_undo.redo);
+    !now.is_empty() || steps.filter_map(|step| step.align_matches.as_deref()).any(|matches| !matches.is_empty())
+}
+
+/// Decide what the last click without a handle drag was: one that picked something, or changed
+/// which components count whole, goes back with Undo; one that did neither (a choice in the dialog,
+/// a click on empty space) forgets the drags and picks. A pick outside any click forgets them too, as the values before it are not known.
 fn settle(d: &mut Dialog) {
+    let held = keeps_matches(d);
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            if before.inputs != d.inputs || before.auto != d.auto {
+            // A pick of the profiles a form already had changes only which sketches were picked in.
+            if before.inputs != d.inputs
+                || before.auto != d.auto
+                || before.profiles_picked_in != d.profiles_picked_in
+                || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
+            {
+                track.keep(before);
+            }
+        }
+        // A pick taken out in the dialog goes back too; a click on empty space changed nothing.
+        Some(before) if held => {
+            if before.inputs != d.inputs {
                 track.keep(before);
             }
         }
         Some(_) => track.forget(),
-        None if track.picked && track.pressed.is_none() => track.forget(),
+        None if track.picked && track.pressed.is_none() && !held => track.forget(),
         None => {}
     }
 }
@@ -132,7 +166,7 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
                 || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
         })
     });
-    if typed {
+    if typed && !keeps_matches(d) {
         d.drag_undo.forget();
     }
     settle(d);
@@ -164,12 +198,30 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
 pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json::Value>) {
     let mut values = Values::of(d);
     values.extra = before;
+    keep_now(d, values);
+}
+
+/// One of the dialog's own buttons is about to change it at once (Align's Keep match, Flip match,
+/// Undo last match, Clear matches, #37728): that goes back with Undo as a pick does.
+pub(crate) fn before_change(d: &mut Dialog) {
+    let values = Values::of(d);
+    keep_now(d, values);
+}
+
+fn keep_now(d: &mut Dialog, before: Values) {
     let track = &mut d.drag_undo;
     track.pressed = None;
     track.dragged = false;
     track.clicked = None;
     track.picked = false;
-    track.keep(values);
+    track.keep(before);
+}
+
+/// The last drag went back by itself (a loft handle dropped where the loft is refused, #16528):
+/// the dialog is as it was before it, so its Undo step goes too, and Undo takes back the drag
+/// before it.
+pub(crate) fn taken_back(d: &mut Dialog) {
+    d.drag_undo.undo.pop();
 }
 
 /// Undo's or Redo's key, pressed while a dialog is open and the keyboard is free or in that

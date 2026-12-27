@@ -26,7 +26,7 @@
   "ja": {
     "ui.drawing_panel.assembled": "組み立て状態",
     "ui.drawing_panel.exploded": "分解図",
-    "ui.drawing_panel.exploded_missing": "見つからない分解図",
+    "ui.drawing_panel.exploded_missing": "分解図が見つかりません",
     "ui.drawing_panel.same_as_parent": "親ビューと同じ"
   },
   "ko": {

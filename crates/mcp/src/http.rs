@@ -146,7 +146,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Headless, Server};
+    use crate::Server;
 
     struct HttpResponse {
         status: u16,
@@ -227,6 +227,7 @@ mod tests {
 
     #[test]
     fn two_http_clients_share_one_warm_headless_design_and_delete_is_isolated() {
+        solidcraft_engine_app::install();
         let (token, source) = resolve_token(None, None).unwrap();
         assert_eq!(source, TokenSource::Generated);
         assert_eq!(token.len(), 64);
@@ -236,7 +237,7 @@ mod tests {
         let config = HttpConfig::new(token.clone());
         let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
         let server_thread = std::thread::spawn(move || {
-            let mut server = Server::new(Box::new(Headless::default()));
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
             server.serve_http_listener(listener, config)
         });
 
@@ -283,13 +284,14 @@ mod tests {
 
     #[test]
     fn concurrent_clients_mutating_shared_headless_session_serialize_cleanly() {
+        solidcraft_engine_app::install();
         let token = "concurrent-headless-token-0123456789";
         let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let addr = listener.local_addr().unwrap();
         let config = HttpConfig::new(token);
         let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
         let server_thread = std::thread::spawn(move || {
-            let mut server = Server::new(Box::new(Headless::default()));
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
             server.serve_http_listener(listener, config)
         });
 

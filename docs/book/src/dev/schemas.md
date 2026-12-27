@@ -13,7 +13,7 @@ command's exact parameters instead of guessing from prose.
 
 ## When the check fails
 
-The tests in `crates/engine/src/schema/coverage_tests.rs` say what to do. A command without
+The tests in `crates/engine/tests/unit/schema/coverage_tests.rs` say what to do. A command without
 schemas is only a warning for now (the test prints the list); it will become required once the
 PR backlog is down, so give new commands both schemas now. Set `SOLIDCRAFT_SCHEMA_RULE_STRICT=1`
 to make the missing-schema check fail today.
@@ -169,6 +169,10 @@ pub struct WedgeMeasureResult {
 - Warn mode adds `param_warnings` to a successful reply that is a JSON object, so an object
   reply type keeps that field. A reply that isn't an object (a list) is returned unchanged and
   has no such field.
+- The session adds `created` (the ids a command added to its sketch) to the reply of every
+  `sketch.*` command that works in a sketch. `engine.describe` adds it to such a command's
+  published output schema too (`published_output_schema`), so a sketch command's reply type
+  needs no field for it; one that has the field keeps its own description.
 
 ### 5. Register them
 

@@ -4,8 +4,9 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -47,7 +48,7 @@ fn hinge(s: &Session) -> f64 {
 #[test]
 fn a_door_swings_until_it_meets_the_block() {
     let mut s = door();
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let expected =
         [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
     let before = s.doc.clone();
@@ -61,11 +62,14 @@ fn a_door_swings_until_it_meets_the_block() {
     assert!(names.contains(&Some("Door:1")) && names.contains(&Some("Block:1")), "{by}");
     let touch = Vec3::new(num(&by["at"][0]), num(&by["at"][1]), num(&by["at"][2]));
     assert!((touch.x - 80.0).abs() < 0.05 && (touch.y - 30.0).abs() < 0.05 && (0.0..=50.0).contains(&touch.z), "{touch:?}");
-    // Flat faces: the gaps are the boxes' own.
-    assert_eq!((r["gap_method"].as_str(), num(&r["gap_tolerance_mm"])), (Some("mesh"), 0.0));
+    assert_eq!(r["gap_method"], "brep");
+    // The reported error must bound the measured gap at the starting pose.
+    let accuracy = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..=0.0012).contains(&accuracy), "{r}");
     let samples = r["samples"].as_array().cloned().unwrap_or_default();
     assert!(samples.len() > 2, "{r}");
-    assert!((num(&samples[0]["min_gap_mm"]) - 26.0).abs() < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
+    let start_error = (num(&samples[0]["min_gap_mm"]) - 26.0).abs();
+    assert!(start_error <= accuracy && start_error < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
     for w in samples.windows(2) {
         assert!(num(&w[1]["min_gap_mm"]) < num(&w[0]["min_gap_mm"]) && num(&w[1]["value"]) > num(&w[0]["value"]), "{w:?}");
     }
@@ -118,6 +122,52 @@ fn parts_touching_at_the_start_stop_it_only_passing_into_each_other() {
     assert!(num(&r["stopped_at"]).abs() < 0.01, "{r}");
 }
 
+fn a_slider_touching_its_wall() -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Wall", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    block(&mut s, "Slide", [100.0, 20.0, 20.0], [100.0, 100.0, 100.0]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"}));
+    s
+}
+
+/// How near two faces of the slider's 100 mm boxes count as touching: a millionth of their
+/// diagonal.
+const SLIDE_TOUCH: f64 = 100.0 * 1.732_050_807_568_877_2 * 1e-6;
+/// How far into the wall the slide can stop. A pose is kept clear only while the lower end of its
+/// depth bracket is within the start's upper end (a touch) and the margin (a touch), and the bracket
+/// is at most an eighth of the tolerance (a touch) wide; the exact intersection may count a layer that
+/// thin as touching.
+const SLIDE_STOP: f64 = 2.125 * SLIDE_TOUCH;
+
+#[test]
+fn a_midpoint_the_depth_bracket_leaves_open_is_decided_by_shared_volume() {
+    let mut s = a_slider_touching_its_wall();
+    // At the flush start the depth bracket is [0, touch]. The two boxes'
+    // depth equals their x overlap. At 3 * touch it definitely grew by more
+    // than touch. Between touch and twice it the bracket does not decide, and
+    // the boxes' shared volume does: the stop is where they meet, within `SLIDE_STOP`.
+    // A `refine` of 1e-6 is below the drive's placement noise, so the bracket of the
+    // last steps is reported as `bisections`, as on main.
+    let params = |refine| json!({"joint": "Rail", "from": 0, "to": -3.0 * SLIDE_TOUCH, "step": 0.001, "refine": refine});
+    let coarse = run(&mut s, "joint.sweep", params(0.001));
+    assert!(by_parts(&coarse["stopped_by"], "Wall:1", "Slide:1"), "{coarse}");
+
+    let fine = run(&mut s, "joint.sweep", params(1e-6));
+    assert!(by_parts(&fine["stopped_by"], "Wall:1", "Slide:1"), "{fine}");
+    let at = num(&fine["stopped_at"]);
+    assert!((-SLIDE_STOP..=0.0).contains(&at), "{fine}");
+}
+
+#[test]
+fn find_limits_stops_a_slider_at_the_wall_it_touches() {
+    let mut s = a_slider_touching_its_wall();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10, "refine": 1e-6}));
+    let (min, _, min_by, _) = limits(&r);
+    assert!(by_parts(&min_by, "Wall:1", "Slide:1"), "{r}");
+    assert!((-SLIDE_STOP..=0.0).contains(&min), "{r}");
+}
+
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to
 /// the limit needs, so a thin plate just inside the limit is met, not stepped over.
 #[test]
@@ -132,7 +182,7 @@ fn a_thin_part_just_inside_a_limit_is_met() {
     );
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -30, "max": 10}));
     // The door's face through the hinge meets the plate's far upper corner (80.5, -26).
-    let expected = (-26.0f64).atan2(80.5).to_degrees();
+    let expected = (-26.0f64).det_atan2(80.5).to_degrees();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": -1800}));
     let by = &r["stopped_by"];
     assert!(by.is_object() && [&by["a"], &by["b"]].contains(&&json!("Plate:1")), "the plate stops it, not the limit: {r}");
@@ -166,6 +216,9 @@ fn a_sweep_refuses_what_it_cannot_do() {
         json!({"joint": "Hinge", "from": "nan", "to": 90}),
         json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"]}),
         json!({"joint": "Hinge", "from": 0, "to": 90, "against": ["Block"]}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "against": "*"}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": [], "against": "*"}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": ["*", "Block"]}),
     ] {
         assert!(s.execute("joint.sweep", &p).is_err(), "{p}");
     }
@@ -212,7 +265,7 @@ fn a_sweep_out_of_time_stops_at_the_last_value_checked_clear() {
 fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
     let mut s = door();
     block(&mut s, "Post", [20.0, 60.0, 0.0], [10.0, 10.0, 50.0]);
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let expected =
         [(20.0, 60.0), (30.0, 60.0), (20.0, 70.0), (30.0, 70.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
     let all = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90}));
@@ -234,11 +287,223 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
     }
 }
 
+/// Checking the door and block against the rest skips their mutual collision. Only the
+/// root post and the other placed part are on the far side of the check (#32653).
+#[test]
+fn sweep_against_the_rest_checks_only_cross_pairs() {
+    let mut s = door();
+    block(&mut s, "Far", [200.0, 0.0, 0.0], [1.0; 3]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [20, 60, 0], "body_name": "Post"}));
+    let sweep = |against: Value| json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"], "against": against});
+    let listed = run(&mut s, "joint.sweep", sweep(json!(["Far", "root"])));
+    assert_eq!(num(&listed["pairs"]), 4.0, "{listed}");
+    for against in [json!("*"), json!(["*"])] {
+        let rest = run(&mut s, "joint.sweep", sweep(against));
+        assert_eq!(rest["pairs"], listed["pairs"]);
+        assert_eq!(rest["stopped_by"], listed["stopped_by"]);
+        assert_eq!(rest["stopped_at"], listed["stopped_at"]);
+    }
+    let find = |against: Value| json!({"joint": "Hinge", "occurrences": ["Door", "Block"], "against": against});
+    let manual = run(&mut s, "joint.find_limits", find(json!(["Far", "root"])));
+    let automatic = run(&mut s, "joint.find_limits", find(json!("*")));
+    assert_eq!(limits(&manual), limits(&automatic));
+}
+
+/// Two stops in one component: excluding the first by body must still stop the door at
+/// the second. Excluding the entire occurrence would miss that collision (#32653).
+#[test]
+fn sweep_excludes_just_the_named_bodies() {
+    let mut s = door();
+    let names: Vec<_> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [20, 60, 0], "body_name": "Post", "operation": "new"}));
+    let sweep = |excluded: Value| json!({"joint": "Hinge", "from": 0, "to": 90, "exclude_pairs": [excluded]});
+    for pair in [json!([names[0], names[1]]), json!([names[1], "Door:1"])] {
+        let r = run(&mut s, "joint.sweep", sweep(pair));
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        let expected = (60.0_f64.det_atan2(30.0) - (4.0 / 60.0_f64.det_hypot(30.0)).det_asin()).to_degrees();
+        assert!((num(&r["stopped_at"]) - expected).abs() < 0.01, "{r}");
+    }
+}
+
+/// A placed body name leaves out only that copy. The door meets the original stop
+/// first, then its copy further along the swing.
+#[test]
+fn sweep_excludes_one_placement_of_a_body() {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Block", "translate": [-40, 30, 0]}))["occurrence"].as_u64().unwrap();
+    let state = s.model.state();
+    let block = &state.bodies[1];
+    let placed = s.doc.world_body_name(&state, &block.name, s.doc.model_body_component(block), &[copy]);
+    for (name, hit) in [(&block.name, "Block:2"), (&placed, "Block:1")] {
+        let args = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": "*", "exclude_pairs": [["Door", name]]});
+        let r = run(&mut s, "joint.sweep", args);
+        assert_eq!(num(&r["pairs"]), 1.0, "{r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", hit), "{r}");
+    }
+}
+
+/// The door, and a second body in the block's component, a stub met first: its corner (45, 8)
+/// at about 5°, the block's own body at about 18°.
+fn door_with_stub() -> Session {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 4, "height": 50, "corner": [40, 8, 0], "body_name": "Stub"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// A pair of bodies declared intended, for the session (`inspect.interference`'s `exclude_pairs`
+/// with a reason) or saved in the design (`assembly.intended_contact.add`), never stops a sweep
+/// or a limit search and is listed under `intended` with its reason. Only those two bodies are
+/// left out: the block's other body, in the same occurrence, still stops the door (#32248).
+#[test]
+fn a_pair_declared_intended_does_not_stop_a_sweep() {
+    let mut s = door_with_stub();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
+    let block_at =
+        [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
+    let sweep = json!({"joint": "Hinge", "from": 0, "to": 90});
+    // A sweep names the parts (occurrences) that meet: the stub is the block's.
+    let all = run(&mut s, "joint.sweep", sweep.clone());
+    assert!(by_parts(&all["stopped_by"], "Door:1", "Block:1") && num(&all["stopped_at"]) < 10.0, "the stub is met first: {all}");
+    assert!(all.get("intended").is_none(), "nothing declared: {all}");
+    let stopped_by_the_block = |r: &Value, reason: &str| {
+        let at = num(&r["stopped_at"]);
+        assert!((at - block_at).abs() < 0.01 && at <= block_at + 1e-9, "stopped at {at}°, the block is met at {block_at}°: {r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        assert_eq!(r["intended"].as_array().map(Vec::len), Some(1), "{r}");
+        let declared = &r["intended"][0];
+        assert!([&declared["a"], &declared["b"]].contains(&&json!("Stub")) && declared["reason"] == reason, "{r}");
+        // The two parts are still checked against each other: only the two bodies are left out.
+        assert_eq!(num(&r["pairs"]), num(&all["pairs"]), "{r}");
+    };
+    let limits_by_the_block = |s: &mut Session, reason: &str| {
+        let r = run(s, "joint.find_limits", json!({"joint": "Hinge"}));
+        let (_, hi, _, hi_by) = limits(&r);
+        assert!((hi - block_at).abs() < 0.01 && by_parts(&hi_by, "Door:1", "Block:1"), "max {hi}°, the block is met at {block_at}°: {r}");
+        assert_eq!(r["intended"][0]["reason"], reason, "{r}");
+    };
+
+    // Declared for the session by body, as a check of the overlap would.
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Stub", "Door:1", "a latch that springs back"]]}));
+    stopped_by_the_block(&run(&mut s, "joint.sweep", sweep.clone()), "a latch that springs back");
+    limits_by_the_block(&mut s, "a latch that springs back");
+
+    // Saved in the design: another session reads it too.
+    let mut saved = door_with_stub();
+    run(&mut saved, "assembly.intended_contact.add", json!({"a": "Door:1", "b": "Stub", "reason": "a latch"}));
+    stopped_by_the_block(&run(&mut saved, "joint.sweep", sweep.clone()), "a latch");
+    limits_by_the_block(&mut saved, "a latch");
+    run(&mut saved, "assembly.intended_contact.remove", json!({"a": "Door:1", "b": "Stub"}));
+    let r = run(&mut saved, "joint.sweep", sweep);
+    assert!(num(&r["stopped_at"]) < 10.0 && r.get("intended").is_none(), "removed, the stub stops it again: {r}");
+}
+
+/// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
+/// than the 4096 a contact sweep or route check may walk.
+fn place_many_pegs(s: &mut Session) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": "Peg", "grounded": true}));
+    run(s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 500, 0]}));
+    run(s, "component.activate", json!({"component": "root"}));
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 65, "spacing1": 2, "dir2": [0, 1, 0], "count2": 65, "spacing2": 2}),
+    );
+    assert!(s.doc.occurrences.len() > 4096, "{} placements", s.doc.occurrences.len());
+}
+
+/// A sweep of the parts it is given counts only those parts and the way down to them against
+/// its placement budget, not every placement of the design: a design placing a part 4225
+/// times elsewhere refused a sweep of two listed parts (#27045). A sweep of every part still
+/// meets the budget and is refused.
+#[test]
+fn a_sweep_of_listed_parts_is_not_refused_for_the_designs_other_placements() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+    let e = s.execute("joint.sweep", &json!({"joint": "Hinge", "from": 0, "to": 90})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("placement budget"), "{e}");
+}
+
+/// A listed part inside a subassembly that is not listed is still checked: the sweep walks the
+/// way down to it while the design's other placements stay out of its budget (#27045). The stop
+/// sits where the block does, so the door meets it.
+#[test]
+fn a_sweep_finds_a_listed_part_inside_an_unlisted_subassembly() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
+}
+
+/// A nested part named by its path from the top, names or ids with `/` between (as replies spell
+/// it), is the part that name alone gives: `occurrences`, `against` and `exclude_pairs` take it.
+/// A path that is not one, from the top down, is refused with the path itself.
+#[test]
+fn a_sweep_takes_a_nested_part_by_its_path() {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let ids = format!("{}/{}", id_of(&s, "Frame:1"), id_of(&s, "Stop:1"));
+    let by_name = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop:1"]}));
+    assert!(by_parts(&by_name["stopped_by"], "Door:1", "Stop:1"), "{by_name}");
+    // The path the reply gives the stop, spelt with `/`.
+    let by = &by_name["stopped_by"];
+    let side = if by["b"] == "Stop:1" { "b_part" } else { "a_part" };
+    let spelt = by[side]["path"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    assert_eq!(spelt, "Frame:1/Stop:1", "{by_name}");
+    for stop in [json!(spelt), json!(" Frame:1 / Stop:1 "), json!(ids)] {
+        for p in [
+            json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", stop]}),
+            json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": [stop]}),
+        ] {
+            let r = run(&mut s, "joint.sweep", p.clone());
+            assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{p}: {r}");
+            assert_eq!(r["stopped_at"], by_name["stopped_at"], "{p}: {r}");
+        }
+        let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "exclude_pairs": [["Door", "Block"], ["Door", stop]]}));
+        assert!(r["stopped_by"].is_null(), "{stop}: {r}");
+    }
+    for wrong in ["Frame:1/Nope", "Stop:1/Frame:1", "Door:1/Stop:1", "Frame:1/Stop:1/", "/Stop:1"] {
+        let p = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", wrong]});
+        let e = s.execute("joint.sweep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("no occurrence `{wrong}`")), "{wrong}: {e}");
+    }
+    // Stop's one occurrence stands for its first placement: a path through a second Frame is
+    // refused, not taken as the first.
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Frame", "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap_or_default();
+    let second = format!("{copy}/{}", id_of(&s, "Stop:1"));
+    let p = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", second]});
+    let e = s.execute("joint.sweep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("inside another copy"), "{e}");
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Frame:1/Stop:1"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
+}
+
+fn id_of(s: &Session, name: &str) -> u64 {
+    s.doc.occurrences.iter().find(|o| o.name == name).map(|o| o.id).unwrap_or_else(|| panic!("no {name}"))
+}
+
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
 /// stop: then it stops at the last placement checked clear (#5963). The door turns 5000° with a
-/// block well out of its reach in its contact set: far more than 4096 samples.
+/// block well out of its reach in its contact set: far more than 4096 evenly spaced samples, but
+/// the drive checks a position each 10° it turns, about 500, so the test allows it 100.
 #[test]
 fn a_contact_drive_stops_at_its_budget_only_when_asked() {
+    use crate::cmd::motion::contact_sweep::counts;
     let mut s = Session::default();
     block(&mut s, "Door", [0.0, 0.0, 0.0], [100.0, 4.0, 50.0]);
     block(&mut s, "Far", [300.0, 0.0, 0.0], [20.0, 20.0, 50.0]);
@@ -250,10 +515,12 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
     run(&mut s, "contact.create", json!({"occurrences": ["Door", "Far"]}));
     run(&mut s, "contact.enable_sets", json!({}));
     let before = s.doc.clone();
+    counts::checks(Some(100));
     let e = s.execute("joint.drive", &json!({"joint": "Hinge", "value": 5000})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("sampling budget"), "fails by default: {e}");
     assert_eq!(*s.doc, *before);
     let r = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 5000, "stop_at_budget": true}));
+    counts::checks(None);
     let b = &r["stopped_by_budget"];
     let fraction = num(&b["fraction"]);
     assert!(b["budget"] == "samples" && fraction > 0.0 && fraction < 1.0, "{r}");
@@ -261,9 +528,148 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
     assert_eq!(r["moved"], true, "{r}");
 }
 
+/// A 120 x 120 x 20 plate with a 40 mm bore and 48 small holes round it, and a 40 mm hub in the
+/// bore, sliding on it all round, on a revolute joint about Z through `pivot`.
+fn hub_in_plate(pivot: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 40}));
+    for (ring, radius) in [(0, 45.0f64), (1, 53.0)] {
+        for k in 0..24 {
+            let a = (f64::from(k) + 0.5 * f64::from(ring)) * 15f64.to_radians();
+            let (sin, cos) = a.det_sin_cos();
+            let at = [radius * cos, radius * sin, 20.0];
+            run(&mut s, "solid.hole", json!({"position": at, "diameter": 3}));
+        }
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": pivot, "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+    s
+}
+
+/// A hub turning in the bore it slides on stands as it started: a whole turn is swept, the pair
+/// named in `turning_in_place`, instead of the work cap running out within the first part of it on
+/// measuring the two round parts at every sample. Turned about a pivot 5 mm off the bore's axis,
+/// the hub goes into the plate within a few degrees and is stopped.
+#[test]
+fn a_hub_turning_in_its_bore_is_not_measured() {
+    let mut s = hub_in_plate([0.0, 0.0, 0.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    assert!(r["stopped_by"].is_null() && r["stopped_at"].is_null(), "a whole turn: {r}");
+    assert_eq!((&r["budget_exceeded"], &r["budget_ran_out"]), (&json!(false), &Value::Null), "{r}");
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    let turning = r["turning_in_place"].as_array().cloned().unwrap_or_default();
+    assert!(turning.len() == 1 && pair(&turning[0]), "{r}");
+
+    let mut s = hub_in_plate([5.0, 0.0, 0.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((0.0..10.0).contains(&num(&r["stopped_at"])), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+}
+
+/// A half hub (the half y >= 0 of a 40 mm cylinder, 30 tall) in the 40 mm bore of a 120 x 120 x
+/// 20 plate, turning about the bore's axis, with a 10 x 20 x 10 stop joined on the plate over the
+/// bore's other half (x -5..5, y -30..-10). Turning about its own axis still moves what it fills:
+/// the pair is measured, not named in `turning_in_place`, and the hub's flat meets the stop's
+/// inner corner after atan(10 / 5) - 90° = 63.4° either way round. Left out, it would turn
+/// through the stop.
+#[test]
+fn a_half_hub_turning_in_its_bore_is_still_measured() {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 40}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [-5, -30, 20], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 25, "height": 32, "corner": [-25, -25, -1], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((60.0..68.0).contains(&num(&r["stopped_at"])), "{r}");
+}
+
+/// Where the joints have the occurrences, and their values, bit for bit.
+fn pose(s: &Session) -> (Vec<(u64, [[f64; 4]; 4])>, Vec<(u64, Vec<f64>)>) {
+    let placed = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    (placed, s.doc.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect())
+}
+
+/// The four-bar with a stop well clear of its rocker in a contact set with it, contact sets on
+/// or off.
+fn four_bar_with_a_far_stop(contact: bool) -> Session {
+    let (mut s, _, _) = four_bar();
+    stop_at(&mut s, Vec3::new(150.0, 150.0, 0.0));
+    run(&mut s, "contact.create", json!({"occurrences": ["Rocker", "Stop"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+    s
+}
+
+/// A contact drive finds the joints' frames and lays the solve out once for all the positions
+/// it tries, and each position is placed as a solve of its own places it (the test build checks
+/// every one); the drive ends where a drive with contact sets off does, to the last bit.
+#[test]
+fn a_contact_drive_lays_its_solve_out_once_for_every_position() {
+    let mut s = four_bar_with_a_far_stop(true);
+    let mut off = four_bar_with_a_far_stop(false);
+    for v in [40.0, -25.0] {
+        super::super::solve_counts::take_laid();
+        let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "quiet": true}));
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        let (layouts, positions) = super::super::solve_counts::take_laid();
+        assert_eq!(layouts, 1, "{v}°");
+        assert!(positions > 4, "{v}°: the positions between are solved on that layout, {positions}");
+        run(&mut off, "joint.drive", json!({"joint": "Crank", "value": v, "quiet": true}));
+        assert_eq!(pose(&s), pose(&off), "{v}°");
+    }
+}
+
+/// A drive lays its solve out on the design as it is: one whose joints changed since the last
+/// drive is not solved on the layout of the one before. With the rocker pin deleted the loop is
+/// open, so the crank turns without the rocker; a layout kept from before would close the loop
+/// and swing it.
+#[test]
+fn a_contact_drive_after_its_joints_change_lays_its_solve_out_again() {
+    let mut s = four_bar_with_a_far_stop(true);
+    let mut off = four_bar_with_a_far_stop(false);
+    for s in [&mut s, &mut off] {
+        run(s, "joint.drive", json!({"joint": "Crank", "value": 20, "quiet": true}));
+        run(s, "joint.delete", json!({"joint": "Rocker pin"}));
+    }
+    let id = occ(&s, "Rocker");
+    let rocker = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform);
+    let before = rocker(&s);
+    super::super::solve_counts::take_laid();
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60, "quiet": true}));
+    let (layouts, positions) = super::super::solve_counts::take_laid();
+    assert_eq!(layouts, 1);
+    assert!(positions > 4, "{positions}");
+    assert_eq!(rocker(&s), before, "the rocker stays where the deleted pin left it");
+    run(&mut off, "joint.drive", json!({"joint": "Crank", "value": 60, "quiet": true}));
+    assert_eq!(pose(&s), pose(&off));
+}
+
 /// A point turned about `c` by `a` radians in the XY plane.
 fn turn(p: Vec3, c: Vec3, a: f64) -> Vec3 {
-    let (sin, cos) = a.sin_cos();
+    let (sin, cos) = a.det_sin_cos();
     let d = p - c;
     Vec3::new(c.x + d.x * cos - d.y * sin, c.y + d.x * sin + d.y * cos, p.z)
 }
@@ -316,7 +722,7 @@ fn four_bar_at(v: f64, q0: Vec3) -> (Vec3, Vec3) {
     let (mut p, mut q) = (Vec3::new(0.0, 20.0, 0.0), q0);
     for k in 1..=n {
         let th = (90.0 + v * k as f64 / n as f64).to_radians();
-        p = Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0);
+        p = Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0);
         let [m1, m2] = meet(p, 50.0, O4, 40.0);
         q = if m1.dist(q) <= m2.dist(q) { m1 } else { m2 };
     }
@@ -324,7 +730,7 @@ fn four_bar_at(v: f64, q0: Vec3) -> (Vec3, Vec3) {
 }
 
 fn angle(d: Vec3) -> f64 {
-    d.y.atan2(d.x)
+    d.y.det_atan2(d.x)
 }
 
 /// The four-bar's rocker swings into a stop: the crank stops where the rocker's box first
@@ -352,7 +758,7 @@ fn a_four_bar_rocker_meets_a_stop() {
 #[test]
 fn a_four_bar_sweep_stops_where_its_loop_cannot_close() {
     let (mut s, _, q0) = four_bar();
-    let limit = ((900.0f64 - 3625.0) / 3600.0).acos().to_degrees() - q0.y.atan2(q0.x - 45.0).to_degrees();
+    let limit = ((900.0f64 - 3625.0) / 3600.0).det_acos().to_degrees() - q0.y.det_atan2(q0.x - 45.0).to_degrees();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Rocker", "from": 0, "to": 100, "occurrences": ["Rocker"], "against": ["Ground"]}));
     assert_eq!(r["stopped_by"].as_str(), Some("loop"), "{r}");
     let at = num(&r["stopped_at"]);
@@ -421,9 +827,9 @@ fn by_parts(by: &Value, a: &str, b: &str) -> bool {
 fn find_limits_meets_the_block_both_ways_round() {
     let mut s = door();
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -30, "max": 10}));
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let max = [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = 50f64.atan2(60.0).to_degrees() - 360.0;
+    let min = 50f64.det_atan2(60.0).to_degrees() - 360.0;
     let before = s.doc.clone();
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Hinge", "refine": 0.001}));
     assert_eq!(*s.doc, *before, "the search leaves the design as it was");
@@ -478,6 +884,415 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(v[open].is_null() && v[format!("{open}_by")] == "range", "{r}");
     assert_eq!(v["unit"], "mm");
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
+    // The slide and the wall declared intended: the wall stops neither side, and both are still
+    // searched over the parts' reach (where a loop or another limit could stop them).
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Slide", "Wall", "a buffer it may press into"]]}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+    assert!(num(&v["range"]) > 60.0, "searched over the parts' reach: {r}");
+    assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
+}
+
+fn round_part(s: &mut Session, name: &str, base: [f64; 3], axis: [f64; 3], radius: f64, height: f64) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": name}));
+    run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": radius, "height": height}));
+}
+
+fn clearance_joint(s: &mut Session, moving: &str, kind: &str, axis: [f64; 3]) {
+    run(s, "joint.as_built", json!({"type": kind, "a": 0, "b": moving, "at": {"occurrence": 0, "point": [0, 0, 0], "z": axis}, "name": "Clearance"}));
+}
+
+fn clearance_sweep(s: &mut Session, report_gaps: bool) -> Value {
+    let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 40, "step": 5, "report_gaps": report_gaps}));
+    assert!(r["stopped_by"].is_null(), "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 9, "{r}");
+    assert_eq!(num(&samples[8]["value"]), 40.0, "{r}");
+    r
+}
+
+fn check_clearance_samples(r: &Value, distance: impl Fn(f64) -> f64) {
+    let accuracy = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..=2e-6).contains(&accuracy), "the analytic clearance must be certified within 2 nm: {r}");
+    for sample in r["samples"].as_array().unwrap() {
+        let expected = distance(num(&sample["value"]));
+        let measured = num(&sample["min_gap_mm"]);
+        let error = (measured - expected).abs();
+        assert!(error <= accuracy && error < 2e-6, "{sample}: expected {expected} mm within the reported {accuracy} mm and 2 nm");
+    }
+}
+
+#[test]
+fn curved_clearance_sweep_between_parallel_cylinders() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 10.0, 70.0);
+    round_part(&mut s, "Moving", [30.0, 3.0, 5.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 909_f64.sqrt() - 20.0);
+}
+
+#[test]
+fn curved_clearance_sweep_between_perpendicular_cylinders() {
+    let mut s = Session::default();
+    let axis = [0.0, 1.0, 0.0];
+    round_part(&mut s, "Fixed", [-30.0, 50.0, 0.0], [1.0, 0.0, 0.0], 10.0, 60.0);
+    round_part(&mut s, "Moving", [0.0, 0.0, 30.0], axis, 10.0, 70.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 10.0);
+}
+
+#[test]
+fn curved_clearance_sweep_along_a_plate() {
+    let mut s = Session::default();
+    block(&mut s, "Plate", [-20.0, -20.0, 0.0], [20.0, 40.0, 70.0]);
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Moving", [13.0, 0.0, 5.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 3.0);
+}
+
+fn shaft_in_tube(bore: f64, shaft: f64) -> Session {
+    let mut s = Session::default();
+    let axis = [1.0, 0.0, 0.0];
+    round_part(&mut s, "Tube", [0.0, 0.0, 0.0], axis, 20.0, 60.0);
+    run(&mut s, "solid.cylinder", json!({"base": [-1, 0, 0], "axis": axis, "radius": bore, "height": 62, "operation": "cut"}));
+    round_part(&mut s, "Shaft", [5.0, 0.0, 0.0], axis, shaft, 20.0);
+    clearance_joint(&mut s, "Shaft", "slider", axis);
+    s
+}
+
+#[test]
+fn curved_clearance_sweep_reports_the_bolt_gap() {
+    let mut s = shaft_in_tube(5.5, 5.0);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 0.5);
+}
+
+#[test]
+fn curved_clearance_sweep_moves_the_bolt_without_reporting_gaps() {
+    let mut s = shaft_in_tube(5.5, 5.0);
+    clearance_sweep(&mut s, false);
+}
+
+#[test]
+fn curved_clearance_sweep_between_a_roller_and_an_eccentric_cam() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Roller", [30.0, 3.0, 0.0], axis, 10.0, 20.0);
+    round_part(&mut s, "Cam", [2.0, 0.0, 0.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Cam", "revolute", axis);
+    let r = clearance_sweep(&mut s, true);
+    check_clearance_samples(&r, |angle| {
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        (30.0 - 2.0 * cos).det_hypot(3.0 - 2.0 * sin) - 20.0
+    });
+}
+
+#[test]
+fn curved_clearance_sweep_moves_the_piston_without_reporting_gaps() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    clearance_sweep(&mut s, false);
+}
+
+#[test]
+fn curved_clearance_sweep_reports_the_piston_gap() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 0.1);
+}
+
+#[test]
+fn curved_clearance_sweep_finds_both_piston_limits_open() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+/// An O-ring (a torus of radii 10 and 2 mm) in a bore of radius 12.4 mm, sliding along it: 0.4 mm
+/// apart at every value. The solid search runs out of work on this pair.
+fn ring_in_a_bore() -> Session {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 20.0, 25.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": axis, "radius": 12.4, "height": 27, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 8], "major": 10, "minor": 2}));
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    s
+}
+
+/// A pair the solid search gave up on is measured on its triangles for the rest of the sweep. It
+/// was searched again at every position, which made the sweep several times as long for the same
+/// gaps.
+#[test]
+fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = ring_in_a_bore();
+    counts::take_solid_run_outs();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 5, "step": 1, "report_gaps": true}));
+    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    assert!(r["stopped_by"].is_null() && r["gap_method"] == "mesh", "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 6, "{r}");
+    let error = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..0.2).contains(&error), "{r}");
+    for sample in samples {
+        assert!((num(&sample["min_gap_mm"]) - 0.4).abs() <= error, "{sample}: gap 0.4, reported error {error}");
+    }
+}
+
+/// The way down of a limit search does not search a pair again that the way up gave up on.
+#[test]
+fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = ring_in_a_bore();
+    counts::take_solid_run_outs();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64) -> f64, lower_limit: f64) {
+    clearance_joint(s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": end, "step": step, "report_gaps": true}));
+    assert!(r["stopped_by"].is_null() && r["budget_ran_out"].is_null(), "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), (end / step).round() as usize + 1, "{r}");
+    let error = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..0.2).contains(&error), "{r}");
+    for (index, sample) in samples.iter().enumerate() {
+        let value = step * index as f64;
+        assert!((num(&sample["value"]) - value).abs() < 1e-10, "{r}");
+        let expected = gap(value);
+        let measured = num(&sample["min_gap_mm"]);
+        assert!((measured - expected).abs() <= error + 1e-10, "{sample}: gap {expected}, reported error {error}");
+    }
+
+    check_nested_lower_limit(s, lower_limit, if lower_limit == -1.0 { 0.16 } else { 0.03 });
+}
+
+fn check_nested_lower_limit(s: &mut Session, lower_limit: f64, tolerance: f64) -> Value {
+    let r = run(s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1"), "{r}");
+    let min = num(&v["min"]);
+    assert!((min - lower_limit).abs() < tolerance, "expected a stop near {lower_limit}, got {r}");
+    assert!(v["max"].is_null() && v["max_by"] == "range", "{r}");
+    v["min_by"]["at"].clone()
+}
+
+#[test]
+fn nested_clearance_of_a_lid_in_a_box() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]);
+    run(&mut s, "solid.box", json!({"corner": [-27, -17, 3], "length": 54, "width": 34, "height": 30, "operation": "cut"}));
+    block(&mut s, "Moving", [-26.6, -16.6, 5.0], [53.2, 33.2, 10.0]);
+    check_nested_clearance(&mut s, 40.0, 5.0, |t| 0.4_f64.det_hypot((t - 25.0).max(0.0)), -2.0);
+}
+
+#[test]
+fn nested_clearance_of_a_cone_in_a_conical_pocket() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-25.0, -25.0, 0.0], [50.0, 50.0, 38.0]);
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 40], "axis": [0, 0, -1], "radius": 19, "height": 38, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 35], "axis": [0, 0, -1], "radius": 16, "height": 32}));
+    check_nested_clearance(&mut s, 1.0, 0.25, |t| (0.5 + t * 0.5) / 1.25_f64.sqrt(), -1.0);
+}
+
+fn four_pins_in_a_plate(offset: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    let [ox, oy, oz] = offset;
+    let positions = [(-12.0, -9.0), (-12.0, 9.0), (12.0, -9.0), (12.0, 9.0)];
+    block(&mut s, "Fixed", [ox - 20.0, oy - 17.0, oz], [40.0, 34.0, 10.0]);
+    for (x, y) in positions {
+        run(&mut s, "solid.cylinder", json!({"base": [ox + x, oy + y, oz - 1.0], "radius": 2.4, "height": 12, "operation": "cut"}));
+    }
+    block(&mut s, "Moving", [ox - 19.0, oy - 16.0, oz + 12.0], [38.0, 32.0, 4.0]);
+    for (x, y) in positions {
+        run(&mut s, "solid.cylinder", json!({"base": [ox + x, oy + y, oz + 5.0], "radius": 2, "height": 8, "operation": "join"}));
+    }
+    s
+}
+
+#[test]
+fn nested_clearance_of_four_pins_in_a_plate() {
+    for offset in [[0.0; 3], [1700.0, -1800.0, 1900.0]] {
+        check_nested_clearance(&mut four_pins_in_a_plate(offset), 4.0, 1.0, |_| 0.4, -2.0);
+    }
+}
+
+#[test]
+fn nested_clearance_limits_of_four_pins_modelled_far_from_the_origin() {
+    let mut s = four_pins_in_a_plate([0.0; 3]);
+    let translation = [1845.2118853263376, -1890.822571869319, -1712.343376378244];
+    let axis = [-0.08098265414408819, -0.9799293994297061, -0.18215428038098527];
+    let angle = -0.9569655749742121;
+    for occurrence in ["Fixed", "Moving"] {
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": translation, "axis": axis, "angle": angle}));
+    }
+    // Both parts turn together, so the pin axes and the slider still coincide.
+    let z = [0.807295354886775, 0.009483669577886308, 0.5900714109237742];
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "slider", "a": 0, "b": "Moving", "at": {"occurrence": 0, "point": translation, "z": z}, "name": "Clearance"}),
+    );
+    let hit = check_nested_lower_limit(&mut s, -2.0, 0.03);
+    let height: f64 = (0..3).map(|i| (num(&hit[i]) - translation[i]) * z[i]).sum();
+    assert!((height - 10.0).abs() < 0.02, "the shoulder reaches the fixed plate at z = 10: {hit}");
+}
+
+#[test]
+fn nested_clearance_of_a_stepped_shaft_in_its_bore() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0; 3], axis, 20.0, 40.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 10, "height": 28, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 20], "radius": 15, "height": 21, "operation": "cut"}));
+    round_part(&mut s, "Moving", [0.0, 0.0, 10.0], axis, 9.5, 16.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 22], "radius": 14.5, "height": 10, "operation": "join"}));
+    check_nested_clearance(&mut s, 4.0, 1.0, |_| 0.5, -2.0);
+}
+
+/// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
+fn bolt_on_block(side: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": side, "width": side, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 10}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 5, "base": [0, 0, 10]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 9.6, "height": 20, "base": [0, 0, -10], "operation": "join"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    let joint = json!({"type": "cylindrical", "a": {"occurrence": "Base", "circle": [5, 0, 10]}, "b": {"occurrence": "Bolt", "circle": [10, 0, 10]}, "name": "J"});
+    run(&mut s, "joint.create", joint);
+    s
+}
+
+/// The bolt turned as a screw of `pitch` mm: how far it goes into the block before it stops (mm),
+/// and what ends the other side.
+fn screwed_in(side: f64, pitch: f64) -> (f64, Value) {
+    let mut s = bolt_on_block(side);
+    run(&mut s, "joint.screw", json!({"joint": "J", "pitch": pitch}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J"}));
+    let (lo, hi, lo_by, hi_by) = limits(&r);
+    let (stop, by, other) = if lo_by.is_object() { (lo, lo_by, hi_by) } else { (hi, hi_by, lo_by) };
+    assert!(by_parts(&by, "Bolt:1", "Base:1"), "{side} mm block, {pitch} mm screw: {r}");
+    (stop.abs() / 360.0 * pitch, other)
+}
+
+/// A part already resting on another stops at once on the side that goes into it (#30205): the
+/// bolt's curved faces made the meshes' allowance about 0.11 mm, and the head went that far into
+/// the block, 41° of a 1 mm screw, before contact was reported.
+#[test]
+fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
+    // Slid along its axis: down into the block it stops where it is; up it is free.
+    let mut s = bolt_on_block(40.0);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["gap_method"], "brep");
+    let scale = Vec3::new(40.0, 40.0, 10.0).len();
+    assert!((num(&r["gap_tolerance_mm"]) - scale * 1.25e-7).abs() < 1e-12, "{r}");
+    let v = &r["values"][0];
+    let (down, up) = if v["min_by"].is_object() { ("min", "max") } else { ("max", "min") };
+    let at = num(&v[down]);
+    assert!(at.abs() <= 0.011, "stops within `refine` of where it rests, not {at} mm: {r}");
+    assert!(by_parts(&v[format!("{down}_by")], "Bolt:1", "Base:1"), "{r}");
+    assert_eq!(v[format!("{up}_by")], "range", "{r}");
+    // As a 1 mm screw, turned down into the block: it stops within `refine` of where it rests
+    // (it went 0.115 mm, 41°), and turns freely the other way.
+    let (into, other) = screwed_in(40.0, 1.0);
+    assert!(into <= 0.011, "a 1 mm screw goes {into} mm into the block");
+    assert_eq!(other, "turn");
+    // On a wider block the allowance spans more samples than the sweep keeps: still at once.
+    let (into, _) = screwed_in(70.0, 1.0);
+    assert!(into <= 0.011, "on a 70 mm block it goes {into} mm in");
+    // A screw so fine that a whole turn goes in less than the allowance: the meshes find no
+    // stop, the exact volume where the turn ends does.
+    let (into, _) = screwed_in(40.0, 0.1);
+    assert!(into <= 0.011, "a 0.1 mm screw goes {into} mm in");
+}
+
+/// A 20 × 20 × 10 slider with an 8 mm bore (a curved face, so its meshes have an allowance of
+/// twice their 0.03 mm chord) resting on a base, on a slider joint along X, with a bump (a body of
+/// the base) 0.06 mm from each of its ends. With `cap`, a part fixed to the slider: a 3 mm cube
+/// standing on it, touching it, and 25 bars 0.4 mm square down its bore, clear of its wall.
+fn slider_between_bumps(cap: bool) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-40.0, -20.0, 0.0], [100.0, 40.0, 10.0]);
+    for corner in [[-10.0, -20.0, 10.0], [20.06, -20.0, 10.0]] {
+        run(&mut s, "solid.box", json!({"length": 9.94, "width": 40, "height": 10, "corner": corner}));
+    }
+    block(&mut s, "Slider", [0.0, -10.0, 10.0], [20.0, 20.0, 10.0]);
+    run(&mut s, "solid.hole", json!({"position": [10, 0, 20], "diameter": 8}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Slider"), "flip": true, "name": "Rail"}));
+    if cap {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Cap", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [2, -8, 20]}));
+        for i in -2..=2 {
+            for j in -2..=2 {
+                let corner = [9.8 + 0.8 * f64::from(i), -0.2 + 0.8 * f64::from(j), 12.0];
+                run(&mut s, "solid.box", json!({"length": 0.4, "width": 0.4, "height": 10, "corner": corner}));
+            }
+        }
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Slider", "b": "Cap", "name": "Fixed"}));
+    }
+    s
+}
+
+/// The slider swept into a bump: whichever way the joint's value grows along X, one is met
+/// 0.06 mm away.
+fn swept_into_a_bump(s: &mut Session, step: f64, exclude: Value) -> Value {
+    run(s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 0.2, "step": step, "exclude_pairs": exclude}))
+}
+
+/// Samples 0.003 mm apart: every clear one is kept (about 40), so the exact search stops the
+/// slider within `refine` of the bump, well short of the meshes' allowance. It goes in once the
+/// shared volume passes 1e-6 × 30³ = 0.027 mm³, across the slider's 20 × 10 mm end: 0.000135 mm
+/// past the bump, at 0.060135 mm. Parts fixed to each other and touching at the start (the cap on
+/// the slider) cost that search no intersection: their relative placement never changes.
+/// Searched, each of the cap's bodies with a box overlapping the slider's (the 25 bars at least)
+/// would take one where the sweep starts and one where it stops: 50, past the sweep's 48, and the
+/// stop would say `intersections`. The stop is the one the sweep finds with that pair left out.
+#[test]
+fn a_sweep_spends_no_intersection_on_parts_fixed_to_each_other() {
+    let mut s = slider_between_bumps(true);
+    let r = swept_into_a_bump(&mut s, 0.003, json!([]));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(2), "the cap and the slider touch too: {r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1") && r["budget_ran_out"].is_null(), "{r}");
+    let at = num(&r["stopped_at"]);
+    assert!((0.05..=0.0602).contains(&at), "stops within `refine` of the bump 0.06 mm away, not at {at} mm: {r}");
+    let alone = swept_into_a_bump(&mut s, 0.003, json!([["Slider", "Cap"]]));
+    assert_eq!(alone["touching_at_start"].as_array().map(Vec::len), Some(1), "{alone}");
+    assert!((num(&alone["stopped_at"]) - at).abs() < 1e-12 && alone["budget_ran_out"].is_null(), "the same stop as with the cap: {alone}");
+}
+
+/// Samples 0.0011 mm apart, the step where the slider goes into the bump (at 0.060135 mm, about
+/// the 55th). Its meshes' allowance (0.06) kept main going to about 0.12 mm, past the 32 earliest
+/// and latest samples the exact onset search keeps, and left that onset unknown (`samples`). The
+/// depth bracket of the slider and the bump does not decide there, so their exact shared volume
+/// does, at the step it goes in: the onset is among the kept samples, and the stop is the last
+/// clear pose before the bump with no budget run out.
+#[test]
+fn a_sweep_stops_a_pair_touching_at_the_start_at_the_bump_it_meets() {
+    let mut s = slider_between_bumps(false);
+    let r = swept_into_a_bump(&mut s, 0.0011, json!([]));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the proved contact: {r}");
+    assert_eq!((&r["budget_ran_out"], &r["budget_exceeded"]), (&Value::Null, &json!(false)), "{r}");
+    let stop = num(&r["stopped_at"]);
+    assert!((0.0589..=0.06).contains(&stop), "the last checked pose before the bump: {r}");
 }
 
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
@@ -485,9 +1300,9 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
 #[test]
 fn find_limits_of_a_four_bar_rocker_stops_at_its_toggles() {
     let (mut s, _, q0) = four_bar();
-    let start = q0.y.atan2(q0.x - 45.0).to_degrees();
+    let start = q0.y.det_atan2(q0.x - 45.0).to_degrees();
     // |Q|² = 45² + 40² + 2·45·40·cos φ.
-    let toggle = |q: f64| ((q * q - 3625.0) / 3600.0).acos().to_degrees() - start;
+    let toggle = |q: f64| ((q * q - 3625.0) / 3600.0).det_acos().to_degrees() - start;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Rocker", "occurrences": ["Rocker"], "against": ["Ground"]}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     assert_eq!((lo_by, hi_by), (json!("loop"), json!("loop")), "{r}");
@@ -535,8 +1350,9 @@ fn find_limits_sees_arms_meet_behind_pins_already_in_each_other() {
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Post"), "b": at("Arm"), "flip": true, "name": "Swing"}));
     let corners = [(40.0f64, 10.0f64), (50.0, 10.0), (40.0, 20.0), (50.0, 20.0)];
-    let max = corners.iter().map(|(x, y)| y.atan2(*x) - (2.0 / x.hypot(*y)).asin()).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = corners.iter().map(|(x, y)| y.atan2(*x) + (2.0 / x.hypot(*y)).asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
+    let max = corners.iter().map(|(x, y)| y.det_atan2(*x) - (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::INFINITY, f64::min).to_degrees();
+    let min =
+        corners.iter().map(|(x, y)| y.det_atan2(*x) + (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Swing", "refine": 0.001}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     // The joint's value may grow either way round Z.
@@ -648,4 +1464,24 @@ fn joint_sweep_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection()
     run(&mut s, "timeline.suppress", json!({"feature": cp2, "suppressed": true}));
     assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
     assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
+}
+
+/// A value a motion link sets cannot be driven: a sweep of it reported clear all the way, and a
+/// limit search a full turn, with nothing moving.
+#[test]
+fn a_value_that_follows_a_motion_link_is_not_swept() {
+    let mut s = door();
+    block(&mut s, "Wheel", [-40.0, -40.0, 0.0], [10.0, 10.0, 10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": 0, "point": [-35, -35, 0]}, "b": {"occurrence": "Wheel", "point": [-35, -35, 0]}, "flip": true, "name": "Turn"}),
+    );
+    run(&mut s, "joint.motion_link", json!({"a": "Turn", "b": "Hinge", "ratio": 2}));
+    for (cmd, params) in [("joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90})), ("joint.find_limits", json!({"joint": "Hinge"}))] {
+        let e = s.execute(cmd, &params).expect_err(cmd).to_string();
+        assert!(e.contains("Hinge's angle follows Turn's angle through a motion link"), "{e}");
+    }
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
+    assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
 }

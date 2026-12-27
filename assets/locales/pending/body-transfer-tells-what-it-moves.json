@@ -14,7 +14,7 @@
   "de": {
     "timeline.body_transfer_design": "die Konstruktion",
     "timeline.body_transfer_moves": "Verschiebt {bodies} von {from} nach {to}",
-    "ui.find_body_transfer_features": "Körper-Features in der Zeitleiste suchen",
+    "ui.find_body_transfer_features": "Körpermerkmale im Verlauf suchen",
     "ui.find_body_transfer_source": "Quellkomponente im Browser suchen"
   },
   "he": {

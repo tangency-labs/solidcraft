@@ -20,16 +20,18 @@
 //! [`Config`] (kept with the preferences, edited in [`editor`]) holds the person's own list for
 //! any of them: how many tools and in which place, clockwise from the top.
 
+use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
-use serde::{Deserialize, Serialize};
 
 use crate::SolveApp;
 use crate::context_menu::{act, cmd};
 use crate::ui_kit::Item;
 use solidcraft_theme::Tokens;
+use solidcraft_ui_kit::prefs_navigation::NavigationSettings;
 
 /// Most tools one ring may hold.
 pub(crate) const MAX_TOOLS: usize = 12;
@@ -42,7 +44,7 @@ const GAP: f32 = 1.5;
 /// Points sampled along one frame's pointer move when looking for the zone it touched.
 const SAMPLES: usize = 48;
 /// The only mouse mode gestures work with.
-pub(crate) const MOUSE_MODE: &str = "solidworks";
+pub(crate) use solidcraft_ui_kit::prefs_navigation::MOUSE_MODE;
 
 // ---------------------------------------------------------------------------------------------
 // Studios and their tools
@@ -172,14 +174,57 @@ pub(crate) fn label_of(id: &str) -> Option<String> {
     solidcraft_engine::find_command(id).map(|spec| short(spec.label).to_string())
 }
 
+/// Localize the editor's tool names without changing the catalog or saved tool IDs.
+fn localized_tool_label<'a>(id: &str, label: &'a str) -> &'a str {
+    match id {
+        "repeat" => tr!("ui.repeat"),
+        "delete" => tr!("ui.delete"),
+        "undo" => tr!("ui.undo"),
+        "ui.fit" => tr!("ui.fit"),
+        "ui.home" => tr!("ui.homeView"),
+        "ui.lookAt" => tr!("ui.look_at"),
+        "ui.finishSketch" => tr!("ui.finish_sketch"),
+        "ui.workspace.design" => tr!("tab_strip.workspace_design"),
+        "ui.clear" => tr!("cmd.select_clear"),
+        _ => solidcraft_ui_text::tr_command(id, label),
+    }
+}
+
+/// Index reordered captions once per locale so a partial query can match the original
+/// words even when egui needs a different order. The picker still draws the same label.
+fn reading_labels(ui: &egui::Ui) -> std::sync::Arc<BTreeMap<String, &'static str>> {
+    let locale = solidcraft_ui_text::locale();
+    let catalog = locale.catalog();
+    let key = egui::Id::unique(("gesture_reading_labels", catalog.id));
+    ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(key, || {
+            let mut labels = BTreeMap::new();
+            for (id, reading) in catalog.messages() {
+                if solidcraft_ui_text::bidi::has_rtl(reading) {
+                    let shown = locale.text(id);
+                    if shown != reading.as_str() {
+                        labels.insert(shown.to_owned(), reading.as_str());
+                    }
+                }
+            }
+            std::sync::Arc::new(labels)
+        })
+        .clone()
+    })
+}
+
+fn localized_label_of(id: &str) -> Option<String> {
+    label_of(id).map(|label| localized_tool_label(id, &label).to_owned())
+}
+
 /// The tool `id` as a menu item (its state follows the design), or none for an unknown id.
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     match id {
         "repeat" => Some(match &app.last_command {
-            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo"),
+            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
-        "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection())),
+        "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app))),
         "undo" => Some(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty())),
         _ if crate::render_workspace::active(app)
             && matches!(id, "appearance.assign" | "render.settings.set" | "render.camera.fit" | "render.compare") =>
@@ -217,21 +262,22 @@ pub(crate) fn catalog() -> Vec<(String, String)> {
 // The person's settings
 // ---------------------------------------------------------------------------------------------
 
-/// The gesture settings, kept with the preferences.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Config {
-    /// Gestures are on (they also need the SolidWorks mouse mode, see [`active`]).
-    pub enabled: bool,
-    /// A studio's own list of tool ids, clockwise from the top, by [`Studio::key`]. A studio
-    /// without an entry uses its default tools.
-    pub wheels: BTreeMap<String, Vec<String>>,
+/// The gesture settings, kept with the preferences in the kit (`MouseGestureSettings`); the ring's
+/// tool lists are read and edited through [`GestureWheels`].
+pub use solidcraft_ui_kit::prefs_navigation::MouseGestureSettings as Config;
+
+/// The ring's tool lists of a studio, read and edited on the stored settings.
+pub(crate) trait GestureWheels {
+    fn tools(&self, studio: Studio) -> Vec<String>;
+    fn is_custom(&self, studio: Studio) -> bool;
+    fn set_tools(&mut self, studio: Studio, tools: Vec<String>);
+    fn reset(&mut self, studio: Studio);
 }
 
-impl Config {
+impl GestureWheels for Config {
     /// The tool ids of `studio`: the person's list cleaned of unknown and repeated ids and cut
     /// to [`MAX_TOOLS`], or the studio's defaults when nothing usable is left.
-    pub(crate) fn tools(&self, studio: Studio) -> Vec<String> {
+    fn tools(&self, studio: Studio) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for id in self.wheels.get(studio.key()).into_iter().flatten() {
             if out.len() < MAX_TOOLS && label_of(id).is_some() && !out.contains(id) {
@@ -242,28 +288,28 @@ impl Config {
     }
 
     /// Whether `studio` has a list of its own.
-    pub(crate) fn is_custom(&self, studio: Studio) -> bool {
+    fn is_custom(&self, studio: Studio) -> bool {
         self.wheels.contains_key(studio.key())
     }
 
-    pub(crate) fn set_tools(&mut self, studio: Studio, tools: Vec<String>) {
+    fn set_tools(&mut self, studio: Studio, tools: Vec<String>) {
         self.wheels.insert(studio.key().to_string(), tools);
     }
 
     /// Puts `studio` back to its default tools.
-    pub(crate) fn reset(&mut self, studio: Studio) {
+    fn reset(&mut self, studio: Studio) {
         self.wheels.remove(studio.key());
     }
 }
 
 /// Gestures are on and the mouse mode allows them.
 pub(crate) fn active(app: &SolveApp) -> bool {
-    app.preferences.mouse_gestures.enabled && app.preferences.nav == MOUSE_MODE
+    app.preferences.navigation.mouse_gestures.enabled && app.preferences.navigation.nav == MOUSE_MODE
 }
 
 /// The ring's tools in `studio` as menu items, unknown ids dropped.
 pub(crate) fn items(app: &SolveApp, studio: Studio) -> Vec<Item> {
-    app.preferences.mouse_gestures.tools(studio).iter().filter_map(|id| item(app, id)).collect()
+    app.preferences.navigation.mouse_gestures.tools(studio).iter().filter_map(|id| item(app, id)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -278,7 +324,7 @@ pub(crate) fn sector(d: Vec2, n: usize) -> Option<usize> {
         return None;
     }
     let step = 360.0 / n as f32;
-    let a = d.x.atan2(-d.y).to_degrees();
+    let a = d.x.det_atan2(-d.y).to_degrees();
     let k = ((a + 360.0 + step / 2.0) / step).floor() as i64;
     Some(k.rem_euclid(n as i64) as usize)
 }
@@ -364,7 +410,7 @@ pub(crate) fn paint(painter: &Painter, c: Pos2, scale: f32, studio: Studio, item
         zone(painter, c, hub, ring, mid - step / 2.0 + gap / 2.0, mid + step / 2.0 - gap / 2.0, fill, edge);
         if !item.icon.is_empty() {
             let a = mid.to_radians();
-            let at = c + vec2(a.sin(), -a.cos()) * (hub + ring) / 2.0;
+            let at = c + vec2(a.det_sin(), -a.det_cos()) * (hub + ring) / 2.0;
             let ink = if item.enabled { t.icon } else { t.border };
             let side = (24.0 * scale).max(12.0);
             crate::icons::paint_icon(painter, Rect::from_center_size(at, vec2(side, side)), &item.icon, f32::from(ink.a()) / 255.0);
@@ -392,7 +438,7 @@ pub(crate) fn paint(painter: &Painter, c: Pos2, scale: f32, studio: Studio, item
 fn zone(painter: &Painter, c: Pos2, inner: f32, outer: f32, a0: f32, a1: f32, fill: Color32, edge: Color32) {
     let at = |deg: f32, r: f32| {
         let a = deg.to_radians();
-        c + vec2(a.sin(), -a.cos()) * r
+        c + vec2(a.det_sin(), -a.det_cos()) * r
     };
     let steps = (((a1 - a0) / 3.0).ceil() as usize).clamp(2, 120);
     let mut mesh = Mesh::default();
@@ -601,14 +647,11 @@ fn apply(list: &mut Vec<String>, op: Op) -> bool {
 
 /// The rows of Preferences › Navigation that belong to gestures: the switch, the button that
 /// opens the editor, and what the mouse mode has to be.
-pub(crate) fn nav_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
+pub(crate) fn nav_rows(app: &mut SolveApp, nav: &mut NavigationSettings, ui: &mut egui::Ui, t: &Tokens) {
     crate::ui_kit::settings_block(ui, solidcraft_ui_text::tr_label("Mouse gestures"), t.space_24 * 6.0 + t.space_6, |ui| {
         ui.horizontal_wrapped(|ui| {
-            crate::ui_kit::checkbox(
-                ui,
-                solidcraft_ui_text::tr_label("Ring of tools on the right button"),
-                &mut app.preferences.mouse_gestures.enabled,
-            );
+            crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Ring of tools on the right button"), &mut nav.mouse_gestures.enabled)
+                .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.mouse_gestures_tip"));
             let customize = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Customize…"), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle("gestures:customize", customize.rect.center());
             if customize.clicked() {
@@ -616,16 +659,16 @@ pub(crate) fn nav_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 app.gesture.editor.studio = Studio::of(app);
             }
         });
-        if app.preferences.nav != MOUSE_MODE {
+        if nav.nav != MOUSE_MODE {
             crate::ui_kit::text(
                 ui,
                 solidcraft_ui_text::tr_label("Mouse gestures only work with the SolidWorks mouse mode (the wheel orbits, Ctrl + wheel pans)."),
                 crate::ui_kit::Text::Hint("mouse_gesture_mode"),
             );
             if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Use the SolidWorks mouse mode"), crate::ui_kit::Button::Normal).clicked() {
-                crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset(MOUSE_MODE));
+                nav.choose_preset(crate::prefs::nav_preset(MOUSE_MODE));
             }
-        } else if app.preferences.mouse_gestures.enabled {
+        } else if nav.mouse_gestures.enabled {
             crate::ui_kit::text(
                 ui,
                 solidcraft_ui_text::tr_label(
@@ -645,12 +688,12 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let mut studio = app.gesture.editor.studio;
-    let mut config = app.preferences.mouse_gestures.clone();
+    let mut config = app.preferences.navigation.mouse_gestures.clone();
     let closed = crate::ui_kit::Window::new(egui::Id::unique("sc_gesture_editor"), "settings", solidcraft_ui_text::tr_label("Mouse gestures"))
         .cards(3.0)
         .show_body(ctx, |ui| {
             crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Ring of tools on the right button"), &mut config.enabled);
-            if app.preferences.nav != MOUSE_MODE {
+            if app.preferences.navigation.nav != MOUSE_MODE {
                 ui.colored_label(
                     t.warning,
                     solidcraft_ui_text::tr_label("Mouse gestures only work with the SolidWorks mouse mode (the wheel orbits, Ctrl + wheel pans)."),
@@ -695,7 +738,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                         .size(t.font_small)
                         .color(t.text_dim),
                     );
-                    let tool_labels: Vec<_> = list.iter().filter_map(|tool| label_of(tool)).collect();
+                    let tool_labels: Vec<_> = list.iter().filter_map(|tool| localized_label_of(tool)).collect();
                     let tool_labels: Vec<_> = tool_labels.iter().map(String::as_str).collect();
                     let columns = [
                         crate::ui_kit::Column::new(solidcraft_ui_text::tr_label("Position"), 0.0),
@@ -711,7 +754,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                         for (i, tool) in list.iter().enumerate() {
                             table.row(ui, &i.to_string(), false, |row| {
                                 row.cell(|ui| crate::ui_kit::text(ui, &(i + 1).to_string(), crate::ui_kit::Text::Cell));
-                                let shown = label_of(tool).unwrap_or_default();
+                                let shown = localized_label_of(tool).unwrap_or_default();
                                 row.cell(|ui| {
                                     let picker = crate::ui_kit::dropdown_menu_with_close_behavior(
                                         ui,
@@ -724,17 +767,22 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                                             crate::ui_kit::text_field(ui, &mut filter, solidcraft_ui_text::tr_label("Filter…"));
                                             ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
                                             let needle = filter.trim().to_lowercase();
+                                            let readings = solidcraft_ui_text::bidi::has_rtl(&needle).then(|| reading_labels(ui));
                                             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                                 for (id, label) in &catalog {
+                                                    let localized = localized_tool_label(id, label);
+                                                    let reading = readings.as_ref().and_then(|map| map.get(localized));
                                                     if !needle.is_empty()
                                                         && !label.to_lowercase().contains(&needle)
+                                                        && !localized.to_lowercase().contains(&needle)
                                                         && !id.to_lowercase().contains(&needle)
+                                                        && !reading.is_some_and(|text| text.to_lowercase().contains(&needle))
                                                     {
                                                         continue;
                                                     }
                                                     let taken = list.contains(id) && *id != list[i];
                                                     let r = ui
-                                                        .add_enabled_ui(!taken, |ui| crate::ui_kit::list_picker(ui, id, label, *id == list[i]))
+                                                        .add_enabled_ui(!taken, |ui| crate::ui_kit::list_picker(ui, id, localized, *id == list[i]))
                                                         .inner;
                                                     if r.clicked() {
                                                         op = Some(Op::Set(i, id.clone()));
@@ -790,13 +838,14 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     app.gesture.editor.studio = studio;
-    app.preferences.mouse_gestures = config;
+    app.preferences.navigation.mouse_gestures = config;
     app.gesture.editor.open = !closed;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::pos2;
 
     fn app() -> SolveApp {
@@ -820,7 +869,7 @@ mod tests {
             // Walk the whole circle: every zone is met, none is missing, and each is the same size.
             for deg in 0..3600 {
                 let a = (deg as f32 / 10.0).to_radians();
-                let k = sector(vec2(a.sin(), -a.cos()) * (HUB + 10.0), n).expect("outside the hub");
+                let k = sector(vec2(a.det_sin(), -a.det_cos()) * (HUB + 10.0), n).expect("outside the hub");
                 seen[k] += 1;
             }
             let (lo, hi) = (seen.iter().min().copied().unwrap_or(0), seen.iter().max().copied().unwrap_or(0));
@@ -965,6 +1014,7 @@ mod tests {
 
     #[test]
     fn a_studio_uses_its_defaults_until_the_person_changes_them() {
+        solidcraft_engine_app::install();
         let mut config = Config::default();
         assert!(!config.enabled, "gestures start off");
         assert_eq!(config.tools(Studio::Part), PART.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -980,6 +1030,7 @@ mod tests {
 
     #[test]
     fn a_hand_edited_list_is_cleaned_before_it_is_used() {
+        solidcraft_engine_app::install();
         let mut config = Config::default();
         let many: Vec<String> = (0..40).map(|_| "undo".to_string()).chain(catalog().into_iter().map(|(id, _)| id)).collect();
         config.set_tools(Studio::Mesh, many);
@@ -1018,16 +1069,16 @@ mod tests {
             h.app.home.open = false;
             h.call("ui.resize", json!({"width":1400,"height":900}));
             h.call("ui.set", json!({"dark":dark}));
-            h.app.preferences.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
+            h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
             h.app.gesture.editor.open = true;
             h.app.gesture.editor.studio = Studio::Part;
             h.frames(6);
             let header = rect_of("dialog:header").unwrap();
             assert_eq!(header.height(), Tokens::get().form_header_height);
-            assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Part).len(), 2);
+            assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part).len(), 2);
             h.step(&json!({"widget":"Add a tool"})).unwrap();
             h.frames(4);
-            assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Part).len(), 3);
+            assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part).len(), 3);
             let window = rect_of("dialog:window").unwrap();
             for at in [window.left_center(), window.right_center(), window.right_bottom()] {
                 h.call("ui.move", json!({"x":at.x,"y":at.y}));
@@ -1044,7 +1095,7 @@ mod tests {
             h.call("ui.click", json!({"x":close.x,"y":close.y}));
             h.frames(2);
             assert!(!h.app.gesture.editor.open);
-            assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Part).len(), 3, "closing retains edits");
+            assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part).len(), 3, "closing retains edits");
         }
     }
 
@@ -1056,7 +1107,7 @@ mod tests {
 
         let mut h = Harness::new();
         h.app.home.open = false;
-        h.app.preferences.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
         h.app.gesture.editor.open = true;
         h.app.gesture.editor.studio = Studio::Part;
         h.frames(6);
@@ -1080,7 +1131,7 @@ mod tests {
         assert!(handle_at("dialog:list:solid.box").is_none(), "unmatched tools are filtered out");
         click(&mut h, "dialog:list:solid.extrude");
         assert!(egui::Popup::is_any_open(&h.ctx), "a tool already in another slot is disabled");
-        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Part), ["undo", "solid.extrude"]);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part), ["undo", "solid.extrude"]);
 
         h.frame_with(pointer(search, true));
         h.frame_with(pointer(search, false));
@@ -1089,7 +1140,7 @@ mod tests {
         h.frames(2);
         click(&mut h, "dialog:list:solid.box");
         assert!(!egui::Popup::is_any_open(&h.ctx), "choosing a tool closes the picker");
-        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Part), ["solid.box", "solid.extrude"]);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part), ["solid.box", "solid.extrude"]);
 
         click(&mut h, "gestures:tool:0");
         h.step(&json!({"key":"Escape"})).unwrap();
@@ -1103,7 +1154,98 @@ mod tests {
     }
 
     #[test]
+    fn gesture_tool_labels_are_localized() {
+        use crate::scenario::Harness;
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        h.call("ui.resize", json!({"width":1400,"height":900}));
+        let tools = ["surface.loft", "repeat", "delete", "undo", "ui.workspace.design"];
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Surface, tools.iter().map(|id| id.to_string()).collect());
+        h.app.gesture.editor.open = true;
+        h.app.gesture.editor.studio = Studio::Surface;
+        h.frames(6);
+
+        let german = solidcraft_ui_text::Locale::for_language("de");
+        let loft = german.text("cmd.surface_loft");
+        assert_ne!(loft, "Surface Loft");
+        for label in [loft, "Wiederholen", "Löschen", "Rückgängig", "Design-Arbeitsbereich"] {
+            assert!(h.widget(label).is_some(), "missing localized tool {label}");
+        }
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Surface), tools);
+
+        h.app.preferences.language = "en".into();
+        h.frames(3);
+        for label in ["Surface Loft", "Repeat", "Delete", "Undo", "Design workspace"] {
+            assert!(h.widget(label).is_some(), "missing English tool {label}");
+        }
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Surface), tools);
+    }
+
+    #[test]
+    fn gesture_tool_search_matches_localized_labels() {
+        check_tool_search("de", "surface.loft", "cmd.surface_loft", "Surface Loft");
+    }
+
+    #[test]
+    fn gesture_tool_search_matches_hebrew_reading_order() {
+        check_tool_search("he", "ui.home", "ui.homeView", "Home View");
+    }
+
+    fn check_tool_search(language: &str, id: &str, key: &str, english: &str) {
+        use crate::scenario::{Harness, handle_at};
+        use crate::test_support::{click, pointer};
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = language.into();
+        h.call("ui.resize", json!({"width":1400,"height":900}));
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Surface, vec!["undo".into(), "surface.extrude".into()]);
+        h.app.gesture.editor.open = true;
+        h.app.gesture.editor.studio = Studio::Surface;
+        h.frames(6);
+        click(&mut h, "gestures:tool:0");
+
+        let locale = solidcraft_ui_text::Locale::for_language(language);
+        let placeholder = locale.label("Filter…");
+        let shown = locale.text(key);
+        let reading = locale.reading(key).expect("translated tool label");
+        assert_ne!(shown, english);
+        if language == "he" {
+            assert_ne!(reading, shown);
+        }
+        let search = h
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == placeholder => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("the picker displays its localized search field");
+
+        for query in [reading, shown, english, id] {
+            h.frame_with(pointer(search, true));
+            h.frame_with(pointer(search, false));
+            h.frames(2);
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":query})).unwrap();
+            h.frames(2);
+            assert!(handle_at(&format!("dialog:list:{id}")).is_some(), "search matches {query}");
+            assert!(handle_at("dialog:list:solid.box").is_none(), "unmatched tools are filtered out");
+            assert!(h.widget(shown).is_some(), "the picker displays the localized label");
+        }
+
+        click(&mut h, &format!("dialog:list:{id}"));
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Surface), [id, "surface.extrude"]);
+    }
+
+    #[test]
     fn the_editor_changes_how_many_tools_and_where_they_sit() {
+        solidcraft_engine_app::install();
         let mut list: Vec<String> = ["solid.extrude", "undo", "solid.hole"].iter().map(|s| s.to_string()).collect();
         assert!(apply(&mut list, Op::Down(0)));
         assert_eq!(list, ["undo", "solid.extrude", "solid.hole"]);
@@ -1130,6 +1272,7 @@ mod tests {
 
     #[test]
     fn the_catalog_offers_real_tools_once_each() {
+        solidcraft_engine_app::install();
         let catalog = catalog();
         assert!(catalog.len() > 50);
         let mut ids: Vec<&str> = catalog.iter().map(|(i, _)| i.as_str()).collect();
@@ -1141,7 +1284,7 @@ mod tests {
         for studio in Studio::ALL {
             for id in studio.defaults() {
                 // Shipped rings also contain planned actions and Render editors without toolbar destinations.
-                let offered = solidcraft_engine::find_command(id).is_none_or(|spec| spec.planned.is_none() && !spec.tab.is_empty());
+                let offered = solidcraft_engine_app::find_command(id).is_none_or(|spec| spec.planned.is_none() && !spec.tab.is_empty());
                 assert_eq!(catalog.iter().any(|(i, _)| i == id), offered, "{studio:?}: `{id}` must follow the catalog's toolbar-tool policy");
             }
         }
@@ -1177,8 +1320,8 @@ mod tests {
 
     fn gesture_app() -> SolveApp {
         let mut app = app();
-        app.preferences.nav = MOUSE_MODE.into();
-        app.preferences.mouse_gestures.enabled = true;
+        app.preferences.navigation.nav = MOUSE_MODE.into();
+        app.preferences.navigation.mouse_gestures.enabled = true;
         app
     }
 
@@ -1188,14 +1331,14 @@ mod tests {
     fn gestures_need_both_the_switch_and_the_solidworks_mouse_mode() {
         let mut app = app();
         assert!(!active(&app), "off by default");
-        app.preferences.mouse_gestures.enabled = true;
+        app.preferences.navigation.mouse_gestures.enabled = true;
         for nav in ["fusion", "creo", "inventor", "alias", "blender", "tinkercad", "openscad", "touchpad"] {
-            app.preferences.nav = nav.into();
+            app.preferences.navigation.nav = nav.into();
             assert!(!active(&app), "{nav}: gestures only work with the SolidWorks mouse mode");
         }
-        app.preferences.nav = MOUSE_MODE.into();
+        app.preferences.navigation.nav = MOUSE_MODE.into();
         assert!(active(&app));
-        app.preferences.mouse_gestures.enabled = false;
+        app.preferences.navigation.mouse_gestures.enabled = false;
         assert!(!active(&app));
     }
 
@@ -1262,18 +1405,20 @@ mod tests {
     fn a_ring_of_five_takes_the_tool_in_the_direction_of_its_zone() {
         let mut app = gesture_app();
         app.preferences
+            .navigation
             .mouse_gestures
             .set_tools(Studio::Part, ["undo", "delete", "sketch.create", "solid.extrude", "solid.move"].map(String::from).to_vec());
         assert_eq!(items(&app, Studio::Part).len(), 5);
         // 72 degrees a zone: the second (Delete) is centred at 72 degrees, to the right and up a
         // little. Delete needs a selection, so it is off: nothing is taken and the ring stays.
-        let dir = vec2((72.0_f32).to_radians().sin(), -(72.0_f32).to_radians().cos());
+        let dir = vec2((72.0_f32).to_radians().det_sin(), -(72.0_f32).to_radians().det_cos());
         drag(&mut app, &[PRESS, PRESS + dir * 20.0, PRESS + dir * 200.0], false);
         assert!(is_open(&app), "the zone's tool is off");
         // The third (Create Sketch) is centred at 144 degrees: to the right and down.
-        let dir = vec2((144.0_f32).to_radians().sin(), -(144.0_f32).to_radians().cos());
+        let dir = vec2((144.0_f32).to_radians().det_sin(), -(144.0_f32).to_radians().det_cos());
         let mut app = gesture_app();
         app.preferences
+            .navigation
             .mouse_gestures
             .set_tools(Studio::Part, ["undo", "delete", "sketch.create", "solid.extrude", "solid.move"].map(String::from).to_vec());
         drag(&mut app, &[PRESS, PRESS + dir * 20.0, PRESS + dir * 200.0], false);
@@ -1281,7 +1426,7 @@ mod tests {
     }
 
     /// A design with a selected flat face, on a ring holding `tools`, the first at the top (#12406).
-    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, solidcore_record::Vec3) {
+    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, cad_values::Vec3) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.cylinder", serde_json::json!({"diameter": 30, "height": 20})).unwrap();
@@ -1291,9 +1436,9 @@ mod tests {
         let flat = faces.iter().find(|f| f.plane_normal.is_some()).unwrap();
         let normal = flat.plane_normal.unwrap();
         h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: body.name.clone(), index: flat.index, point: flat.centroid }];
-        h.app.preferences.nav = MOUSE_MODE.into();
-        h.app.preferences.mouse_gestures.enabled = true;
-        h.app.preferences.mouse_gestures.set_tools(Studio::Part, tools.map(String::from).to_vec());
+        h.app.preferences.navigation.nav = MOUSE_MODE.into();
+        h.app.preferences.navigation.mouse_gestures.enabled = true;
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Part, tools.map(String::from).to_vec());
         (h, normal)
     }
 
@@ -1306,6 +1451,7 @@ mod tests {
 
     #[test]
     fn the_standard_views_and_look_at_can_go_on_a_ring() {
+        solidcraft_engine_app::install();
         use solidcraft_engine::geom::Vec3Geom as _;
         let offered = catalog();
         for id in ["view.front", "view.back", "view.left", "view.right", "view.top", "view.bottom", "view.isometric", "ui.lookAt"] {
@@ -1338,11 +1484,11 @@ mod tests {
     fn nothing_opens_while_gestures_are_off_or_the_mouse_mode_is_wrong() {
         let drag_down = [PRESS, PRESS + vec2(0.0, 20.0), PRESS + vec2(0.0, 300.0)];
         let mut app = gesture_app();
-        app.preferences.mouse_gestures.enabled = false;
+        app.preferences.navigation.mouse_gestures.enabled = false;
         drag(&mut app, &drag_down, false);
         assert!(!is_open(&app) && app.tool.is_none() && app.dialog.is_none());
         let mut app = gesture_app();
-        app.preferences.nav = "fusion".into();
+        app.preferences.navigation.nav = "fusion".into();
         drag(&mut app, &drag_down, false);
         assert!(!is_open(&app) && app.tool.is_none() && app.dialog.is_none());
     }
@@ -1386,13 +1532,13 @@ mod tests {
         };
         // Held 0.8 s with the radial menu on, the usual way opens its menu...
         let mut app = app();
-        app.preferences.nav = MOUSE_MODE.into();
-        app.preferences.radial_context_menu = true;
+        app.preferences.navigation.nav = MOUSE_MODE.into();
+        app.preferences.navigation.radial_context_menu = true;
         held(&mut app);
         assert!(app.viewport.context_menu.is_some(), "gestures off: the radial menu opens as before");
         // ...with gestures on, only the ring.
         let mut app = gesture_app();
-        app.preferences.radial_context_menu = true;
+        app.preferences.navigation.radial_context_menu = true;
         held(&mut app);
         assert!(app.viewport.context_menu.is_none(), "gestures on: no radial menu");
         assert!(!is_open(&app), "held without moving: no ring either");
@@ -1415,12 +1561,12 @@ mod tests {
         use crate::prefs::{NavButton, nav_mode};
         let none = egui::Modifiers::NONE;
         let mut app = app();
-        app.preferences.nav = MOUSE_MODE.into();
+        app.preferences.navigation.nav = MOUSE_MODE.into();
         assert!(nav_mode(&app, NavButton::Right, none).is_some(), "gestures off: the right button orbits as before");
-        app.preferences.mouse_gestures.enabled = true;
+        app.preferences.navigation.mouse_gestures.enabled = true;
         assert_eq!(nav_mode(&app, NavButton::Right, none), None, "gestures on: it opens the ring");
         assert_eq!(nav_mode(&app, NavButton::Middle, none), nav_mode(&gesture_app_off(), NavButton::Middle, none), "the other buttons are untouched");
-        app.preferences.nav = "fusion".into();
+        app.preferences.navigation.nav = "fusion".into();
         assert_eq!(
             nav_mode(&app, NavButton::Right, none),
             crate::prefs::nav_preset("fusion").mode(NavButton::Right, none),
@@ -1430,7 +1576,7 @@ mod tests {
 
     fn gesture_app_off() -> SolveApp {
         let mut app = app();
-        app.preferences.nav = MOUSE_MODE.into();
+        app.preferences.navigation.nav = MOUSE_MODE.into();
         app
     }
 }

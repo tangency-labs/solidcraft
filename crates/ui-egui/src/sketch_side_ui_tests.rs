@@ -2,14 +2,14 @@
 //! turns to it from where it was, never round to the far side (#1586).
 
 use crate::scenario::Harness;
+use cad_values::{Plane, Vec3};
 use serde_json::json;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
 
 fn sketch_from(yaw: f64, pitch: f64, name: &str) -> (Harness, Vec3, Plane) {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.cam.yaw = yaw;
     h.app.cam.pitch = pitch;
     let eye = h.app.cam.eye();
@@ -74,11 +74,11 @@ fn a_flipped_sketch_extrudes_toward_the_viewer_and_reopens_the_same() {
 #[test]
 fn a_construction_plane_seen_from_below_gets_a_sketch_facing_down() {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.run("construct.plane.offset", json!({"base":"XY","offset":"5 mm","name":"P"})).unwrap();
     h.app.cam.yaw = -0.6;
     h.app.cam.pitch = -0.5;
-    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "P".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "P".into(), feature: None }];
     h.step(&json!({"key":"L"})).unwrap();
     h.settle();
     let sketch = h.app.session.active_sketch.expect("a sketch on P");

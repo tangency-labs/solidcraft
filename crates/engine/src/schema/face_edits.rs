@@ -120,7 +120,3 @@ impl JsonSchema for TransformFaceParams {
         TransformFaceFields::json_schema(generator)
     }
 }
-
-#[cfg(test)]
-#[path = "face_edits_tests.rs"]
-mod tests;

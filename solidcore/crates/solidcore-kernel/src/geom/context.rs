@@ -457,6 +457,14 @@ impl Drop for MetadataCheckpoint {
     }
 }
 
+/// The observer calls held back for one candidate edit ([`Context::open_candidate`]); a scope
+/// dropped without [`Context::close_candidate`] leaves its calls held in the context.
+#[must_use]
+pub(crate) struct CandidateScope {
+    outer: Option<Vec<CallbackEvent>>,
+    checkpoint: Option<MetadataCheckpoint>,
+}
+
 /// Restores only the optional relay after all inner notification leases restore.
 struct MetadataRelayScope<'a> {
     kernel: &'a mut Kernel,
@@ -633,7 +641,20 @@ struct Issued {
 /// fresh one. A clone is empty (a copy is another object), so no two live objects
 /// hold one identity.
 #[derive(Debug, Default)]
-pub struct IdentitySlot(Option<Issued>);
+pub struct IdentitySlot(Identity);
+
+/// What an [`IdentitySlot`] holds.
+#[derive(Debug, Default)]
+enum Identity {
+    /// Nothing: no context has issued the object an identity.
+    #[default]
+    None,
+    /// None of its own: a B-rep copied from the one of this serial, whose names its geometry's
+    /// owners still are ([`IdentitySlot::names_kept`]).
+    CopyOf(u64),
+    /// The identity a context issued.
+    Issued(Issued),
+}
 
 impl Clone for IdentitySlot {
     /// An empty slot: the copy is a new object.
@@ -646,13 +667,37 @@ impl IdentitySlot {
     /// An empty slot.
     #[must_use]
     pub const fn new() -> Self {
-        Self(None)
+        Self(Identity::None)
+    }
+
+    /// The issued identity, if there is one.
+    const fn issued(&self) -> Option<&Issued> {
+        match &self.0 {
+            Identity::Issued(i) => Some(i),
+            Identity::None | Identity::CopyOf(_) => None,
+        }
+    }
+
+    /// The slot of a copy of this slot's B-rep that keeps its geometry's owners: no identity,
+    /// and the serial those owners' kernel names are of.
+    pub(crate) fn of_a_copy(&self) -> Self {
+        Self(self.names_kept().map_or(Identity::None, Identity::CopyOf))
+    }
+
+    /// The serial of the kernel names a B-rep's geometry may be owned under: the one it was
+    /// issued last, in whatever domain, or for a copy never issued one its source's.
+    pub(crate) const fn names_kept(&self) -> Option<u64> {
+        match &self.0 {
+            Identity::None => None,
+            Identity::CopyOf(serial) => Some(*serial),
+            Identity::Issued(i) => Some(i.value),
+        }
     }
 
     /// The issued value (a geometry key or a B-rep serial), once there is one.
     #[must_use]
     pub fn value(&self) -> Option<u64> {
-        self.0.as_ref().map(|i| i.value)
+        self.issued().map(|i| i.value)
     }
 
     /// The same identity in a second slot, for a [`crate::topology::Snapshot`] that stands
@@ -660,10 +705,14 @@ impl IdentitySlot {
     /// place of the object ([`crate::topology::Brep::restore`]) or dropped, so no two live
     /// objects hold one identity.
     pub(crate) fn duplicate_for_snapshot(&self) -> Self {
-        Self(self.0.as_ref().map(|i| Issued {
-            domain: Arc::clone(&i.domain),
-            value: i.value,
-        }))
+        Self(match &self.0 {
+            Identity::None => Identity::None,
+            Identity::CopyOf(serial) => Identity::CopyOf(*serial),
+            Identity::Issued(i) => Identity::Issued(Issued {
+                domain: Arc::clone(&i.domain),
+                value: i.value,
+            }),
+        })
     }
 }
 
@@ -739,7 +788,7 @@ impl Context {
     /// edit has lent the context's callbacks ([`Context::lend_notify`]).
     pub fn geometry_key(&mut self, slot: &mut IdentitySlot) -> Result<ObjectKey> {
         self.check_not_lent()?;
-        if let Some(i) = &slot.0 {
+        if let Some(i) = slot.issued() {
             if Arc::ptr_eq(&i.domain, &self.identities.token) {
                 return Ok(ObjectKey(i.value));
             }
@@ -759,7 +808,7 @@ impl Context {
             .map_err(|_| IDENTITIES_EXHAUSTED)?
             + 1;
         let key = GEOMETRY_KEY_BASE | n;
-        slot.0 = Some(Issued {
+        slot.0 = Identity::Issued(Issued {
             domain: Arc::clone(&self.identities.token),
             value: key,
         });
@@ -794,7 +843,7 @@ impl Context {
             return Ok(serial);
         }
         let serial = self.fresh_serial()?;
-        slot.0 = Some(Issued {
+        slot.0 = Identity::Issued(Issued {
             domain: Arc::clone(&self.identities.token),
             value: serial,
         });
@@ -803,8 +852,7 @@ impl Context {
 
     /// The serial this context's domain issued the B-rep owning `slot`, if it did.
     pub fn issued_brep_serial(&self, slot: &IdentitySlot) -> Option<u64> {
-        slot.0
-            .as_ref()
+        slot.issued()
             .filter(|i| Arc::ptr_eq(&i.domain, &self.identities.token))
             .map(|i| i.value)
     }
@@ -835,6 +883,12 @@ impl Context {
         action: impl FnOnce(&mut Kernel, &mut Context) -> T,
     ) -> Result<T> {
         Self::with_lent_notifications(k, k.context.metadata_copy(), action)
+    }
+
+    /// Whether a crate edit has the callbacks and identity domain on loan
+    /// ([`Context::lend_notify`]): another lend is refused until it ends.
+    pub(crate) const fn notify_is_lent(&self) -> bool {
+        self.identities.lent
     }
 
     /// Lend the callbacks to the given stand-in, returning them on unwind as well.
@@ -1033,6 +1087,17 @@ impl Context {
         self.sys_notify_callback = callback;
     }
 
+    /// Whether any notify observer (`user_notify_callback`, `sys_notify_callback`,
+    /// `metadata_relay`, or a pending candidate notification buffer) would observe a call
+    /// to [`Context::notify_observers`].
+    #[must_use]
+    pub(crate) const fn has_notify_observers(&self) -> bool {
+        self.user_notify_callback.is_some()
+            || self.sys_notify_callback.is_some()
+            || self.metadata_relay.is_some()
+            || self.pending_notifications.is_some()
+    }
+
     pub(super) fn notify_observers(&mut self, event: CallbackEvent) {
         if let Some(relay) = &self.metadata_relay {
             relay.record(&event);
@@ -1051,6 +1116,33 @@ impl Context {
         }
         if let Some(system) = self.sys_notify_callback_mut() {
             event.send(system, 1);
+        }
+    }
+
+    /// Starts holding back this context's observer calls for one candidate edit that may still
+    /// be refused after it ran (a heal's trial edit, rolled back by a snapshot): the calls wait
+    /// until [`Context::close_candidate`] delivers them for a kept candidate or drops them for
+    /// a refused one ([`Context::with_committed_notifications`] for a caller that holds this
+    /// context only through the edit's notification environment).
+    pub(crate) fn open_candidate(&mut self) -> CandidateScope {
+        CandidateScope {
+            outer: self.pending_notifications.replace(Vec::new()),
+            checkpoint: self.metadata_relay.clone().map(MetadataCheckpoint::new),
+        }
+    }
+
+    /// Ends `scope` ([`Context::open_candidate`]): with `keep`, its observer calls are
+    /// delivered in order (or passed to the enclosing scope); without, they are dropped.
+    pub(crate) fn close_candidate(&mut self, scope: CandidateScope, keep: bool) {
+        let CandidateScope { outer, checkpoint } = scope;
+        let events = std::mem::replace(&mut self.pending_notifications, outer);
+        if keep {
+            for event in events.into_iter().flatten() {
+                self.deliver_observers(event);
+            }
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.commit();
+            }
         }
     }
 

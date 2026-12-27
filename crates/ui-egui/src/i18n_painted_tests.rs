@@ -12,12 +12,13 @@ use crate::context_menu::Target;
 use crate::scenario::Harness;
 use crate::{Services, SolveApp};
 
-/// English text → the catalog ids that carry it.
+/// English text → the catalog ids that carry it, for what the screen shows: the words printed on paper
+/// (`drawing.paper.`) follow the drawing's language, and no label of the screen reads them (#22084).
 fn english_ids() -> BTreeMap<String, Vec<String>> {
     const EN: &str = include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"));
     let messages: BTreeMap<String, String> = serde_json::from_str(EN).unwrap();
     let mut ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, text) in messages {
+    for (id, text) in messages.into_iter().filter(|(id, _)| !id.starts_with("drawing.paper.")) {
         ids.entry(text).or_default().push(id);
     }
     ids
@@ -153,11 +154,21 @@ fn no_english_is_painted_where_the_language_has_a_translation() {
     let mut h = sample();
     let names = design_names(&h.app);
     assert!(names.contains("Boss") && names.len() > 5, "{names:?}");
+    // The Shortcuts page draws each key of a shortcut as a key of its own ("Ctrl", "Z"), and keys
+    // are named as printed on them there; elsewhere a lone "Ctrl" is an option's label.
+    let mut with_keys = names.clone();
+    for c in solidcraft_engine::command_specs() {
+        if let Some(key) = crate::keymap::effective(&h.app, c.id) {
+            with_keys.extend(crate::ui_kit::chord_label(&key).split('+').map(str::to_string));
+        }
+    }
+    let shortcuts = crate::prefs::PAGES[crate::prefs::PAGE_SHORTCUTS];
     let mut leaks = Vec::new();
     for catalog in crate::i18n::LOCALES.iter().filter(|c| c.id != "en") {
         for (surface, texts) in sweep(&mut h, catalog.id) {
             assert!(texts.len() > 20, "{} {surface}: only {} texts painted", catalog.id, texts.len());
-            for text in english_leaks(catalog.id, &texts, &english, &names) {
+            let names = if surface == shortcuts { &with_keys } else { &names };
+            for text in english_leaks(catalog.id, &texts, &english, names) {
                 leaks.push(format!("{} {surface}: {text:?}", catalog.id));
             }
         }
@@ -186,4 +197,10 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     assert_eq!(ro.text("cmd.appearance_assign"), "Aspect");
     assert_ne!(ro.text("render.frame_aspect"), "Aspect");
     assert!(english_leaks("ro", &["Aspect".to_string()].into(), &english, &BTreeSet::new()).is_empty());
+    // A heading over a list is its label in capitals: German's Material is MATERIAL there, and so is English's in
+    // Hindi, which has none of its own. A table on paper has a MATERIAL too, whose translations are paper's.
+    for language in ["de", "hi"] {
+        assert!(english_leaks(language, &["MATERIAL".to_string()].into(), &english, &BTreeSet::new()).is_empty(), "{language}");
+    }
+    assert_eq!(english_leaks("ru", &["ASSEMBLY".to_string()].into(), &english, &BTreeSet::new()), ["ASSEMBLY"]);
 }

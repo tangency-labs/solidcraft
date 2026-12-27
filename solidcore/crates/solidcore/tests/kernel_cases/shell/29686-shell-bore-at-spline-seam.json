@@ -1,0 +1,23 @@
+{
+  "area": "shell",
+  "case": "29686-shell-bore-at-spline-seam",
+  "sources": ["tangency-labs/solidcraft#29686"],
+  "what": "Shell the reported 25 mm extrusion inward by 0.4 mm. Its periodic spline starts at (30,0), on a blind bore of radius 1.9 centred at (28.1,0) with its floor at z=12.5. The intersection above the floor is a material edge, not the continuation of the chart seam below it.",
+  "gallery_note": "The section through the bore axis shows the 0.4 mm shell continuing under the blind floor and around the bore wall.",
+  "bodies": {"b7": {"trusted": true}},
+  "records": "29686-shell-bore-at-spline-seam.bodies.json.gz",
+  "calls": [
+    {"op": "shell", "inputs": ["b7"], "params": {"open_faces": {"kind": "face", "picked": []}, "thickness": -0.4}, "outputs": ["out"]}
+  ],
+  "result": [{"made": "out"}],
+  "expected": {
+    "source": "analytic",
+    "method": "Let A be the area inside the cyclic chord-length cubic and I its intersection area with the bore disc. For the cavity use the inward normal parallel and the disc enlarged by t. Both notched layers are 12.5 mm high, so V=25A-12.5I-(25-2t)A_t+12.5I_t. Green's integral along the cubic spans and the circle arcs, split at their crossings, gives A=1874.44215144, I=11.33393805, A_0.4=1811.01538505, I_0.4=14.41520895 mm2. The comparison budget is one input tolerance times the area of the two nominal bore walls: 0.00002*12.5*2*pi*(1.9+2.3) mm3.",
+    "body_count": 1,
+    "volume_mm3": 3072.997354,
+    "tolerance": {"abs_mm": 0.00659734457},
+    "valid_after_reimport": true
+  },
+  "expressible": true,
+  "operation_expressible": true
+}

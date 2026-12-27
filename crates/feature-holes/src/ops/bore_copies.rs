@@ -5,7 +5,7 @@
 
 use crate::bore_copies as k;
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Loop};
+use solidcraft_kernel::api::record::brep::{Brep, Loop};
 use solidcraft_math::prelude::*;
 
 pub use k::{PARALLEL_DEG, Relation};

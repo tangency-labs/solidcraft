@@ -48,6 +48,8 @@
 //! cell, whole or trimmed, is measured against the outline as drawn and left solid when it comes
 //! nearer than a web.
 
+use cad_geom::det::DetMath;
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Loop2;
@@ -57,7 +59,7 @@ use solidcraft_math::prelude::*;
 use super::exact;
 use super::free::{self, Cell as FreeCell, intersections};
 use super::lattice::Lattice;
-use super::region::{Convex, Loop, Prim, Region, clip_halfplane, keepout_loops, poly_area, poly_centroid};
+use super::region::{Bounds, Convex, Loop, Prim, Region, clip_halfplane, keepout_loops, poly_area, poly_centroid};
 use super::region::{ring_next, ring_prev};
 use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, lattice_loops, points_to_prims, push};
 
@@ -81,6 +83,16 @@ const MITER_MOST: f64 = 0.05;
 const RIM_TOL: f64 = 1e-6;
 /// The mantissa bits of an `f64`: a hash's top 53 bits as a fraction in `[0, 1)`.
 const MANTISSA_BITS: u32 = 53;
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`loops_cross`] on this thread, to count the work in tests.
+    static LOOPS_CROSS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "voronoi_tests.rs"]
+mod tests;
 
 /// The splitmix64 finaliser: every bit of the input moves about half the bits of the output.
 fn mix(mut x: u64) -> u64 {
@@ -107,7 +119,7 @@ fn site(lat: &Lattice, spec: &CellGridSpec, i: i64, j: i64) -> Vec2 {
     let angle = TAU * unit(h);
     // The square root spreads the sites evenly over the disc they may move in.
     let reach = unit(mix(h)).sqrt() * spec.irregularity * lat.p / 2.0;
-    c + Vec2::new(angle.cos(), angle.sin()) * reach
+    c + Vec2::new(angle.det_cos(), angle.det_sin()) * reach
 }
 
 /// Cell `(i, j)` in the lattice frame, counter-clockwise, with its site; `None` when the web
@@ -172,7 +184,7 @@ fn without_slivers(poly: &[Vec2]) -> Vec<Vec2> {
         .filter_map(|k| {
             let (prev, at, next) = (*pts.get(ring_prev(k, n))?, *pts.get(k)?, *pts.get(ring_next(k, n))?);
             let (u, v) = ((at - prev).normalized()?, (next - at).normalized()?);
-            (u.cross(v).atan2(u.dot(v)).abs() > ROUND_TOL).then_some(at)
+            (u.cross(v).det_atan2(u.dot(v)).abs() > ROUND_TOL).then_some(at)
         })
         .collect()
 }
@@ -208,8 +220,8 @@ fn rounded(poly: &[Vec2], r: f64) -> Option<(Convex, f64, Vec<Prim>, f64)> {
         perimeter += a.distance(b);
         prims.push(Prim::line(a + n0 * r, b + n0 * r));
         // The corner at `b`, from this side's normal round to the next side's.
-        let sweep = n0.cross(n1).atan2(n0.dot(n1));
-        prims.push(Prim::arc(b, r, n0.y.atan2(n0.x), sweep));
+        let sweep = n0.cross(n1).det_atan2(n0.dot(n1));
+        prims.push(Prim::arc(b, r, n0.y.det_atan2(n0.x), sweep));
     }
     let area = poly_area(&core.pts) + perimeter * r + PI * r * r;
     Some((core, r, prims, area))
@@ -243,7 +255,7 @@ fn between(p: &Prim, from: Vec2, to: Vec2) -> Option<Prim> {
             let turn = sweep.signum();
             // How far round the arc a point is, from just before its start to just past its end.
             let along = |x: Vec2| {
-                let t = (((x.y - c.y).atan2(x.x - c.x) - a0) * turn).rem_euclid(TAU);
+                let t = (((x.y - c.y).det_atan2(x.x - c.x) - a0) * turn).rem_euclid(TAU);
                 if t > (sweep.abs() + TAU) / 2.0 { t - TAU } else { t }
             };
             // A whole circle starts and ends at one point.
@@ -274,7 +286,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
         let corner = p.end();
         let joined = corner.distance(q.start()) <= ROUND_TOL;
         let (u, v) = (p.direction_at(corner), q.direction_at(q.start()));
-        let turn = u.cross(v).atan2(u.dot(v));
+        let turn = u.cross(v).det_atan2(u.dot(v));
         let (e, s) = (mp.end(), mq.start());
         let lines = matches!((p, q), (Prim::Line { .. }, Prim::Line { .. }));
         let joint = if e.distance(s) <= ROUND_TOL {
@@ -293,7 +305,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
             (x, None, x)
         } else {
             let from = e - corner;
-            (e, Some(Prim::arc(corner, w, from.y.atan2(from.x), turn).with_start(e)), s)
+            (e, Some(Prim::arc(corner, w, from.y.det_atan2(from.x), turn).with_start(e)), s)
         };
         joints.push(joint);
     }
@@ -331,30 +343,40 @@ fn inset_loops(loops: &[Loop], (fields, keepouts): (bool, bool), w: f64) -> Opti
     }
     // Keep-outs left as drawn although asked to move.
     let mut stuck: Vec<bool> = roles.iter().zip(&moved).map(|(&k, m)| k && keepouts && m.is_none()).collect();
+    let mut now: Vec<Loop> = loops
+        .iter()
+        .zip(&moved)
+        .zip(&stuck)
+        .map(|((lp, m), &s)| match m {
+            Some(m) if !s => m.clone(),
+            _ => lp.clone(),
+        })
+        .collect();
+    // Whether two loops cross depends on those two loops alone, and a loop only changes when it is
+    // left as drawn: what was found for a pair stands until one of the two is blamed.
+    let mut known: BTreeMap<(usize, usize), bool> = BTreeMap::new();
     loop {
-        let now: Vec<Loop> = loops
-            .iter()
-            .zip(&moved)
-            .zip(&stuck)
-            .map(|((lp, m), &s)| match m {
-                Some(m) if !s => m.clone(),
-                _ => lp.clone(),
-            })
-            .collect();
         let role = |k: usize| roles.get(k).copied().unwrap_or(false);
         let is_moved = |k: usize| moved.get(k).is_some_and(Option::is_some) && !stuck.get(k).copied().unwrap_or(true);
         // A moved keep-out that crosses another loop, or nests differently, would turn a
         // keep-out into field: it is left as drawn.
         let mut blame: Vec<usize> = Vec::new();
-        for (i, a) in now.iter().enumerate() {
-            for (j, b) in now.iter().enumerate().skip(i + 1) {
-                if loops_cross(a, b) {
-                    let mine = [i, j].into_iter().filter(|&k| role(k) && is_moved(k));
-                    let before = blame.len();
-                    blame.extend(mine);
-                    if blame.len() == before {
-                        return None;
-                    }
+        for (i, j) in bounds_overlapping(&now) {
+            let (Some(a), Some(b)) = (now.get(i), now.get(j)) else { continue };
+            let crossed = match known.get(&(i, j)) {
+                Some(&c) => c,
+                None => {
+                    let c = loops_cross(a, b);
+                    known.insert((i, j), c);
+                    c
+                }
+            };
+            if crossed {
+                let mine = [i, j].into_iter().filter(|&k| role(k) && is_moved(k));
+                let before = blame.len();
+                blame.extend(mine);
+                if blame.len() == before {
+                    return None;
                 }
             }
         }
@@ -377,12 +399,53 @@ fn inset_loops(loops: &[Loop], (fields, keepouts): (bool, bool), w: f64) -> Opti
             if let Some(s) = stuck.get_mut(k) {
                 *s = true;
             }
+            if let (Some(slot), Some(lp)) = (now.get_mut(k), loops.get(k)) {
+                *slot = lp.clone();
+            }
+            known.retain(|&(i, j), _| i != k && j != k);
         }
     }
 }
 
+/// The pairs `(i, j)`, `i < j`, in that order, of loops whose bounds overlap: the only pairs
+/// [`loops_cross`] can find crossing (it starts by the same test on the same bounds). A sweep along
+/// x finds them; bounds that are not finite fall back to every pair.
+fn bounds_overlapping(loops: &[Loop]) -> Vec<(usize, usize)> {
+    let bounds: Vec<Bounds> = loops.iter().map(Loop::bounds).collect();
+    let mut pairs = Vec::new();
+    if !bounds.iter().all(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
+        for i in 0..loops.len() {
+            for j in i + 1..loops.len() {
+                pairs.push((i, j));
+            }
+        }
+        return pairs;
+    }
+    let mut order: Vec<usize> = (0..bounds.len()).collect();
+    order.sort_by(|&a, &b| match (bounds.get(a), bounds.get(b)) {
+        (Some(p), Some(q)) => p.x0.total_cmp(&q.x0).then(a.cmp(&b)),
+        _ => a.cmp(&b),
+    });
+    for (n, &i) in order.iter().enumerate() {
+        let Some(bi) = bounds.get(i) else { continue };
+        for &j in order.iter().skip(n + 1) {
+            let Some(bj) = bounds.get(j) else { continue };
+            if bj.x0 > bi.x1 {
+                break;
+            }
+            if bi.overlaps(bj, 0.0) {
+                pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
 /// Whether two loops cross or touch.
 fn loops_cross(a: &Loop, b: &Loop) -> bool {
+    #[cfg(test)]
+    LOOPS_CROSS_CALLS.with(|c| c.set(c.get() + 1));
     a.bounds().overlaps(&b.bounds(), 0.0)
         && a.prims.iter().any(|p| b.prims.iter().any(|q| p.bounds().overlaps(&q.bounds(), 0.0) && !intersections(p, q).is_empty()))
 }
@@ -396,7 +459,7 @@ fn tight_corners(prims: &[Prim], r: f64, drawn: &dyn Fn(Vec2) -> bool) -> (usize
         .filter(|&k| {
             let (Some(p), Some(q)) = (prims.get(k), prims.get(ring_next(k, n))) else { return false };
             let (u, v) = (p.direction_at(p.end()), q.direction_at(q.start()));
-            u.cross(v).atan2(u.dot(v)) > MITER_MOST && !drawn(p.end())
+            u.cross(v).det_atan2(u.dot(v)) > MITER_MOST && !drawn(p.end())
         })
         .count();
     let small = prims
@@ -436,9 +499,9 @@ fn facing_points(p: &Prim, q: &Prim) -> [Option<Vec2>; 4] {
             [(l > 0.0 && (0.0..=1.0).contains(&t)).then(|| a + d * t), None]
         }
         (Prim::Arc { c: pc, r, .. }, Prim::Arc { c, .. }) if pc.distance(c) > 0.0 => {
-            let toward = (c.y - pc.y).atan2(c.x - pc.x);
+            let toward = (c.y - pc.y).det_atan2(c.x - pc.x);
             [toward, toward + PI].map(|ang| {
-                let (s, co) = ang.sin_cos();
+                let (s, co) = ang.det_sin_cos();
                 p.contains_angle(ang, 0.0).then(|| pc + Vec2::new(co, s) * r)
             })
         }

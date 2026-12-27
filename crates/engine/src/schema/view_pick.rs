@@ -63,6 +63,12 @@ pub struct ViewPickParams {
     /// app's. Giving it turns `clouds` on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point_px: Option<f64>,
+    /// A sketch, by id (#14352): each point-cloud hit also gets `sketch_point` [x, y], where the
+    /// picked point projects straight onto that sketch's plane (sketch coordinates, mm), and
+    /// `off_plane`, its signed distance from the plane along the normal (mm). Headless and in
+    /// the running app alike.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
 }
 
 /// One entry per ray, in order: `null` where the ray meets nothing, a hit
@@ -79,7 +85,3 @@ pub struct ViewPickResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "view_pick_tests.rs"]
-mod tests;

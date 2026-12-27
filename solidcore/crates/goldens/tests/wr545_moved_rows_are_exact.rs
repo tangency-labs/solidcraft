@@ -7,9 +7,8 @@
 //! `blend.fillet_executive_p3` (`shell_mass_properties` and `shell_geometry`, a shelled
 //! rounded box).
 //!
-//! Each row in [`ROWS`] is re-run through its unit's runner with `goldens::dump::capture` on
-//! and must reproduce the committed row (`golden::diff` with the unit's floors, as the
-//! goldens job compares). Then, replayed on every row:
+//! Each row in [`ROWS`] is re-run through its unit's runner with `goldens::dump::capture` on.
+//! Then, replayed on every row:
 //!
 //! * **Exact edges (PROVEN).** On the captured result body, every edge whose curve is a line
 //!   or a conic and whose faces all lie on analytic surfaces lies on each face's implicit
@@ -72,7 +71,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use goldens::case::repo_root;
-use goldens::{golden, CaseContext};
+use goldens::CaseContext;
 use solidcore::curve::curve::p2::CurveKind;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::extent1d::Extent1d;
@@ -358,32 +357,19 @@ fn wr545_moved_rows_replay_and_are_exact() {
         seeds: SEEDS,
     };
     let registry = goldens::registry();
-    let dir = golden::default_dir();
     let mut bad = Vec::new();
-    let mut units: BTreeMap<&str, (golden::Golden, Vec<goldens::Case>)> = BTreeMap::new();
+    let mut units: BTreeMap<&str, Vec<goldens::Case>> = BTreeMap::new();
     let (mut exact_edges, mut bounds) = (0_usize, 0_usize);
     for &(unit, name, kinds_moved, old_bounds) in &ROWS {
         let runner = registry.iter().find(|u| u.id() == unit).expect("unit");
-        let (lines, cases) = units.entry(unit).or_insert_with(|| {
-            (
-                golden::read(&dir, unit).unwrap(),
-                runner.cases(&ctx).unwrap(),
-            )
-        });
+        let cases = units
+            .entry(unit)
+            .or_insert_with(|| runner.cases(&ctx).unwrap());
         let case = cases.iter().find(|c| c.name == name).expect("case");
         goldens::dump::capture();
         let out = runner.run_rust(case);
         let captured = goldens::dump::take();
         let out = out.unwrap();
-        let committed = lines.get(name).expect("committed row");
-        if let Some(change) =
-            golden::diff(committed, &golden::encode(name, &out), runner.abs_floors())
-        {
-            bad.push(format!(
-                "{unit}/{name}: does not reproduce its row: {change:?}"
-            ));
-            continue;
-        }
         let label = if unit == "blend.fillet_executive_p3" {
             "shell_mass"
         } else {

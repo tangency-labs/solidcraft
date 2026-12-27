@@ -11,7 +11,7 @@ fn design() -> Document {
     let mut d = Document::new("Plate");
     d.set_param("depth", "5 mm", Some("mm"), None).unwrap();
     let mut sketch = Sketch::new();
-    sketch.add_circle(solidcore_record::Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
+    sketch.add_circle(cad_values::Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
     let base = d.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Base")).unwrap();
     d.add_feature(extrude(base), Some("Pad")).unwrap();
     d
@@ -25,6 +25,7 @@ fn extrude(sketch: u64) -> FeatureKind {
         extent: serde_json::from_value(json!({"distance": "depth"})).unwrap(),
         operation: crate::Operation::NewBody,
         targets: vec![],
+        target_features: Vec::new(),
     }
 }
 
@@ -157,6 +158,41 @@ fn saving_keeps_fields_and_sections_this_version_doesnt_know() {
 }
 
 #[test]
+fn older_edits_keep_identification_on_the_same_output_without_a_finish() {
+    use crate::component_color::Tint;
+    let mut d = design();
+    let pad = d.features[1].id;
+    d.features[1].body_names = vec!["Stock".into()];
+    d.appearances.bodies.insert("Stock".into(), crate::appearance::Look::custom([30, 40, 50], 1.));
+    let grey = Tint { color: [130; 3], uniform: false };
+    d.identification.bodies.insert("Stock".into(), grey);
+    d.identification.features.insert(pad, [200, 30, 30]);
+
+    // Run the compatibility writer with exactly the fields the earlier reader understood.
+    let file = saved(&d);
+    let mut known = file.clone();
+    known.as_object_mut().unwrap().remove("identification").unwrap();
+    let mut foreign = super::NewerFile::default();
+    foreign.compare(&file, &known, "newer_file_feature", &[]);
+    for rename in [false, true] {
+        let mut old = Document::from_json(&known.to_string()).unwrap();
+        old.appearances.bodies.clear();
+        if rename {
+            old.features[1].body_names[0] = "Plate".into();
+            let other = old.add_feature(extrude(old.features[0].id), Some("Other")).unwrap();
+            old.feature_mut(other).unwrap().body_names = vec!["Stock".into()];
+        }
+        let mut edited = saved(&old);
+        assert!(edited.get("appearances").is_none());
+        assert!(foreign.restore_into(&mut edited).is_empty());
+        let reopened = Document::from_json(&edited.to_string()).unwrap();
+        assert_eq!(reopened.identification_body(if rename { "Plate" } else { "Stock" }), Some(grey));
+        assert_eq!(reopened.identification_body("Stock"), (!rename).then_some(grey));
+        assert_eq!(reopened.identification_feature(pad).unwrap().color, [200, 30, 30]);
+    }
+}
+
+#[test]
 fn a_section_that_doesnt_read_is_left_out_named_and_kept() {
     let mut file = saved(&design());
     file["format"] = json!(newer());
@@ -179,6 +215,19 @@ fn a_parameter_that_doesnt_read_is_left_out_named_and_kept() {
     assert!(opened.newer_file.as_ref().unwrap().not_understood.iter().any(|what| what.contains("`future`")));
     let names: Vec<_> = saved(&opened)["params"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
     assert!(names.contains(&json!("future")) && names.contains(&json!("depth")), "{names:?}");
+}
+
+/// A part's name is left out of the comparison only where this build reads the part.
+#[test]
+fn a_part_named_where_this_version_doesnt_read_it_is_kept() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["features"][1]["records_blob"] = json!("blobs/1.records");
+    file["features"][1]["complex_blob"] = json!("blobs/2.complex");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert_eq!(*said, ["field `features[Pad].complex_blob`", "field `features[Pad].records_blob`"]);
+    assert_eq!(saved(&opened)["features"][1], file["features"][1]);
 }
 
 #[test]
@@ -210,12 +259,18 @@ fn a_feature_this_version_reads_wrongly_is_kept_whole() {
 #[test]
 fn what_truly_cant_be_read_says_why() {
     for (text, says) in [
-        ("not json", "HDR resource admission"),
+        ("not json", "not a SolidCraft design: expected"),
+        ("", "not a SolidCraft design: EOF while parsing"),
+        ("{\"format\":\"solidcraft/70\",\"name\":\"cut sho", "not a SolidCraft design: EOF while parsing"),
+        // Cut short after a value the typed budget read already refuses (`null` and `3` are no render):
+        // still a text that ends early, not a refusal of the resource budgets.
+        ("{\"render\":null", "not a SolidCraft design: EOF while parsing"),
+        ("{\"render\":3", "not a SolidCraft design: EOF while parsing"),
         ("{\"format\":\"solidcraft/0\",\"name\":\"x\"}", "format 0"),
         ("{\"format\":\"someone-else/9\"}", "not a SolidCraft design (format `someone-else/9`)"),
     ] {
         let why = Document::from_json(text).unwrap_err().to_string();
-        assert!(why.contains(says), "{text}: {why}");
+        assert!(why.contains(says) && !why.contains("admission"), "{text}: {why}");
     }
     // Two features of one id are damage whatever build saved them.
     let mut file = saved(&design());
@@ -233,4 +288,59 @@ fn a_file_this_build_fully_knows_is_not_flagged_and_damage_is_still_refused() {
     let mut file = saved(&design());
     file["features"][1]["type"] = json!("gyroid_lattice");
     assert!(Document::from_json(&file.to_string()).is_err(), "of this build's own format, that is damage");
+}
+
+/// An equation's record names its curve, not an id: what a newer build wrote on one curve's
+/// record goes back to that curve's, wherever editing moves it in the list.
+#[test]
+fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
+    use cad_values::Vec3;
+    use solidcraft_sketch::{EquationCurve, Sketch};
+    let equation = |z: &str| EquationCurve {
+        curve: String::new(),
+        x: Some("t".into()),
+        y: "t".into(),
+        z: Some(z.into()),
+        start: "0".into(),
+        end: "1".into(),
+        tolerance: 0.001,
+        variable_unit: Default::default(),
+        radians_trig: false,
+        units: None,
+    };
+    let at = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)];
+    // A short list is looked through and a long one is indexed: both find the curve.
+    for others in [0, 20] {
+        let mut sketch = Sketch::new();
+        let first = sketch.add_equation_wire(&at, equation("t")).unwrap();
+        let second = sketch.add_equation_wire(&at, equation("2 * t")).unwrap();
+        for _ in 0..others {
+            sketch.add_equation_wire(&at, equation("t")).unwrap();
+        }
+        let mut d = Document::new("Curves");
+        d.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Base")).unwrap();
+        let mut file = saved(&d);
+        file["format_pending"] = json!(["a-later-change"]);
+        file["features"][0]["sketch"]["equations"][0]["degrees"]["later"] = json!("in");
+        let mut opened = Document::from_json(&file.to_string()).unwrap();
+
+        let later = |opened: &Document| -> Vec<(String, Value)> {
+            let again = saved(opened);
+            again["features"][0]["sketch"]["equations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| [&first, &second].iter().any(|id| e["degrees"]["curve"] == id.as_str()) || !e["degrees"]["later"].is_null())
+                .map(|e| (e["degrees"]["curve"].as_str().unwrap().to_string(), e["degrees"]["later"].clone()))
+                .collect()
+        };
+        let FeatureKind::Sketch { sketch, .. } = &mut opened.features[0].kind else { panic!("a sketch") };
+        sketch.replace_equation_wire(&first, &at, equation("3 * t")).unwrap();
+        assert_eq!(later(&opened), [(second.clone(), Value::Null), (first.clone(), json!("in"))], "{others} other curves");
+
+        // Another curve makes the list longer; the field is still written, on the same curve.
+        let FeatureKind::Sketch { sketch, .. } = &mut opened.features[0].kind else { panic!("a sketch") };
+        sketch.add_equation_wire(&at, equation("t")).unwrap();
+        assert_eq!(later(&opened), [(second, Value::Null), (first, json!("in"))], "{others} other curves");
+    }
 }

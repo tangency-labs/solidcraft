@@ -1,6 +1,7 @@
 //! `motion.simulate` against closed forms: a bar swinging on a hinge (compound pendulum
 //! period), a free block falling, two bars geared together, and inputs it must refuse.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use serde_json::Value;
@@ -172,7 +173,7 @@ fn simulation_keeps_the_joint_lateral_offsets_and_mate_transform() {
     let (doc, model, pending, undo) = (s.doc.clone(), s.model.state(), s.pending_moves.clone(), s.undo.len());
     let occurrence = s.doc.occurrences.iter().find(|o| !o.grounded).unwrap().id;
     let placed = solidcraft_doc::joints::occurrence_world(&s.doc, occurrence);
-    let (sin, cos) = 30.0_f64.to_radians().sin_cos();
+    let (sin, cos) = 30.0_f64.to_radians().det_sin_cos();
     let expected = [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0], [12.0, -7.0, 5.0]];
     for (col, want) in expected.iter().enumerate() {
         for (i, want) in want.iter().enumerate() {
@@ -427,7 +428,7 @@ fn a_drive_asking_past_a_saved_limit_follows_it_to_the_limit() {
             held += 1;
             assert!(smp["joints"][0]["at_stop"][0] == json!(true), "t={t}: {smp}");
             // Holding the arm at 45° takes gravity's torque about the hinge, in N·m.
-            let hold = -m * G_SI * l * (45.0_f64).to_radians().cos();
+            let hold = -m * G_SI * l * (45.0_f64).to_radians().det_cos();
             let effort = num(&smp["drives"][0]["effort"]);
             assert!((effort - hold).abs() < 1e-4, "t={t}: {effort} vs {hold}");
         }
@@ -505,7 +506,7 @@ fn ramp60(t: f64) -> (f64, f64, f64) {
         return (span, 0.0, 0.0);
     }
     let w = TAU * t;
-    (span * (t - w.sin() / TAU), span * (1.0 - w.cos()), span * TAU * w.sin())
+    (span * (t - w.det_sin() / TAU), span * (1.0 - w.det_cos()), span * TAU * w.det_sin())
 }
 
 fn keys(v: &Value) -> std::collections::BTreeSet<String> {
@@ -548,12 +549,12 @@ fn a_ramp_drive_is_followed_and_reports_the_torque_and_reactions_it_takes() {
         let drive = &smp["drives"][0];
         assert_eq!(drive["joint"], r["joints"][0]);
         assert_eq!(drive["index"], 0);
-        let want = inertia * accel - m * G_SI * l * angle.cos();
+        let want = inertia * accel - m * G_SI * l * angle.det_cos();
         assert!((num(&drive["effort"]) - want).abs() < 1e-4, "t={t}: {} vs {want}", drive["effort"]);
         assert!((num(&drive["velocity"]) - rate.to_degrees()).abs() < 1e-4, "t={t}: {drive}");
         assert!((num(&drive["power_w"]) - num(&drive["effort"]) * num(&drive["velocity"]).to_radians()).abs() < 1e-9, "t={t}: {drive}");
         // The hinge carries what keeps the centre of mass (L from it) on its path, against gravity.
-        let (c, sn) = (angle.cos(), angle.sin());
+        let (c, sn) = (angle.det_cos(), angle.det_sin());
         let ax = -l * c * rate * rate - l * sn * accel;
         let az = l * sn * rate * rate - l * c * accel;
         let reaction = &smp["reactions"][0];
@@ -590,7 +591,7 @@ fn a_linear_drive_takes_only_gravitys_torque() {
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         assert!((joint_value(smp, 0) - 30.0 * t).abs() < 1e-6, "t={t}");
-        let want = -m * G_SI * 0.05 * (30.0 * t).to_radians().cos();
+        let want = -m * G_SI * 0.05 * (30.0 * t).to_radians().det_cos();
         assert!((num(&smp["drives"][0]["effort"]) - want).abs() < 1e-4, "t={t}: {}", smp["drives"]);
     }
 }
@@ -644,6 +645,68 @@ fn a_motion_study_drives_the_joint() {
     let slow = run(&mut s, "motion.simulate", with(base, json!({"drives": [{"study": "Swing", "duration": 2.0}]})));
     let last = slow["samples"].as_array().unwrap().last().unwrap().clone();
     assert!((joint_value(&last, 0) - 22.5).abs() < 1e-6, "{last}");
+}
+
+#[test]
+fn a_study_drive_follows_the_easing_of_each_segment() {
+    let mut s = Session::default();
+    arm(&mut s);
+    // 0 to 40 degrees easing in and out, on to 60 easing in, back to 40 easing out.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Swing", "steps": 30, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 40], [20, 60], [30, 40]], "easings": ["ease_in_out", "ease_in", "ease_out"]}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 3.0, "output_interval": 0.25, "study": "Swing"}));
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let want = if t <= 1.0 {
+            40.0 * t * t * (3.0 - 2.0 * t)
+        } else if t <= 2.0 {
+            40.0 + 20.0 * (t - 1.0) * (t - 1.0)
+        } else {
+            60.0 - 20.0 * (1.0 - (3.0 - t) * (3.0 - t))
+        };
+        assert!((joint_value(smp, 0) - want).abs() < 1e-6, "t={t}: {} != {want}", joint_value(smp, 0));
+    }
+    // The drive's speed at the middle of the first segment is 1.5 times the straight line's.
+    let mid = &r["samples"][2];
+    assert!((num(&mid["drives"][0]["velocity"]) - 60.0).abs() < 1e-6, "{mid}");
+}
+
+#[test]
+fn a_study_segment_no_drive_can_follow_is_refused_by_name() {
+    let mut s = Session::default();
+    arm(&mut s);
+    for (segment, said) in [(json!({"curves": ["30 deg * t * t"]}), "formula"), (json!({"easings": ["step"]}), "instant jump")] {
+        let mut key = json!({"joint": "Arm hinge", "points": [[0, 0], [10, 30]]});
+        key.as_object_mut().unwrap().extend(segment.as_object().unwrap().clone());
+        run(&mut s, "motion.study", json!({"name": said, "steps": 10, "keys": [key]}));
+        let e = s.execute("motion.simulate", &json!({"duration": 1.0, "study": said})).unwrap_err().to_string();
+        assert!(e.contains("Arm hinge") && e.contains("from step 0 to 10") && e.contains(said), "{e}");
+    }
+    // A step segment that holds its value is no jump.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Hold", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 0]], "easings": ["step"]}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "study": "Hold"}));
+    assert!(joint_value(r["samples"].as_array().unwrap().last().unwrap(), 0).abs() < 1e-9, "{r}");
+}
+
+#[test]
+fn a_study_drive_says_that_it_leaves_out_parameter_keys() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "10 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 30]]}], "params": [{"step": 5, "name": "reach", "value": "20 mm"}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "study": "Swing"}));
+    assert!(r["warnings"].to_string().contains("parameter keys are not applied"), "{}", r["warnings"]);
 }
 
 #[test]
@@ -721,11 +784,14 @@ fn a_spring_to_the_ground_oscillates_a_free_block_at_its_natural_period() {
     let omega = (10.0 / m).sqrt();
     // A spring does no work on the run: its stored energy is reported (10 mm at 10 N/m: 0.5 mJ), its input is not.
     let e0 = &r["samples"][0]["energy"];
-    assert!((num(&e0["spring"]) - 0.5 * 10.0 * 0.01_f64.powi(2)).abs() < 1e-9 && num(&e0["dissipated"]) == 0.0 && e0.get("input").is_none(), "{e0}");
+    assert!(
+        (num(&e0["spring"]) - 0.5 * 10.0 * 0.01_f64.det_powi(2)).abs() < 1e-9 && num(&e0["dissipated"]) == 0.0 && e0.get("input").is_none(),
+        "{e0}"
+    );
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         let pose = &smp["groups"][0];
-        assert!((num(&pose["origin"][0]) - (-10.0 + 10.0 * (omega * t).cos())).abs() < 1e-3, "t={t}: {pose}");
+        assert!((num(&pose["origin"][0]) - (-10.0 + 10.0 * (omega * t).det_cos())).abs() < 1e-3, "t={t}: {pose}");
         assert!(num(&pose["origin"][1]).abs() < 1e-6 && num(&pose["origin"][2]).abs() < 1e-6, "t={t}: {pose}");
         assert!(num(&pose["z"][2]) > 1.0 - 1e-9, "t={t}: {pose}");
     }
@@ -800,7 +866,7 @@ fn joint_dynamics_damp_the_joint_only_when_asked_and_limits_warn_drives() {
     let (tau, c) = (0.05, 0.05);
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
-        let angle = tau / c * (t - inertia / c * (1.0 - (-c * t / inertia).exp()));
+        let angle = tau / c * (t - inertia / c * (1.0 - (-c * t / inertia).det_exp()));
         assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < 1e-4, "t={t}: {}", smp["joints"]);
     }
     // A ramp that needs more than that effort and 0.5 rad/s is allowed, with a warning for each.
@@ -824,7 +890,7 @@ fn the_summary_holds_the_peaks_and_rms_values_and_summary_only_drops_the_samples
         let v: Vec<f64> = samples.iter().map(pick).collect();
         (v.iter().fold(0.0_f64, |a, x| a.max(x.abs())), (v.iter().map(|x| x * x).sum::<f64>() / n).sqrt())
     };
-    let size = |v: &Value| (0..3).map(|i| num(&v[i]).powi(2)).sum::<f64>().sqrt();
+    let size = |v: &Value| (0..3).map(|i| num(&v[i]).det_powi(2)).sum::<f64>().sqrt();
     let joint = &full["summary"]["joints"][0];
     let (max, rms) = series(&|smp| size(&smp["reactions"][0]["force"]));
     assert!((num(&joint["max_force_n"]) - max).abs() < 1e-9 && (num(&joint["rms_force_n"]) - rms).abs() < 1e-9, "{joint}");
@@ -958,4 +1024,53 @@ fn joint_dynamics_alone_report_spring_and_dissipated_energy_but_no_input() {
         );
     }
     assert!(num(&samples.last().unwrap()["energy"]["dissipated"]) > 0.0, "{}", samples.last().unwrap()["energy"]);
+}
+
+#[test]
+fn a_run_with_contact_sets_enabled_warns_that_it_does_not_use_them() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Bar", 0.0);
+    let run_it = |s: &mut Session| run(s, "motion.simulate", json!({"duration":0.002, "output_interval":0.001, "gravity":[0,0,0]}));
+    let says = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|m| m.contains("does not use them"))));
+    assert!(!says(&run_it(&mut s)));
+    // Making a set turns contact sets on.
+    run(&mut s, "contact.create", json!({"occurrences": ["Frame", "Bar"]}));
+    assert!(says(&run_it(&mut s)));
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    assert!(!says(&run_it(&mut s)), "contact sets turned off say nothing");
+    run(&mut s, "contact.enable_sets", json!({}));
+    assert!(says(&run_it(&mut s)));
+    run(&mut s, "contact.disable_all", json!({}));
+    assert!(!says(&run_it(&mut s)));
+}
+
+/// A motion link to a suppressed joint was refused as tying to "one inside a rigid group".
+#[test]
+fn a_link_to_a_joint_that_is_not_simulated_is_refused_for_what_holds_it() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a": "Left hinge", "b": "Right hinge", "ra": 10, "rb": 20}));
+    for name in ["Left hinge", "Right hinge"] {
+        run(&mut s, "joint.edit", json!({"joint": name, "suppressed": true}));
+        let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
+        assert!(e.contains(&format!("motion link 0 ties a simulated joint to the suppressed joint `{name}`")), "{e}");
+        run(&mut s, "joint.edit", json!({"joint": name, "suppressed": false}));
+    }
+    run(&mut s, "motion.simulate", json!({"duration": 0.1}));
+    // A joint between two grounded parts holds nothing that moves.
+    part(&mut s, "Stand", true, [10.0, 10.0, 10.0], [135.0, -5.0, -10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Stand hinge", "flip": true,
+               "a": {"occurrence": "Frame", "point": [140, 0, 0], "z": [0, 1, 0]},
+               "b": {"occurrence": "Stand", "point": [140, 0, 0], "z": [0, 1, 0]}}),
+    );
+    run(&mut s, "joint.delete", json!({"link": 0}));
+    run(&mut s, "joint.motion_link", json!({"a": "Stand hinge", "b": "Left hinge", "ratio": 1}));
+    let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
+    assert!(e.contains("motion link 0 ties a simulated joint to one between fixed parts"), "{e}");
 }

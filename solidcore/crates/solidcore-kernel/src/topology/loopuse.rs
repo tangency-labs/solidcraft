@@ -124,8 +124,8 @@ use crate::topology::face::p3 as face3;
 use crate::topology::topology as topo;
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId, LoopuseStart,
-    ShellId, VertexId, VertexuseId, VertexuseOwner,
+    Brep, BrepEdit, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId,
+    LoopuseStart, ShellId, VertexId, VertexuseId, VertexuseOwner,
 };
 
 const OP: &str = "topology::loopuse";
@@ -133,8 +133,9 @@ const OP: &str = "topology::loopuse";
 /// Topology access shared by mutable queries and queries over prepared UV trims.
 /// Only the mutable view may create a missing trim, at the original lazy call site.
 pub(crate) enum QueryTopology<'a> {
-    /// The ordinary query path, which may attach missing UV trim curves lazily.
-    Mutable(&'a mut Brep),
+    /// The ordinary query path, which may attach missing UV trim curves lazily: written only
+    /// through [`BrepEdit::edit`] (copy on write under [`Brep::with_rollback_on_write`]).
+    Mutable(BrepEdit<'a>),
     /// A read-only query; missing trims are reported only when actually needed.
     Prepared(&'a Brep),
     /// A read-only solve that can ask its caller to create an actually visited trim.
@@ -159,6 +160,13 @@ impl QueryTopology<'_> {
     pub(crate) fn ensure_trim_curve(&mut self, k: &Kernel, eu: EdgeuseId) -> Result<bool> {
         match self {
             Self::Mutable(b) => {
+                // an existing trim is read: the fetch writes only to make a missing one
+                if let Ok(Some(fetch)) =
+                    crate::topology::edgeuse::p3::existing_uv_trim_curve(b, eu, false)
+                {
+                    return Ok(fetch.status.is_ok());
+                }
+                let b = b.edit()?;
                 let fetch = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
                     k, b, eu, false, false, true,
                 )?;
@@ -443,16 +451,23 @@ pub fn collect_edgeuses(b: &mut Brep, lu: LoopuseId, eu: Option<EdgeuseId>) -> R
         };
 
         // set pEdgeuse useType to SmLoopuse_TYPE and its BackPtr to this Loopuse
-        let r = b.edgeuse_mut(this)?;
-        r.owner = EdgeuseOwner::Loopuse(Some(lu));
+        // Skip the mutable access (and its geometry write-log note) when `owner` already
+        // points to `lu`, as on surviving edges during manifold-edge deletion.
+        let (owner, next) = {
+            let r = b.edgeuse(this)?;
+            (r.owner, r.ccw)
+        };
+        if owner != EdgeuseOwner::Loopuse(Some(lu)) {
+            b.edgeuse_mut(this)?.owner = EdgeuseOwner::Loopuse(Some(lu));
+        }
 
         // quit when finished walking the circular linked list
-        if r.ccw == Some(start) {
+        if next == Some(start) {
             break;
         }
 
         // increment to the next sibling Edgeuse
-        cur = r.ccw;
+        cur = next;
 
         // reality check - error past 100k edges
         count += 1;
@@ -1493,7 +1508,7 @@ pub fn uv_corner_boundaries(
     uv_domain: &Extent2d,
     tol: f64,
 ) -> Result<UvCorners> {
-    uv_corner_boundaries_with_topology(k, &mut QueryTopology::Mutable(b), l, uv_domain, tol)
+    uv_corner_boundaries_with_topology(k, &mut QueryTopology::Mutable(b.into()), l, uv_domain, tol)
 }
 
 /// Shared corner walk; prepared topology rejects missing trims only when visited.
@@ -2419,7 +2434,7 @@ mod tests {
                 expected,
             );
             assert_eq!(
-                QueryTopology::Mutable(&mut b)
+                QueryTopology::Mutable((&mut b).into())
                     .ensure_trim_curve(&k, edgeuse)
                     .unwrap(),
                 expected,
@@ -2440,5 +2455,37 @@ mod tests {
             prepared,
             uv_corner_boundaries(&k, &mut b, LoopId::from_index(0), &domain, 1e-6).unwrap(),
         );
+    }
+
+    #[test]
+    fn collect_edgeuses_skips_unchanged_owner_writes_and_updates_changed_owners() {
+        let mut b = square(0.0);
+        // Edgeuses 0, 2, 4, 6 already belong to `lu(0)`: re-collecting them must keep
+        // owners intact and avoid logging spurious geometry writes.
+        b.mark_geometry_writes(1);
+        collect_edgeuses(&mut b, lu(0), Some(eu(0))).unwrap();
+        let written_unchanged = b.geometry_written(1).unwrap();
+        assert!(
+            written_unchanged.edgeuses.is_empty(),
+            "re-collecting unchanged edgeuse owners must not record edgeuse writes"
+        );
+        for idx in [0, 2, 4, 6] {
+            assert_eq!(
+                b.edgeuse(eu(idx)).unwrap().owner,
+                EdgeuseOwner::Loopuse(Some(lu(0)))
+            );
+        }
+
+        // Re-collecting them onto `lu(1)` must update every edgeuse owner.
+        b.mark_geometry_writes(2);
+        collect_edgeuses(&mut b, lu(1), Some(eu(0))).unwrap();
+        let written_changed = b.geometry_written(2).unwrap();
+        assert_eq!(written_changed.edgeuses.len(), 4);
+        for idx in [0, 2, 4, 6] {
+            assert_eq!(
+                b.edgeuse(eu(idx)).unwrap().owner,
+                EdgeuseOwner::Loopuse(Some(lu(1)))
+            );
+        }
     }
 }

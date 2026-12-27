@@ -615,3 +615,178 @@ fn a_slider_value_box_commits_only_typed_text() {
     assert_eq!(run(0.123_456_789_f64, vec![vec![text("0.123"), backspace]]), 0.12);
     assert_eq!(run(0.5_f32, vec![vec![text("0.123")], vec![]]), f64::from(0.123_f32));
 }
+
+/// Typing `0.855` key by key across separate frames into an `f32` stepped slider with a unit
+/// suffix (`{v:.3}×`, as in Preferences › Design › Drawings › True size calibration) sets 0.855
+/// instead of clobbering the edit buffer at `0.8` (#28681). Editing with the unit suffix kept
+/// also parses cleanly, while scaled percentage formatters do not misparse `100%` as `100`.
+#[test]
+fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
+    let ctx = crate::test_support::context();
+    let mut value: f32 = 1.0;
+    let options = || Slider { step: Some(0.005), format: |v| format!("{v:.3}×"), ..Default::default() };
+    let mut draw = |events| {
+        let mut result = None;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            scope(ui, |ui| {
+                result = Some(slider(ui, &mut value, 0.5_f32..=2.0_f32, options()).rect);
+            });
+        });
+        output.textures_delta.clear();
+        (result.unwrap(), value)
+    };
+    let (rect, _) = draw(vec![]);
+    let at = pos2(rect.right() - 4.0, rect.center().y);
+    for pressed in [true, false] {
+        draw(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    draw(vec![]);
+    assert!(ctx.text_edit_focused());
+    // Type `0.855` one keystroke per frame, matching real user typing.
+    for ch in ["0", ".", "8", "5", "5"] {
+        draw(vec![egui::Event::Text(ch.into())]);
+    }
+    draw(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let (_, got) = draw(vec![]);
+    assert!((got - 0.855_f32).abs() < 1e-6, "expected 0.855 after key-by-key typing, got {got}");
+
+    // Typing a value that retains the display suffix (`×`) also commits cleanly.
+    for pressed in [true, false] {
+        draw(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    draw(vec![]);
+    draw(vec![egui::Event::Text("1.235×".into())]);
+    draw(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let (_, got_suffix) = draw(vec![]);
+    assert!((got_suffix - 1.235_f32).abs() < 1e-6, "expected 1.235 with suffix, got {got_suffix}");
+
+    // A scaled percentage formatter (`{:.0}%` of `v * 100.0`) must not strip `%` as unscaled.
+    let ctx_pct = crate::test_support::context();
+    let mut scale: f32 = 1.0;
+    let mut draw_pct = |events| {
+        let mut result = None;
+        let mut output = ctx_pct.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            scope(ui, |ui| {
+                result = Some(
+                    slider(
+                        ui,
+                        &mut scale,
+                        0.5_f32..=2.5_f32,
+                        Slider { step: Some(0.25), format: |v| format!("{:.0}%", v * 100.0), ..Default::default() },
+                    )
+                    .rect,
+                );
+            });
+        });
+        output.textures_delta.clear();
+        result.unwrap()
+    };
+    let r_pct = draw_pct(vec![]);
+    let p_pct = pos2(r_pct.right() - 4.0, r_pct.center().y);
+    for pressed in [true, false] {
+        draw_pct(vec![
+            egui::Event::PointerMoved(p_pct),
+            egui::Event::PointerButton { pos: p_pct, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    draw_pct(vec![]);
+    draw_pct(vec![egui::Event::Text("100%".into())]);
+    draw_pct(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    draw_pct(vec![]);
+    assert!((scale - 1.0_f32).abs() < 1e-6, "scaled percent suffix must not clamp to max: got {scale}");
+}
+
+/// Dragging a stepped slider pixel by pixel at 100% scale (1 px per point) reaches every
+/// `0.005` step, including odd half-steps such as `0.815`, `0.835`, `0.855` and `0.875` that
+/// egui's `smart_aim` otherwise jumped over (#28681).
+#[test]
+fn dragging_stepped_slider_pixel_by_pixel_reaches_odd_steps() {
+    let ctx = crate::test_support::context();
+    let mut value: f32 = 1.0;
+    let width = 440.0;
+    let options = || Slider { step: Some(0.005), format: |v| format!("{v:.3}×"), ..Default::default() };
+    let mut draw = |events| {
+        let mut result = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))), events, ..Default::default() },
+            |ui| {
+                ui.set_width(width);
+                scope(ui, |ui| {
+                    result = Some(slider(ui, &mut value, 0.5_f32..=2.0_f32, options()).rect);
+                });
+            },
+        );
+        output.textures_delta.clear();
+        (result.unwrap(), value)
+    };
+    // Ensure 1 px per point (`pixels_per_point = 1.0`), matching the 100% scale report.
+    ctx.set_pixels_per_point(1.0);
+    let (rect, _) = draw(vec![]);
+    let y = rect.center().y;
+    let start_x = rect.left() + 8.0;
+    draw(vec![
+        egui::Event::PointerMoved(pos2(start_x, y)),
+        egui::Event::PointerButton { pos: pos2(start_x, y), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+    ]);
+    let mut seen = std::collections::BTreeSet::new();
+    let x_end = (rect.right() - 70.0).ceil() as i32;
+    for px in (rect.left().floor() as i32)..=x_end {
+        let (_, v) = draw(vec![egui::Event::PointerMoved(pos2(px as f32, y))]);
+        seen.insert((f64::from(v) * 1000.0).round() as i32);
+    }
+    draw(vec![egui::Event::PointerButton {
+        pos: pos2(x_end as f32, y),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    }]);
+    for target in [805, 815, 825, 835, 845, 855, 865, 875] {
+        assert!(seen.contains(&target), "pixel drag skipped step {:.3}; reached {:?}", f64::from(target) / 1000.0, seen);
+    }
+}
+
+/// Integer mode overrides an explicit fractional step to `1.0`, and integral value types
+/// round typed fractions to the nearest integer instead of truncating (`#28681`).
+#[test]
+fn integer_and_integral_sliders_use_effective_step_and_round_typed_values() {
+    use crate::test_support::*;
+    // 1. f64 slider with `integer: true` and fractional `step: Some(0.8)`:
+    //    `widget.integer()` sets effective step to `1.0`, so typing "1.3" stores 1.0 (not 2.0).
+    let ctx = context();
+    let mut f_val: f64 = 0.0;
+    let mut draw_f = |ui: &mut Ui| {
+        slider(ui, &mut f_val, 0.0..=10.0, Slider { step: Some(0.8), integer: true, ..Default::default() });
+    };
+    frame(&ctx, vec![], &mut draw_f);
+    let track = registry::rect_of("dialog:slider_track:").expect("f64 slider track");
+    let at = pos2(track.right() + 30.0, track.center().y);
+    frame(&ctx, pointer(at, true), &mut draw_f);
+    frame(&ctx, pointer(at, false), &mut draw_f);
+    frame(&ctx, vec![egui::Event::Text("1.3".into())], &mut draw_f);
+    frame(&ctx, key(egui::Key::Enter), &mut draw_f);
+    frame(&ctx, vec![], &mut draw_f);
+    assert_eq!(f_val, 1.0, "integer: true must snap to effective step 1.0, not 0.8");
+
+    // 2. Integral `u32` slider with `Slider::default()`:
+    //    typing "1.9" rounds to 2 (matching egui's implicit integer mode) instead of truncating to 1.
+    let ctx_u = context();
+    let mut u_val: u32 = 0;
+    let mut draw_u = |ui: &mut Ui| {
+        slider(ui, &mut u_val, 0..=10, Slider::default());
+    };
+    frame(&ctx_u, vec![], &mut draw_u);
+    let track_u = registry::rect_of("dialog:slider_track:").expect("u32 slider track");
+    let at_u = pos2(track_u.right() + 30.0, track_u.center().y);
+    frame(&ctx_u, pointer(at_u, true), &mut draw_u);
+    frame(&ctx_u, pointer(at_u, false), &mut draw_u);
+    frame(&ctx_u, vec![egui::Event::Text("1.9".into())], &mut draw_u);
+    frame(&ctx_u, key(egui::Key::Enter), &mut draw_u);
+    frame(&ctx_u, vec![], &mut draw_u);
+    assert_eq!(u_val, 2, "u32 slider must round 1.9 to 2 instead of truncating");
+}

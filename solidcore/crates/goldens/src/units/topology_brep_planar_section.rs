@@ -529,6 +529,7 @@ impl UnitDiff for Runner {
             })
         } else {
             let opts = PlanarSectionOptions {
+                shared_for_each_face: false,
                 approx_tol_3d: i.tol,
                 ang_tol_rad: i.ang_tol,
                 outputs: SectionOutputs {
@@ -537,6 +538,7 @@ impl UnitDiff for Runner {
                     faces: i.want_faces,
                 },
                 force_uv_classify: i.force_uv_classify,
+                subset_faces: None,
             };
             create_planar_section_curves(&k, &mut b, point, normal, &opts)
                 .and_then(|s| section_record(&k, &b, &s))
@@ -666,6 +668,7 @@ mod section_certificate {
     use solidcore::geom::vector2d::Point2;
     use solidcore::math::Point3;
     use solidcore::nurbs::certificate::{node_on, span_bound, Node, RailSpans};
+    use solidcore::query::distance_bound::BezierPatches;
     use solidcore::nurbs::math::NOW;
     use solidcore::topology::brep::planar_section::face_planar_section_curves;
     use solidcore::topology::face::p2 as face2;
@@ -747,11 +750,13 @@ mod section_certificate {
             return Ok(intersect_brep_with_plane(k, b, point, normal)?.into_iter().map(|c| (c, None)).collect());
         }
         let opts = PlanarSectionOptions {
+            shared_for_each_face: false,
             approx_tol_3d: i.tol,
             ang_tol_rad: i.ang_tol,
             // the 3D curves are traced whether or not the row records them
             outputs: SectionOutputs { curves_3d: true, uv_curves: i.want_uv, faces: i.want_faces },
             force_uv_classify: i.force_uv_classify,
+            subset_faces: None,
         };
         let s = create_planar_section_curves(k, b, point, normal, &opts)?;
         Ok(s.curves_3d.unwrap_or_default().into_iter().map(|c| (c, None)).collect())
@@ -863,10 +868,11 @@ mod section_certificate {
                 prev = Node { t, uv };
             }
             worst = 0.0_f64;
+            let patches = BezierPatches::of(k, &s).map_err(|e| e.to_string())?;
             for (a, b) in segments {
                 let qa = c.evaluate_point(k, a.t).map_err(|e| e.to_string())?;
                 let spans = RailSpans::about(&nurb, qa).map_err(|e| e.to_string())?;
-                let bound = span_bound(k, &s, c, &spans, qa, a, b, tol).map_err(|e| e.to_string())?;
+                let bound = span_bound(k, &s, &patches, c, &spans, qa, a, b, tol).map_err(|e| e.to_string())?;
                 worst = worst.max(bound);
             }
             if worst < tol {

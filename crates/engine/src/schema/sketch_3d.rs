@@ -10,11 +10,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use super::component::MatrixParam;
@@ -250,10 +250,10 @@ pub struct Move3dParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "WireId")]
     pub wire: Option<WireId>,
-    /// Instead of `wire`: a point on the sketch plane (`l1.end`, `p3`: a line's end, a fit point
-    /// of a spline, a lone point). The lines and fit-point splines through it, or the lone
-    /// point, become drawn 3D curves through the same places first; their constraints and
-    /// dimensions go. Needs 3D Sketch on.
+    /// Instead of `wire`: a point on the sketch plane (`l1.end`, `p3`: a line's or an arc's end,
+    /// a fit point of a spline, a lone point). The lines, arcs and fit-point splines through it,
+    /// or the lone point, become drawn 3D curves through the same places first (an arc an exact
+    /// 3D arc); their constraints and dimensions go. Needs 3D Sketch on.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlanePointId")]
     pub point: Option<PlanePointId>,
@@ -278,10 +278,12 @@ pub struct Move3dParams {
 }
 
 /// Join an end of one 3D curve to an end of another with one curve that is tangent to both where
-/// it meets them. The ends are those of curves drawn in the 3D sketch (3D Line, 3D Arc, 3D
-/// Spline, 3D Control Point Spline) or of model edges included in it with `sketch.include_3d`.
-/// The new curve is a 3D control point spline of four control points. Needs 3D Sketch on for the
-/// sketch (`sketch.options` with `sketch_3d: true`). One undo step.
+/// it meets them, or curvature continuous and more with `continuity`. The ends are those of
+/// curves drawn in the 3D sketch (3D Line, 3D Arc, 3D Spline, 3D Control Point Spline) or of
+/// model edges included in it with `sketch.include_3d`. The new curve is a 3D control point
+/// spline of 4, 6, 8 or 10 control points (g1 to g4); with `continuity` given it follows the
+/// curves when they move or turn. Needs 3D Sketch on for the sketch (`sketch.options` with `sketch_3d: true`). One undo
+/// step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = blend_ends_required)]
 pub struct BlendCurve3dParams {
@@ -294,6 +296,11 @@ pub struct BlendCurve3dParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CurveEnd")]
     pub b: Option<CurveEnd>,
+    /// g1 (the default), g2, g3 or g4: how far the new curve matches each curve where it meets
+    /// it (tangent, then curvature, then its rate and the torsion, then the next derivative).
+    /// Given, the new curve follows the curves when they move or turn.
+    #[serde(default)]
+    pub continuity: Option<super::sketch_create::BlendContinuity>,
     /// The sketch the curves are in: its feature id or its name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -834,7 +841,3 @@ pub struct OnPlaneResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_3d_tests.rs"]
-mod tests;

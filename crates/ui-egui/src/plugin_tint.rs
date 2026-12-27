@@ -123,11 +123,16 @@ pub(crate) fn begin(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let pending: Pending = Arc::default();
             let (slot, repaint, k, limit) = (pending.clone(), ctx.clone(), key.clone(), rs.device.limits().max_texture_dimension_2d);
-            std::thread::spawn(move || {
+            let spawned = crate::worker::spawn("tint shader loader", move || {
                 let result = crate::plugin_shaders::load(folder, k, Default::default(), limit);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
                 repaint.request_repaint();
             });
+            // No thread to load it on: the next frame reports it like a shader that failed to load.
+            if let Err(e) = spawned {
+                *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e.to_string()));
+                ctx.request_repaint();
+            }
             app.plugin_tint.loading = Some((key, pending));
             return;
         }
@@ -241,7 +246,7 @@ pub(crate) fn panels(ctx: &egui::Context, fills: &[egui::Color32], texture: &mut
     if !any {
         return;
     }
-    let image = egui::ColorImage { size: [width, height], source_size: egui::vec2(width as f32, height as f32), pixels };
+    let image = egui::ColorImage::new([width, height], pixels);
     match texture {
         Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
         None => *texture = Some(ctx.load_texture("sc_plugin_tint_panels", image, egui::TextureOptions::LINEAR)),

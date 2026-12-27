@@ -294,7 +294,7 @@ fn actual_box_solver_builds_surface_and_rails_in_retained_geometry() {
         .unwrap()
         .fillet_surface
         .is_none()));
-    session.calc_solver_geometry(&k, id).unwrap();
+    session.calc_solver_geometry(&mut k, id).unwrap();
     let solver = session.solver(id).unwrap().base();
     assert_eq!(std::ptr::from_ref(solver), actual_base);
     assert_eq!(solver.fillet_geoms, geometries);

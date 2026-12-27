@@ -1,0 +1,52 @@
+{
+  "scope": "native closest-hit diagnostics on the exact retained original phase plate and carrier; no shading or film",
+  "original_asset_modified": false,
+  "original_scene_rendered": false,
+  "normal_renderer_admission_changed": false,
+  "original_glass_triangles": 6728,
+  "original_carrier_triangles": 12,
+  "frozen_original_retained_payloads_match": true,
+  "opaque_material_substituted": false,
+  "backends": {
+    "radeon": {
+      "certified_patch_primitives": 100,
+      "owned_native_hits": 100,
+      "nonpatch_native_hits": 32,
+      "combined_glass_first": 93,
+      "combined_carrier_first": 39,
+      "reversed_input_first_kind_matches": true,
+      "both_orders_reconcile_to_same_certified_event": true,
+      "uncorrected_glass_first_in_patch": 61,
+      "synthetic_geometry_controls": {
+        "certified_patch_primitives": 6,
+        "owned_native_hits": 2,
+        "nonpatch_native_hits": 32,
+        "combined_glass_first": 33,
+        "combined_carrier_first": 1,
+        "reversed_input_first_kind_matches": true,
+        "both_orders_reconcile_to_same_certified_event": true
+      },
+      "unchanged_prior_exports": 52
+    },
+    "software": {
+      "certified_patch_primitives": 100,
+      "owned_native_hits": 100,
+      "nonpatch_native_hits": 32,
+      "combined_glass_first": 94,
+      "combined_carrier_first": 38,
+      "reversed_input_first_kind_matches": true,
+      "both_orders_reconcile_to_same_certified_event": true,
+      "uncorrected_glass_first_in_patch": 62,
+      "synthetic_geometry_controls": {
+        "certified_patch_primitives": 6,
+        "owned_native_hits": 2,
+        "nonpatch_native_hits": 32,
+        "combined_glass_first": 33,
+        "combined_carrier_first": 1,
+        "reversed_input_first_kind_matches": true,
+        "both_orders_reconcile_to_same_certified_event": true
+      },
+      "unchanged_prior_exports": 52
+    }
+  }
+}

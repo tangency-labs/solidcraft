@@ -1,6 +1,7 @@
 //! Planar fills ([`Tessellate`]): closed planar loops, or the union of planar regions, filled
-//! with triangles. Points in, points and triangles out. The display plan and its meshes stay
-//! solidcore-tess's own types, which the viewport draws (`docs/design/kernel-layer.md` §2).
+//! with triangles. Points in, points and triangles out. The display mesh and plan a viewport draws
+//! are `cad-mesh`'s neutral types (`docs/design/kernel-layer.md` §3; a held body's plan:
+//! [`crate::held::HeldBody::display_plan`]).
 
 use crate::Backend;
 
@@ -15,6 +16,15 @@ pub struct TessRefused(pub String);
 
 /// The planar fills of one kernel ([`crate::OpKind::Tessellate`]).
 pub trait Tessellate: Backend {
+    /// Thin a display mesh while preserving its faces and bounded surface error.
+    fn thin_mesh_to_fit(
+        &self,
+        mesh: &crate::Mesh,
+        max_triangles: usize,
+        fractions: &[f64],
+        planar: &dyn Fn(u32) -> Option<bool>,
+        accept: &dyn Fn(&crate::Mesh) -> bool,
+    ) -> Option<crate::Mesh>;
     /// Closed planar boundary loops filled, their holes kept: the first loop is the outer
     /// boundary, the rest are holes.
     fn triangulate_planar(&self, loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill, TessRefused>;

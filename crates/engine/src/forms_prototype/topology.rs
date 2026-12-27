@@ -1,18 +1,32 @@
 //! Topology operations that intentionally materialize a local evaluator do so explicitly.
 use super::*;
-use solidcraft_geom::subdivision::{
+use solidcraft_feature_forms::{
     hierarchy::{AlignedLoop, Hierarchy},
     symmetry::Symmetry,
+    topology_tools::BridgeOptions,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Insert Loop on a refined Form inserts one mirrored copy of the loop, not one per sector.
+fn refuse_circular(symmetry: &Symmetry) -> Result<()> {
+    if symmetry.circular.is_some() {
+        return Err(error("Insert Loop on a refined Form supports mirror symmetry only; turn circular symmetry off first"));
+    }
+    Ok(())
+}
 
 impl Form {
     pub fn insert_loop(&mut self, edge: [usize; 2], fraction: f64) -> Result<Vec<[usize; 2]>> {
         if self.hierarchy.is_some() {
             return Err(error("whole edge-loop insertion requires a base cage"));
         }
-        let (cage, seams) = self.cage.insert_edge_ring(edge, fraction).map_err(error)?;
-        self.replace_cage(cage)?;
+        let (cage, seams) = match &self.symmetry {
+            Some(symmetry) => self.cage.insert_mirrored_edge_ring(edge, fraction, symmetry),
+            None => self.cage.insert_edge_ring(edge, fraction),
+        }
+        .map_err(error)?;
+        // An edge ring only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)?;
         Ok(seams)
     }
     pub(crate) fn restore_logical_holes(&mut self, edges: &[[usize; 2]], vertices: &[usize], single: bool, tolerance: f64) -> Result<()> {
@@ -38,6 +52,8 @@ impl Form {
         let mut definition = self.definition();
         definition.cage = hierarchy.evaluate().map_err(error)?;
         definition.hierarchy = Some(hierarchy);
+        // Refuse an edit of frozen points before the CAD check names them less precisely.
+        self.check_frozen(&definition.cage, definition.hierarchy.as_ref(), None)?;
         // Qualify the exact CAD result before authoring one Undo checkpoint.
         crate::doc::forms::convert(&definition, tolerance)?;
         let hierarchy = definition.hierarchy.take().ok_or_else(|| error("missing fitted hierarchy"))?;
@@ -48,11 +64,13 @@ impl Form {
         let hierarchy = candidate.hierarchy.take().ok_or_else(|| error("missing qualified quad cap hierarchy"))?;
         self.adopt_hierarchy(hierarchy, true)
     }
-    pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize]) -> Result<()> {
+    /// Bridge the two openings picked by `edges` or `vertices`. The opening whose first point has the
+    /// lower number is the first of `options`' pairing. With symmetry on the copies of the two
+    /// openings are bridged too, or the bridge is one that is its own copy.
+    pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize], options: BridgeOptions) -> Result<()> {
         if self.hierarchy.as_ref().is_some_and(Hierarchy::has_quad_cap_history) {
             return Err(error("Bridge would replace the reserved or retired quad cap face slots"));
         }
-        let local = self.hierarchy.is_some();
         let (cage, remap) = if let Some(h) = &self.hierarchy {
             h.materialize().map_err(error)?
         } else {
@@ -91,8 +109,54 @@ impl Form {
         }
         let a = *seeds.first().ok_or_else(|| error("missing first boundary"))?;
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
-        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?)
+        let bridged = match &self.symmetry {
+            // The partners in the cage the bridge is built on, which is not the refined Form's own.
+            Some(symmetry) => cage.bridge_symmetric([a, b], options, &symmetry.rederive(&cage).map_err(error)?),
+            None => cage.bridge_with([a, b], options),
+        };
+        // The bridge only adds faces between kept points and puts its rings, and with symmetry
+        // those of its copies, after them, so the materialized numbers stay.
+        self.adopt_base(bridged.map_err(error)?, Some(&remap))
     }
+}
+
+/// An Insert Point chain on a mirrored Form: the chain as it is inserted, and its mirror image.
+/// Where the chain and its image ask for a point on the same edge, the point goes midway between
+/// the two requests, as two moved partners meet at their mean: that is the middle of an edge that
+/// crosses the mirror plane. `Form::insert_points` refuses circular symmetry before this.
+pub(super) fn mirrored_chain(records: &[InsertRecord], symmetry: &Symmetry) -> Result<[Vec<InsertRecord>; 2]> {
+    // A request on the mirrored edge, measured from that edge's lower point as every request is.
+    let image = |(edge, fraction): InsertRecord| -> Result<InsertRecord> {
+        let [Some(&a), Some(&b)] = loop_key(edge).map(|id| symmetry.partners.get(id)) else {
+            return Err(error("missing mirrored insertion control"));
+        };
+        Ok((loop_key([a, b]), loop_fraction([a, b], fraction)))
+    };
+    let mut requested = BTreeMap::new();
+    for &(edge, fraction) in records {
+        requested.entry(loop_key(edge)).or_insert(fraction);
+    }
+    let settled = |(edge, fraction): InsertRecord| -> Result<InsertRecord> {
+        let edge = loop_key(edge);
+        let (other, mirrored) = image((edge, fraction))?;
+        // What the chain's mirror image asks for on this edge.
+        let Some(&there) = requested.get(&other) else { return Ok((edge, fraction)) };
+        let (_, back) = image((other, there))?;
+        Ok((
+            edge,
+            match edge.cmp(&other) {
+                // An edge in the mirror plane keeps the request; one across it is cut in its middle.
+                std::cmp::Ordering::Equal if back == fraction => fraction,
+                std::cmp::Ordering::Equal => 0.5,
+                std::cmp::Ordering::Less => (fraction + back) / 2.0,
+                // Exactly the image of what the other edge of the pair gets.
+                std::cmp::Ordering::Greater => image((other, (there + mirrored) / 2.0))?.1,
+            },
+        ))
+    };
+    let chain = records.iter().copied().map(settled).collect::<Result<Vec<_>>>()?;
+    let mirrored = chain.iter().copied().map(image).collect::<Result<Vec<_>>>()?;
+    Ok([chain, mirrored])
 }
 
 impl Form {
@@ -158,7 +222,13 @@ impl Form {
         state: Option<&crate::doc::ModelState>,
         tolerance: f64,
     ) -> Result<()> {
-        match self.trace_hierarchical_loop(edge, fraction)? {
+        let records = self.trace_hierarchical_loop(edge, fraction)?;
+        // The mirrored loop would cut this edge, and every face along it, a second time.
+        let crosses = self.symmetry.as_ref().is_some_and(|symmetry| symmetry.partners.get(edge[0]) == Some(&edge[1]));
+        if crosses && (fraction - 0.5).abs() > 4.0 * f64::EPSILON {
+            return Err(error("this edge crosses the mirror plane, so on a refined Form a loop can only cut it in the middle"));
+        }
+        match records {
             Some(records) => self.insert_regular_loop(&records, state, tolerance),
             None => self.insert_aligned_loop(AlignedSeed::Edge(edge, fraction), state, tolerance),
         }
@@ -192,6 +262,7 @@ impl Form {
 
     fn insert_regular_loop(&mut self, records: &[InsertRecord], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
         let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, true) };
+        refuse_circular(symmetry)?;
         let mirrored = records
             .iter()
             .map(|&(edge, fraction)| {
@@ -217,6 +288,7 @@ impl Form {
         let original = source.hierarchy.as_ref().ok_or_else(|| error("missing insertion hierarchy"))?;
         let mut plans = vec![seed.trace(original)?];
         if let Some(symmetry) = &source.symmetry {
+            refuse_circular(symmetry)?;
             plans.push(seed.mirrored(&candidate, original, symmetry)?.trace(original)?);
         }
         let cuts: Vec<_> = plans.iter().flat_map(|plan| plan.cuts.iter().copied()).collect();
@@ -327,11 +399,7 @@ impl Form {
             symmetry.validate_reflection(&candidate.cage).map_err(error)?;
             candidate.validate_logical_symmetry(symmetry)?;
         }
-        self.checkpoint();
-        candidate.undo = std::mem::take(&mut self.undo);
-        candidate.redo.clear();
-        *self = candidate;
-        Ok(())
+        self.adopt_candidate(candidate, true)
     }
     /// Preserve the complete subdivision continuation, independently of the
     /// new seam targets and the GUI fit tolerance. Match also retains the
@@ -341,7 +409,7 @@ impl Form {
         let old = source.hierarchy.as_ref().ok_or_else(|| error("missing original aligned hierarchy"))?;
         let next = self.hierarchy.as_ref().ok_or_else(|| error("missing continued aligned hierarchy"))?;
         let levels = next.depth.checked_sub(old.depth).ok_or_else(|| error("aligned insertion discarded source depth"))?;
-        if levels > solidcraft_geom::subdivision::hierarchy::MAX_DEPTH || source.cage.points.len().saturating_mul(1_usize << (2 * levels)) > 262_144 {
+        if levels > solidcraft_feature_forms::hierarchy::MAX_DEPTH || source.cage.points.len().saturating_mul(1_usize << (2 * levels)) > 262_144 {
             return Err(error("aligned source preservation exceeds its evaluator budget"));
         }
         if self.placement != source.placement
@@ -353,7 +421,7 @@ impl Form {
         }
         let order = source.matching.as_ref().map_or(Ok(0), |matching| matching.evaluation_order(&source.cage, Some(old)))?;
         let expected = if order == 2 {
-            solidcraft_geom::subdivision::matching::refine_g2(&source.cage, levels).map_err(error)?
+            solidcraft_feature_forms::matching::refine_g2(&source.cage, levels).map_err(error)?
         } else {
             source.cage.refined(levels).map_err(error)?
         };
@@ -365,7 +433,7 @@ impl Form {
             return Err(error("aligned Match continuation changed the original evaluator topology or sharpness"));
         }
         for (&actual, &expected) in self.cage.points.iter().zip(&expected.points) {
-            if !crate::kernel::form_curves::continued_control_within_roundoff(actual, expected, levels) {
+            if !crate::kernel::form_maths::continued_control_within_roundoff(actual, expected, levels) {
                 return Err(error("aligned insertion needs a constrained correction that would move the original continued source"));
             }
         }
@@ -427,9 +495,9 @@ impl Form {
         tolerance: f64,
     ) -> Result<()> {
         let Some(original) = &source.symmetry else { return Ok(()) };
-        let symmetry = self.symmetry.as_ref().ok_or_else(|| error("Insert Loop lost its mirror correspondence"))?;
+        let symmetry = self.symmetry.as_ref().ok_or_else(|| error("the insertion lost its mirror correspondence"))?;
         if symmetry.partners.get(..original.partners.len()) != Some(original.partners.as_slice()) {
-            return Err(error("Insert Loop changed an existing mirror partner identity"));
+            return Err(error("the insertion changed an existing mirror partner"));
         }
         let mut endpoints = BTreeMap::<_, Vec<_>>::new();
         for ((&(edge, fraction), &vertex), &target) in records.iter().zip(inserted).zip(targets) {

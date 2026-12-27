@@ -2,6 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::features::FeatureResult;
 use super::types::{DogboneSideParam, FeatureCommon, LengthExpr, NumberExpr, Point3, TabSlotReliefParam, feature_common};
@@ -18,6 +19,11 @@ pub enum PlateParam {
         body: String,
         #[serde(default)]
         near: Option<Point3>,
+        /// The plate's key, a whole number from 1 that names its tabs or slots and is kept on an
+        /// edit. Default: the next free key.
+        #[serde(default)]
+        #[schemars(with = "Option<u32>", range(min = 1))]
+        key: Option<Value>,
     },
 }
 
@@ -85,6 +91,11 @@ pub struct TabSlotParams {
     /// Also relieve each tab's two roots on the tab plate. Only with a `relief`. Default: true.
     #[serde(default)]
     pub relief_tab_roots: Option<bool>,
+    /// The lowest key a new plate may get. The feature stores it, and Edit Feature sends it back,
+    /// so an edit never hands out a removed plate's key again. Default: 1.
+    #[serde(default)]
+    #[schemars(with = "Option<u32>")]
+    pub next_plate_key: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -144,7 +155,3 @@ pub struct TabSlotResult {
     /// Each plate's tool faces.
     pub tool_faces: Vec<TabSlotToolFaces>,
 }
-
-#[cfg(test)]
-#[path = "tab_slot_tests.rs"]
-mod tests;

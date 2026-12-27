@@ -131,6 +131,9 @@ all-collapsed stacks.
 
 Expanded dock sizing can declare `preferred_extent` on the stack axis. An
 omitted preference remains None; saved legacy size does not imply a new override.
+Plugin panels record a claimed opening height separately from a user's choice:
+a changed manifest default replaces that claimed height, while resizing clears its
+provenance. Older saved instances without the marker keep their stored extent.
 After reserving every presented minimum, allocation processes `extent_priority`
 tiers highest-first, compressing requested surplus proportionally within a tier
 when necessary. Older/common preferences use rank 0; nonexplicit members receive
@@ -476,12 +479,12 @@ milestone builds, screenshots, user visual approval and the final checks.
 ## Tool form declarations
 
 A tool owns one command draft. Its header declares its translated name and command icon through
-`solidcraft_panel_layout::tool::ToolHeader`. Its footer declares accept, cancel, and optional
+`solidcraft_ui_intent::tool::ToolHeader`. Its footer declares accept, cancel, and optional
 apply-and-continue actions through `ToolActions`. Validation and a pending operation determine
 whether the user can accept. The desktop host uses the same actions for the footer and viewport
 confirmation. Preferences, Parameters and the workspace windows use their own content providers.
 
-Tool controls are described by `solidcraft_panel_layout::form::Field`. The form
+Tool controls are described by `solidcraft_ui_intent::form::Field`. The form
 crate has no windowing dependency. A frontend can inspect each element's role,
 identity, available choices, range, units, help, availability and children.
 Fields borrow a controller's draft for one presentation. Actions return intent
@@ -499,6 +502,13 @@ Domain code supplies field values and choices. Drawing coordinates, interaction
 regions and pointer handling belong to the renderer. Specialized graphics have
 named semantic inputs, such as a weld section and its editable dimensions. Another
 frontend can implement the same operation with its own interaction model.
+
+Reference fields declare ownership of settings and actions. Groups within them
+keep authored items, such as a flange segment, together under a stable ID.
+Advanced settings declare their priority. The builder chooses the reference
+card, heading and disclosure defaults. A range declares both endpoint roles.
+When a row cannot fit both editors, the builder gives each endpoint a labelled
+row with the same editor identity and bound value.
 
 Plugin commands project their input schemas into the same field vocabulary. The plugin
 controller owns defaults, conditions, validation and the command payload. The tool host

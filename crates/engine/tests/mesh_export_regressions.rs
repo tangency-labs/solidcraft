@@ -32,7 +32,7 @@ fn open_edges(triangles: &[[u32; 3]]) -> Vec<((u32, u32), u32)> {
 /// own surface, and the exported mesh had a crack there (four edges used once).
 #[test]
 fn a_rim_cut_by_a_cylinder_exports_closed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -55,14 +55,14 @@ fn a_rim_cut_by_a_cylinder_exports_closed() {
     let st = s.model.state();
     assert_eq!(st.bodies.len(), 1);
 
-    let (objects, _) = read_3mf(&export(&st, &[], Format::ThreeMf, "cove").unwrap()).unwrap();
+    let (objects, _) = read_3mf(&export(&st, &[], Format::THREE_MF, "cove").unwrap()).unwrap();
     assert_eq!(objects.len(), 1);
     let open = open_edges(&objects[0].triangles);
     assert!(open.is_empty(), "3MF: {} edges not used twice, e.g. {:?}", open.len(), open.first());
 
     // STL has no indices: vertices are the same where their coordinates are.
     let mut index: HashMap<[u32; 3], u32> = HashMap::new();
-    let triangles: Vec<[u32; 3]> = read_stl(&export(&st, &[], Format::StlBinary, "cove").unwrap())
+    let triangles: Vec<[u32; 3]> = read_stl(&export(&st, &[], Format::STL_BINARY, "cove").unwrap())
         .unwrap()
         .iter()
         .map(|t| {
@@ -83,7 +83,7 @@ fn a_rim_cut_by_a_cylinder_exports_closed() {
 /// edges used by only one triangle. The exported mesh is closed: every edge is used twice.
 #[test]
 fn a_cut_floor_meeting_an_extruded_cylinder_exports_closed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -100,7 +100,7 @@ fn a_cut_floor_meeting_an_extruded_cylinder_exports_closed() {
     );
     let st = s.model.state();
     assert_eq!(st.bodies.len(), 1);
-    let (objects, _) = read_3mf(&export(&st, &[], Format::ThreeMf, "tangent-cut").unwrap()).unwrap();
+    let (objects, _) = read_3mf(&export(&st, &[], Format::THREE_MF, "tangent-cut").unwrap()).unwrap();
     assert_eq!(objects.len(), 1);
     let open = open_edges(&objects[0].triangles);
     assert!(open.is_empty(), "3MF: {} edges not used twice, e.g. {:?}", open.len(), open.first());

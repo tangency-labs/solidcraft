@@ -123,7 +123,9 @@ pub struct ClickPoint(pub solidcraft_kernel::api::record::Vec2);
 
 impl<'de> Deserialize<'de> for ClickPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(ClickPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(ClickPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -326,6 +328,23 @@ pub struct GlyphsParams {
     pub sketch: Option<SketchTarget>,
 }
 
+/// `sketch.snap.next` and `sketch.snap.previous` take no parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SnapStepParams {}
+
+/// What `sketch.snap.next` and `sketch.snap.previous` return. The window moves the snap of the
+/// point being placed `step` places along what lies near the cursor; the design is not changed
+/// and nothing is added to undo.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapStep {
+    /// 1: the next element, further from the cursor; -1: the one before.
+    pub step: i8,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What a click at a point in the sketch being edited would snap to or infer, best first: a
 /// point, a line's midpoint, a point on a curve, and horizontal or vertical alignment with the
 /// previous click. Changes nothing.
@@ -480,7 +499,8 @@ pub struct GlyphsResult {
     pub glyphs: Vec<Glyph>,
     /// The degrees of freedom left.
     pub dof: usize,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// Whether nothing is left free.
     pub fully_constrained: bool,
@@ -537,7 +557,3 @@ pub struct SnapResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_constraints_tests.rs"]
-mod tests;

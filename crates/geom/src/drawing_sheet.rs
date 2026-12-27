@@ -25,10 +25,13 @@
 //! two overlapping 10 x 5 mm rectangles. The built-in profile leaves the trimming marks out, as
 //! they take a lot of ink.
 //!
-//! Sizes: ISO 216 A0 to A5, Letter and Legal, ANSI A to F (ASME Y14.1), the architectural A to E
-//! and E1, and custom sizes, finite, above 0 and at most [`MAX_SIDE_MM`] a side. Title blocks sit on
-//! the drawing border ([`crate::title_block`]). The elongated ISO sizes and the extra centring marks a
-//! sheet larger than A0 needs (one in the middle of each section to be filmed) are not here yet.
+//! Zone-label height and strip width come from the border profile, with the legacy 3.5 mm
+//! preferred label height when an older profile doesn't specify one.
+//!
+//! Sizes: ISO 216 A0 to A5, the elongated formats in GOST 2.301-68 table 2, Letter and Legal,
+//! ANSI A to F (ASME Y14.1), architectural A to E and E1, and custom sizes up to [`MAX_SIDE_MM`]
+//! a side. Title blocks sit on the drawing border ([`crate::title_block`]). ISO 5457's extra
+//! centring marks for filming a sheet larger than A0 are not implemented.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +39,7 @@ use crate::Aabb2;
 /// The longest side a custom sheet may have, in millimetres: the paper scene's limit.
 pub use crate::paper::MAX_SIDE_MM;
 use crate::paper::{Group, Item, MAX_LINE_MM, ObjectKind};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// The most fields an equal division may cut each way.
 pub const MAX_EQUAL_FIELDS: u32 = 200;
@@ -74,13 +77,38 @@ pub enum PaperSize {
     ArchD,
     ArchE,
     ArchE1,
+    A0x2,
+    A0x3,
+    A1x3,
+    A1x4,
+    A2x3,
+    A2x4,
+    A2x5,
+    A3x3,
+    A3x4,
+    A3x5,
+    A3x6,
+    A3x7,
+    A4x3,
+    A4x4,
+    A4x5,
+    A4x6,
+    A4x7,
+    A4x8,
+    A4x9,
 }
 
 impl PaperSize {
-    pub const ALL: [PaperSize; 20] = {
+    pub const ALL: [PaperSize; 39] = {
         use PaperSize::*;
-        [A0, A1, A2, A3, A4, A5, Letter, Legal, AnsiA, AnsiB, AnsiC, AnsiD, AnsiE, AnsiF, ArchA, ArchB, ArchC, ArchD, ArchE, ArchE1]
+        [
+            A0, A1, A2, A3, A4, A5, Letter, Legal, AnsiA, AnsiB, AnsiC, AnsiD, AnsiE, AnsiF, ArchA, ArchB, ArchC, ArchD, ArchE, ArchE1, A0x2, A0x3,
+            A1x3, A1x4, A2x3, A2x4, A2x5, A3x3, A3x4, A3x5, A3x6, A3x7, A4x3, A4x4, A4x5, A4x6, A4x7, A4x8, A4x9,
+        ]
     };
+
+    /// The 19 elongated formats in GOST 2.301-68, table 2.
+    pub const GOST_EXTENDED: &[Self] = Self::ALL.split_at(20).1;
 
     /// The short and the long side, in millimetres (the US sizes from their inches).
     pub fn sides_mm(self) -> (f64, f64) {
@@ -106,6 +134,25 @@ impl PaperSize {
             ArchD => inches(24.0, 36.0),
             ArchE => inches(36.0, 48.0),
             ArchE1 => inches(30.0, 42.0),
+            A0x2 => (1189.0, 1682.0),
+            A0x3 => (1189.0, 2523.0),
+            A1x3 => (841.0, 1783.0),
+            A1x4 => (841.0, 2378.0),
+            A2x3 => (594.0, 1261.0),
+            A2x4 => (594.0, 1682.0),
+            A2x5 => (594.0, 2102.0),
+            A3x3 => (420.0, 891.0),
+            A3x4 => (420.0, 1189.0),
+            A3x5 => (420.0, 1486.0),
+            A3x6 => (420.0, 1783.0),
+            A3x7 => (420.0, 2080.0),
+            A4x3 => (297.0, 630.0),
+            A4x4 => (297.0, 841.0),
+            A4x5 => (297.0, 1051.0),
+            A4x6 => (297.0, 1261.0),
+            A4x7 => (297.0, 1471.0),
+            A4x8 => (297.0, 1682.0),
+            A4x9 => (297.0, 1892.0),
         }
     }
 }
@@ -233,6 +280,12 @@ pub struct DrawingBorderProfile {
     /// How far outside the drawing border the grid reference border runs; the labels sit between
     /// the two.
     pub grid_border_mm: f64,
+    /// Preferred cap height of the zone letters and numbers, in millimetres.
+    #[serde(default = "default_zone_label_cap_mm", skip_serializing_if = "is_default_zone_label_cap_mm")]
+    pub zone_label_cap_mm: f64,
+    /// The labels are omitted when the strip cannot fit this height, in millimetres.
+    #[serde(default = "default_zone_label_min_cap_mm", skip_serializing_if = "is_default_zone_label_min_cap_mm")]
+    pub zone_label_min_cap_mm: f64,
     /// How far each centring mark reaches inside the drawing border, 0 to stop it on the drawing
     /// border, at most [`MAX_SIDE_MM`] (`None`: no centring marks).
     pub centring_mark_mm: Option<f64>,
@@ -282,6 +335,8 @@ pub struct SheetLayout {
     /// The sheet's size as its label writes it: `A3`, `Letter`, `210 x 297 mm`.
     pub size_label: String,
     pub grid_border: Aabb2,
+    pub(crate) zone_label_cap_mm: f64,
+    pub(crate) zone_label_min_cap_mm: f64,
     /// Bottom, top, left and right: each from the grid reference border to the drawing border, or
     /// as far inside it as the profile asks.
     pub centring_marks: Vec<[Vec2; 2]>,
@@ -300,7 +355,7 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
 }
 
 impl PaperSize {
-    /// The size as a sheet's label writes it: `A3`, `Letter`, `ANSI B`, `Arch E1`.
+    /// The size as a sheet's label writes it: `A3`, `Letter`, `ANSI B`, `Arch E1`, `A3×4`.
     pub fn label(self) -> &'static str {
         use PaperSize::*;
         match self {
@@ -324,6 +379,25 @@ impl PaperSize {
             ArchD => "Arch D",
             ArchE => "Arch E",
             ArchE1 => "Arch E1",
+            A0x2 => "A0×2",
+            A0x3 => "A0×3",
+            A1x3 => "A1×3",
+            A1x4 => "A1×4",
+            A2x3 => "A2×3",
+            A2x4 => "A2×4",
+            A2x5 => "A2×5",
+            A3x3 => "A3×3",
+            A3x4 => "A3×4",
+            A3x5 => "A3×5",
+            A3x6 => "A3×6",
+            A3x7 => "A3×7",
+            A4x3 => "A4×3",
+            A4x4 => "A4×4",
+            A4x5 => "A4×5",
+            A4x6 => "A4×6",
+            A4x7 => "A4×7",
+            A4x8 => "A4×8",
+            A4x9 => "A4×9",
         }
     }
 }
@@ -379,6 +453,8 @@ impl DrawingBorderProfile {
             label_sides: LabelSides::Iso,
             zone_labels: true,
             grid_border_mm: 5.0,
+            zone_label_cap_mm: default_zone_label_cap_mm(),
+            zone_label_min_cap_mm: default_zone_label_min_cap_mm(),
             centring_mark_mm: Some(0.0),
             centring_mark_start: CentringMarkStart::SheetEdge,
             trimming_mark_mm: None,
@@ -386,7 +462,7 @@ impl DrawingBorderProfile {
     }
 
     /// The margins as laid out: `margins`, with the filing margin on the left when it's on.
-    fn laid_out_margins(&self) -> Margins {
+    pub fn laid_out_margins(&self) -> Margins {
         let left_mm = if self.filing_margin { FILING_MARGIN_MM } else { self.margins.left_mm };
         Margins { left_mm, ..self.margins }
     }
@@ -399,6 +475,13 @@ impl DrawingBorderProfile {
         for margin in self.margins.sides() {
             require(margin.is_finite() && (0.0..=MAX_SIDE_MM).contains(&margin), "a margin is finite and 0 to 5000 mm")?;
         }
+        require(
+            self.zone_label_cap_mm.is_finite()
+                && self.zone_label_cap_mm <= MAX_SIDE_MM
+                && self.zone_label_min_cap_mm.is_finite()
+                && (MIN_ZONE_CAP_MM..=self.zone_label_cap_mm).contains(&self.zone_label_min_cap_mm),
+            "zone label heights are finite and 2 to 5000 mm, with the minimum no higher than the preferred height",
+        )?;
         let line = self.drawing_border_line_mm;
         require(line.is_finite() && line > 0.0 && line <= MAX_LINE_MM, "the drawing border's line is above 0 and at most 10 mm wide")?;
         match self.grid {
@@ -485,6 +568,8 @@ impl DrawingBorderProfile {
             label_sides: self.label_sides.on(sheet),
             zone_labels: self.zone_labels,
             size_label: sheet.size_label(),
+            zone_label_cap_mm: self.zone_label_cap_mm,
+            zone_label_min_cap_mm: self.zone_label_min_cap_mm,
             grid_border,
             centring_marks,
             trimming_marks,
@@ -518,7 +603,22 @@ pub struct FrameLabel {
 
 /// The cap height of a zone label (ISO 5457: at least 3.5 mm), or as high as the strip between the
 /// drawing border and the grid reference border leaves, with a clearance each side.
-const ZONE_CAP_MM: f64 = 3.5;
+const fn default_zone_label_cap_mm() -> f64 {
+    3.5
+}
+
+fn is_default_zone_label_cap_mm(value: &f64) -> bool {
+    *value == default_zone_label_cap_mm()
+}
+
+const fn default_zone_label_min_cap_mm() -> f64 {
+    MIN_ZONE_CAP_MM
+}
+
+fn is_default_zone_label_min_cap_mm(value: &f64) -> bool {
+    *value == default_zone_label_min_cap_mm()
+}
+
 /// The least cap height a zone label has (ISO 3098's smallest lettering is 2.5; the strip a thin
 /// border leaves is no less than this plus its clearances).
 const MIN_ZONE_CAP_MM: f64 = 2.0;
@@ -548,12 +648,12 @@ impl SheetLayout {
         // on the inside, the grid reference border's on the outside. The text lies in what remains.
         let (inner, outer) = (self.drawing_border_line_mm / 2.0, GRID_LINE_MM / 2.0);
         let strip = (d.min.x - g.min.x).min(d.min.y - g.min.y).min(g.max.x - d.max.x).min(g.max.y - d.max.y) - inner - outer;
-        let cap_mm = ZONE_CAP_MM.min(strip - 2.0 * CLEAR_MM);
+        let cap_mm = self.zone_label_cap_mm.min(strip - 2.0 * CLEAR_MM);
         let side = self.label_sides;
         // The labels there would be on the sides labelled, before any is left out for its zone's length.
         let count = self.columns.len() * (usize::from(side.top) + usize::from(side.bottom))
             + self.rows.len() * (usize::from(side.left) + usize::from(side.right));
-        if cap_mm >= MIN_ZONE_CAP_MM && count <= MAX_FRAME_LABELS {
+        if cap_mm >= self.zone_label_min_cap_mm && count <= MAX_FRAME_LABELS {
             let mid = |a: f64, b: f64| (a + b) / 2.0;
             let mut put = |text: &str, at: Vec2| out.push(FrameLabel { text: text.to_string(), at, cap_mm, align: LabelAlign::Centre });
             for column in self.columns.iter().filter(|f| f.to_mm - f.from_mm >= cap_mm * 1.2) {

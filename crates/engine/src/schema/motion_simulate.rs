@@ -377,7 +377,3 @@ pub struct SimulateResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
 }
-
-#[cfg(test)]
-#[path = "motion_simulate_tests.rs"]
-mod tests;

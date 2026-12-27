@@ -70,6 +70,9 @@ and approvals. A stale page cannot overwrite a palette edited elsewhere.
 Explicit accents in `aliases.toml` take precedence. Use aliases when an accepted
 shape has two meanings: Sketch Scale is green, Solid Scale stays blue; Save As Mesh
 is yellow, general Export stays blue. Keep matching command and timeline ids.
+The lint refuses a master that draws the same picture as another one (the same
+elements and attributes, `<title>` and the names of ids aside, so a copy with its masks
+renamed counts too): make it an alias instead.
 Palette changes preserve accepted artwork and never update review hashes.
 
 ## Resource map
@@ -92,7 +95,7 @@ Palette changes preserve accepted artwork and never update review hashes.
 The look crate's `build.rs` (`crates/look/build.rs`) embeds the SVGs, palette and aliases as
 `solidcraft_look::icons::SET`; the kit's renderer parses and rasterises them for
 `icons::paint_icon`. The code-drawn glyphs are `crates/look/src/glyphs.rs`, `compass.rs` and
-`pointer.rs`; the app's marker and navigation cube artwork is `crates/ui-egui/src/icons/`. Neither
+`pointer.rs`; the app's marker and navigator artwork is `crates/ui-egui/src/icons/`. Neither
 is a command icon. Adding an icon still requires its registry or UI assignment and an application
 rebuild. Review status never controls rendering.
 

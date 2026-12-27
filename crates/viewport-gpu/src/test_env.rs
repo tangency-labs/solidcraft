@@ -102,7 +102,16 @@ fn shared(sharers: Sharers, policy: Policy) -> crate::Result<std::sync::Arc<Open
     // (glibc). A thread that touched `HELD` before wgpu's thread-local destroyed wgpu's first, and
     // the process aborted as the thread ended ("thread local panicked on drop", #10232). A poll
     // takes the snatch lock, so wgpu's thread-local is in use before `HELD` and outlives it.
+    // On Metal, closing the queue waits for it inside an autorelease pool, and in a debug build
+    // objc2 records each pool in a thread-local of its own; a test thread that reused a device
+    // another opened had not used that one yet, and aborted the same way. Making a buffer opens
+    // a pool on Metal (and does nothing of the kind elsewhere), so objc2's thread-local outlives
+    // `HELD` too.
     let _ = opened.1.poll(wgpu::PollType::Poll);
+    opened
+        .1
+        .create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        .destroy();
     HELD.with(|held| {
         let mut held = held.borrow_mut();
         if !held.iter().any(|mine| Arc::ptr_eq(mine, &opened)) {

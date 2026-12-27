@@ -260,7 +260,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     // sketch.dimension_text: `at` is read only without `reset: true`.
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": true, "at": "anywhere"})).is_empty());
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": true})).is_empty());
-    assert_eq!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": false, "at": 1})), ["`at` must be a point [x, y]"]);
+    assert_eq!(
+        messages("sketch.dimension_text", json!({"dimension": "d1", "reset": false, "at": 1})),
+        ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": "yes"})), ["`reset` must be true or false"]);
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "at": {"x": 1, "y": 2}})).is_empty());
 
@@ -279,9 +282,18 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert!(messages("sketch.move_points", json!({"moves": [{"point": "origin", "to": [0, 0], "bogus": 1}]})).is_empty());
     assert_eq!(messages("sketch.move_points", json!({"moves": []})), ["`moves` must be a list of {point | near, to}"]);
     assert_eq!(messages("sketch.move_points", json!({"moves": "origin"})), ["`moves` must be a list of {point | near, to}"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"point": "origin"}]})), ["moves[0]: `to` must be a point [x, y]"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1], "point": "origin"}]})), ["moves[0]: `to` must be a point [x, y]"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "near": null}]})), ["moves[0]: `near` must be a point [x, y]"]);
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"point": "origin"}]})),
+        ["moves[0]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"to": [1], "point": "origin"}]})),
+        ["moves[0]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "near": null}]})),
+        ["moves[0]: `near` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "point": 5}]})), ["`point` must be a point reference"]);
     assert_eq!(
         messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "point": "origin"}, {"to": [1, 2], "point": 5}]})),
@@ -1069,6 +1081,20 @@ fn edit_start_model_and_sheet_receivers_are_explicit_even_after_drawing_focus_ch
     assert_eq!(Some(event.sketch), solidcraft_doc::ids::decode(made["sketch"].as_str().unwrap()));
     assert!(s.active_sheet_sketch.is_none());
     assert_eq!(s.open_drawing, owner);
+}
+
+/// `sketch.solve` on a sheet sketch (drawn on a drawing sheet) gives every field the model sketch's
+/// reply has, so its reply matches the output schema.
+#[test]
+fn a_sheet_sketch_solve_reply_matches_the_output_schema() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": drawing["sheets"][0]["id"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10]]}));
+    let r = run(&mut s, "sketch.solve", json!({}));
+    assert!(r["planar_dof"] == r["dof"] && r["wires_solve"].is_null(), "{r}");
+    matches(output_schema_for::<SolveResult>(), "sketch.solve", &r);
 }
 
 /// Where point `id` of sketch `sketch` is, as (x, y), if the sketch has it.

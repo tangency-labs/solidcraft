@@ -183,6 +183,55 @@ fn block_with_hole(k: &mut Kernel) -> Brep {
     boolean_difference(k, block, drill).unwrap()
 }
 
+/// The #32233 commands with Y and Z exchanged, so the primitive drill's Z axis
+/// is the hole axis. The overlap is measured from the round's rail at x = 52000.
+#[test]
+fn large_round_over_a_barely_overlapping_hole_rim() {
+    let mut failures = Vec::new();
+    for overlap in [0.0001, 0.001, 0.01, 0.1, 1.0, 10.0] {
+        let mut k = kernel();
+        let block = create_box(&mut k, Point3::ZERO, 60000.0, 25000.0, 40000.0).unwrap();
+        let drill =
+            create_cylinder(&mut k, p(47000.0 + overlap, 12500.0, 0.0), 5000.0, 40000.0).unwrap();
+        let mut body = boolean_difference(&mut k, block, drill).unwrap();
+        let e = edge_between(&k, &body, p(60000.0, 0.0, 0.0), p(60000.0, 25000.0, 0.0));
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[e], 8000.0, 1, 1, 1.0)
+            .unwrap();
+        let result = session.do_fillet(&mut k);
+        let info = session.error_info().clone();
+        drop(session);
+        if let Err(error) = result {
+            failures.push(format!(
+                "overlap {overlap}: {error:?}; code {}: {}",
+                info.code, info.comment
+            ));
+            continue;
+        }
+        assert!(is_manifold_solid(&body).unwrap());
+        // Box less quarter-round corner loss and the complete cylindrical hole.
+        // Their intersection restores at most the hole's circular segment area
+        // times the round's maximum penetration at the rim. This encloses the
+        // issue's expected volume without deriving a value from the result.
+        let base = 58400000000000.0 - 600000000000.0 * std::f64::consts::PI;
+        let depth = overlap * overlap / (8000.0 + (64000000.0 - overlap * overlap).sqrt());
+        let correction = 2.0 * overlap * (10000.0 * overlap).sqrt() * depth;
+        let v = volume(&k, &mut body);
+        let accuracy = CLOSED_REL * base;
+        assert!(
+            v >= base - accuracy && v <= base + correction + accuracy,
+            "overlap {overlap}: volume {v}"
+        );
+        body.use_arena_naming().unwrap();
+        let lines = check_brep(&mut k, &mut body, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "overlap {overlap}: {lines:?}");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A 10 x 20 x 30 box.
 fn box_10_20_30(k: &mut Kernel) -> Brep {
     create_box(k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap()

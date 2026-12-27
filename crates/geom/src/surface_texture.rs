@@ -12,11 +12,12 @@
 //! revalidate. Derived serialization does not validate; validate before encoding too. Transport
 //! callers must also cap encoded bytes/nesting before serde allocates.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 use crate::paper::Item;
 
@@ -401,7 +402,7 @@ impl Indication {
         let profile = dimensions.profile;
         let short = dimensions.short;
         let top = dimensions.top;
-        let slope = proportions::LEG_ANGLE_RAD.tan();
+        let slope = proportions::LEG_ANGLE_RAD.det_tan();
         let right = top / slope;
         let corner = Vec2::new(right, top);
         let width = dimensions.stroke;

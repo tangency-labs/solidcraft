@@ -15,7 +15,7 @@
 #![allow(clippy::print_stderr)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -100,7 +100,7 @@ impl Scratch {
 
     fn run(&self, script: &Path, out: &str, extra: &[&str]) -> Output {
         let (w, h) = (SIZE.0.to_string(), SIZE.1.to_string());
-        Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        crate::cli_support::command()
             .arg("snapshot")
             .arg(script)
             .arg("--out")
@@ -193,6 +193,27 @@ fn body_and_tool_options_can_still_be_repeated() {
     assert_same(&painted, &dir.snapshot(&by_script, "by-script.png", &[]), "both body appearances apply");
     let tools = dir.snapshot(&script, "tools.png", &["--tool", "Target", "--tool", "Tool"]);
     assert!(tool_pixels(&tools) > tool_pixels(&dir.snapshot(&script, "one-tool.png", &["--tool", "Tool"])), "both tool bodies are solid");
+}
+
+/// A body whose name holds a colon is drawn by `--body`: the name is what comes before the
+/// keys, not what comes before the first colon.
+#[test]
+fn a_body_whose_name_holds_a_colon_is_drawn_by_the_option() {
+    let dir = Scratch::new();
+    let renamed = dir.script("renamed.json", &[json!({"command": "body.rename", "params": {"body": "Target", "name": "Bracket:2"}})]);
+    let solid = dir.snapshot(&renamed, "solid.png", &[]);
+    let see_through = dir.snapshot(&renamed, "see-through.png", &["--body", "Bracket:2:opacity=0.3"]);
+    assert_differs(&see_through, &solid, "--body could not address the body named `Bracket:2`");
+    // The option is still the command: a script that assigns the same appearance draws the same
+    // picture.
+    let assigned = dir.script(
+        "assigned.json",
+        &[
+            json!({"command": "body.rename", "params": {"body": "Target", "name": "Bracket:2"}}),
+            json!({"command": "appearance.assign", "params": {"bodies": ["Bracket:2"], "color": "#b0bac6", "opacity": 0.3}}),
+        ],
+    );
+    assert_same(&see_through, &dir.snapshot(&assigned, "by-script.png", &[]), "the same appearance assigned by a script");
 }
 
 /// `--tool NAME` is the whole point: the tool solid in the tool colour, every other body
@@ -355,7 +376,7 @@ fn a_body_tool_or_section_that_cannot_be_used_is_an_error_and_writes_nothing() {
 /// The usage text says what the options do.
 #[test]
 fn the_usage_names_the_body_tool_and_section_options() {
-    let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("snapshot").output().unwrap();
+    let output = crate::cli_support::command().arg("snapshot").output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     for word in ["--body", "--tool", "--section", "appearance.assign", "inspect.section", "see-through"] {
         assert!(stderr.contains(word), "usage lacks {word}: {stderr}");

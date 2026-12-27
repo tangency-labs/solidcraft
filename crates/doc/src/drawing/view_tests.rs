@@ -1,9 +1,10 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
@@ -11,7 +12,7 @@ use solidcraft_geom::paper::line::LineGroup;
 
 use super::*;
 use crate::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
-use crate::drawing::{Excluded, Sheet, Source};
+use crate::drawing::{Excluded, Sheet, Source, english};
 use crate::drawing_view::{Exploded, JointPose, OccurrencePaths, Pose, StudyStep, ViewConfiguration};
 use crate::format::DRAWING;
 use crate::ids::IdSource;
@@ -35,7 +36,19 @@ fn front() -> (Drawing, IdSource, u64) {
 fn add(d: &mut Drawing, id_source: &mut IdSource, kind: ViewKind, place: ViewPlace, settings: ViewOverrides) -> u64 {
     let id = d.allocate_id(id_source).unwrap();
     let sheet = d.sheets[0].id;
-    d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None, rotation: 0.0 })]);
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        breaks: None,
+        label: None,
+        rotation: 0.0,
+        name: String::new(),
+    })]);
     id
 }
 
@@ -616,6 +629,9 @@ fn the_views_rules_are_kept_on_reading() {
         documents: None,
         excluded: Excluded::default(),
         line_group: None,
+        terminator: None,
+        saved_zones: false,
+        scale: None,
     }));
     let other_id = ids::encode(other);
     assert_eq!(
@@ -753,6 +769,48 @@ fn a_views_own_line_group_beats_its_sheets_and_its_children_follow() {
     assert_eq!(Drawing::from_json(&v.to_string()).unwrap().resolve_view(top).unwrap().line_group.value, LineGroup::Mm0_7);
 }
 
+/// A base view with no scale of its own, and the views projected from it, draw at its sheet's; its
+/// own beats the sheet's. With neither, the drawing is refused.
+#[test]
+fn a_base_view_with_no_scale_follows_its_sheets() {
+    let (mut d, _, [front, right, top]) = three();
+    assert!(file(&d)["sheets"][0].get("scale").is_none(), "a sheet with no scale saves none");
+    Arc::make_mut(&mut d.sheets[0]).scale = Some("1:5".parse().unwrap());
+    let scale = |d: &Drawing, view: u64| d.resolve_view(view).unwrap().scale;
+    assert_eq!(scale(&d, front), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::This });
+    assert_eq!(scale(&d, top), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
+    assert_eq!(d.sheet_scale(d.sheets[0].id), Some("1:5".parse().unwrap()), "the sheet's own, whatever its views draw at");
+    view_mut(&mut d, front).settings.scale = None;
+    d.validate().unwrap();
+    for view in [front, right, top] {
+        assert_eq!(scale(&d, view), Setting { value: "1:5".parse().unwrap(), set_by: SetBy::Sheet });
+    }
+    // Saved with the sheet, not the view, and read back.
+    let v = file(&d);
+    assert_eq!(v["sheets"][0]["scale"], json!("1:5"));
+    assert!(v["views"].as_array().unwrap().iter().all(|view| view["settings"].get("scale").is_none()), "{v}");
+    assert_eq!(scale(&Drawing::from_json(&v.to_string()).unwrap(), top).value, "1:5".parse().unwrap());
+    let why = refused(&d, |v| {
+        v["sheets"][0].as_object_mut().unwrap().remove("scale");
+    });
+    assert!(why.contains("has a scale"), "{why}");
+}
+
+/// When a sheet stops having a scale, the base views that followed it keep it as their own; a view
+/// with its own and the projected views, which follow their parents, are left as they are.
+#[test]
+fn views_keep_the_scale_their_sheet_had() {
+    let (mut d, mut id_source, [front, right, top]) = three();
+    let source = d.sources[0].id;
+    let base = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
+    let own = add(&mut d, &mut id_source, base, ViewPlace::At([80.0, 80.0]), scaled("2:1"));
+    view_mut(&mut d, front).settings.scale = None;
+    d.keep_scale(d.sheets[0].id, "1:5".parse().unwrap());
+    let set = |id: u64| d.view(id).unwrap().settings.scale.map(|scale| scale.to_string());
+    assert_eq!([front, right, top, own].map(set), [Some("1:5".into()), None, None, Some("2:1".into())]);
+    d.validate().unwrap();
+}
+
 /// A view placed at a point is there; one lined up with its parent takes its own place along the
 /// free axis and its parent's centre across it, down a chain, and follows when the parent moves;
 /// one placed apart stays. A base view lined up with nothing has no place, nor its views.
@@ -779,7 +837,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
     let (mut d, _, id) = front();
     assert!(file(&d)["views"][0].get("centre_marks").is_none());
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7, 9] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     let saved = d.to_json().unwrap();
     let reopened = Drawing::from_json(&saved).unwrap();
     assert_eq!(reopened.view(id).unwrap().centre_marks.as_ref().unwrap().exclude, vec![edge]);
@@ -796,7 +854,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
 fn automatic_centre_mark_rule_refuses_invalid_or_duplicate_exclusions() {
     let (mut d, _, id) = front();
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     assert!(d.validate().is_ok());
     let mut other = edge.clone();
     other.path = vec![8];
@@ -839,7 +897,7 @@ fn complete_rim_uses_angular_union_not_sum() {
 fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::{PI, TAU};
 
     let edge = |name: &str, radius, depth, faces: &[u32], path: &[u64], spans: Vec<(f64, f64)>| CircularEdge {
@@ -886,7 +944,7 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
 fn a_split_keyway_bore_with_one_piece_left_out_still_gets_a_mark() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::PI;
 
     let edge = |name: &str, spans: Vec<(f64, f64)>, bore: Option<usize>| CircularEdge {
@@ -924,7 +982,8 @@ fn a_view_placed_apart_gets_the_first_free_letter() {
     }
     assert_eq!([front, right, top].map(|id| letter(&d, id)), [None, None, Some("A".into())]);
     let label = d.view(top).unwrap().label.clone().unwrap();
-    assert_eq!((label.words.as_str(), label.scale_words.as_str(), label.shown, label.offset), ("VIEW", "SCALE", true, None));
+    let built_in = (PaperText::built_in(VIEW_WORDS), PaperText::built_in(SCALE_WORDS));
+    assert_eq!(((label.words, label.scale_words), label.shown, label.offset), (built_in, true, None));
     let mut apart = |d: &mut Drawing| {
         let id = add(d, &mut id_source, projected(front, ProjectedSide::Below), ViewPlace::At([150.0, 40.0]), ViewOverrides::default());
         d.give_letter(id).unwrap();
@@ -957,26 +1016,40 @@ fn a_view_placed_apart_gets_the_first_free_letter() {
 fn a_views_label_reads_its_shown_parts() {
     let (mut d, _, [front, right, top]) = three();
     d.give_letter(top).unwrap();
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A"));
-    assert_eq!((d.label_text(front), d.label_text(right)), (None, None), "no label");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A"));
+    assert_eq!((d.label_text(front, &english), d.label_text(right, &english)), (None, None), "no label");
     view_mut(&mut d, top).settings.scale = Some("2:1".parse().unwrap());
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE 2:1"), "the sheet's scale is its base view's, 1:2");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nSCALE 2:1"), "the sheet's scale is its base view's, 1:2");
     let label = view_mut(&mut d, top).label.as_mut().unwrap();
-    label.words = String::new();
+    label.words = PaperText::typed("");
     label.name = "BRACKET END".into();
-    label.scale_words = "ECHELLE".into();
-    assert_eq!(d.label_text(top).as_deref(), Some("A\nBRACKET END\nECHELLE 2:1"));
+    label.scale_words = PaperText::typed("ECHELLE");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("A\nBRACKET END\nECHELLE 2:1"));
     let label = view_mut(&mut d, top).label.as_mut().unwrap();
     (label.show_letter, label.show_scale) = (false, false);
-    assert_eq!(d.label_text(top).as_deref(), Some("BRACKET END"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("BRACKET END"));
     view_mut(&mut d, top).label.as_mut().unwrap().name.clear();
-    assert_eq!(d.label_text(top), None, "nothing shown");
+    assert_eq!(d.label_text(top, &english), None, "nothing shown");
     view_mut(&mut d, top).label.as_mut().unwrap().show_letter = true;
     view_mut(&mut d, top).label.as_mut().unwrap().shown = false;
-    assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "hidden, its letter kept");
+    assert_eq!((d.label_text(top, &english), letter(&d, top).as_deref()), (None, Some("A")), "hidden, its letter kept");
     view_mut(&mut d, top).label.as_mut().unwrap().shown = true;
     view_mut(&mut d, top).place = ViewPlace::Aligned(320.0);
-    assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
+    assert_eq!((d.label_text(top, &english), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
+}
+
+/// A view's own name (#24734) prints as its label's name line while the label has none of its
+/// own; the label's wins when it has one, and a view without a label prints it nowhere.
+#[test]
+fn a_views_label_prints_its_name_unless_it_has_its_own() {
+    let (mut d, _, [front, _, top]) = three();
+    d.give_letter(top).unwrap();
+    view_mut(&mut d, top).name = "Lug end".into();
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nLug end"));
+    view_mut(&mut d, top).label.as_mut().unwrap().name = "BRACKET END".into();
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nBRACKET END"), "the label's own name line wins");
+    view_mut(&mut d, front).name = "Side".into();
+    assert_eq!(d.label_text(front, &english), None, "no label, nothing printed");
 }
 
 /// A label's letter is one to three capitals, its words one line each, and its offset a point on
@@ -1134,7 +1207,7 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     let right_basis = d.resolve_view(right).unwrap().basis;
     let resolved = d.resolve_view(cut).unwrap();
     assert_eq!(resolved.basis, line.basis(&right_basis).unwrap());
-    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis }));
+    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis, hatch_thin_faces: false }));
     assert_eq!(resolved.scale, Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
     assert_eq!(resolved.visual_style, Setting { value: VisualStyle::VisibleHidden, set_by: SetBy::Parent(right) });
     let after = d.resolve_view(beyond).unwrap();
@@ -1162,6 +1235,27 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     d.validate().unwrap();
 }
 
+#[test]
+fn thin_section_hatches_round_trip_by_view_id_and_leave_with_the_section() {
+    let (mut d, mut ids, front) = front();
+    let section = add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    let old = file(&d);
+    assert!(old.get("thin_section_hatches").is_none());
+    assert_eq!(Drawing::from_value(old).unwrap().hatch_thin_faces(section), Some(false));
+    d.thin_section_hatches.insert(HatchedSection(section));
+    let text = d.to_json().unwrap();
+    assert_eq!(file(&d)["thin_section_hatches"], json!([ids::encode(section)]));
+    for read in [Drawing::from_json(&text).unwrap(), Drawing::from_value(file(&d)).unwrap()] {
+        assert!(read.resolve_view(section).unwrap().cut.unwrap().hatch_thin_faces);
+        assert_eq!(read.to_json().unwrap(), text);
+    }
+    let bad = refused(&d, |v| v["thin_section_hatches"] = json!([ids::encode(front)]));
+    assert!(bad.contains("only a section view"), "{bad}");
+    d.remove_objects(&d.with_contents(vec![section]));
+    d.validate().unwrap();
+    assert!(file(&d).get("thin_section_hatches").is_none());
+}
+
 /// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a
 /// dash (`A-A`), the words a made label carries are not its name and print as none, and words of its own
 /// print before it; hiding the label hides it all, its letter stays given.
@@ -1171,17 +1265,46 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     let cut = add(&mut d, &mut id_source, section(front), ViewPlace::At([150.0, 60.0]), ViewOverrides::default());
     d.validate().unwrap();
     d.give_letter(cut).unwrap();
-    assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
-    view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
-    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = PaperText::typed("THROUGH THE HOLES");
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    assert_eq!(d.view(cut).unwrap().called(&english).as_deref(), Some("THROUGH THE HOLES A-A"), "what a list calls it is what its label reads");
     view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
-    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
     view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
-    assert_eq!(d.label_text(cut).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
     let label = view_mut(&mut d, cut).label.as_mut().unwrap();
     (label.show_letter, label.shown) = (true, false);
-    assert_eq!((d.label_text(cut), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
+    assert_eq!((d.label_text(cut, &english), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
     d.validate().unwrap();
+}
+
+/// A section saved by 0.69.0, its label's words the string `VIEW` every made label had, still reads
+/// `A-A` on the sheet and in every list (#22084): that word was never printed before a section's
+/// letters. Words of its own are, whatever the language, and another view's `VIEW` is.
+#[test]
+fn a_section_saved_before_built_in_words_reads_its_letters_alone() {
+    let mut saved = crate::drawing::tests::saved_by_0_69_0();
+    let sheet = saved["sheets"][0]["id"].clone();
+    saved["views"] = json!([
+        {"id": "1000000000001", "sheet": sheet, "kind": {"base": {"source": "0ev1rq4rt9cxc", "view": "front"}},
+         "place": {"at": [120.0, 150.0]}, "settings": {"scale": "1:2"}},
+        {"id": "1000000000002", "sheet": sheet, "place": {"at": [300.0, 150.0]},
+         "kind": {"section": {"parent": "1000000000001", "line": {"kind": "full", "points": [[-30.0, 5.0], [30.0, 5.0]], "arrows": "right"}}},
+         "label": {"letter": "A", "words": "VIEW", "scale_words": "SCALE"}},
+        {"id": "1000000000003", "sheet": sheet, "place": {"at": [120.0, 230.0]},
+         "kind": {"projected": {"parent": "1000000000001", "side": "above"}},
+         "label": {"letter": "B", "words": "VIEW", "scale_words": "SCALE"}}
+    ]);
+    let read = |saved: &Value| {
+        let d = Drawing::from_json(&saved.to_string()).unwrap();
+        let [cut, top] = ["1000000000002", "1000000000003"].map(|id| ids::decode(id).unwrap());
+        (d.label_text(cut, &english), d.view(cut).unwrap().called(&english), d.label_text(top, &english))
+    };
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(read(&saved), (some("A-A"), some("A-A"), some("VIEW B")));
+    saved["views"][1]["label"]["words"] = json!("CUT");
+    assert_eq!(read(&saved), (some("CUT A-A"), some("CUT A-A"), some("VIEW B")));
 }
 
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
@@ -1254,6 +1377,50 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
     view_mut(&mut d, front).place = ViewPlace::At([100.0, 100.0]);
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
+}
+
+/// A detail view saves its border only when it has one (#25423): an older drawing's detail has none,
+/// and reads back the same bytes; one with a border reads back as saved. Anything but true or false
+/// is refused.
+#[test]
+fn a_detail_views_border_is_saved_when_it_has_one() {
+    let (mut d, mut id_source, front) = front();
+    let boundary = DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 };
+    let kind = ViewKind::Detail { parent: front, boundary, border: false };
+    let detail = add(&mut d, &mut id_source, kind, ViewPlace::At([300.0, 100.0]), scaled("2:1"));
+    d.validate().unwrap();
+    let front_id = ids::encode(front);
+    let at = d.views.iter().position(|v| v.id == detail).unwrap();
+    let saved = |d: &Drawing| file(d)["views"][at]["kind"].clone();
+    let circle = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle}}));
+    view_mut(&mut d, detail).kind = ViewKind::Detail { parent: front, boundary, border: true };
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle, "border": true}}));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    for bad in [json!(1), json!("yes"), json!(null)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["kind"]["detail"]["border"] = bad.clone()), "read", "{bad}");
+    }
+}
+
+/// A view saves its name only when it has one (#24734), reads back as saved, the same bytes, and a
+/// name of more than one line, with a space at either end or longer than its limit is refused.
+#[test]
+fn a_views_name_is_saved_when_it_has_one() {
+    let (mut d, _, front) = front();
+    let at = d.views.iter().position(|v| v.id == front).unwrap();
+    assert_eq!(file(&d)["views"][at].get("name"), None, "no name, none written");
+    view_mut(&mut d, front).name = "Lifting beam side".into();
+    assert_eq!(file(&d)["views"][at]["name"], json!("Lifting beam side"));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    let longest = "é".repeat(MAX_VIEW_NAME_BYTES / 2);
+    assert_eq!(refused(&d, |v| v["views"][at]["name"] = json!(longest)), "read", "at most its limit in bytes");
+    for bad in [json!("two\nlines"), json!("a\ttab"), json!(" spaced"), json!("spaced "), json!("x".repeat(MAX_VIEW_NAME_BYTES + 1)), json!(1)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["name"] = bad.clone()), "read", "{bad}");
+    }
 }
 
 /// A pictorial view saves its axonometry only when it isn't isometric (an older drawing's pictorial
@@ -1618,7 +1785,7 @@ fn a_turned_view_draws_turned_and_its_children_dont() {
     let drawn = turned.drawn();
     solidcraft_geom::section::validate_plane(&drawn).unwrap();
     let p = Vec3::new(12.0, -7.0, 31.0);
-    let (unturned, (sin, cos)) = (turned.basis.to_local(p), 30f64.to_radians().sin_cos());
+    let (unturned, (sin, cos)) = (turned.basis.to_local(p), 30f64.to_radians().det_sin_cos());
     let want = Vec2::new(unturned.x * cos - unturned.y * sin, unturned.x * sin + unturned.y * cos);
     assert!(drawn.to_local(p).dist(want) < 1e-12, "{:?} vs {want:?}", drawn.to_local(p));
     let front = d.resolve_view(front).unwrap();
@@ -1672,6 +1839,8 @@ fn a_turned_views_rules_are_kept() {
 
     view_mut(&mut d, top).rotation = 45.0;
     let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
+    assert_eq!(d.can_section(top).unwrap_err().to_string(), refusal);
+    assert!(d.can_section(front).is_ok());
     for kind in [section(top), auxiliary(top, [1.0, 0.0])] {
         let mut made = d.clone();
         let child = add(&mut made, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());
@@ -1697,19 +1866,27 @@ fn a_turned_views_label_reads_its_angle() {
     let (mut d, _, [front, _, top]) = three();
     d.give_letter(top).unwrap();
     view_mut(&mut d, top).rotation = 30.0;
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A 30°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 30°"));
     view_mut(&mut d, top).rotation = 22.5;
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A 22.5°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22.5°"));
     view_mut(&mut d, top).rotation = 1.0 / 3.0;
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A 0.33°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 0.33°"));
     view_mut(&mut d, top).label.as_mut().unwrap().show_letter = false;
-    assert_eq!(d.label_text(top).as_deref(), Some("0.33°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("0.33°"));
 
     assert!(!d.view(front).unwrap().needs_letter());
     view_mut(&mut d, front).rotation = 90.0;
     assert!(d.view(front).unwrap().needs_letter(), "a turned base view");
     d.give_letter(front).unwrap();
-    assert_eq!(d.label_text(front).as_deref(), Some("VIEW B 90°"));
+    assert_eq!(d.label_text(front, &english).as_deref(), Some("VIEW B 90°"));
+    // Its turn takes the drawing's decimal mark, its profile's (#19884): a French drawing keeps the
+    // point its profile writes, and a profile that writes a comma turns it; its letter never changes.
+    view_mut(&mut d, top).rotation = 22.5;
+    view_mut(&mut d, top).label.as_mut().unwrap().show_letter = true;
+    d.language = "fr".into();
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22.5°"));
+    d.drafting_profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "iso_129_1");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22,5°"));
 }
 
 /// A flat pattern view's label never gives its turn (#23254): a blank has no natural orientation, so
@@ -1719,16 +1896,16 @@ fn a_turned_views_label_reads_its_angle() {
 fn a_flat_pattern_views_label_never_reads_its_turn() {
     let (mut d, _, flat_view) = flat(QuarterTurn::None);
     let base = d.views.iter().find(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap().id;
-    let unturned = (d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view));
+    let unturned = (d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view, &english));
     view_mut(&mut d, flat_view).rotation = 14.63;
     view_mut(&mut d, base).rotation = 14.63;
     assert!(!d.view(flat_view).unwrap().shows_turn());
-    assert_eq!((d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view)), unturned);
+    assert_eq!((d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view, &english)), unturned);
     d.give_letter(flat_view).unwrap();
-    assert!(d.label_text(flat_view).is_none_or(|label| !label.contains('°')), "{:?}", d.label_text(flat_view));
+    assert!(d.label_text(flat_view, &english).is_none_or(|label| !label.contains('°')), "{:?}", d.label_text(flat_view, &english));
     assert!(d.view(base).unwrap().shows_turn());
     d.give_letter(base).unwrap();
-    assert_eq!(d.label_text(base).as_deref(), Some("VIEW A 14.63°"));
+    assert_eq!(d.label_text(base, &english).as_deref(), Some("VIEW A 14.63°"));
     d.validate().unwrap();
 }
 
@@ -1779,11 +1956,171 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
     }
 }
 
+/// Switching a detail's shape keeps its centre and size, and a square switches back exactly (#25423).
+#[test]
+fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
+    let circle = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let square = DetailBoundary::Rectangle { min: [1.0, -2.0], max: [9.0, 6.0] };
+    assert_eq!(circle.switched(), square);
+    assert_eq!(square.switched(), circle);
+    let wide = DetailBoundary::Rectangle { min: [0.0, 0.0], max: [10.0, 4.0] };
+    assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
+}
+
+fn parallel_breaks() -> ViewBreaks {
+    ViewBreaks { line_angle: -std::f64::consts::FRAC_PI_2, shortening_axis: [1.0, 0.0], bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }] }
+}
+
+#[test]
+fn view_breaks_save_on_their_own_view_and_change_its_cache_identity() {
+    let (mut drawing, _, [base, right, top]) = three();
+    let older = drawing.to_json().unwrap();
+    assert!(!older.contains("\"breaks\""));
+    assert_eq!(Drawing::from_json(&older).unwrap().to_json().unwrap(), older);
+    let unbroken = drawing.resolve_view(base).unwrap();
+    let definition = parallel_breaks();
+    view_mut(&mut drawing, base).breaks = Some(definition.clone());
+    drawing.validate().unwrap();
+    let resolved = drawing.resolve_view(base).unwrap();
+    assert_ne!(resolved, unbroken, "editing a break invalidates the resolved-view cache");
+    assert_eq!(resolved.breaks, Some(definition));
+    for child in [right, top] {
+        assert!(drawing.resolve_view(child).unwrap().breaks.is_none());
+        assert!(drawing.view(child).unwrap().break_map(resolved.scale.value).unwrap().is_none());
+    }
+    let map = drawing.view(base).unwrap().break_map(resolved.scale.value).unwrap().unwrap();
+    assert_eq!(map.to_paper(Vec2::new(100.0, 10.0)).unwrap(), Some(Vec2::new(36.0, 5.0)));
+    assert!(map.to_paper(Vec2::new(60.0, 0.0)).unwrap().is_none());
+    let written = drawing.to_json().unwrap();
+    let reopened = Drawing::from_json(&written).unwrap();
+    assert_eq!(reopened, drawing);
+    assert_eq!(reopened.to_json().unwrap(), written);
+}
+
+#[test]
+fn view_breaks_validate_their_numbers_bands_and_resolved_scale() {
+    let scale = "1:2".parse().unwrap();
+    let good = parallel_breaks();
+    for angle in [f64::NAN, f64::INFINITY, 1_000_001.0] {
+        let mut bad = good.clone();
+        bad.line_angle = angle;
+        assert!(bad.map(scale).is_err());
+    }
+    for axis in [[0.0, 0.0], [f64::NAN, 1.0], [0.0, 1.0]] {
+        let mut bad = good.clone();
+        bad.shortening_axis = axis;
+        assert!(bad.map(scale).is_err());
+    }
+    for band in [
+        Band { start: 40.0, end: 40.0, gap_mm: 1.0 },
+        Band { start: f64::NAN, end: 80.0, gap_mm: 1.0 },
+        Band { start: 40.0, end: f64::INFINITY, gap_mm: 1.0 },
+        Band { start: 40.0, end: 80.0, gap_mm: 0.0 },
+        Band { start: 40.0, end: 80.0, gap_mm: f64::NAN },
+        Band { start: 40.0, end: 80.0, gap_mm: 20.0 },
+    ] {
+        let mut bad = good.clone();
+        bad.bands = vec![band];
+        assert!(bad.map(scale).is_err(), "{bad:?}");
+    }
+    let mut bad = good.clone();
+    bad.bands.clear();
+    assert!(bad.map(scale).is_err());
+    bad = good.clone();
+    bad.bands.push(Band { start: 70.0, end: 100.0, gap_mm: 1.0 });
+    assert!(bad.map(scale).is_err());
+    assert!(good.map("1:100".parse().unwrap()).is_err(), "a paper gap must fit at the resolved scale");
+    let (mut drawing, _, base) = front();
+    view_mut(&mut drawing, base).breaks = Some(good);
+    view_mut(&mut drawing, base).settings.scale = Some("1:100".parse().unwrap());
+    assert!(drawing.validate().is_err());
+}
+
+#[test]
+fn saved_view_breaks_bound_their_typed_band_list() {
+    let mut definition = parallel_breaks();
+    definition.bands = (0..MAX_BREAKS).map(|index| Band { start: index as f64 * 4.0, end: index as f64 * 4.0 + 2.0, gap_mm: 0.25 }).collect();
+    definition.map("1:2".parse().unwrap()).unwrap();
+    let at_cap = serde_json::to_value(&definition).unwrap();
+    assert_eq!(serde_json::from_value::<ViewBreaks>(at_cap).unwrap(), definition);
+    definition.bands.push(Band { start: 1000.0, end: 1002.0, gap_mm: 0.25 });
+    assert!(definition.map("1:2".parse().unwrap()).is_err());
+    let too_many = serde_json::to_string(&definition).unwrap();
+    assert!(serde_json::from_str::<ViewBreaks>(&too_many).unwrap_err().to_string().contains("at most 64"));
+    let before_decode = json!({
+        "line_angle": 0.0,
+        "shortening_axis": [1.0, 0.0],
+        "bands": vec![json!({"not_a_band": true}); MAX_BREAKS + 1],
+    });
+    assert!(serde_json::from_value::<ViewBreaks>(before_decode).unwrap_err().to_string().contains("at most 64"));
+}
+
+#[test]
+fn broken_view_static_limits_keep_future_edits_explicit() {
+    let (mut drawing, mut source, [base, right, _]) = three();
+    view_mut(&mut drawing, right).breaks = Some(parallel_breaks());
+    assert!(drawing.validate().unwrap_err().to_string().contains("other than a base view"));
+    view_mut(&mut drawing, right).breaks = None;
+    view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
+    // Hidden lines are cut like visible ones (#29148); shading has no break-aware picture yet.
+    for style in VisualStyle::ALL {
+        view_mut(&mut drawing, base).settings.visual_style = Some(style);
+        if matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden) {
+            drawing.validate().unwrap();
+        } else {
+            assert!(drawing.validate().unwrap_err().to_string().contains("shading"), "{style:?}");
+        }
+    }
+    view_mut(&mut drawing, base).settings.visual_style = None;
+    view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::VisibleHidden);
+    drawing.validate().unwrap();
+    view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::Shaded);
+    assert!(drawing.validate().unwrap_err().to_string().contains("shading"));
+    view_mut(&mut drawing, base).settings.reference_style = None;
+    view_mut(&mut drawing, base).rotation = 90.0;
+    assert!(drawing.validate().unwrap_err().to_string().contains("turned view"));
+    view_mut(&mut drawing, base).rotation = 0.0;
+    view_mut(&mut drawing, base).centre_marks = Some(AutoMarks::default());
+    assert!(drawing.validate().unwrap_err().to_string().contains("automatic centre marks"));
+    view_mut(&mut drawing, base).centre_marks = None;
+    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 }, border: false };
+    add(&mut drawing, &mut source, detail, ViewPlace::At([250.0, 50.0]), scaled("1:1"));
+    assert!(drawing.validate().unwrap_err().to_string().contains("section trace or detail marker"));
+}
+
+#[test]
+fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
+    use crate::drawing::note::{Anchor, Note};
+    use solidcraft_geom::cell::{Content, Part};
+
+    let (mut drawing, mut source, base) = front();
+    view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
+    let note = drawing.allocate_id(&mut source).unwrap();
+    drawing.notes.add([Arc::new(Note {
+        id: note,
+        anchor: Anchor::Sheet(drawing.sheets[0].id),
+        at: [10.0, 10.0],
+        content: Content(vec![Part::Text("Inspect before finishing".into())]),
+        cap_mm: None,
+        wrap_mm: None,
+        align: None,
+        branches: Vec::new(),
+        hardware: None,
+        format: false,
+    })]);
+    drawing.validate().unwrap();
+    let index = drawing.notes.index_of(note).unwrap();
+    Arc::make_mut(drawing.notes.get_mut(index).unwrap()).anchor = Anchor::View(base);
+    assert!(drawing.validate().unwrap_err().to_string().contains("annotations or sketches"));
+    view_mut(&mut drawing, base).breaks = None;
+    drawing.validate().unwrap();
+}
+
 #[test]
 fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::TAU;
 
     // A hole of radius 3 at (10, 20) with a keyway 0.6 rad wide: each rim (the top at depth 0,
@@ -1811,7 +2148,7 @@ fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
 #[test]
 fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
     use crate::drawing::auto_marks::{BoltCircles, MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
-    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
     let mark = |x: f64, y: f64, radius: f64| MarkCandidate { center: Vec2::new(x, y), radius, sources: Vec::new(), exact: true };
@@ -1825,8 +2162,8 @@ fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
     assert_eq!(found[0].holes, vec![0, 1, 2, 3]);
     // Three at 0, 120 and 240 degrees round (5, 5) with radius 10: neighbours are all 10*sqrt(3)
     // apart, so the circle is diameter 20 centred on (5, 5).
-    let s = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).sin();
-    let c = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).cos();
+    let s = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).det_sin();
+    let c = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).det_cos();
     let three = [mark(15.0, 5.0, 3.0), mark(5.0 + c, 5.0 + s, 3.0), mark(5.0 + c, 5.0 - s, 3.0)];
     let found = circles(&three);
     assert_eq!(found.len(), 1, "{found:?}");
@@ -1859,7 +2196,7 @@ fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
 fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     use crate::drawing::auto_marks::{MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
     let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
@@ -1934,7 +2271,7 @@ fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     let alternating: Vec<_> = (0..8)
         .map(|k| {
             let angle = f64::from(k) * std::f64::consts::FRAC_PI_4;
-            mark("Plate", 20.0 * angle.cos(), 20.0 * angle.sin(), if k % 2 == 0 { 3.0 } else { 4.0 })
+            mark("Plate", 20.0 * angle.det_cos(), 20.0 * angle.det_sin(), if k % 2 == 0 { 3.0 } else { 4.0 })
         })
         .collect();
     let got = found(&alternating);
@@ -1958,4 +2295,85 @@ fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     let got = found(&uneven);
     assert!(got.circles.is_empty(), "{got:?}");
     assert_eq!(got.absent.iter().map(|a| a.why).collect::<Vec<_>>(), vec![UNEVEN]);
+}
+
+/// Overlay phantom strokes have no break mapping yet. Saving or loading the combined state is
+/// refused, including an explicit designed-position overlay. Empty overlays keep ordinary breaks.
+#[test]
+fn broken_views_refuse_overlays_on_validation_and_reading() {
+    let (mut drawing, _, base) = front();
+    view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
+    drawing.validate().unwrap();
+    let mut saved = file(&drawing);
+    let at = drawing.view_index(base).unwrap();
+    saved["views"][at]["settings"]["overlays"] = json!(["designed"]);
+    let why = Drawing::from_json(&saved.to_string()).unwrap_err().to_string();
+    assert!(why.contains("overlays on a broken view"), "{why}");
+    view_mut(&mut drawing, base).settings.overlays = Some(Arc::from([Pose::Designed]));
+    let why = drawing.validate().unwrap_err().to_string();
+    assert!(why.contains("overlays on a broken view"), "{why}");
+    view_mut(&mut drawing, base).settings.overlays = Some(Arc::from([]));
+    drawing.validate().unwrap();
+}
+
+#[test]
+fn grid_lines_run_through_the_rows_and_columns_of_full_hole_grids() {
+    use crate::drawing::auto_marks::{GridLine, MarkCandidate, grid_lines};
+    use crate::drawing::dimension::ModelEdge;
+    use cad_values::{Plane, Vec2, Vec3};
+
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
+    let mark = |body: &str, x: f64, y: f64, radius: f64| MarkCandidate {
+        center: Vec2::new(x, y),
+        radius,
+        sources: vec![edge(body, format!("hole {x} {y} {radius}"))],
+        exact: true,
+    };
+    // Six holes in `body`: rows of three 20 apart along x, two rows 12 apart.
+    let grid = |body: &str, radius: f64| -> Vec<MarkCandidate> {
+        [0.0, 12.0].iter().flat_map(|y| [0.0, 20.0, 40.0].map(|x| mark(body, x, *y, radius))).collect()
+    };
+    let sizes = |lines: &[GridLine]| {
+        let mut sizes: Vec<usize> = lines.iter().map(|line| line.holes.len()).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+
+    // Two rows of three and three columns of two, each from its first hole's centre to its last.
+    let lines = grid_lines(&grid("Plate", 3.0), &top);
+    assert_eq!(sizes(&lines), vec![2, 2, 2, 3, 3], "{lines:?}");
+    for line in &lines {
+        let span = line.ends[0].dist(line.ends[1]);
+        let along = if line.holes.len() == 3 { 40.0 } else { 12.0 };
+        assert!((span - along).abs() < 1e-9, "{line:?}");
+        assert_eq!(line.radii, [3.0, 3.0]);
+    }
+
+    // Two plates bolted together through the same grid: each line once, through both plates' marks.
+    let stacked: Vec<_> = grid("Upper", 3.0).into_iter().chain(grid("Lower", 3.0)).collect();
+    assert_eq!(sizes(&grid_lines(&stacked, &top)), vec![4, 4, 4, 6, 6]);
+
+    // A Ø20 bore among them: the seven centres make no grid, so the six of one size are read alone.
+    let mut bored = grid("Plate", 3.0);
+    bored.push(mark("Plate", 20.0, 6.0, 10.0));
+    assert_eq!(sizes(&grid_lines(&bored, &top)), vec![2, 2, 2, 3, 3]);
+
+    // A counterbore's Ø10 rim folds onto its Ø6 hole's centre: the grid keeps it, and the line's
+    // end is drawn from the hole's radius.
+    let mut counterbored = grid("Plate", 3.0);
+    counterbored.push(mark("Plate", 0.0, 0.0, 5.0));
+    let lines = grid_lines(&counterbored, &top);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines.iter().all(|line| line.radii == [3.0, 3.0]), "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.holes.contains(&6)).count(), 2, "a row and a column through it");
+
+    // A place missing, a stagger, two holes, nothing and hostile values make none.
+    assert!(grid_lines(&grid("Plate", 3.0)[1..], &top).is_empty());
+    let stagger = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (10.0, 12.0), (30.0, 12.0)].map(|(x, y)| mark("Plate", x, y, 3.0));
+    assert!(grid_lines(&stagger, &top).is_empty());
+    assert!(grid_lines(&grid("Plate", 3.0)[..2], &top).is_empty());
+    assert!(grid_lines(&[], &top).is_empty());
+    let hostile = [mark("Plate", f64::NAN, 0.0, 3.0), mark("Plate", 1.0, f64::INFINITY, 3.0), mark("Plate", 0.0, 0.0, -3.0)];
+    assert!(grid_lines(&hostile, &top).is_empty());
 }

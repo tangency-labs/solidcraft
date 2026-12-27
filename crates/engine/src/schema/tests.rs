@@ -3,7 +3,6 @@
 
 use std::collections::BTreeSet;
 
-use schemars::Schema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -13,6 +12,17 @@ use super::features::{BoxParams, ExtrudeParams};
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use super::*;
 use crate::Session;
+
+// The helpers other modules' tests use: one file, also built by tests/unit/schema/.
+#[path = "test_helpers.rs"]
+mod helpers;
+pub(crate) use helpers::*;
+
+/// A new session, for the shared helpers (test_helpers.rs): the lib tests run without the family
+/// crates, so a plain one.
+fn new_session() -> Session {
+    Session::default()
+}
 
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
     serde_json::from_value(v).ok()
@@ -314,7 +324,8 @@ fn extrude_keywords() {
     assert!(parse::<DirectionParam>(json!("flip")).is_some());
     assert!(parse::<DirectionParam>(json!(" symmetric")).is_none(), "not trimmed");
     assert!(parse::<ExtentKeyword>(json!("Through_All")).is_some());
-    assert!(parse::<ExtentKeyword>(json!("to_next")).is_none());
+    assert_eq!(parse::<ExtentKeyword>(json!("To_Next")), Some(ExtentKeyword::ToNext));
+    assert!(parse::<ExtentKeyword>(json!("to_object")).is_none());
     assert!(parse::<ConventionParam>(json!("total_distance")).is_some());
     assert!(parse::<ConventionParam>(json!("Total_Distance")).is_none(), "serde, case-sensitive");
     assert!(parse::<ThinSideParam>(json!(" Two-Sides ")).is_some(), "ThinSide::parse trims and maps '-'");
@@ -323,10 +334,23 @@ fn extrude_keywords() {
 
 #[test]
 fn profiles_match_features_profiles() {
-    for v in [json!("all"), json!("ALL"), json!(0), json!([0, 1]), json!([{"point": [1, 2]}]), json!([["l1", "l2"]]), json!([{"curves": ["l1"]}])] {
+    for v in [
+        json!("all"),
+        json!("ALL"),
+        json!(0),
+        json!([0, 1]),
+        json!([{"point": [1, 2]}]),
+        json!([["l1", "l2"]]),
+        json!([{"curves": ["l1"]}]),
+        // A list that mixes forms is read with the feature's sketch.
+        json!([0, {"point": [1, 2]}]),
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+    ] {
         assert!(parse::<ProfilesParam>(v.clone()).is_some(), "{v}");
     }
-    for v in [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": [1, 2]}])] {
+    for v in
+        [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": "x"}]), json!([0, {"point": [1, 2], "curves": []}])]
+    {
         assert!(parse::<ProfilesParam>(v.clone()).is_none(), "{v}");
     }
     let c = TypedContract::<ExtrudeParams>::new();
@@ -457,29 +481,32 @@ fn present_null_is_refused_but_absent_is_fine() {
     }
 }
 
-/// A box design's drawing, open, checking parameters at `level`, and its source's id: where the
-/// drawing commands' schemas are tested.
-pub(super) fn drawing_session(level: ParamCheck) -> (Session, Value) {
-    let mut s = Session::default();
-    let design = json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"});
-    for (id, p) in [("solid.box", design), ("drawing.create", json!({}))] {
-        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
-    }
-    s.param_check = level;
-    let id = s.execute("drawing.inspect", &json!({})).unwrap_or_else(|e| panic!("{e}"))["sources"][0]["id"].clone();
-    (s, id)
-}
-
-pub(super) fn sketch_rectangle(s: &mut Session) {
-    for (id, p) in [
-        ("sketch.create", json!({"plane": "XY"})),
-        ("sketch.rectangle.center", json!({"center": [0, 0], "corner": [10, 10]})),
-        ("sketch.finish", json!({})),
-    ] {
-        if let Err(e) = s.execute(id, &p) {
-            panic!("{id}: {e}");
+/// A type that words its own refusal (a key that must be an id or a name) marks the message with an
+/// invisible control character, for the contract check to tell it from the parser's. Seven commands
+/// read their request themselves and handed the marker on, so the refusal began with it.
+#[test]
+fn a_refusal_in_a_types_own_words_begins_with_no_control_character() {
+    let cases = [
+        ("file.import", json!({"path": 42}), "`path` is required"),
+        ("frame.end_plate.inspect", json!({"feature": true}), "`feature` must be an id or name"),
+        ("frame.end_plate.split", json!({"feature": true, "ends": [10, 10, 10]}), "`feature` must be an id or name"),
+        ("route.check", json!({"from": null}), "a joint value must be a number or an expression"),
+        ("parts.hole_size", json!({"family": 42}), "`family` is required (parts.library)"),
+        ("parameters.group.assign", json!({"name": 42, "group": 10}), "`name` is required"),
+        (
+            "inspect.classify_points",
+            json!({"body": "A", "points": [10, 10, 10], "face": null}),
+            "a face is a point [x, y, z] on it, or its name from model.faces",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (command, params, words) in cases {
+        let message = new_session().execute(command, &params).unwrap_err().to_string();
+        if message != format!("invalid parameters for `{command}`: {words}") {
+            wrong.push(format!("{command} {params}: {message:?}"));
         }
     }
+    assert!(wrong.is_empty(), "refusals that are not the type's own words, as they are:\n{}", wrong.join("\n"));
 }
 
 fn features(s: &Session) -> usize {
@@ -674,106 +701,6 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
     assert_eq!(serde_json::to_value(serde_json::from_value::<PrefsReply>(value.clone()).unwrap()).unwrap(), value);
 }
 
-/// Whether `v` conforms to `node` of the schema `root`, for the keywords these schemas use
-/// apart from `pattern`: `type`, `properties`, `required`, `additionalProperties: false`,
-/// `items`, `minItems`, `maxItems`, `uniqueItems`, `enum`, `minLength`, `maxLength`, `minimum`,
-/// `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `not` and `$ref`. (`integer`
-/// here is what serde reads as one, so `1.0` is not.)
-pub(crate) fn conforms(root: &Value, node: &Value, v: &Value) -> bool {
-    if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
-        return root.get("$defs").and_then(|d| d.get(name)).is_some_and(|t| conforms(root, t, v));
-    }
-    if let Some(branches) = node.get("anyOf").and_then(Value::as_array)
-        && !branches.iter().any(|b| conforms(root, b, v))
-    {
-        return false;
-    }
-    if let Some(branches) = node.get("allOf").and_then(Value::as_array)
-        && !branches.iter().all(|b| conforms(root, b, v))
-    {
-        return false;
-    }
-    if node.get("not").is_some_and(|n| conforms(root, n, v)) {
-        return false;
-    }
-    let is = |t: &str| match t {
-        "null" => v.is_null(),
-        "boolean" => v.is_boolean(),
-        "integer" => v.is_u64() || v.is_i64(),
-        "number" => v.is_number(),
-        "string" => v.is_string(),
-        "array" => v.is_array(),
-        "object" => v.is_object(),
-        _ => false,
-    };
-    let typed = match node.get("type") {
-        Some(Value::String(t)) => is(t),
-        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).any(is),
-        _ => true,
-    };
-    if !typed {
-        return false;
-    }
-    // `prefixItems` checks the leading elements; `items` then covers the rest.
-    let prefix = node.get("prefixItems").and_then(Value::as_array);
-    if let (Some(prefix), Some(a)) = (prefix, v.as_array())
-        && !prefix.iter().zip(a).all(|(p, x)| conforms(root, p, x))
-    {
-        return false;
-    }
-    if let (Some(items), Some(a)) = (node.get("items"), v.as_array())
-        && !a.iter().skip(prefix.map_or(0, Vec::len)).all(|x| conforms(root, items, x))
-    {
-        return false;
-    }
-    let bound = |k: &str| node.get(k).and_then(Value::as_u64).map(|n| n as usize);
-    if let Some(a) = v.as_array() {
-        let unique = a.iter().enumerate().all(|(i, x)| !a.iter().skip(i + 1).any(|y| y == x));
-        if bound("minItems").is_some_and(|n| a.len() < n)
-            || bound("maxItems").is_some_and(|n| a.len() > n)
-            || (node.get("uniqueItems") == Some(&json!(true)) && !unique)
-        {
-            return false;
-        }
-    }
-    if let Some(s) = v.as_str() {
-        let n = s.chars().count();
-        if bound("minLength").is_some_and(|m| n < m) || bound("maxLength").is_some_and(|m| n > m) {
-            return false;
-        }
-    }
-    if let Some(x) = v.as_f64() {
-        let limit = |k: &str| node.get(k).and_then(Value::as_f64);
-        if limit("minimum").is_some_and(|m| x < m)
-            || limit("maximum").is_some_and(|m| x > m)
-            || limit("exclusiveMinimum").is_some_and(|m| x <= m)
-            || limit("exclusiveMaximum").is_some_and(|m| x >= m)
-        {
-            return false;
-        }
-    }
-    if let Some(values) = node.get("enum").and_then(Value::as_array)
-        && !values.contains(v)
-    {
-        return false;
-    }
-    if let Some(o) = v.as_object() {
-        let props = node.get("properties").and_then(Value::as_object);
-        let mut required = node.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        if !required.all(|k| o.contains_key(k)) {
-            return false;
-        }
-        for (k, x) in o {
-            match props.and_then(|p| p.get(k)) {
-                Some(p) if !conforms(root, p, x) => return false,
-                None if node.get("additionalProperties") == Some(&json!(false)) => return false,
-                _ => {}
-            }
-        }
-    }
-    true
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_recorder_keeps_a_bounded_number_of_signatures() {
@@ -820,6 +747,12 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"offset_boundaries": []}),
         json!({"offset_boundaries": ["a", "a"]}),
         json!({"type": "offset_boundaries", "associations": ["a", "b"]}),
+        json!({"type": "drawn_material"}),
+        json!({"type": "drawn_material", "loops": []}),
+        json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
+        json!({"type": "drawn_material_filled"}),
+        json!({"type": "drawn_material_filled", "loops": []}),
+        json!({"type": "drawn_material_filled", "offset_boundaries": ["a"]}),
         json!({"type": "something"}),
         serde_json::from_str("18446744073709551616").unwrap_or_default(),
         // The helper's precedence: all items with `point` are points; `curves` before `loops`;
@@ -831,8 +764,25 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [1, 2], "curves": ["a"]}, {"curves": ["b"]}]),
         json!([{"point": [0, 0], "loops": [{"curves": ["l1"]}]}, {"curves": "l2"}]),
         json!({"type": "offset_boundaries", "associations": ["a"], "offset_boundaries": []}),
+        // Lists that mix forms.
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+        json!([["l1"], 0, {"loops": [{"curves": ["l2"]}]}]),
+        json!([0, {"point": "x"}]),
+        json!([0, {"point": null}]),
+        json!([0, {"point": [1, 2], "curves": []}]),
+        json!([0, {"point": [1, 2], "loops": [{"curves": ["l1"]}]}]),
+        json!([0, {}]),
+        json!([0, -1]),
+        json!([0, "l1"]),
+        json!([0, [[]]]),
+        json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
+    }
+    for count in [0, 133, 1024, 1025] {
+        let v = json!({"type":"sided_curves", "loops":vec![json!([{"curve":"c1","side":"inside"}]); count]});
+        assert_eq!(accepted(&v), (1..=1024).contains(&count), "{count} sided profiles");
+        assert_eq!(conforms(root, node, &v), accepted(&v), "{count} sided profiles");
     }
     // An index is bounded to what the helper reads as a u64. (`conforms` refuses 2^64 above on
     // type alone, so the bound itself is checked here.)
@@ -870,73 +820,6 @@ fn recorder_lines_have_the_documented_shape() {
     assert_eq!(super::record::enabled(), cfg!(feature = "param-audit") && set);
 }
 
-/// A contract's input schema lists exactly `fields` (sorted) as its keys, refuses other keys
-/// and declares draft 2020-12. Each module's `schemas_and_the_key_check_agree` calls this for
-/// its contracts, so their keys change only on purpose. (Whether the keys are the ones the
-/// handler reads is what the audit run checks.)
-pub(super) fn assert_keys(schema: Schema, fields: &[&str]) {
-    let v = schema.as_value();
-    assert_eq!(schema_keys(v).into_iter().collect::<Vec<_>>(), fields);
-    assert_eq!(v.get("additionalProperties"), Some(&json!(false)), "the schema refuses unknown keys too");
-    assert_eq!(v.get("$schema").and_then(Value::as_str), Some("https://json-schema.org/draft/2020-12/schema"));
-}
-
-/// Every string the schema's `$defs` entry `def` allows by `enum` or `const`, however it nests
-/// them, sorted: a reply's closed list, which each module's test holds to the list's `ALL`.
-pub(super) fn closed_list(schema: &Schema, def: &str) -> Vec<String> {
-    fn walk(node: &Value, out: &mut Vec<String>) {
-        match node {
-            Value::Object(o) => o.iter().for_each(|(key, v)| match (key.as_str(), v) {
-                ("enum", Value::Array(list)) => out.extend(list.iter().filter_map(Value::as_str).map(str::to_string)),
-                ("const", Value::String(name)) => out.push(name.clone()),
-                _ => walk(v, out),
-            }),
-            Value::Array(list) => list.iter().for_each(|v| walk(v, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(&schema.as_value()["$defs"][def], &mut out);
-    out.sort();
-    out
-}
-
-/// The names `values` serialize to, sorted: a closed list's `ALL`, for [`closed_list`].
-pub(super) fn names_of<T: serde::Serialize>(values: &[T]) -> Vec<String> {
-    let mut out: Vec<String> = values.iter().filter_map(|v| serde_json::to_value(v).ok()?.as_str().map(str::to_string)).collect();
-    out.sort();
-    out
-}
-
-/// A call with one problem that already fails gets the same error in strict as with the check
-/// off, apart from messages that differ on purpose. Chiefly: a missing key; a value the handler
-/// reads as missing where its message for a missing key says something else (a wrong type, a
-/// list none of whose items is text, blank text, a number 1e9 or more in size or text over 4 KB
-/// for an optional expression, an `extent` other than through_all); a non-object, a profile
-/// index, a list over 10,000 items, a message quoting nearly 4 KB of the caller's text or more
-/// (strict caps it); and a scale `factors` item that is blank, 1e9 or more in size, over 4 KB,
-/// or not a number or an expression (see `ScaleFactors`). A call with more than one problem can
-/// get another one named: strict and the handler look at the keys in different orders
-/// (strict's comes from `TypedContract::check` and serde), and the handler may stop first at
-/// one the contract can't see (against the design: a pick that finds nothing, a missing sketch,
-/// an expression that doesn't evaluate; one of two keys, such as `radius` or `diameter`; an
-/// empty list). A value a helper reads as another command's (the pick-up's `appearance.chain`
-/// target) names that command with the check off and the one that was called in strict.
-/// Each module's `strict_keeps_todays_errors` calls this with its commands' cases; each runs
-/// after `sketch_rectangle`.
-pub(super) fn assert_strict_keeps_todays_errors(cases: &[(&str, Value)]) {
-    for (id, p) in cases {
-        let error = |level: ParamCheck| {
-            let mut s = Session { param_check: level, ..Session::default() };
-            sketch_rectangle(&mut s);
-            s.execute(id, p).err().map(|e| e.to_string())
-        };
-        let off = error(ParamCheck::Off);
-        assert!(off.is_some(), "{p} should fail today");
-        assert_eq!(error(ParamCheck::Strict), off, "{p}");
-    }
-}
-
 /// Every `default` in the input schemas is a value its own property schema allows.
 #[test]
 fn schema_defaults_are_valid() {
@@ -972,6 +855,35 @@ fn long_values_in_handler_messages_are_capped() {
     let r = s.execute("solid.extrude", &json!({"distance": 5, "side": "x".repeat(1_000_000)})).unwrap_or_else(|e| panic!("{e}"));
     let w = r["param_warnings"][0].as_str().unwrap_or_default();
     assert!(w.starts_with("unknown side `xxx") && w.len() <= 4096 + "…".len(), "{} bytes", w.len());
+}
+
+/// A refusal that lists what a command takes gives the whole list, at every checking level; only
+/// the caller's own word or key is cut.
+#[test]
+fn a_refusal_keeps_its_whole_list_of_accepted_names() {
+    let long = "x".repeat(100_000);
+    let calls = [
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "A3"}}}), "`a3`", "`a4x9`"),
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": long}}}), "xxx…", "`a4x9`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {"scal": 2}}), "`scale`", "`name`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {long.as_str(): 2}}), "xxx…", "`name`"),
+    ];
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        for (command, params, has, last) in &calls {
+            let mut s = Session { param_check: level, ..Session::default() };
+            // A view is edited only with a drawing open.
+            sketch_rectangle(&mut s);
+            s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
+            s.execute("drawing.create", &json!({})).unwrap();
+            let e = s.execute(command, params).map(|v| v.to_string()).unwrap_err().to_string();
+            assert!(e.contains(has) && e.ends_with(last), "{level:?} {command}: {e}");
+            assert!(e.len() < 2000, "{level:?} {command}: {} bytes", e.len());
+        }
+    }
+    // A refusal that lists no names of the parser's is cut as one, whatever the caller wrote in it.
+    let issues = super::issues("pointcloud.insert", &json!({"path": "a.xyz", "units": format!("m, expected {long}")}));
+    let e = issues.first().map(|i| i.message.as_str()).unwrap_or_default();
+    assert!(e.starts_with("`units` must be one of") && e.ends_with('…') && e.len() < 400, "{} bytes", e.len());
 }
 
 /// The pick types accept what the pick readers accept. (Comparing a type with the helper it
@@ -1023,11 +935,12 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert!(parse::<EdgeRef>(json!({"body": "A", "index": 1.0})).is_none());
     assert_eq!(edge_schema["anyOf"][2]["properties"]["index"]["type"], "integer");
     assert_eq!(parse::<EdgeRef>(json!({"body": "A", "index": 4})), Some(EdgeRef::Index { body: "A".into(), index: 4 }));
-    assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(solidcore_record::Vec3::new(1.0, 2.0, 3.0))));
+    assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
-/// The pick lists take 1 to 1000 picks, as `face_points` and `edge_points` do, and so do their
-/// schemas.
+/// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
+/// 4096 edges ([`crate::schema::MAX_EDGE_PICKS`], #35335), as `face_points` and `edge_points` do,
+/// and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
     let faces = input_schema_for::<FaceRefs>();
@@ -1040,7 +953,6 @@ fn pick_lists_match_the_list_readers() {
         (json!(vec![point.clone(); 1000]), true),
         (json!([point, {"point": [4, 5, 6]}]), true),
         (json!([]), false),
-        (json!(vec![point.clone(); 1001]), false),
         (json!([point, [1, 2]]), false),
         (json!(point), false),
         (json!(null), false),
@@ -1051,6 +963,19 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), accepted, "{v}");
         assert_eq!(conforms(edges, edges, &v), accepted, "edges {v}");
     }
+    // The first list longer than each limit is refused, and the longest is taken.
+    let face_limit = crate::schema::MAX_FACE_PICKS;
+    let edge_limit = crate::schema::MAX_EDGE_PICKS;
+    assert_eq!(edge_limit, face_limit);
+    for (n, face, edge) in [(1001, true, true), (edge_limit, true, true), (edge_limit + 1, false, false)] {
+        let v = json!(vec![point.clone(); n]);
+        assert_eq!(parse::<FaceRefs>(v.clone()).is_some(), face, "{n} faces");
+        assert_eq!(conforms(faces, faces, &v), face, "{n} faces in the schema");
+        assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), edge, "{n} edges");
+        assert_eq!(conforms(edges, edges, &v), edge, "{n} edges in the schema");
+    }
+    assert_eq!(faces["maxItems"], face_limit);
+    assert_eq!(edges["maxItems"], edge_limit);
     // Names are faces, not edges; `{body, index}` is an edge, not a face.
     let mixed = json!(["F1", {"body": "A", "index": 0}]);
     assert!(parse::<FaceRefs>(json!(["F1"])).is_some() && parse::<EdgeRefs>(json!(["F1"])).is_none());
@@ -1138,7 +1063,7 @@ fn feature_common_errors_keep_their_place() {
             "list[1].participants",
             "`list[1].participants` must be a name or a list of names",
         ),
-        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…1000 faces"),
+        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…4096 faces, not 0"),
     ] {
         let issues = c.check(&p);
         assert_eq!(messages(&issues), vec![message], "{p}");
@@ -1161,7 +1086,11 @@ fn shared_types_keep_the_handlers_messages() {
         ("solid.shell", json!({"thickness": 1, "faces": [true]}), json!({"faces": [true]})),
         ("solid.shell", json!({"thickness": 1, "faces": [""]}), json!({"faces": [""]})),
         ("solid.fillet", json!({"radius": 1, "edges": {}}), json!({"edges": {}})),
-        ("solid.fillet", json!({"radius": 1, "edges": vec![[0, 0, 0]; 1001]}), json!({"edges": vec![[0, 0, 0]; 1001]})),
+        (
+            "solid.fillet",
+            json!({"radius": 1, "edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+            json!({"edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+        ),
         ("solid.fillet", json!({"radius": 1, "edges": [[1, 2]]}), json!({"edges": [[1, 2]]})),
         ("solid.fillet", json!({"radius": 1, "edges": [{"body": "Body1", "index": "0"}]}), json!({"edges": [{"body": "Body1", "index": "0"}]})),
         ("solid.sweep", json!({"path_sketch": true, "path": ["l1"]}), json!({"path_sketch": true})),
@@ -1380,6 +1309,35 @@ fn axis_lines_match_the_axis_reader() {
     }
 }
 
+/// A circular pattern's `axis` accepts every [`AxisLine`] form plus a sketch line reference
+/// (`{sketch, curve}` or saved `{type: "sketch_curve", sketch, curve}`) (#33822).
+#[test]
+fn pattern_axes_match_the_axis_reader() {
+    let schema = input_schema_for::<PatternAxis>();
+    let schema = schema.as_value();
+    for (v, accepted) in [
+        (json!("Z"), true),
+        (json!({"origin": ["cx", 0, 0], "dir": [0, 0, 1]}), true),
+        (json!({"edge": [1, 2, 3]}), true),
+        (json!({"face": [1, 2, 3]}), true),
+        (json!({"sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": "Guide", "curve": "l5"}), true),
+        (json!({"type": "sketch_curve", "sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": 1}), false),
+        (json!({"sketch": 1, "point": "p1"}), false),
+        (json!({"sketch": 1, "curve": 5}), false),
+        (json!({"edge": "x", "sketch": 1, "curve": "l5"}), false),
+        (json!({}), false),
+    ] {
+        assert_eq!(parse::<PatternAxis>(v.clone()).is_some(), accepted, "{v}");
+        assert_eq!(conforms(schema, schema, &v), accepted, "schema {v}");
+    }
+    // Saved sketch_curve is read whole by serde, so bad field types fail deserialize.
+    for v in [json!({"type": "sketch_curve", "sketch": "bad", "curve": "l5"}), json!({"type": "sketch_curve"})] {
+        assert!(parse::<PatternAxis>(v.clone()).is_none() && conforms(schema, schema, &v), "{v}");
+    }
+}
+
 /// A revolve's `axis` is accepted as `features::axis_param` reads it before it looks anything up,
 /// and its schema says the same, apart from what a schema can't say (below).
 #[test]
@@ -1446,12 +1404,18 @@ fn revolve_axes_match_the_axis_reader() {
 /// Revolve's `direction` and `convention` take what the handler reads, and its `to` is a point.
 #[test]
 fn revolve_keywords_match_the_handler() {
-    for (v, accepted) in
-        [(json!("symmetric"), true), (json!("SYMMETRIC"), true), (json!(" symmetric"), false), (json!("negative"), false), (json!(true), false)]
-    {
+    for (v, accepted) in [
+        (json!("symmetric"), true),
+        (json!("SYMMETRIC"), true),
+        (json!("positive"), true),
+        (json!("Positive"), true),
+        (json!(" symmetric"), false),
+        (json!("negative"), false),
+        (json!(true), false),
+    ] {
         assert_eq!(parse::<RevolveDirection>(v.clone()).is_some(), accepted, "{v}");
         let schema = input_schema_for::<RevolveDirection>();
-        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && v == json!("symmetric"), "schema {v}");
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && (v == json!("symmetric") || v == json!("positive")), "schema {v}");
     }
     for (v, accepted) in [
         (json!("sketch_normal"), true),
@@ -1463,6 +1427,18 @@ fn revolve_keywords_match_the_handler() {
         assert_eq!(parse::<RevolveConventionParam>(v.clone()).is_some(), accepted, "{v}");
     }
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
+}
+
+/// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a
+/// strict check lets them through; anything else is refused with the handler's message.
+#[test]
+fn revolve_to_takes_a_plane_and_a_construction_point() {
+    for v in [json!({"plane": "Stop"}), json!("XZ"), json!({"construct_point": "P1"}), json!([1, 2, 3])] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_some(), "{v}");
+    }
+    for v in [json!([1, 2]), json!({"edge": [1, 2, 3]}), json!(5)] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_none(), "{v}");
+    }
 }
 
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The
@@ -1534,15 +1510,17 @@ fn step_and_component_link_schema_keys_and_replies() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",
+            "structure",
             "tolerance",
             "translate",
             "up",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
     let examples = [
@@ -1705,7 +1683,10 @@ fn every_length_and_point_field_is_listed() {
 //
 // `tests/units/recipes/<command>.json` holds one recipe per field: the setup a valid call needs, the
 // call with `"$V"` where the value goes, and one number to read back that grows with the length (a
-// box size or position, or a number from a reply). Each recipe runs in an inch design with the value
+// box size or position, or a number from a reply). A reply is read with a dotted `path` (`reply`, or
+// `query` and `path`): object keys and list indexes, or `[key=value]` for the first list element
+// whose `key` is `value`, such as `faces.[surface_type=cylinder].cylinder.radius` where a boolean's
+// face order can shift with the value. Each recipe runs in an inch design with the value
 // written three ways: `"v in"`, the JSON number `v` and the text `"v"`. What each run read (or that it
 // was refused) is recorded next to the recipe, with the rule it shows: `design` (a bare value is in
 // the design's unit), `mm`, `refused`, or, for fields that take no unit (picks), `taken`/`refused`,
@@ -1786,10 +1767,37 @@ fn fill(node: &Value, v: &Value) -> Value {
     }
 }
 
+/// Follows a dotted path into a reply: a key of an object, an index into a list, or, in a list,
+/// `[key=value]` for the first element whose `key` is `value` (a string, a number or a bool; dots
+/// inside the brackets belong to the value), so a recipe can read "the first cylinder face" where
+/// the face order may move.
 fn dig<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
-    for part in path.split('.').filter(|p| !p.is_empty()) {
+    let mut parts = Vec::new();
+    let (mut start, mut depth) = (0, 0usize);
+    for (i, c) in path.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                parts.push(&path[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    let is = |got: &Value, want: &str| match got {
+        Value::String(s) => s == want,
+        Value::Number(n) => want.parse::<f64>().is_ok_and(|w| n.as_f64() == Some(w)),
+        Value::Bool(b) => want.parse::<bool>() == Ok(*b),
+        _ => false,
+    };
+    for part in parts.into_iter().filter(|p| !p.is_empty()) {
         v = match v {
-            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            Value::Array(a) => match part.strip_prefix('[').and_then(|p| p.strip_suffix(']')).and_then(|p| p.split_once('=')) {
+                Some((key, want)) => a.iter().find(|x| x.get(key).is_some_and(|got| is(got, want)))?,
+                None => a.get(part.parse::<usize>().ok()?)?,
+            },
             Value::Object(o) => o.get(part)?,
             _ => return None,
         };
@@ -2035,6 +2043,26 @@ recipe_shards!(
     units_recipes_15 = 15,
 );
 
+/// A recipe's read path takes keys, indexes and `[key=value]` (the first list element whose `key` is
+/// `value`, a string, number or bool, dots and all), and finds nothing where nothing matches.
+#[test]
+fn units_recipe_paths_pick_by_index_or_field() {
+    let reply = json!({"faces": [
+        {"surface_type": "plane", "area": 1.0},
+        {"surface_type": "cylinder", "cylinder": {"radius": 2.0}, "index": 1},
+        {"surface_type": "cylinder", "cylinder": {"radius": 3.0}, "index": 2, "name": "F1.face.2"},
+        {"surface_type": "torus", "radius": 2.5, "area": 7.0, "exact": true},
+    ]});
+    assert_eq!(dig(&reply, "faces.0.area"), Some(&json!(1.0)));
+    assert_eq!(dig(&reply, "faces.[surface_type=cylinder].cylinder.radius"), Some(&json!(2.0)));
+    assert_eq!(dig(&reply, "faces.[index=2].cylinder.radius"), Some(&json!(3.0)));
+    assert_eq!(dig(&reply, "faces.[radius=2.5].area"), Some(&json!(7.0)));
+    assert_eq!(dig(&reply, "faces.[name=F1.face.2].index"), Some(&json!(2)));
+    assert_eq!(dig(&reply, "faces.[exact=true].radius"), Some(&json!(2.5)));
+    assert_eq!(dig(&reply, "faces.[surface_type=sphere].area"), None);
+    assert_eq!(dig(&reply, "faces.[surface_type].area"), None);
+}
+
 /// Every recipe names a command that exists and a field `tests/units/length_fields.txt` lists for
 /// it, and has been recorded.
 #[test]
@@ -2063,4 +2091,24 @@ fn units_recipes_name_listed_fields() {
     }
     assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
     assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
+}
+
+/// A handler's raw serde refusal is put in the contract's words about the key it names: the
+/// missing key the handler stops at, though the contract lists a stray key first; and from a key
+/// name cut at 64 bytes (two keys can share the cut text) no value is read.
+#[test]
+fn a_raw_serde_refusal_names_the_missing_key_and_reads_no_value_from_a_cut_key_name() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Tolerant {
+        #[allow(dead_code)]
+        mode: String,
+    }
+    let contract = check::TypedContract::<Tolerant>::new();
+    let said = check::reword_raw_serde(Some(&contract), &json!({"zzz": 1}), "missing field `mode`".to_string());
+    assert_eq!(said, "`mode` is required");
+    let mut p = serde_json::Map::new();
+    p.insert("a".repeat(70), json!(1));
+    p.insert(format!("{}…", "a".repeat(64)), json!(2));
+    let said = check::reword_raw_serde(Some(&contract), &Value::Object(p), "invalid type: integer `-1`, expected usize".to_string());
+    assert!(!said.contains("(got 2)") && !said.contains("(got 1)"), "a value was read from a cut key name: {said}");
 }

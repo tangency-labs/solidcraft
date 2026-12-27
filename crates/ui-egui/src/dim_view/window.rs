@@ -30,6 +30,7 @@
 
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::expr::{Kind, unit_info};
 
 /// The window's area.
@@ -92,7 +93,7 @@ fn places(amount: f64) -> usize {
     let a = amount.abs();
     (0..6)
         .find(|p| {
-            let scale = 10f64.powi(*p);
+            let scale = 10f64.det_powi(*p);
             ((a * scale).round() / scale - a).abs() <= a * 1e-9
         })
         .map_or(6, |p| p as usize)
@@ -170,10 +171,10 @@ thread_local! {
     static ANCHOR: RefCell<Option<(u64, u64, Pos2)>> = const { RefCell::new(None) };
 }
 
-/// Whether the open window is under `p`: the wheel there steps its value, so the camera under it
-/// does not zoom (navigation asks).
+/// The window normally owns the wheel. In Focused only, the field registers its own
+/// rectangle with `value_step`, leaving the rest of the window to camera navigation.
 pub(crate) fn covers(ctx: &egui::Context, p: Pos2) -> bool {
-    super::editing() && ctx.memory(|m| m.area_rect(egui::Id::unique(AREA))).is_some_and(|r| r.contains(p))
+    super::editing() && !crate::value_step::focused_only(ctx) && ctx.memory(|m| m.area_rect(egui::Id::unique(AREA))).is_some_and(|r| r.contains(p))
 }
 
 /// Forget the worked-out value (the edit closed).
@@ -433,7 +434,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                if ui.rect_contains_pointer(row) {
+                // The dimension window also steps independently of the general stepping switch.
+                let wheel_over = if crate::value_step::focused_only(ctx) {
+                    crate::value_step::note_wheel_target(ctx, r.id, r.rect);
+                    r.has_focus() && r.hovered()
+                } else {
+                    ui.rect_contains_pointer(row)
+                };
+                if wheel_over {
                     by += crate::value_step::wheel_tenths(ui, wheel) as f64 / 10.0;
                     crate::navigation::claim_wheel(ui.ctx());
                 } else {
@@ -458,8 +466,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let left = r.lost_focus() || row_state.lost;
                 let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-                let in_viewport =
-                    pointer_pos.is_some_and(|p| app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p));
+                let in_viewport = pointer_pos.is_some_and(|p| {
+                    app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !super::over_orientation_control(p)
+                });
                 let left_click_outside = !on_window && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                 let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
                     && pointer_pos.is_some_and(|p| super::hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
@@ -467,16 +476,22 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     left || (e.live.is_none() && (r.has_focus() || row_state.focused) && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                 let field = if left && enter {
                     Some(true)
-                } else if crate::context_menu::dimension_placement_open(app) || (in_row && !left_click_outside) {
+                } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
-                } else if e.fresh > 0 || on_window || grabbed || by != 0.0 || (lost_or_outside_press && press_on_reference) {
+                } else if e.fresh > 0
+                    || on_window
+                    || grabbed
+                    || by != 0.0
+                    || (lost_or_outside_press && press_on_reference)
+                    || (left && pointer_pos.is_some_and(super::over_orientation_control))
+                {
                     if !r.has_focus() {
                         r.request_focus();
                     }
                     None
                 } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                     if !ui.input(|i| i.pointer.primary_clicked()) {
-                        super::CONSUMED_OUTSIDE_PRESS.set(true);
+                        super::CONSUMED_OUTSIDE_PRESS.set(Some(ui.ctx().viewport_id()));
                     }
                     Some(true)
                 } else if left && !r.has_focus() {
@@ -491,7 +506,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     e.typed = true;
                     answer = Some(true);
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc with the view's menu open over the placement closes only the menu.
+                if !super::MENU_OVER_PLACEMENT.get() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                     escaped = true;
                 }

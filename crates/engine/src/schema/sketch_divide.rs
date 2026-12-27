@@ -81,7 +81,3 @@ pub struct DivideResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_divide_tests.rs"]
-mod tests;

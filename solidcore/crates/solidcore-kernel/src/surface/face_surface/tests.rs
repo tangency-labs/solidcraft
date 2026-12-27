@@ -291,6 +291,75 @@ fn a_small_cylinder_far_from_the_origin_is_proved_on_its_form() {
     ));
 }
 
+/// A cylinder of radius 0.1 about 1e4 from the origin, the label a STEP file gives a small
+/// cylinder primitive, passes the kernel's check on its form (#35560). The cylinder the kernel
+/// recognises in the form has its polar circle's knots made from arc lengths of points 1e4 out,
+/// 7e-12 off the form's quarters at most here, and the converter measures each quarter's span
+/// from two such points, 90 +- 1.2e-9 degrees under a weight of exactly cos 45 degrees: a span
+/// it then does not flag exact, which kept the drifted knots, past `SmSurfOfRevolution` Test #7's
+/// tolerance (2e-12 at a knot of 1). The origins and axes are those the four placements' files gave.
+#[test]
+fn a_small_cylinder_label_far_from_the_origin_passes_the_kernels_check_on_its_form() {
+    let k = k();
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let frames = [
+        (
+            [-4686.863164378033, 1666.009372950469, 507.6676547087869],
+            [-0.0771645245737157, -0.3974334878020786, 0.9143808062950509],
+            [0.8154296152903993, 0.5025560920082913, 0.28724887622531314],
+        ),
+        (
+            [3066.009363562935, -4778.341083578629, 8232.074044341985],
+            [0.6999229043626178, -0.6530875250239533, 0.2891100354651933],
+            [0.43633684788492466, 0.7114722069322582, 0.5508334175962731],
+        ),
+        (
+            [-3591.3055101880072, -4291.355056999462, 8287.749785512253],
+            [
+                -0.28314210665079137,
+                -0.6069848394501925,
+                -0.7425630963891057,
+            ],
+            [0.5605665056852842, -0.7329648536851039, 0.385392937099481],
+        ),
+        (
+            [-868.246375256829, 5162.938822529878, 8519.98890531362],
+            [0.971689272482102, -0.1297864028852752, -0.19742200325522075],
+            [0.220877034963458, 0.7956294116994465, 0.5640808228122492],
+        ),
+    ];
+    for (origin, z, file_x) in frames {
+        // the file's x, then others across the axis: the verdict must not hang on the seam
+        for x0 in [file_x, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let x = cross(cross(z, x0), z);
+            let n = det::hypot(det::hypot(x[0], x[1]), x[2]);
+            let x = [x[0] / n, x[1] / n, x[2] / n];
+            let label = Record::Cylinder {
+                frame: Frame {
+                    origin,
+                    x_axis: x,
+                    y_axis: cross(z, x),
+                },
+                radius: 0.1,
+            };
+            let (net, d) = form::surface(&label, [[0.0, 2.0 * PI], [0.0, 0.1]]).unwrap();
+            let f = face_surface(&k, &label, Some(&net), d, &[]).unwrap();
+            assert!(
+                matches!(f.surface.kind(), SurfaceKind::Cone(c) if c.cylinder),
+                "{origin:?} {x:?}: {:?}",
+                f.surface.kind()
+            );
+            assert_eq!(check_failures(&k, &f.surface), vec![], "{origin:?} {x:?}");
+        }
+    }
+}
+
 /// A rational spline that is an extruded circle is its cylinder.
 #[test]
 fn an_extruded_circle_is_its_cylinder() {
@@ -631,6 +700,72 @@ fn a_torus_label_stands_on_a_short_arc_of_its_tube() {
             record_face(&k, &back.surface, &back.uv_domain).unwrap(),
             r,
             "{arc_deg} degrees"
+        );
+    }
+}
+
+/// A sphere label stands on a short patch of its ball, as the corner of a box cut by a ball
+/// leaves it when the box is hollowed until the ball just reaches it (#31382): a patch of 1.1
+/// by 1.6 degrees of a sphere of radius 35.6, and shorter ones. The face is that sphere, with
+/// the label's own numbers, both ways. So short a patch does not fix the circles the kernel
+/// finds a sphere's frame from, so the label had no parametrisation to stand on and the face
+/// became its exact NURBS.
+#[test]
+fn a_sphere_label_stands_on_a_short_patch_of_its_ball() {
+    let k = k();
+    let (origin, r) = (Vec3::new(0.0, 0.0, 12.5), 35.6);
+    let label = Record::Sphere {
+        frame: Frame {
+            origin: [origin.x, origin.y, origin.z],
+            ..frame()
+        },
+        radius: r,
+    };
+    for (sweep_deg, rise_deg) in [(1.1_f64, 1.6_f64), (0.6, 0.9), (0.35, 0.35)] {
+        let at = format!("{sweep_deg} by {rise_deg} degrees");
+        let (across, up) = (
+            (0.5 * sweep_deg).to_radians(),
+            (0.5 * rise_deg).to_radians(),
+        );
+        let middle = (-17.4_f64).to_radians();
+        let homogeneous: Vec<Vec<[f64; 4]>> = (0..3)
+            .map(|i| {
+                let u = f64::from(i) * across;
+                let wu = if i == 1 { det::cos(across) } else { 1.0 };
+                let radial = (Vec3::X * det::cos(u) + Vec3::Y * det::sin(u)) * (1.0 / wu);
+                (0..3)
+                    .map(|j| {
+                        let v = middle + (f64::from(j) - 1.0) * up;
+                        let wv = if j == 1 { det::cos(up) } else { 1.0 };
+                        let p = origin
+                            + radial * (r * det::cos(v) / wv)
+                            + Vec3::Z * (r * det::sin(v) / wv);
+                        let w = wu * wv;
+                        [p.x * w, p.y * w, p.z * w, w]
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = Record::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous,
+        };
+        let f = face_surface(&k, &label, Some(&net), [[0.0, 1.0], [0.0, 1.0]], &[]).unwrap();
+        let SurfaceKind::Sphere(sphere) = f.surface.kind() else {
+            panic!("{at}: {:?}", f.surface.kind());
+        };
+        assert_eq!(
+            (sphere.radius(), sphere.base().position().origin()),
+            (r, origin),
+            "{at}"
+        );
+        let back = record_face(&k, &f.surface, &f.uv_domain).unwrap();
+        assert_eq!(
+            (&back.surface, back.nurbs.as_ref()),
+            (&label, Some(&net)),
+            "{at}"
         );
     }
 }
@@ -1001,5 +1136,378 @@ fn recognise_revolved_classifies_analytics_and_barrel() {
     assert!(
         matches!(monotone, Some((Record::Cylinder { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
         "{monotone:?}"
+    );
+}
+
+#[test]
+fn recognise_revolved_recognises_multi_turn_cylinders_only_when_continuous_and_exact() {
+    use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
+
+    let k = k();
+    let expand_knots = |knots: &[f64], mults: &[usize]| -> Vec<f64> {
+        let mut out = Vec::new();
+        for (&knot, &mult) in knots.iter().zip(mults) {
+            out.extend(core::iter::repeat_n(knot, mult));
+        }
+        out
+    };
+    let make_cylinder = |quarters: usize,
+                         origin: [f64; 3],
+                         heights: &[f64],
+                         lin_knots: &[f64],
+                         lin_mults: &[usize],
+                         top_offset: [f64; 3],
+                         u_circ: bool|
+     -> (Record, [[f64; 2]; 2]) {
+        let r = 4.0;
+        let circ_pt = |i: usize, h: f64, off: [f64; 3]| {
+            let angle = i as f64 * FRAC_PI_4;
+            let rad = if i.is_multiple_of(2) { r } else { r * SQRT_2 };
+            let w = if i.is_multiple_of(2) {
+                1.0
+            } else {
+                FRAC_1_SQRT_2
+            };
+            let px = origin[0] + rad * det::cos(angle) + off[0];
+            let py = origin[1] + rad * det::sin(angle) + off[1];
+            let pz = origin[2] + h + off[2];
+            [px * w, py * w, pz * w, w]
+        };
+        let n_circ = 2 * quarters + 1;
+        let circ_mults: Vec<usize> = (0..=quarters)
+            .map(|i| if i == 0 || i == quarters { 3 } else { 2 })
+            .collect();
+        let circ_knots: Vec<f64> = (0..=quarters).map(|i| i as f64).collect();
+        let circ_expanded = expand_knots(&circ_knots, &circ_mults);
+        let lin_expanded = expand_knots(lin_knots, lin_mults);
+        let (u_knots, v_knots, homogeneous) = if u_circ {
+            let rows = (0..n_circ)
+                .map(|i| {
+                    heights
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &h)| {
+                            let off = if j + 1 == heights.len() {
+                                top_offset
+                            } else {
+                                [0.0; 3]
+                            };
+                            circ_pt(i, h, off)
+                        })
+                        .collect()
+                })
+                .collect();
+            (circ_expanded, lin_expanded, rows)
+        } else {
+            let rows = heights
+                .iter()
+                .enumerate()
+                .map(|(j, &h)| {
+                    let off = if j + 1 == heights.len() {
+                        top_offset
+                    } else {
+                        [0.0; 3]
+                    };
+                    (0..n_circ).map(|i| circ_pt(i, h, off)).collect()
+                })
+                .collect();
+            (lin_expanded, circ_expanded, rows)
+        };
+        let domain = [
+            [*u_knots.first().unwrap(), *u_knots.last().unwrap()],
+            [*v_knots.first().unwrap(), *v_knots.last().unwrap()],
+        ];
+        (
+            Record::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous,
+            },
+            domain,
+        )
+    };
+
+    for (u_circ, heights, expected_flip) in [
+        (true, &[0.0, 5.0][..], false),
+        (true, &[5.0, 0.0][..], true),
+        (false, &[0.0, 5.0][..], true),
+        (false, &[5.0, 0.0][..], false),
+    ] {
+        let (rec, dom) = make_cylinder(
+            10,
+            [0.0; 3],
+            heights,
+            &[0.0, 1.0],
+            &[2, 2],
+            [0.0; 3],
+            u_circ,
+        );
+        let got = recognise_revolved(&k, &rec, dom).unwrap();
+        assert!(
+            matches!(got, Some((Record::Cylinder { radius, .. }, flip)) if (radius - 4.0).abs() < 1e-6 && flip == expected_flip),
+            "u_circ={u_circ} heights={heights:?}: {got:?}"
+        );
+    }
+
+    // Continuous multi-span extrusion (`k == 1` interior) promotes cleanly.
+    let (cont, dom) = make_cylinder(
+        10,
+        [0.0; 3],
+        &[0.0, 1.0, 2.0],
+        &[0.0, 0.5, 1.0],
+        &[2, 1, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(matches!(
+        recognise_revolved(&k, &cont, dom).unwrap(),
+        Some((Record::Cylinder { radius, .. }, false)) if (radius - 4.0).abs() < 1e-6
+    ));
+
+    // Discontinuous linear knots (`k == 2` interior in degree 1) encode bands and stay NURBS.
+    let (disc, dom) = make_cylinder(
+        10,
+        [0.0; 3],
+        &[0.0, 1.0, 10.0, 11.0],
+        &[0.0, 0.5, 1.0],
+        &[2, 2, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(recognise_revolved(&k, &disc, dom).unwrap().is_none());
+
+    // Far from the origin (`|p0| = 1e6`), exact cylinder promotes while a `1e-4` drift rejects.
+    let (far_exact, dom) = make_cylinder(
+        10,
+        [1.0e6, 0.0, 0.0],
+        &[0.0, 5.0],
+        &[0.0, 1.0],
+        &[2, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(matches!(
+        recognise_revolved(&k, &far_exact, dom).unwrap(),
+        Some((Record::Cylinder { radius, .. }, false)) if (radius - 4.0).abs() < 1e-6
+    ));
+    let (far_drifted, dom) = make_cylinder(
+        10,
+        [1.0e6, 0.0, 0.0],
+        &[0.0, 5.0],
+        &[0.0, 1.0],
+        &[2, 2],
+        [1.0e-4, 0.0, 0.0],
+        true,
+    );
+    assert!(recognise_revolved(&k, &far_drifted, dom).unwrap().is_none());
+}
+
+/// A revolution placed far from the world origin keeps its profile's radius when its meridian is
+/// turned into the canonical half-plane (#27204): a line 10 from the axis k = (0.768, -0.576,
+/// 0.28) through C = (1e5, -2e5, 5e4), 12.5 either side of C along it. The frame's origin stays
+/// beside the profile, not at the foot of the world origin on the axis 206 000 mm away (C·k =
+/// 76 800 + 115 200 + 14 000), so the turned line's ends are still 10 from the axis to the
+/// rounding of coordinates near 2.2e5. A guard: it passes on main as well.
+#[test]
+fn a_revolution_far_from_the_origin_keeps_its_radius_in_the_canonical_half_plane() {
+    let c = Vec3::new(1.0e5, -2.0e5, 5.0e4);
+    let k = Vec3::new(0.768, -0.576, 0.28);
+    // square to k: 0.6 · 0.768 - 0.8 · 0.576 = 0
+    let side = Vec3::new(0.6, 0.8, 0.0) * 10.0;
+    let at = |p: Vec3| [p.x, p.y, p.z];
+    let line = Curve::Line {
+        start: at(c - k * 12.5 + side),
+        end: at(c + k * 12.5 + side),
+    };
+    let (origin, axis, turned) = canonical_revolution(c, k, &line).unwrap();
+    let Curve::Line { start, end } = turned else {
+        panic!("a line: {turned:?}");
+    };
+    for p in [start, end] {
+        let d = Vec3::new(p[0], p[1], p[2]) - origin;
+        let radius = (d - axis * d.dot(axis)).length();
+        assert!((radius - 10.0).abs() <= 1e-9, "radius {radius}");
+    }
+}
+
+/// A corner wall of a block as a STEP file may write it: a cubic in u over three spans (the side
+/// before the corner continued, the corner from (39.8, 0) to (40, 0.12) with handles 0.6 of the
+/// way to (40, 0), the side after it continued), linear in v over a height of 20. With `bulge`
+/// the continued sides bend off their line by `bulge k^2` of the corner's leg at `k` along
+/// them; their first control points then leave the line, so the surface turns at the knots 1
+/// and 2 (by 5.7 degrees at 0.3), the ends of the corner span. With none it is tangent
+/// continuous there.
+fn corner_spline(bulge: f64) -> Record {
+    let (a, b, t) = ((39.8, 0.0), (40.0, 0.12), (40.0, 0.0));
+    let mv = |p: (f64, f64), f: f64| (p.0 + (t.0 - p.0) * f, p.1 + (t.1 - p.1) * f);
+    let off = |p: (f64, f64), k: f64| {
+        let (x, y) = mv(p, -k);
+        let (sx, sy) = (p.0 - t.0, p.1 - t.1);
+        (x - sy * bulge * k * k, y + sx * bulge * k * k)
+    };
+    let mut c: Vec<(f64, f64)> = [1.0, 2.0 / 3.0, 1.0 / 3.0]
+        .iter()
+        .map(|&k| off(a, k))
+        .collect();
+    c.extend([a, mv(a, 0.6), mv(b, 0.6), b]);
+    c.extend([1.0 / 3.0, 2.0 / 3.0, 1.0].iter().map(|&k| off(b, k)));
+    Record::Spline {
+        u_knots: vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+        ],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: c
+            .iter()
+            .map(|p| vec![[p.0, p.1, 0.0], [p.0, p.1, 20.0]])
+            .collect(),
+    }
+}
+
+/// `on_smooth_piece`: a spline creased at the knots 1 and 2, whose face lies between them (its
+/// loops within the rounding of a parameter of those knots), is kept to that piece: knots 1 to 2,
+/// the same points to the rounding of the extraction, and its box cut to the piece. The whole
+/// spline fails the kernel's `SmSurface` Test #4; the piece passes every test. Kept as it is:
+/// the same spline under a face that crosses the crease at 1, or that reaches past it by more
+/// than `100 SM_EFF_ZERO (1 + |t|)` (1e-9 past 1), and the spline with straight continued sides,
+/// which turns at no knot.
+#[test]
+fn a_spline_creased_only_beyond_its_face_is_kept_to_the_piece_between_its_creases() {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let k = k();
+    let u_knots = |f: &FaceSurface| match f.surface.kind() {
+        SurfaceKind::BSpline(net) => net.knots(SurfParamType::U, None).unwrap().0,
+        other => panic!("not a B-spline: {other:?}"),
+    };
+    // the box a record gives such a face: its loops' box grown by 2e-6
+    let made = |bulge: f64| {
+        face_surface(
+            &k,
+            &corner_spline(bulge),
+            None,
+            [[1.0 - 2e-6, 2.0 + 2e-6], [0.0, 1.0]],
+            &[],
+        )
+        .unwrap()
+    };
+    let creased = made(0.3);
+    assert!(
+        check_failures(&k, &creased.surface)
+            .iter()
+            .any(|f| f.1 == 4),
+        "{:?}",
+        check_failures(&k, &creased.surface)
+    );
+    // loops on the knots to the rounding of their coordinates, as a record's pcurves are
+    let piece = on_smooth_piece(
+        &k,
+        creased.clone(),
+        [[1.0 - 1e-13, 2.0 + 2e-13], [0.0, 1.0]],
+    )
+    .unwrap();
+    assert_eq!(u_knots(&piece), vec![1.0, 2.0]);
+    assert_eq!(check_failures(&k, &piece.surface), vec![]);
+    assert_eq!(
+        [piece.uv_domain.u_min(), piece.uv_domain.u_max()],
+        [1.0, 2.0]
+    );
+    for u in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for v in [0.0, 0.5, 1.0] {
+            let uv = Point2::new(u, v);
+            let (p, q) = (
+                creased.surface.evaluate_point(&k, uv).unwrap(),
+                piece.surface.evaluate_point(&k, uv).unwrap(),
+            );
+            assert!(
+                p.distance(q) <= 1e-12 * 40.0,
+                "({u}, {v}): {}",
+                p.distance(q)
+            );
+        }
+    }
+    let kept = |f: FaceSurface, within: [[f64; 2]; 2]| {
+        let before = u_knots(&f);
+        assert_eq!(
+            u_knots(&on_smooth_piece(&k, f, within).unwrap()),
+            before,
+            "{within:?}"
+        );
+    };
+    kept(creased.clone(), [[0.5, 2.0], [0.0, 1.0]]);
+    kept(creased.clone(), [[1.0 - 1e-9, 2.0], [0.0, 1.0]]);
+    kept(creased, [[2.0, 3.5], [0.0, 1.0]]);
+    let straight = made(0.0);
+    assert_eq!(check_failures(&k, &straight.surface), vec![]);
+    kept(straight, [[1.0, 2.0], [0.0, 1.0]]);
+}
+
+/// `on_smooth_piece` keeps a spline whole where a bound of the piece between its creases has a
+/// second knot within `PATCH_SNAP_TOL` of it. The net is of degree 1 in u over the knots 0, `a`,
+/// 1, 2, its points (0, -1), (0, 0), (1, 0), (1, 1) turning at each inner knot, and the face lies
+/// on [1, 2]. A record's spline never has such knots: the kernel's knot fix-up
+/// (`fixup_knot_vector` at `EFF_ZERO_PARAM`) spreads `a = 1 - 5e-9` and 1 more than
+/// `PATCH_SNAP_TOL` apart. A surface over its NURB as given (borrowed, not fixed up) keeps them;
+/// the extraction moves a bound to the first knot within that distance, so the piece it cuts for
+/// [1, 2] starts at `a` and is scaled back to [1, 2], its first point (0, 0), not the surface's
+/// (1, 0). That surface is kept whole; with `a = 0.5` it is cut on 1 and starts at (1, 0).
+#[test]
+fn a_spline_whose_crease_has_a_second_knot_beside_it_is_kept_whole() {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
+    let k = k();
+    let label = |a: f64| Record::Spline {
+        u_knots: vec![0.0, 0.0, a, 1.0, 2.0, 2.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [(0.0, -1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]
+            .iter()
+            .map(|&(x, y)| vec![[x, y, 0.0], [x, y, 1.0]])
+            .collect(),
+    };
+    let domain = [[0.0, 2.0], [0.0, 1.0]];
+    let within = [[1.0 - 1e-13, 2.0], [0.0, 1.0]];
+    let u_knots = |f: &FaceSurface| match f.surface.kind() {
+        SurfaceKind::BSpline(net) => net.knots(SurfParamType::U, None).unwrap().0,
+        other => panic!("not a B-spline: {other:?}"),
+    };
+    // the surface over the record's knots as they are, not fixed up
+    let exact = |a: f64| {
+        let made = face_surface(&k, &label(a), None, domain, &[]).unwrap();
+        let SurfaceKind::BSpline(net) = made.surface.kind() else {
+            panic!("not a B-spline")
+        };
+        let fixed = net.knots(SurfParamType::U, None).unwrap().0;
+        let mut nurb = net.gw_nurb().unwrap().clone();
+        nurb.u_knots_mut()
+            .copy_from_slice(&[0.0, 0.0, a, 1.0, 2.0, 2.0]);
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, true));
+        (fixed, FaceSurface { surface, ..made })
+    };
+    let close = 1.0 - 5e-9;
+    let (fixed, made) = exact(close);
+    assert!(fixed[2] - fixed[1] > PATCH_SNAP_TOL, "{fixed:?}");
+    assert_eq!(u_knots(&made), vec![0.0, close, 1.0, 2.0]);
+    let SurfaceKind::BSpline(net) = made.surface.kind() else {
+        panic!("not a B-spline")
+    };
+    let cut = Surface::from(
+        net.copy_sub_patch(&Extent2d::from_bounds(1.0, 0.0, 2.0, 1.0))
+            .unwrap(),
+    );
+    let start = cut.evaluate_point(&k, Point2::new(1.0, 0.0)).unwrap();
+    assert!(
+        start.distance(Point3::new(1.0, 0.0, 0.0)) > 0.5,
+        "{start:?}"
+    );
+    let before = u_knots(&made);
+    assert_eq!(u_knots(&on_smooth_piece(&k, made, within).unwrap()), before);
+    let (_, far) = exact(0.5);
+    let kept = on_smooth_piece(&k, far, within).unwrap();
+    assert_eq!(u_knots(&kept), vec![1.0, 2.0]);
+    let start = kept
+        .surface
+        .evaluate_point(&k, Point2::new(1.0, 0.0))
+        .unwrap();
+    assert!(
+        start.distance(Point3::new(1.0, 0.0, 0.0)) <= 1e-15,
+        "{start:?}"
     );
 }

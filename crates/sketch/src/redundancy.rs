@@ -40,7 +40,9 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
         | Block::Frame { .. }
         | Block::FrameLength { .. }
         | Block::FrameRadius { .. }
-        | Block::Carried(_) => None,
+        | Block::Carried(_)
+        | Block::Offset(_)
+        | Block::Pattern(_) => None,
     }
 }
 
