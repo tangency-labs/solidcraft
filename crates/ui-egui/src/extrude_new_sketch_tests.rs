@@ -194,6 +194,44 @@ fn editing_an_extrude_offers_no_new_sketch() {
     assert!(crate::scenario::handle_at("dialog:new_sketch").is_none());
 }
 
+/// #40380: what Cancel goes back to takes no place of the 16 kept checkpoints and is gone once the
+/// flow ends: OK, Cancel, Cancel Sketch and then Cancel, or another design opened in the tab.
+#[test]
+fn new_sketch_pushes_out_no_checkpoint() {
+    for ending in ["ok", "cancel", "no sketch", "replaced"] {
+        let mut h = extrude_open();
+        let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+        sketch_two_squares(&mut h);
+        match ending {
+            "ok" => {
+                h.app.start("sketch.finish");
+                h.frames(3);
+                let sketch = h.app.session.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).unwrap().id;
+                crate::viewport::dialog_pick(&mut h.app, &Hit::Profile { sketch, index: 0 }, Sel::Profile { sketch, index: 0 });
+                ok(&mut h);
+            }
+            "cancel" => {
+                h.app.start("sketch.finish");
+                h.frames(3);
+                h.step(&json!({"widget": "Cancel"})).unwrap();
+                h.frames(2);
+            }
+            "no sketch" => {
+                h.app.start("sketch.cancel");
+                h.frames(3);
+                assert!(in_extrude(&h) && h.app.inline_sketch.is_some(), "back in Extrude, with a checkpoint of its own again");
+                crate::dialogs::cancel(&mut h.app);
+                h.app.dialog = None;
+            }
+            _ => {
+                h.app.run("file.new", json!({})).unwrap();
+            }
+        }
+        assert!(h.app.inline_sketch.is_none(), "{ending}");
+        crate::tool_checkpoint::assert_only(&mut h.app, &kept, ending);
+    }
+}
+
 /// Scripts see no change: `solid.extrude` takes the sketch it is given, every command its own
 /// undo step, and the sketch stays a feature of its own.
 #[test]

@@ -211,8 +211,7 @@ fn on_plane(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec2> {
 pub(crate) fn drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     let Some((start, grab)) = hit(app, proj, press) else { return false };
     let Some(at) = on_plane(app, proj, press) else { return false };
-    let Ok(result) = app.session.execute("edit.checkpoint", &json!({})) else { return false };
-    let Some(checkpoint) = result["checkpoint"].as_u64() else { return false };
+    let Some(checkpoint) = crate::tool_checkpoint::take(&mut app.session) else { return false };
     app.viewport.text_drag = Some((checkpoint, start.link.clone()));
     DRAG.with(|d| *d.borrow_mut() = Some(Drag { grab, start, before: crate::undo_merge::GestureStart::of(&app.session.undo), press: at }));
     true
@@ -454,6 +453,31 @@ mod tests {
         h.frames(2);
         assert!(crate::sketch_text::selected_entity(&h.app).is_some());
         assert!(target(&h.app).is_some_and(|l| l == link), "its handles are up too");
+    }
+
+    /// #40380: a handle drag takes no place of the 16 kept checkpoints and leaves none, let go or
+    /// cancelled.
+    #[test]
+    fn dragging_a_handle_pushes_out_no_checkpoint() {
+        for cancelled in [false, true] {
+            let (mut h, link) = setup();
+            let before = h.app.session.doc.to_json();
+            let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let f = frame(&h.app, &link).unwrap();
+            let press = screen(&h.app, &proj, &f).unwrap().corners[2];
+            assert!(drag_start(&mut h.app, &proj, press));
+            drag_to(&mut h.app, &proj, press + vec2(30.0, -30.0), false);
+            assert_ne!(h.app.session.doc.to_json(), before);
+            if cancelled {
+                assert!(crate::sketch_text_move::cancel_drag(&mut h.app));
+                assert_eq!(h.app.session.doc.to_json(), before);
+            } else {
+                drag_end(&mut h.app);
+            }
+            assert!(!dragging(&h.app));
+            crate::tool_checkpoint::assert_only(&mut h.app, &kept, if cancelled { "cancelled" } else { "let go" });
+        }
     }
 
     #[test]

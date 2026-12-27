@@ -145,7 +145,8 @@ pub struct RedoResult {
 /// `edit.checkpoint`: remembers the design, the active sketch and the undo history, to go back
 /// to with `edit.restore_checkpoint`. Ordinary user checkpoints keep the last 16 (oldest dropped
 /// first); `internal: true` takes a temporary internal checkpoint that does not count toward or
-/// evict the 16 user slots.
+/// evict the 16 user slots. `held: true` is for a tool that goes back to it itself: no other
+/// checkpoint pushes it out, and it pushes out none.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckpointParams {
@@ -153,6 +154,12 @@ pub struct CheckpointParams {
     /// user's 16 milestone slots. Default: false.
     #[serde(default)]
     pub internal: Option<bool>,
+    /// True to take the checkpoint a tool itself goes back to while it runs: an internal one that
+    /// takes no place of the others, ordinary or internal, and that none of them pushes out. Drop
+    /// it at the end (`edit.restore_checkpoint` with `forget`): the last 16 held are kept. Default:
+    /// false.
+    #[serde(default)]
+    pub held: Option<bool>,
 }
 
 /// What `edit.checkpoint` and `edit.restore_checkpoint` return.
@@ -160,6 +167,9 @@ pub struct CheckpointParams {
 pub struct CheckpointResult {
     /// The checkpoint's id.
     pub checkpoint: u64,
+    /// `edit.checkpoint` with `held` only: true, as the checkpoint is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<bool>,
     /// `edit.restore_checkpoint` only: true when the design went back to it, false when it was
     /// dropped (`forget`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2087,7 +2097,7 @@ mod tests {
         assert_keys(input_schema_for::<DialogOkParams>(), &[]);
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
-        assert_keys(input_schema_for::<CheckpointParams>(), &["internal"]);
+        assert_keys(input_schema_for::<CheckpointParams>(), &["held", "internal"]);
         assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);

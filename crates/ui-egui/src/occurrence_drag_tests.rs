@@ -239,6 +239,46 @@ fn escape_cancels_a_drag() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// #40380: what Escape goes back to takes no place of the 16 kept checkpoints and is gone once the
+/// drag ends: let go, cancelled, or left for another tab, whose own checkpoints it leaves alone.
+#[test]
+fn a_drag_pushes_out_no_checkpoint() {
+    let (a, b) = (Vec3::new(25.0, 5.0, 10.0), Vec3::new(25.0, 35.0, 10.0));
+    for ending in ["let go", "cancelled", "another tab"] {
+        let (mut h, _, free) = two_parts();
+        let (a, b) = (screen(&mut h, a), screen(&mut h, b));
+        let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+        press_and_move(&mut h, a, b, Default::default());
+        assert!(origin(&h, &[free]).dist(Vec3::ZERO) > 1.0, "it moved while dragged");
+        match ending {
+            "let go" => release(&mut h, b),
+            // An agent's internal checkpoints meanwhile do not push it out.
+            "cancelled" => {
+                for _ in 0..20 {
+                    h.app.session.internal_checkpoint();
+                }
+                assert!(crate::occurrence_drag::cancel(&mut h.app));
+                assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
+            }
+            _ => {
+                let (dragged, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+                crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+                assert!(!crate::occurrence_drag::active(&h.app), "no drag goes on into the next design");
+                // Each design counts its own: these take in the number of the drag's.
+                crate::tool_checkpoint::sixteen(&mut h.app);
+                let there = crate::tool_checkpoint::sixteen(&mut h.app);
+                assert!(there.contains(&(kept.last().unwrap() + 1)), "one there has the number of the drag's: {there:?}");
+                release(&mut h, b);
+                crate::tool_checkpoint::assert_only(&mut h.app, &there, "in the next design");
+                crate::documents::switch(&mut h.app, 0);
+                assert_eq!(h.app.session.doc.to_json(), dragged, "the part stays where it was dragged");
+                assert_eq!(h.app.session.undo.len(), undo);
+            }
+        }
+        crate::tool_checkpoint::assert_only(&mut h.app, &kept, ending);
+    }
+}
+
 /// The status line's text, empty when there is none.
 fn status(h: &Harness) -> String {
     h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()

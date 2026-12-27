@@ -474,7 +474,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// the first one is `height` high in the built-in font. After Apply the open dialog goes on with
 /// the new text and keeps all its settings.
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
-    let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
+    let Some(checkpoint) = crate::tool_checkpoint::take(&mut app.session) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
     let last = app.last_text.clone();
     let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], LastText::choices);
@@ -565,14 +565,10 @@ pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), Strin
     }
     k.tried = Some(params.clone());
     if k.start.is_none() {
-        let checkpoint = match app.session.execute("edit.checkpoint", &json!({})) {
-            Ok(result) => match result.get("checkpoint").and_then(Value::as_u64) {
-                Some(checkpoint) => checkpoint,
-                None => return Some(Err("the text preview could not create a checkpoint".into())),
-            },
-            Err(error) => return Some(Err(error.to_string())),
-        };
-        k.start = Some(checkpoint);
+        k.start = crate::tool_checkpoint::take(&mut app.session);
+        if k.start.is_none() {
+            return Some(Err("the text preview could not create a checkpoint".into()));
+        }
     }
     let mut live = params;
     live["live"] = json!(true);
@@ -1057,6 +1053,45 @@ mod tests {
         match app.dialog.as_mut().map(|d| &mut d.kind) {
             Some(Kind::Text(k)) => k.color = color,
             _ => panic!("Edit Text is not open"),
+        }
+    }
+
+    /// #40380: Edit Text and the Text tool take no place of the 16 kept checkpoints and leave none,
+    /// on OK, on Cancel and when another design replaces the one in the tab.
+    #[test]
+    fn edit_text_pushes_out_no_checkpoint() {
+        for placed in [false, true] {
+            for ending in ["ok", "cancel", "replaced"] {
+                let (mut h, _, _) = setup();
+                let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+                if placed {
+                    place(&mut h.app, cad_values::Vec2::new(30.0, 0.0), 10.0);
+                } else {
+                    h.app.start("sketch.edit_text");
+                    h.frames(3);
+                    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                        Some(Kind::Text(k)) => k.text = "III".into(),
+                        _ => panic!("Edit Text is not open"),
+                    }
+                }
+                h.frames(3);
+                assert!(tx(&h.app).start.is_some(), "it has a checkpoint of its own");
+                match ending {
+                    "ok" => {
+                        h.step(&json!({"widget": "OK"})).unwrap();
+                        h.frames(3);
+                    }
+                    "cancel" => {
+                        crate::dialogs::cancel(&mut h.app);
+                        h.app.dialog = None;
+                    }
+                    _ => {
+                        h.app.run("file.new", json!({})).unwrap();
+                    }
+                }
+                assert!(h.app.dialog.is_none(), "{ending}");
+                crate::tool_checkpoint::assert_only(&mut h.app, &kept, &format!("placed {placed}, {ending}"));
+            }
         }
     }
 

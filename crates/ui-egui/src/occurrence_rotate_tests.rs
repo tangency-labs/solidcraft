@@ -177,6 +177,26 @@ fn escape_during_a_turn_puts_the_part_back() {
     assert!(h.app.viewport.occurrence_turn.is_none());
 }
 
+/// #40380: a turn takes no place of the 16 kept checkpoints and leaves none, let go or cancelled.
+#[test]
+fn a_turn_pushes_out_no_checkpoint() {
+    for cancelled in [false, true] {
+        let (mut h, _, free) = two_parts();
+        let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+        let corner = Vec3::new(30.0, 0.0, 10.0);
+        let path = quarter(&mut h, Vec3::new(25.0, 5.0, 5.0));
+        alt_drag(&mut h, &path, egui::Modifiers::ALT);
+        assert!(world(&h, &[free], corner).dist(corner) > 1.0, "it turned");
+        if cancelled {
+            assert!(crate::occurrence_rotate::cancel(&mut h.app));
+            assert!(world(&h, &[free], corner).dist(corner) < 1e-9);
+        }
+        left(&mut h, *path.last().expect("path"), false, egui::Modifiers::ALT);
+        play(&mut h);
+        crate::tool_checkpoint::assert_only(&mut h.app, &kept, if cancelled { "cancelled" } else { "let go" });
+    }
+}
+
 /// Finish while a part turns: the turn stops where it is, its position captured as one undo step,
 /// and the rest of the drag turns nothing.
 #[test]

@@ -91,7 +91,7 @@ pub fn begin(app: &mut SolveApp, d: Dialog, plane: Option<Sel>) {
             input,
             start_doc: parked_doc.clone(),
             start_undo: crate::undo_merge::UndoMark::of(&app.session.undo),
-            checkpoint: app.session.checkpoint(),
+            checkpoint: app.session.held_checkpoint(),
             parked_doc,
             told: false,
         },
@@ -178,7 +178,7 @@ fn resume(app: &mut SolveApp) {
     let made = sketches(&inline.parked_doc);
     if sketches(&inline.start_doc).is_none() {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint}));
-        inline.checkpoint = app.session.checkpoint();
+        inline.checkpoint = app.session.held_checkpoint();
     }
     if let Some(sketch) = made {
         let profiles = app.session.world_state().ok().and_then(|st| st.sketch(sketch).map(|ss| ss.profiles.len())).unwrap_or(0);
