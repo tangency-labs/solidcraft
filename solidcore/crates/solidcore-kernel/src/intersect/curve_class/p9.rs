@@ -1079,6 +1079,22 @@ impl<O: ClassObject> CurveClassification<O> {
         }
         // Certified native supports can separate ordinary material contacts.
         let ordinary = !options.has_big_gaps && !self.doing_fillets();
+        // An SSI curve is on both defining surfaces. A boundary proved clear of the
+        // other surface cannot carry it, even when both curves are native splines.
+        // The ellipse-pair proof below does not cover a screw sweep's helical edges.
+        if ordinary && edge.seam.is_none() {
+            if let Some((support, zone)) = self.native_foreign_support() {
+                if crate::curve::contact::spline_outside_surface(
+                    k,
+                    target,
+                    edge_zone,
+                    support,
+                    zone.max(source_zone),
+                )? {
+                    return Ok((Vec::new(), tolerance));
+                }
+            }
+        }
         let native_pair = matches!(
             (working.kind(), target.kind()),
             (
@@ -2315,6 +2331,84 @@ mod tests {
         };
         let _ = watched.set_filleting_edge_curve(E::Edge(0), line(Vec3::ZERO));
         assert!(watched.wrote, "an edge curve set");
+    }
+
+    /// A lifted rational circle keeps its radius exactly. An SSI curve on the cylinder
+    /// cannot run along a second spline 1.5e-5 outside it, past the 1e-5 coincidence
+    /// reach though inside the 2e-5 search band. A boundary within the reach participates;
+    /// one beyond the search band stays clear.
+    #[test]
+    fn a_spline_clear_of_the_defining_cylinder_is_not_an_intersection_edge() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::implicit::AnalyticSupport;
+
+        let k = Kernel::default();
+        let lifted = |r: f64| {
+            let w = std::f64::consts::FRAC_1_SQRT_2;
+            Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    vec![
+                        CPoint::new(r, 0.0, 0.0, 1.0),
+                        CPoint::new(r * w, r * w, 0.5 * w, w),
+                        CPoint::new(0.0, r, 1.0, 1.0),
+                    ],
+                    2,
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+                .unwrap(),
+                3,
+                false,
+            ))
+        };
+        for (gap, clear) in [(0.5e-5, false), (1.5e-5, true), (2.5e-5, true)] {
+            let geometry = Edges {
+                source: lifted(32.0),
+                targets: vec![lifted(32.0 + gap)],
+            };
+            let mut cc = CurveClassification::with_curve_interval(
+                &k,
+                E::Source,
+                Extent1d::from_min_max(0.0, 1.0),
+                1e-5,
+            );
+            let face = E::Edge(1);
+            cc.set_face(Some(face));
+            cc.set_native_material_contacts(true);
+            cc.set_native_foreign_support(
+                face,
+                AnalyticSupport::Cylinder {
+                    placement: Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+                    radius: 32.0,
+                },
+                1e-5,
+            );
+            let edge = BoundaryEdge {
+                edge: E::Edge(0),
+                curve: E::Target(0),
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                zone_tol_3d: 1e-5,
+                face_gap: None,
+                seam: None,
+            };
+            let (solutions, _) = cc
+                .edge_solutions(
+                    &k,
+                    &geometry,
+                    &geometry.source,
+                    E::Source,
+                    1e-5,
+                    &edge,
+                    IntersectEdgesOptions::default(),
+                    &mut None,
+                    &mut OnceCell::new(),
+                    &mut OnceCell::new(),
+                )
+                .unwrap();
+            assert_eq!(solutions.is_empty(), clear, "gap {gap}: {solutions:?}");
+        }
     }
 
     /// The source curve's cache kept across the edges (and dropped after an edge with

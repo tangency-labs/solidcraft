@@ -826,6 +826,77 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
     }
 }
 
+/// A normal-plane groove in the bore of the cap from solidcraft#39486. The sketch is
+/// P(u,v) = (R+u, -s v, -2+c v), with vertices (0,-b), (a,0), (0,b), (-.5,b),
+/// (-.5,-b), a=1.3, b=1.5. The mouth corners have radius sqrt(R²+s²b²), so at R=32
+/// they are 1.3909e-5 outside the bore. Its intersections are on the short legs,
+/// at u=sqrt(R²-s²b²)-R: the thin strips beside them are real material.
+///
+/// By hand: h=4/(2π), the screw map's Jacobian is c(R+u)+s h. Clipping to 0<=z<=8
+/// takes an angle interval of 8/h for every section point, inside all three turns.
+/// Integrate that Jacobian over -b<=v<=b and sqrt(R²-s²v²)-R<=u<=a(1-|v|/b).
+/// With D=sqrt(R²-s²b²) the closed form below follows. The report's midpoint of the
+/// neighbouring measured volumes is only interpolation, not this test's oracle.
+#[test]
+fn a_normal_plane_coil_grooves_a_bore_without_absorbing_its_thin_mouth_strips() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    common::all_fixes();
+    let (a, b, height, h) = (1.3, 1.5, 8.0, 4.0 / TAU);
+    let run = |radius: f64, c: f64, s: f64, mirror: f64| {
+        let section = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]];
+        let points: Vec<_> = section
+            .iter()
+            .map(|[u, v]| [radius + u, -mirror * s * v, -2.0 + c * v])
+            .collect();
+        let coil = screw_sweep(
+            &polygon(&points),
+            [0.0; 3],
+            [0.0, 0.0, mirror],
+            mirror * 4.0,
+            3.0,
+            None,
+            4e-4,
+        )
+        .unwrap();
+        // Only the tool's approximated walls can move; this bounds the volume of their
+        // tolerance band, as in the other screw-sweep boolean tests.
+        let bound = coil.area(1e-8).unwrap() * 4e-4;
+        let cap = solidcore_ops::make_cylinder([0.0; 3], radius + 5.0, height).unwrap();
+        let bore = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], radius, 10.0).unwrap();
+        let ring = boolean(cap, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let result = boolean(ring, coil, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
+            .unwrap();
+        let d = (radius * radius - s * s * b * b).sqrt();
+        let removed = height / h
+            * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
+                + s * h
+                    * (a * b + 2.0 * radius * b
+                        - b * d
+                        - radius * radius / s * det::asin(s * b / radius)));
+        let want = height * PI * ((radius + 5.0).powi(2) - radius * radius) - removed;
+        let got = result.volume(1e-9).unwrap();
+        assert!((got - want).abs() <= bound, "R={radius}: {got} != {want}");
+        let report = result.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R={radius}: {}", report.text);
+        assert_eq!(result.solid_count().unwrap(), 1);
+    };
+    // The issue's exact frame and its reflection, including the reversed screw axis.
+    for mirror in [1.0, -1.0] {
+        run(32.0, 0.9998021657862524, 0.01989043209985809, mirror);
+    }
+    // Both one-last-bit frames in the comments must agree on the geometry.
+    for c in [0.9998346186948722, 0.9998346186948721] {
+        run(35.0, c, 0.018186128210250202, 1.0);
+    }
+    // The third reported radius, and the working neighbours, which must stay as they are.
+    for radius in [31.0_f64, 33.0, 34.0] {
+        let hypotenuse = radius.hypot(h);
+        run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
+    }
+}
+
 /// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
 /// the other way where the check refuses the result.
 fn settled(

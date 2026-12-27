@@ -13,6 +13,7 @@
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, RadialSupport};
+use crate::error::Result;
 use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::interval_vector::{cross, dot, norm, unit};
@@ -20,6 +21,46 @@ use crate::geom::tol::coincidence_reach_3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::surface::implicit::AnalyticSupport;
+
+/// A spline boundary proved clear of an SSI curve's other defining cylinder.
+/// The boundary's whole native polynomial is tested, including knot-insertion rounding;
+/// no approximation net, sampled distance or larger contact band decides the result.
+///
+/// # Errors
+/// Cancellation.
+pub(crate) fn spline_outside_surface(
+    k: &Kernel,
+    curve: &Curve,
+    zone: f64,
+    support: &AnalyticSupport,
+    surface_zone: f64,
+) -> Result<bool> {
+    let (CurveKind::BSpline(spline), AnalyticSupport::Cylinder { placement, radius }) =
+        (curve.kind(), support)
+    else {
+        return Ok(false);
+    };
+    if !axes_are_orthonormal(placement.x_axis(), placement.y_axis()) {
+        return Ok(false);
+    }
+    let owner = curve.owner_zone_tol_3d().unwrap_or(zone);
+    if ![zone, owner, surface_zone]
+        .iter()
+        .all(|z| z.is_finite() && *z >= 0.0)
+    {
+        return Ok(false);
+    }
+    let Some((lo, hi)) = curve.interval_hull_box(k, &curve.natural_interval()) else {
+        return Ok(false);
+    };
+    let size = lo
+        .max_dimension()
+        .max(hi.max_dimension())
+        .max(placement.origin().max_dimension())
+        + radius.abs();
+    let reach = coincidence_reach_3d(k, zone.max(owner), surface_zone, size);
+    crate::surface::implicit::curve_clears_cylinder(k, spline, placement, *radius, reach)
+}
 
 /// Native geometry whose separation can be certified without a sampled approximation.
 pub(crate) struct NativeSupport<'a> {

@@ -2686,6 +2686,20 @@ impl<O: ClassObject> CurveClassification<O> {
             let Some(target) = edge_curve(geometry, edge)? else {
                 continue;
             };
+            // A later interval classification must respect the same whole-boundary
+            // separation proof as the curve/edge intersection, rather than restoring a
+            // run on an edge that is clear of the other defining surface.
+            if let Some((support, zone)) = self.native_foreign_support() {
+                if crate::curve::contact::spline_outside_surface(
+                    k,
+                    target,
+                    object_zone_tol_3d(k, geometry, Some(edge))?,
+                    support,
+                    zone.max(src_zone_tol_3d_of(k, Some(&*self))),
+                )? {
+                    continue;
+                }
+            }
             let Some(unclassified) = self.ends_on_edge(k, geometry, (edge, target), index, &ivl)?
             else {
                 continue;

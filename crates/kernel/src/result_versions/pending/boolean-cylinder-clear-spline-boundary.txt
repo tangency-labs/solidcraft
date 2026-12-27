@@ -1,0 +1,1 @@
+boolean: a spline boundary proved clear of an intersection's cylinder keeps the strip between them (#39486)
