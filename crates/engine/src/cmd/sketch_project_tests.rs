@@ -10747,7 +10747,8 @@ fn an_edit_names_the_pieces_that_the_changed_model_released() {
     let (first, second) = (drag(52.0), drag(54.0));
     assert_eq!(first["sketch"]["released"], json!([piece]), "{first}");
     assert!(second["sketch"].get("released").is_none(), "said once: {second}");
-    run(&mut s, "sketch.drag_end", json!({}));
+    let end = run(&mut s, "sketch.drag_end", json!({}));
+    assert!(end["sketch"].get("released").is_none(), "said once: {end}");
     while s.undo.len() > undo {
         run(&mut s, "edit.undo", json!({}));
     }
@@ -11370,7 +11371,11 @@ fn a_piece_stays_on_its_part_when_a_plane_is_flipped() {
 }
 
 /// A piece of a frozen projection stays where it is when the source is reversed, and when the
-/// projection is resumed, with a point more on the source or not.
+/// projection is resumed. With a point more on the source, at (0.035, 17.097) on the curve, the spline
+/// through the four points is a little lower: at the same share of the length, 0.3988, the piece starts
+/// at (-9.887, 18.468) then, and still ends at (30, 0). Its parameter runs at another speed, so its
+/// places are the new ones, (1.699, 16.639), (12.052, 12.361) and (21.302, 6.561) at each quarter. On
+/// the wrong part it would run from (4.844, 15.601) to (-30, 0).
 #[test]
 fn a_piece_of_a_frozen_projection_stays_when_it_is_resumed_after_a_reversal() {
     for refined in [false, true] {
@@ -11387,19 +11392,24 @@ fn a_piece_of_a_frozen_projection_stays_when_it_is_resumed_after_a_reversal() {
         run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
         run(&mut s, "sketch.finish", json!({}));
         let before = along_piece(&evaluated(&s, target), &piece);
-        let near = |s: &Session, within: f64, step: &str| {
+        let near = |s: &Session, want: &[cad_values::Vec2], within: f64, step: &str| {
             assert_eq!(said(s), Vec::<String>::new(), "{refined}, {step}");
-            let miss = along_piece(&evaluated(s, target), &piece).iter().zip(&before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
-            assert!(miss < within, "{refined}, {step}: {miss} off");
+            let along = along_piece(&evaluated(s, target), &piece);
+            let miss = along.iter().step_by(32 / (want.len() - 1)).zip(want).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+            assert!(miss < within, "{refined}, {step}: {miss} off, {along:?}");
         };
         edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
         if refined {
             edit_spline(&mut s, "Station", "sketch.spline.insert_point", json!({"at": [0, 17]}));
         }
-        near(&s, 1e-9, "reversed");
+        near(&s, &before, 1e-9, "reversed");
         run(&mut s, "sketch.resume_link", json!({"sketch": target, "links": ["j1"]}));
-        // The point more, near the curve, changes the shape and the length a little.
-        near(&s, if refined { 1.0 } else { 1e-5 }, "resumed");
+        if refined {
+            let now = [[-9.887, 18.468], [1.699, 16.639], [12.052, 12.361], [21.302, 6.561], [30.0, 0.0]];
+            near(&s, &now.map(|[x, y]| cad_values::Vec2::new(x, y)), 0.002, "resumed");
+        } else {
+            near(&s, &before, 1e-5, "resumed");
+        }
     }
 }
 
