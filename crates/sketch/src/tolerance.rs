@@ -124,13 +124,20 @@ impl DimensionTolerance {
 }
 
 impl DimensionTolerance {
-    /// What follows a dimension's value on screen: ` ±0.05`, ` +0.1/-0.05`, ` +0.1/+0.05`, ` H7`, or limits as
+    /// What follows a dimension's value on screen: ` ±0.05`, ` +0.1/−0.05`, ` +0.1/+0.05`, ` H7`, or limits as
     /// ` (20.1/19.9)`. `shown` turns an internal value into the shown unit (mm to the design's unit,
-    /// radians to degrees). Numbers keep at most four decimals.
+    /// radians to degrees). Numbers keep at most four decimals, and a negative one has a minus sign
+    /// (U+2212), as on a drawing: the text is to be read, never parsed or saved.
     pub fn suffix(&self, shown: impl Fn(f64) -> f64) -> String {
         let n = |v: f64| {
             let r = (shown(v) * 1e4).round() / 1e4;
-            if r == 0.0 { "0".to_owned() } else { format!("{r}") }
+            if r == 0.0 {
+                "0".to_owned()
+            } else if r < 0.0 {
+                format!("−{}", -r)
+            } else {
+                format!("{r}")
+            }
         };
         match self {
             DimensionTolerance::PlusMinus { plus, minus } if plus == minus => format!(" ±{}", n(*plus)),
@@ -139,7 +146,7 @@ impl DimensionTolerance {
             DimensionTolerance::PlusMinus { plus, minus } => {
                 let signed = |v: f64| match n(v.abs()) {
                     zero if zero == "0" => zero,
-                    m if v < 0.0 => format!("-{m}"),
+                    m if v < 0.0 => format!("−{m}"),
                     m => format!("+{m}"),
                 };
                 format!(" {}/{}", signed(*plus), signed(-*minus))

@@ -5706,6 +5706,43 @@ mod tests {
         assert!(si.start_points().is_empty());
     }
 
+    /// A step that still lies on a side of the domain and crosses it ends the trace, also where the
+    /// trace starts along the side and bends in from it (tangency-labs/solidcraft#36044, open again
+    /// with #40985 taken out).
+    #[test]
+    fn a_step_on_a_side_that_crosses_it_is_done() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        // `u` and its derivative at the first point of the trace and at the step's end
+        let done = |from: (f64, f64), to: (f64, f64)| {
+            let mut si = intersector(k, &a, &b);
+            let point = |si: &_, (u, du): (f64, f64), at: f64| {
+                let mut p = crossing(si, u, at);
+                p.uv_pos_mut(SrfIndex::First).x = u;
+                p.uv_deriv_mut(SrfIndex::First).x = du;
+                p.uv_pos_mut(SrfIndex::Second).x = 0.5;
+                p
+            };
+            let first = point(&si, from, 0.25);
+            let first = si.alloc_point(first);
+            si.add_point_to_curve(first).expect("curve");
+            let next = point(&si, to, 0.2501);
+            let next = si.alloc_point(next);
+            si.test_point(k, next).expect("test")
+        };
+        // along the side, then in, with the point still on it
+        assert_eq!(done((0.0, 0.0), (0.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (1.0, -1.0)), Some(true));
+        // the tangent pointed in already
+        assert_eq!(done((0.0, 1.0), (0.0, 1.0)), Some(true));
+        // moved off the side, within the tolerance of it
+        assert_eq!(done((0.0, 0.0), (1.0e-10, 1.0)), Some(true));
+        // out over the side, from the inside to it, and over a seam
+        assert_eq!(done((0.0, 0.0), (0.0, -1.0)), Some(true));
+        assert_eq!(done((0.5, 1.0), (1.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (0.0, 1.0)), Some(true));
+    }
+
     #[test]
     fn update_rejects_alias() {
         let k = &Kernel::default();

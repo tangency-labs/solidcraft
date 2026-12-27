@@ -2282,6 +2282,9 @@ pub enum LazyBrep<'a> {
     /// a copy; the query that would make one returns
     /// [`SolidError::PreparationRequired`] instead.
     Prepared(&'a Brep),
+    /// The caller's B-rep, lent copy on write: its first edit takes the snapshot that
+    /// [`Brep::with_rollback_on_write`] puts back.
+    Edit(BrepEdit<'a>),
 }
 
 impl<'a> From<&'a mut Brep> for LazyBrep<'a> {
@@ -2304,6 +2307,7 @@ impl LazyBrep<'_> {
             Self::Own(b) => b,
             Self::Shared { source, copy } => copy.as_deref().unwrap_or(source),
             Self::Prepared(b) => b,
+            Self::Edit(b) => b,
         }
     }
 
@@ -2313,7 +2317,8 @@ impl LazyBrep<'_> {
     /// # Errors
     ///
     /// Those of [`Brep::clone_standing_for_self`], at the first edit of a shared B-rep;
-    /// [`SolidError::PreparationRequired`] for a [`LazyBrep::Prepared`] one.
+    /// [`SolidError::PreparationRequired`] for a [`LazyBrep::Prepared`] one; those of
+    /// [`BrepEdit::edit`] for a [`LazyBrep::Edit`] one.
     pub fn get_mut(&mut self) -> Result<&mut Brep> {
         match self {
             Self::Own(b) => Ok(b),
@@ -2324,6 +2329,7 @@ impl LazyBrep<'_> {
             Self::Prepared(_) => Err(SolidError::PreparationRequired {
                 operation: OP_TIGHT_BOX,
             }),
+            Self::Edit(b) => b.edit(),
         }
     }
 }
