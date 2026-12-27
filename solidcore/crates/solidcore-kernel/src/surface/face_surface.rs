@@ -54,7 +54,8 @@ pub struct FaceSurface {
     /// whose trims the kernel builds from the edges.
     pub trims: bool,
     /// The kernel's (u, v) of the record's, `[su u, sv v]`: a plane's parameters run along its
-    /// axes made unit, so they are the record's times the axes' lengths; `[1, 1]` elsewhere.
+    /// axes made unit, so they are the record's times the axes' lengths; `[1, 1]` elsewhere, a
+    /// plane with skew axes (read as its spline) included.
     pub scale: [f64; 2],
 }
 
@@ -224,34 +225,6 @@ pub fn on_smooth_piece(
     })
 }
 
-/// A record spline `label` kept to the piece of it between the knots nearest a face on either
-/// side across which it is not tangent continuous, as [`on_smooth_piece`] keeps a face's
-/// surface, as the record's spline again ([`spline_record`]): `None` where it is kept as it is
-/// (no crease beside the face, a crease inside it, not a spline). `domain` is the face's box,
-/// within the spline's knots; `within` the box the face's loops lie in (the hull of its pcurves'
-/// control points). For a reader writing a face's record, so that every consumer of the record
-/// reads the piece.
-///
-/// # Errors
-///
-/// Those of [`from_parameters`] and [`on_smooth_piece`].
-pub fn spline_on_smooth_piece(
-    k: &Kernel,
-    label: &Record,
-    domain: [[f64; 2]; 2],
-    within: [[f64; 2]; 2],
-) -> Result<Option<Record>> {
-    if !matches!(label, Record::Spline { .. } | Record::RationalSpline { .. }) {
-        return Ok(None);
-    }
-    let (net, _) = spline(k, label, domain)?;
-    let whole = Surface::from(net.copy());
-    let Some(piece) = smooth_piece(k, &whole, within)? else {
-        return Ok(None);
-    };
-    spline_record(&net.copy_sub_patch(&piece)?).map(Some)
-}
-
 /// The box of the piece of B-spline `surface` between the knots nearest the box `within` on
 /// either side across which the surface is below tangent continuity
 /// ([`Surface::calculate_continuities`]), a crease within `100 SM_EFF_ZERO (1 + |t|)` of
@@ -413,9 +386,12 @@ pub fn spline_piece(
     spline_record(&net.copy_sub_patch(&Extent2d::from_bounds(u0, v0, u1, v1))?).map(Some)
 }
 
-/// A plane label's surface ([`from_parameters`]), its record pcurves its trims scaled by its
-/// axes' scales ([`axis_scale`](crate::surface::from_parameters::axis_scale)): the axes `du`, `dv`, or `u_point - origin`, `v_point - origin` for a plane
-/// through three points.
+/// A plane label's surface ([`from_parameters`]), its record pcurves its trims. The kernel's
+/// plane runs along its axes made unit, so they are scaled by the axes' scales
+/// ([`axis_scale`](crate::surface::from_parameters::axis_scale)): of `du`, `dv`, or of
+/// `u_point - origin`, `v_point - origin` for a plane through three points. A plane whose axes
+/// are skew (a sheared part's) is its bilinear spline at the record's own parameters, and its
+/// pcurves stay as they are.
 fn plane(
     k: &Kernel,
     label: &Record,
@@ -431,11 +407,15 @@ fn plane(
             Point3::new(a[0], a[1], a[2]) - Point3::new(o[0], o[1], o[2]),
         )
     };
+    let scale = match surface.kind() {
+        SurfaceKind::Plane(_) => [length(du), length(dv)],
+        _ => [1.0, 1.0],
+    };
     Ok(FaceSurface {
         surface,
         uv_domain,
         trims: true,
-        scale: [length(du), length(dv)],
+        scale,
     })
 }
 
