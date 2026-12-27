@@ -3,6 +3,7 @@
 //! flat loop of the sketch the loft runs through the curves where they are, with a smooth face over
 //! the loop at an end. No field is new and nothing is rewritten: a design saved before with such ids
 //! (a flat loop bent afterwards) held a loft that failed, and builds it now, unless closed curves
-//! lie inside the loop (a hole while it was flat), which keep it refused. The last release opens
-//! a design with this change with a warning about the newer format, says of such a loft that its
-//! sketch "has no flat 3D loop through the curves … any more", and keeps the section when saving.
+//! lie inside the loop (a hole while it was flat), at any height, which keep it refused. The last
+//! release opens a design with this change with a warning about the newer format, says of such a
+//! loft that its sketch "has no flat 3D loop through the curves … any more", and keeps the section
+//! when saving.

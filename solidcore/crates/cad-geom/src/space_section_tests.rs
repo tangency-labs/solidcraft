@@ -1565,7 +1565,7 @@ fn the_loops_inside_a_bent_outline_are_told_from_what_else_a_sketch_holds() {
         vec![o, o + v(0.0, 1.0, 0.0)],
         vec![o, o + v(-1.0, 0.0, 0.0)],
     ];
-    let want = vec![vec![0, 3], vec![1, 4, 8]];
+    let want = vec![0, 1, 3, 4, 7, 8];
     for up in [[2.0, -2.0, 2.0, -2.0], [0.0, 0.0, 0.5, 0.0]] {
         let outline = square(10.0, 0.0, up);
         assert_eq!(loops_inside(&outline, &curves, 1e-3), want, "{up:?}");
@@ -1591,18 +1591,18 @@ fn the_loops_inside_a_bent_outline_are_told_from_what_else_a_sketch_holds() {
     for turn in 0..3 {
         let mut curves = triangle.to_vec();
         curves.rotate_left(turn);
-        assert_eq!(closed(curves.clone()), [[0, 1, 2]], "{turn}");
+        assert_eq!(closed(curves.clone()), [0, 1, 2], "{turn}");
         curves.push(vec![a, far]);
         curves.push(vec![far, v(-20.0, 0.0, 0.0)]);
-        assert_eq!(closed(curves.clone()), [[0, 1, 2]], "{turn}: tail last");
+        assert_eq!(closed(curves.clone()), [0, 1, 2], "{turn}: tail last");
         curves.rotate_right(2);
-        assert_eq!(closed(curves), [[2, 3, 4]], "{turn}: tail first");
+        assert_eq!(closed(curves), [2, 3, 4], "{turn}: tail first");
     }
-    assert_eq!(closed(vec![ring.clone()]), [[0]]);
-    assert_eq!(closed(vec![vec![v(0.0, 0.0, 0.0), on_ring], ring]), [[1]]);
+    assert_eq!(closed(vec![ring.clone()]), [0]);
+    assert_eq!(closed(vec![vec![v(0.0, 0.0, 0.0), on_ring], ring]), [1]);
     let d = v(8.0, 8.0, 0.0);
     let beside = [vec![b, d], vec![d, c]];
-    assert_eq!(closed([&triangle[..], &beside].concat()), [[0, 1, 2, 3, 4]]);
+    assert_eq!(closed([&triangle[..], &beside].concat()), [0, 1, 2, 3, 4]);
     let corner = [
         vec![a, far],
         vec![far, v(5.0, 3.0, 0.0)],
@@ -1610,6 +1610,67 @@ fn the_loops_inside_a_bent_outline_are_told_from_what_else_a_sketch_holds() {
     ];
     assert_eq!(
         closed([&triangle[..], &corner].concat()),
-        [[0, 1, 2, 3, 4, 5]]
+        [0, 1, 2, 3, 4, 5]
     );
+
+    // A line from the triangle to another one outside, and a loop outside along one of its sides.
+    let out = [v(15.0, 5.0, 0.0), v(20.0, 5.0, 0.0), v(15.0, 9.0, 0.0)];
+    let bridged = [
+        vec![b, out[0]],
+        vec![out[0], out[1]],
+        vec![out[1], out[2]],
+        vec![out[2], out[0]],
+    ];
+    let along = [vec![b, out[1]], vec![out[1], c]];
+    for beside in [&bridged[..], &along] {
+        let mut curves = [&triangle[..], beside].concat();
+        assert_eq!(closed(curves.clone()), [0, 1, 2]);
+        curves.rotate_right(beside.len());
+        let first = beside.len();
+        assert_eq!(closed(curves), [first, first + 1, first + 2]);
+    }
+}
+
+/// A 20 × 20 loop with one corner 2 higher, 40 over (or under) flat rings that lie within the
+/// upright walls through it: they are inside. The loop's mean plane leans by 2/40 along x and
+/// along y, so square to it the loop is seen 2 to the side of the rings: the 18 × 18 one sticks out
+/// there, and is found square to its own plane. A copy of the loop as far away, the 20 × 20 square
+/// over the flat loop, and one 22 wide are other outlines, not holes.
+#[test]
+fn a_loop_moved_off_its_holes_still_has_them_inside() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let square = |s: f64, z: f64, lift: f64| -> Vec<Vec3> {
+        let corners = [(-s, -s, 0.0), (s, -s, 0.0), (s, s, lift), (-s, s, 0.0)];
+        corners.map(|(x, y, up)| v(x, y, z + up)).to_vec()
+    };
+    let sides = |p: &[Vec3]| -> Vec<Vec<Vec3>> {
+        let next = p.iter().cycle().skip(1);
+        p.iter().zip(next).map(|(a, b)| vec![*a, *b]).collect()
+    };
+    for far in [40.0, -40.0] {
+        let bent = square(10.0, far, 2.0);
+        for half in [3.0, 9.0] {
+            let ring = square(half, 0.0, 0.0);
+            assert_eq!(
+                loops_inside(&bent, &sides(&ring), 1e-3),
+                [0, 1, 2, 3],
+                "{half} wide, {far} off"
+            );
+            let mut whole = ring.clone();
+            whole.extend(ring.first().copied());
+            assert_eq!(
+                loops_inside(&bent, &[whole], 1e-3),
+                [0],
+                "{half}, one curve"
+            );
+        }
+        let copy = sides(&square(10.0, 0.0, 2.0));
+        assert!(loops_inside(&bent, &copy, 1e-3).is_empty(), "{far}: a copy");
+        let flat = square(10.0, far, 0.0);
+        for other in [10.0, 11.0] {
+            let other = sides(&square(other, 0.0, 0.0));
+            assert!(loops_inside(&flat, &other, 1e-3).is_empty(), "{far}");
+            assert!(loops_inside(&bent, &other, 1e-3).is_empty(), "{far}: bent");
+        }
+    }
 }

@@ -413,7 +413,13 @@ fn a_solid_loft_through_a_bent_loop_says_what_it_does_not_take() {
 /// A 3D sketch of a 20 × 20 square at height `z` with one corner `rise` higher (an expression), and
 /// a circle of radius 5 at its middle when `holed`.
 fn raised_square(s: &mut Session, name: &str, z: f64, rise: &str, holed: bool) {
-    let c = [json!([-10, -10, z]), json!([10, -10, z]), json!([10, 10, format!("{z} mm + {rise}")]), json!([-10, 10, z])];
+    lifted_square(s, name, z, "0 mm", rise, holed);
+}
+
+/// [`raised_square`] with the square, not its circle, another `lift` higher (an expression).
+fn lifted_square(s: &mut Session, name: &str, z: f64, lift: &str, rise: &str, holed: bool) {
+    let (low, high) = (format!("{z} mm + {lift}"), format!("{z} mm + {lift} + {rise}"));
+    let c = [json!([-10, -10, low]), json!([10, -10, low]), json!([10, 10, high]), json!([-10, 10, low])];
     run(s, "sketch.create3d", json!({ "name": name }));
     for k in 0..4 {
         run(s, "sketch.line3d", json!({ "points": [c[k], c[(k + 1) % 4]] }));
@@ -506,6 +512,42 @@ fn a_loft_is_refused_when_an_edit_bends_a_loop_with_a_hole() {
     run(&mut s, "parameters.change", json!({ "name": "b", "expression": "0 mm" }));
     near_to(body_volume(&mut s, "B"), holed, 1e-6, "flat again");
     assert_eq!(last_says(&s), (None, None));
+}
+
+/// The same loft, where the parameter also lifts both outlines off their circles, by five times what
+/// it bends them: 10 or 200 over circles that stay where they were (or under them), past the heights
+/// the bent outlines take up. The section saves only the outline's curves, so nothing says that there
+/// was a hole but the circle within the outline: the loft is refused, never made as a solid of
+/// 400 · 30 without its hole. Undo brings the holed one back, and a design saved and opened again is
+/// refused too.
+#[test]
+fn a_loft_is_refused_when_an_edit_lifts_its_bent_loops_off_their_holes() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({ "name": "b", "expression": "0 mm" }));
+    let mut sections = Vec::new();
+    for (name, z) in [("Lo", 0.0), ("Hi", 30.0)] {
+        lifted_square(&mut s, name, z, "5 * b", "b", true);
+        sections.push(json!({ "sketch": name, "curves": ["w1", "w2", "w3", "w4"] }));
+    }
+    run(&mut s, "solid.loft", json!({ "sections": sections, "operation": "new", "body_name": "B" }));
+    let holed = 30.0 * (400.0 - 25.0 * std::f64::consts::PI);
+    near_to(body_volume(&mut s, "B"), holed, 1e-6, "flat, with the hole");
+
+    let refused = |s: &Session, when: &str| {
+        let error = last_says(s).0.unwrap_or_default();
+        assert!(error.contains("loft section 1 is a loop of `Lo` that is not flat with closed curves inside it (`w5`, `w6`)"), "{when}: {error}");
+        assert!(s.model.state().body("B").is_none(), "{when}: a solid without the hole");
+    };
+    for b in ["2 mm", "-2 mm", "40 mm"] {
+        run(&mut s, "parameters.change", json!({ "name": "b", "expression": b }));
+        refused(&s, b);
+        refused(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), &format!("{b}, reopened"));
+        run(&mut s, "edit.undo", json!({}));
+        near_to(body_volume(&mut s, "B"), holed, 1e-6, "undone");
+        assert_eq!(last_says(&s), (None, None), "{b}, undone");
+    }
+    run(&mut s, "edit.redo", json!({}));
+    refused(&s, "done again");
 }
 
 /// A sketch with a square of 3D lines that is not flat and, in its own plane, a circle inside the

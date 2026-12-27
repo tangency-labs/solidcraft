@@ -135,10 +135,13 @@ fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<Body> {
 /// distance from the loop at sample points, and the kernel's check of a body measures an edge at
 /// sample points too; this bound is enclosed, so it holds between them
 /// ([`solidcraft_smlib::Brep::curve_face_gap_bound`]). A plane is made only for a loop that is
-/// certainly flat.
+/// certainly flat. A stop is heeded between two edges.
 pub(crate) fn holds_its_edges(record: &Brep, faces: &solidcraft_smlib::Brep) -> Result<bool> {
     let fail = |e| crate::smlib_error("the gap between a loft's end and its edges", e);
     for edge in &record.edges {
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped("loft: cancelled".into()));
+        }
         let curved = |f: u32| !matches!(record.faces.get(f as usize).map(|f| &f.surface), Some(Surface::Plane { .. }));
         let beside: Vec<usize> = edge.uses.iter().filter(|u| curved(u.face)).map(|u| u.face as usize).collect();
         if beside.is_empty() {

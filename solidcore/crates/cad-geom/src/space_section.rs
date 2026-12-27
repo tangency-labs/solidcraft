@@ -5,10 +5,13 @@
 //! span under a part of its projection the matching cut ([`span_part`]). The pairing is decided
 //! on the projection; the loft's geometry is the spans' own, split where the pairing cut them.
 
+use std::collections::BTreeSet;
+
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier, split};
 use crate::path::{PathSpan, rotate_about};
+use crate::polyline::point_segment_distance;
 use crate::profile::{Seg2Geom as _, bezier};
 use crate::ring::Ring;
 use crate::sketch::{plane_new, plane_normal, plane_to_world};
@@ -511,44 +514,129 @@ pub fn points_on_one_line(points: &[Vec3]) -> bool {
 }
 
 /// Which of `curves` close round something inside the closed loop `outline`, as holes in it would:
-/// each a closed loop, or several that share a corner, as its curves' places in `curves`; every
-/// curve and the outline by points along it, in order. Two ends within `join` meet. A curve with an
-/// end that meets no other, a tail on a loop or a line across the outline, closes nothing and is
-/// left out, whatever order the curves come in. `outline` need not be flat: a loop is inside when
-/// all its points are, seen square to the outline's vector area, and its heights there come within
-/// the outline's own range of heights of it (a loop far over the outline is another outline, not a
-/// hole).
+/// their places in `curves`, in order. Every curve and the outline are given by points along them.
+/// Two ends within `join` meet. A curve with an end that meets no other, a tail on a loop or a line
+/// across the outline, closes nothing and is left out, whatever order the curves come in.
+///
+/// `outline` need not be flat, nor near the curves: only where they lie as seen in a direction
+/// counts, however far over or under it they are. A hole of a flat loop stays where it is when an
+/// edit moves or bends the loop alone. Two directions are looked in: square to the outline's vector
+/// area, and square to each plane that two of the curves that meet lie in. In the second a flat
+/// ring left behind by an outline moved square to it is inside for as long as it was a hole, also
+/// where the outline leans so far that the ring sticks out of it in the first.
+///
+/// Curves that lie wholly on the outline, as seen, are another such outline and no hole. Only the
+/// curves wholly inside are followed round, so what joins a loop inside to one outside does not
+/// hide it.
 #[must_use]
-pub fn loops_inside(outline: &[Vec3], curves: &[Vec<Vec3>], join: f64) -> Vec<Vec<usize>> {
+pub fn loops_inside(outline: &[Vec3], curves: &[Vec<Vec3>], join: f64) -> Vec<usize> {
     let ring: Ring<Vec3> = outline.iter().copied().collect();
-    let (Some(normal), Some(&origin)) = (ring.area_vector().normalized(), outline.first()) else {
+    let Some(normal) = ring.area_vector().normalized() else {
         return Vec::new();
     };
+    let all: Vec<usize> = (0..curves.len()).collect();
+    let mut out: BTreeSet<usize> = seen_inside(outline, normal, curves, &all, join).collect();
+    for group in closed_groups(curves, &all, join) {
+        for normal in planes_of(curves, &group, join) {
+            out.extend(seen_inside(outline, normal, curves, &group, join));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Those of the curves `of` that close round something inside `outline`, all seen along `normal`
+/// ([`loops_inside`]).
+fn seen_inside(
+    outline: &[Vec3],
+    normal: Vec3,
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    join: f64,
+) -> impl Iterator<Item = usize> {
+    let origin = outline.first().copied().unwrap_or(Vec3::ZERO);
     let x = normal.any_perp();
     let y = normal.cross(x);
     let flat = |p: &Vec3| Vec2::new((*p - origin).dot(x), (*p - origin).dot(y));
-    let height = |p: &Vec3| (*p - origin).dot(normal);
     let around: Ring<Vec2> = outline.iter().map(flat).collect();
-    let (low, high) = outline
-        .iter()
-        .map(height)
-        .fold((0.0, 0.0), |(l, h): (f64, f64), z| (l.min(z), h.max(z)));
-    let margin = high - low + join;
-    let mut out = closed_groups(curves, join);
-    out.retain(|of| {
-        let points = || of.iter().filter_map(|k| curves.get(*k)).flatten();
-        points().all(|p| around.contains(flat(p)))
-            && points().any(|p| height(p) >= low - margin && height(p) <= high + margin)
-    });
+    let on = |p: Vec2| {
+        around
+            .edges()
+            .any(|(a, b)| point_segment_distance(p, *a, *b) <= join)
+    };
+    let points = |k: &usize| curves.get(*k).into_iter().flatten().map(flat);
+    let within = |k: &usize| points(k).all(|p| around.contains_nonzero(p) || on(p));
+    let inside: Vec<usize> = of.iter().copied().filter(within).collect();
+    let mut groups = closed_groups(curves, &inside, join);
+    groups.retain(|group| group.iter().flat_map(points).any(|p| !on(p)));
+    groups.into_iter().flatten()
+}
+
+/// The unit normals of the planes in which two of the curves `of` that meet lie, or one that
+/// closes, each once: every flat loop of them has two neighbours not on one line, or is one curve.
+fn planes_of(curves: &[Vec<Vec3>], of: &[usize], join: f64) -> Vec<Vec3> {
+    let ends = |k: usize| {
+        let c = curves.get(k).map_or(&[][..], Vec::as_slice);
+        [c.first().copied(), c.last().copied()]
+    };
+    let meet = |a: Option<Vec3>, b: Option<Vec3>| a.zip(b).is_some_and(|(a, b)| a.dist(b) <= join);
+    let mut out: Vec<Vec3> = Vec::new();
+    for (i, &k) in of.iter().enumerate() {
+        for &l in of.get(i..).unwrap_or_default() {
+            let ([a, b], [c, d]) = (ends(k), ends(l));
+            let joined = if k == l {
+                meet(a, b)
+            } else {
+                meet(a, c) || meet(a, d) || meet(b, c) || meet(b, d)
+            };
+            if !joined {
+                continue;
+            }
+            let points = move || {
+                [k, l]
+                    .into_iter()
+                    .filter_map(move |k| curves.get(k))
+                    .flatten()
+            };
+            if let Some(n) = plane_through(points, join)
+                && out.iter().all(|m| m.cross(n).len() > PARALLEL)
+            {
+                out.push(n);
+            }
+        }
+    }
     out
 }
 
-/// The curves among `curves` that close round something ([`loops_inside`]), those that meet one
-/// another together, each group and the groups in the order of `curves`.
-fn closed_groups(curves: &[Vec<Vec3>], join: f64) -> Vec<Vec<usize>> {
+/// The unit normal of the plane through the first of `points`, the one farthest from it and the
+/// one farthest from the line through those two: theirs, where they lie in one. `None` where they
+/// all lie within `join` of a line.
+fn plane_through<'a, I: Iterator<Item = &'a Vec3>>(
+    points: impl Fn() -> I,
+    join: f64,
+) -> Option<Vec3> {
+    let a = *points().next()?;
+    let far = |of: &dyn Fn(Vec3) -> f64| {
+        points()
+            .copied()
+            .map(|p| (of(p), p))
+            .max_by(|(d, _), (e, _)| d.total_cmp(e))
+    };
+    let (_, b) = far(&|p| p.dist(a))?;
+    let along = (b - a).normalized()?;
+    let (off, c) = far(&|p| along.cross(p - a).len())?;
+    if off <= join {
+        return None;
+    }
+    along.cross(c - a).normalized()
+}
+
+/// The curves `of` among `curves` that close round something ([`loops_inside`]), those that meet
+/// one another together, each group and the groups in the order of `of`.
+fn closed_groups(curves: &[Vec<Vec3>], of: &[usize], join: f64) -> Vec<Vec<usize>> {
     // Both ends of each curve, in turn: end e is of curve e / 2, and its other end is e ^ 1.
-    let ends: Vec<Option<Vec3>> = curves
+    let ends: Vec<Option<Vec3>> = of
         .iter()
+        .map(|k| curves.get(*k).map_or(&[][..], Vec::as_slice))
         .flat_map(|c| {
             let whole = c.len() > 1 && c.iter().all(|p| p.is_finite());
             [c.first(), c.last()].map(|p| p.copied().filter(|_| whole))
@@ -566,7 +654,7 @@ fn closed_groups(curves: &[Vec<Vec3>], join: f64) -> Vec<Vec<usize>> {
     // A curve with a loose end closes nothing, nor does what only it held: taken off until every
     // end left meets another one (its curve's own other end, for a closed curve).
     let mut held: Vec<usize> = meets.iter().map(Vec::len).collect();
-    let mut left = vec![true; curves.len()];
+    let mut left = vec![true; of.len()];
     let mut loose: Vec<usize> = (0..ends.len())
         .filter(|e| held.get(*e) == Some(&0))
         .collect();
@@ -585,7 +673,7 @@ fn closed_groups(curves: &[Vec<Vec3>], join: f64) -> Vec<Vec<usize>> {
         }
     }
     let mut out = Vec::new();
-    for first in 0..curves.len() {
+    for first in 0..of.len() {
         let mut group = Vec::new();
         let mut next = vec![first];
         while let Some(k) = next.pop() {
@@ -605,7 +693,7 @@ fn closed_groups(curves: &[Vec<Vec3>], join: f64) -> Vec<Vec<usize>> {
         }
         if !group.is_empty() {
             group.sort_unstable();
-            out.push(group);
+            out.push(group.iter().filter_map(|k| of.get(*k)).copied().collect());
         }
     }
     out

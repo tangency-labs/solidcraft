@@ -97,11 +97,12 @@ pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sectio
         } else if bent(raw, sec) {
             let ss = path_in_frame(doc, raw, f.component)?;
             let (path, ids) = loop_path(&ss, sec)?;
-            // A flat loop has its holes, so an edit that bends its outline would lose them.
+            // A flat loop has its holes, so an edit that bends its outline would lose them. The
+            // section keeps only the outline's curves, so any loop within it may have been one.
             let holes = holes_within(&ss, &path, sec, sections)?;
             if !holes.is_empty() {
                 return Err(DocError::Invalid(format!(
-                    "not supported yet: loft section {} is a loop of `{}` that is not flat with closed curves inside it ({}), which would be its hole: make the loop flat, or move those curves to a sketch of their own and cut the hole with a loft through them",
+                    "not supported yet: loft section {} is a loop of `{}` that is not flat with closed curves inside it ({}), over, under or level with it, which would be its hole: make the loop flat, with them in its plane, or move those curves to a sketch of their own and cut the hole with a loft through them",
                     i + 1,
                     ss.name,
                     holes.join(", ")
@@ -138,8 +139,10 @@ pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sectio
 }
 
 /// The curves of `ss` that close round something inside `outline`, the path of the loft section `sec`
-/// whose loop is not flat: a flat loop has them as its holes. The curves of the loft's own
-/// `sections` are none of them: the loops', and the profiles' it takes from the same sketch.
+/// whose loop is not flat: a flat loop has them as its holes. However far over or under it they
+/// are: nothing saved says that a loop had holes, and an edit can move it off them as it bends it.
+/// The curves of the loft's own `sections` are none of them: the loops', and the profiles' it takes
+/// from the same sketch.
 ///
 /// # Errors
 /// A profile the sketch no longer has.
@@ -163,7 +166,7 @@ fn holes_within(ss: &SolvedSketch, outline: &kernel::PointPath, sec: &LoftSectio
     });
     let (ids, points): (Vec<&str>, Vec<Vec<Vec3>>) = drawn.chain(planar).map(|(id, piece)| (id, kernel::piece_points(&piece))).unzip();
     let inside = cad_geom::space_section::loops_inside(&kernel::point_path_points(outline), &points, kernel::PATH_JOIN);
-    Ok(inside.iter().flatten().filter_map(|k| ids.get(*k)).map(|id| format!("`{id}`")).collect())
+    Ok(inside.iter().filter_map(|k| ids.get(*k)).map(|id| format!("`{id}`")).collect())
 }
 
 /// The closed path along the curves `sec.loop_3d` of the 3D sketch `ss` (already in the loft's
