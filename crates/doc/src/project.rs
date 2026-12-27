@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{
-    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, WireCurve,
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, Wire, WireCurve,
 };
 
 use crate::eval::ModelState;
@@ -4113,6 +4113,82 @@ pub fn face_link_edges(
     Ok(out)
 }
 
+/// Which 3D curve of `solved` the curve `id` is. `stored` is the sketch as the design holds it: a
+/// piece of an offset curve there that is gone from `solved`, because the offset is now made in
+/// fewer pieces, is the curve nearest to it ([`curve_nearest_to`]). An offset curve on a curved
+/// face used to come in many pieces (#42015).
+pub(crate) fn wire_now(solved: &Sketch, stored: Option<&Sketch>, id: &str) -> Option<usize> {
+    solved.wire_index(id).or_else(|| {
+        let stored = stored?;
+        let piece = stored.wires.get(stored.wire_index(id)?)?;
+        let link = piece.link.as_deref()?;
+        if !is_offset_curve(solved, link) {
+            return None;
+        }
+        let made = solved.link_wires(link);
+        let curves: Vec<&Wire> = made.iter().filter_map(|i| solved.wires.get(*i)).collect();
+        made.get(curve_nearest_to(piece, &curves)?).copied()
+    })
+}
+
+fn is_offset_curve(sk: &Sketch, link: &str) -> bool {
+    sk.link(link).is_some_and(|l| matches!(l.source, LinkSource::FaceOffset { .. }))
+}
+
+/// Which of `curves` passes nearest to the middle of `piece`, measured on the exact curves. `None`
+/// for a curve known only as points.
+fn curve_nearest_to(piece: &Wire, curves: &[&Wire]) -> Option<usize> {
+    let exact = |w: &Wire| crate::eval::wire_path(w).ok().flatten().filter(|path| !path.is_empty());
+    let path = exact(piece)?;
+    let (middle, _) = path.get(path.len() / 2)?.along(0.5)?;
+    let mut nearest: Option<(usize, f64)> = None;
+    for (k, curve) in curves.iter().enumerate() {
+        let path = exact(curve)?;
+        let (i, f) = crate::kernel::path_nearest(&path, middle)?;
+        let (at, _) = path.get(i)?.along(f)?;
+        let apart = at.dist(middle);
+        if nearest.is_none_or(|(_, least)| apart < least) {
+            nearest = Some((k, apart));
+        }
+    }
+    nearest.map(|(k, _)| k)
+}
+
+/// Give link `id` of `sk` the 3D curves `r` found. Curves keep their names in order, but an
+/// offset curve now made in fewer pieces names each curve by the first old piece that lies along
+/// it ([`curve_nearest_to`]), so that a name never moves on to a curve elsewhere (#42015).
+pub fn set_link_curves(sk: &mut Sketch, id: &str, r: &Resolved) -> std::result::Result<(), solidcraft_sketch::SketchError> {
+    let old: Vec<Wire> = sk.link_wires(id).iter().filter_map(|i| sk.wires.get(*i).cloned()).collect();
+    sk.set_link_wires(id, &r.wires)?;
+    sk.set_link_wire_curves(id, &r.exact)?;
+    let made = sk.link_wires(id);
+    if made.len() < 2 || made.len() >= old.len() || !is_offset_curve(sk, id) {
+        return Ok(());
+    }
+    let curves: Vec<&Wire> = made.iter().filter_map(|i| sk.wires.get(*i)).collect();
+    let Some(along) = old.iter().map(|piece| curve_nearest_to(piece, &curves)).collect::<Option<Vec<usize>>>() else { return Ok(()) };
+    let names: Vec<Option<String>> =
+        (0..made.len()).map(|k| along.iter().position(|a| *a == k).and_then(|i| old.get(i)).map(|piece| piece.id.clone())).collect();
+    sk.name_link_wires(id, &names)
+}
+
+/// Name in `source` the whole curve in place of an old piece of it ([`wire_now`]), so that a link
+/// made from the piece follows the curve.
+fn follow_whole_wires(doc: &Document, st: &ModelState, source: &mut LinkSource) {
+    match source {
+        LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. } => {
+            let Some(solved) = st.sketch(*sketch).map(|ss| &ss.sketch) else { return };
+            if solved.curve_index(curve).is_none()
+                && let Some(whole) = wire_now(solved, doc.sketch(*sketch).ok(), curve).and_then(|i| solved.wires.get(i))
+            {
+                curve.clone_from(&whole.id);
+            }
+        }
+        LinkSource::FaceOffset { from, .. } => follow_whole_wires(doc, st, from),
+        _ => {}
+    }
+}
+
 /// Carry a resolution's 3D wires, and their exact curves, by the rigid motion `m`. A curve the
 /// motion can't carry (an intersection curve) leaves its wire known by its points alone.
 fn map_wires(r: &mut Resolved, m: &Mat) {
@@ -4192,6 +4268,7 @@ pub(crate) fn refresh_sketch_links_with(
         };
         let st = framed.as_ref();
         let plane = &plane;
+        follow_whole_wires(doc, st, &mut source);
         let mut named_face = None;
         if !l.auto_face
             && let (Some(name), LinkSource::Face { body, at }) = (&l.face_name, &mut source)
@@ -4424,7 +4501,7 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         link.read_planes = unturned_planes(doc, sketch_id);
                     }
-                    if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
+                    if let Err(e) = set_link_curves(sk, &l.id, r) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                     let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);

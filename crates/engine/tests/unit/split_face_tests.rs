@@ -1451,3 +1451,78 @@ fn a_saved_split_along_pieces_of_an_offset_curve_takes_the_whole_curve() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A plate 5 thick with a wavy side and a hole, P, and in the 3D sketch O the offset of that side by
+/// 5, which the hole parts in two curves.
+fn plate_with_a_parted_offset() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SP"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 4], [22, 2], [34, 9]]}));
+    run(&mut s, "sketch.line", json!({"points": [[34, 9], [34, 30], [0, 30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SP", "profiles": "all", "distance": 5, "operation": "new", "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SH"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 8], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SH", "profiles": "all", "distance": 5, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Pin"], "operation": "cut", "keep_tools": false}));
+    run(&mut s, "sketch.create3d", json!({"name": "O"}));
+    let made = run(&mut s, "surface.offset_curve", json!({"face": [2, 2, 5], "body": "P", "distance": 5, "from": {"edge": [10, 4, 5]}}));
+    assert_eq!(made["wires"], json!(["w1", "w2"]), "{made}");
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The same across a hole, where the link makes two curves (#42015). The design was saved with two
+/// pieces on each side of the hole: a pick of a piece is the curve on its side, also where that
+/// curve now comes second and the piece's name did not. Each curve goes on alone in a straight
+/// line, so the areas tell which one was taken.
+#[test]
+fn a_saved_split_along_pieces_across_a_hole_takes_the_curve_on_their_side() {
+    let mut areas = [json!(["w1"]), json!(["w2"]), json!(["w1", "w2"])].map(|wires| {
+        let mut s = plate_with_a_parted_offset();
+        run(&mut s, "solid.split_face", json!({"faces": [[2, 2, 5]], "body": "P", "sketch": "O", "wires": wires}));
+        face_areas(&mut s, "P")
+    });
+    for a in &mut areas {
+        a.sort_by(f64::total_cmp);
+    }
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    let [first, second, both] = &areas;
+    assert!(!same(first, second) && !same(first, both) && !same(second, both), "{areas:?}");
+    let file = std::env::temp_dir().join(format!("solidcraft-split-pieces-hole-{}.json", std::process::id()));
+    for (picked, want) in
+        [(json!(["w1"]), first), (json!(["w2"]), first), (json!(["w3"]), second), (json!(["w4"]), second), (json!(["w1", "w2", "w3", "w4"]), both)]
+    {
+        let mut s = plate_with_a_parted_offset();
+        run(&mut s, "solid.split_face", json!({"faces": [[2, 2, 5]], "body": "P", "sketch": "O", "wires": ["w1"]}));
+        run(&mut s, "file.save", json!({"path": file, "overwrite": true}));
+        let mut design: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for feature in design["features"].as_array_mut().unwrap() {
+            if feature["name"] == "O" {
+                let wires = feature["sketch"]["wires"].as_array_mut().unwrap();
+                let (a, b) = (wires[0].clone(), wires[1].clone());
+                *wires = vec![a.clone(), a, b.clone(), b];
+                for (k, wire) in wires.iter_mut().enumerate() {
+                    wire["id"] = json!(format!("w{}", k + 1));
+                }
+                feature["sketch"]["counters"]["w"] = json!(4);
+            }
+            if feature["type"] == "split_face" {
+                feature["wires"] = picked.clone();
+            }
+        }
+        std::fs::write(&file, design.to_string()).unwrap();
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": file}));
+        // Built again from the sketch, not taken from the saved body.
+        run(&mut s, "timeline.compute_all", json!({}));
+        let mut got = face_areas(&mut s, "P");
+        got.sort_by(f64::total_cmp);
+        assert!(same(&got, want), "{picked}: {got:?}, not {want:?}");
+        let sketch = s.doc.features.iter().find(|f| f.name == "O").unwrap().id;
+        let names: Vec<String> = s.model.state().sketch(sketch).unwrap().sketch.wires.iter().map(|w| w.id.clone()).collect();
+        assert_eq!(names, ["w1", "w3"], "a curve keeps the name of the first piece along it");
+    }
+    let _ = std::fs::remove_file(&file);
+}

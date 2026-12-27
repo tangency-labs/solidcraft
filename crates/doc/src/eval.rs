@@ -3111,25 +3111,13 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
 /// Split Face ([`wire_path`]). A point, and a curve known only as points (projected onto a face,
 /// an iso curve), is refused: its sweep would not be the curve's. `stored` is the sketch as the
-/// design holds it: a curve picked there that is a piece of a link which now makes one whole curve
-/// is that curve, taken once however many of its pieces are picked (an offset curve on a curved
-/// face used to come in pieces, #42015).
+/// design holds it: old pieces of what is now one whole curve are that curve
+/// ([`crate::project::wire_now`]), taken once however many of them are picked.
 fn split_wires(ss: &SolvedSketch, stored: Option<&solidcraft_sketch::Sketch>, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
-    let whole_curve = |id: &str| {
-        let stored = stored?;
-        let link = stored.wires.get(stored.wire_index(id)?)?.link.as_deref()?;
-        match ss.sketch.link_wires(link).as_slice() {
-            [one] => Some(*one),
-            _ => None,
-        }
-    };
     let mut at: Vec<usize> = if ids.is_empty() { (0..ss.sketch.wires.len()).collect() } else { Vec::new() };
     for id in ids {
-        let i = ss
-            .sketch
-            .wire_index(id)
-            .or_else(|| whole_curve(id))
-            .ok_or_else(|| DocError::Unknown(format!("3D curve `{id}` in sketch `{}`", ss.name)))?;
+        let i =
+            crate::project::wire_now(&ss.sketch, stored, id).ok_or_else(|| DocError::Unknown(format!("3D curve `{id}` in sketch `{}`", ss.name)))?;
         if !at.contains(&i) {
             at.push(i);
         }

@@ -551,6 +551,25 @@ impl Sketch {
         Ok(())
     }
 
+    /// Name a link's wires, one name per wire in the order [`Self::set_link_wires`] took them: each
+    /// a name the link had before, or `None` for a new one.
+    pub fn name_link_wires(&mut self, id: &str, names: &[Option<String>]) -> Result<()> {
+        let wires = self.link_wires(id);
+        if wires.len() != names.len() {
+            return Err(SketchError::Invalid(format!("link {id} has {} 3D curves, not {}", wires.len(), names.len())));
+        }
+        for (i, name) in wires.into_iter().zip(names) {
+            let name = match name {
+                Some(name) => name.clone(),
+                None => self.fresh("w")?,
+            };
+            if let Some(w) = self.wires.get_mut(i) {
+                w.id = name;
+            }
+        }
+        Ok(())
+    }
+
     /// Add a curve drawn in a 3D sketch through `fit` (see [`Wire::fit`]).
     pub fn add_drawn_wire(&mut self, fit: &[Vec3]) -> Result<String> {
         self.add_drawn_wire_in(fit, WireSpace::World)
