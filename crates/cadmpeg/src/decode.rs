@@ -134,7 +134,7 @@ pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError
 pub(crate) fn hide_binders(ir: &mut CadIr) {
     let binders: std::collections::HashSet<String> = ir
         .native
-        .namespace("fcstd")
+        .namespace_any("fcstd")
         .and_then(|n| n.arenas().get("objects"))
         .into_iter()
         .flatten()
@@ -162,7 +162,7 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
     use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;
-    if ir.native.namespace("fcstd").is_none() {
+    if ir.native.namespace_any("fcstd").is_none() {
         return;
     }
     // The document: the definition stored as the file, which no occurrence places.
@@ -305,7 +305,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
 /// at `DecodeDepth::Geometry` the check would refuse the whole file for a damaged preview picture.
 /// What could not be read stays among the decode's warnings.
 fn relink_unread_entries(ir: &mut CadIr) {
-    let Some(arenas) = ir.native.namespace("fcstd").map(|n| n.arenas()) else { return };
+    let Some(arenas) = ir.native.namespace_any("fcstd").map(|n| n.arenas()) else { return };
     let Some(document) = arenas.get("document").and_then(|d| d.first()).map(|d| d.id().to_string()) else { return };
     let spans: std::collections::HashSet<&str> = arenas.get("physical_ledger").into_iter().flatten().map(|s| s.id()).collect();
     let unlinked = |links: serde_json::Value| {
@@ -421,7 +421,7 @@ fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
 /// offset and bytes), so the global section's cards are read from there. Empty when they are
 /// not there.
 pub(crate) fn iges_global(ir: &CadIr) -> Vec<u8> {
-    let cards = ir.native.namespace("iges").and_then(|n| n.arenas().get("cards"));
+    let cards = ir.native.namespace_any("iges").and_then(|n| n.arenas().get("cards"));
     // The arena is in the order of the cards' ids, not the file's: each global card is put
     // back at its place in the file (its byte offset).
     let mut lines: Vec<(u64, Vec<u8>)> = Vec::new();

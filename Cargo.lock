@@ -791,12 +791,13 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-creo"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a24b14ba4d85c84714d255d91a626cb050d9237a14d1d0652ca43fb16cb4edd"
+checksum = "8d91890c1648f968faa05696e375e2ceaa0a3f7e30af7fd7841f7e823b46216e"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
+ "encoding_rs",
  "regex",
  "serde",
  "serde_json",
@@ -804,16 +805,15 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-freecad"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d382d245344d1d5d0ce2e16100a43472a49608ad52557e8c729f0e931485ca1"
+checksum = "b1a0d0fd3978f68a456ec2c81af1a6fef8c16d24c0886cdcfc4a41681c79d5ed"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
- "cadmpeg-derive",
  "cadmpeg-ir",
+ "cadmpeg-lower",
  "crc32fast",
- "flate2",
  "roxmltree",
  "serde",
  "serde_json",
@@ -823,12 +823,13 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-iges"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27a92a1b6bff0edf6fe1ee15977ad5a74c8105748d5623ba1c89f168db4be5d2"
+checksum = "7406fc24010208ef3e8bfd862baac6a2ef3e3e05a58d74e94d96180a26361b07"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
+ "cadmpeg-lower",
  "memchr",
  "serde",
  "serde_json",
@@ -838,13 +839,14 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-rhino"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afd6a8d4d5a02e7688c80b14cfa77761a91eeab8edec515d118d1bc98234be93"
+checksum = "786c14213650d786892558aad435d1467516aaa5c0c22023fa879f4321d4d973"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-ir",
+ "cadmpeg-lower",
  "crc32fast",
  "flate2",
  "roxmltree",
@@ -856,53 +858,59 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-step"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e6dedb3e3f7ed4591f717a644cde13a8259e234601a40875b361ed4d86d9ade"
+checksum = "0f113f0a500f2b57df2fefa14594a1d951e1815b57415202ede1848bca53289e"
 dependencies = [
  "base64 0.23.1",
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-ir",
- "encoding_rs",
+ "cadmpeg-lower",
  "hashbrown 0.17.1",
  "itoa",
+ "roxmltree",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zmij",
 ]
 
 [[package]]
 name = "cadmpeg-codec-usd"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a3533b00a140641431e80e8e97545aabdb0918fea4768121f3a9445ad143c7a"
+checksum = "9c83ee2acc375095497596435bdf9b34b02eb1235b8463f67b75887b9089baab"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-ir",
+ "cadmpeg-lower",
  "cadmpeg-tessellate",
  "crc32fast",
  "unicode-ident",
+ "zmij",
 ]
 
 [[package]]
 name = "cadmpeg-container"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beb449d9b82a0e083e29f69a10fc02448291d15a173b1bc20d6900f0dc5f113f"
+checksum = "ff919515f460744bc24a81baebfb1101c724544b0e78be1fb230eec83a69be8a"
 dependencies = [
  "cadmpeg-core",
+ "cadmpeg-ir",
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "zip",
 ]
 
 [[package]]
 name = "cadmpeg-core"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e1abd219da2234fe318ac64a6f6e54630c9eba4f45f08df4b3f5f7c53e69cf4"
+checksum = "797a0692afe1d023466eda763ce54d2e2f745e31ac56ea91b5a2209a14ee624e"
 dependencies = [
  "cadmpeg-derive",
  "flate2",
@@ -920,19 +928,20 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-derive"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95cef9094270b6306204699d7429d724c796ffbd57c62dafb881bacd5baa4ccb"
+checksum = "92ab0dbdfd9e211be6a33c71bafe995f357b8f0c9803dbe5a730dad27e92eb58"
 
 [[package]]
 name = "cadmpeg-ir"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89b0ba66d295a4f4bf61adb700480a554a9399f31790672b323dc69d35d42b93"
+checksum = "c476e994143c6d4e0d2059660903995ab6123ddcd8faa358398e5a1374d747d9"
 dependencies = [
  "base64 0.23.1",
  "cadmpeg-core",
  "cadmpeg-derive",
+ "encoding_rs",
  "libm",
  "memchr",
  "serde",
@@ -942,10 +951,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "cadmpeg-measure"
-version = "0.7.13"
+name = "cadmpeg-lower"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2eff2ae113fd49ac750a55efe606ebfa61336ce9ab45776c2358be5c07ab4d9"
+checksum = "fced213ff0a724e683f48fa26d22dcb34dc5e71e8a58b64b9713f046b67896b5"
+dependencies = [
+ "cadmpeg-core",
+ "cadmpeg-ir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cadmpeg-measure"
+version = "0.7.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fda8e9e68298ba5b50bce662b9c4dc17aa2e8cebb5050888abf49e20e726a10"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -955,9 +976,9 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-registry"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89c2e55cc8873645eb3637cb70663c552e1ac8ed99785cbbae937890daddd95"
+checksum = "8af80ce52a52c52bf3b66db96bf659a63b452cf0e998622cd3b74fbecb86ef04"
 dependencies = [
  "cadmpeg-codec-creo",
  "cadmpeg-codec-freecad",
@@ -977,9 +998,9 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-tessellate"
-version = "0.7.13"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ff25eda047276c7b9dd66893088e54889f50382d79be99646ae3ee16b7ea8fe"
+checksum = "bb8d08ee1f20b366593938a530d788bf6577850ec859d0562e558af092a8c44d"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",

@@ -218,7 +218,7 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
     // Each feature's FreeCAD type, from the object it projects.
     let objects: HashMap<String, String> = ir
         .native
-        .namespace("fcstd")
+        .namespace_any("fcstd")
         .and_then(|n| n.arenas().get("objects"))
         .into_iter()
         .flatten()
@@ -255,7 +255,7 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
     let mut arenas = arenas_of(&ir)?;
     arenas.drawings_note = crate::decode::drawings_note(name, &ir);
     // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
-    for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
+    for r in ir.native.namespace_any("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
         let object = r.field("object").and_then(|o| o.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string()));
         let placement = r.field("placement").and_then(|m| serde_json::from_value::<Mat4>(m).ok());
         if let (Some(object), Some(m)) = (object, placement)
@@ -265,7 +265,7 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
         }
     }
     // The origin axes patterns name: an `App::Line` runs along its placement's first column.
-    let native = ir.native.namespace("fcstd").map(|n| n.arenas());
+    let native = ir.native.namespace_any("fcstd").map(|n| n.arenas());
     let object_name = |v: &serde_json::Value| v.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string());
     let lines: std::collections::HashSet<String> = native
         .and_then(|a| a.get("objects"))

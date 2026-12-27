@@ -224,7 +224,7 @@ fn a_freecad_file_with_a_damaged_picture_still_opens() {
 fn an_unread_freecad_entry_is_linked_to_the_document() {
     let bytes = block_with_damaged_picture();
     let unread = |ir: &cadmpeg_ir::document::CadIr| {
-        let records = &ir.native.namespace("fcstd").unwrap().arenas()["unknowns"];
+        let records = &ir.native.namespace_any("fcstd").unwrap().arenas()["unknowns"];
         records.iter().map(|r| (r.id().to_string(), r.field("links").unwrap())).collect::<Vec<_>>()
     };
     let checked = |link: &str| {
@@ -233,7 +233,7 @@ fn an_unread_freecad_entry_is_linked_to_the_document() {
         let link = cadmpeg_ir::ids::Identity::new(link).unwrap();
         assert!(cadmpeg_ir::unknown::part::link_committed(&mut ir, "fcstd", &id, link).unwrap());
         let result = decode::validated("block.FCStd", "fcstd", &mut ir, &bytes, DEFAULT_MAX_BYTES, &mut Vec::new());
-        let document = ir.native.namespace("fcstd").unwrap().arenas()["document"][0].id().to_string();
+        let document = ir.native.namespace_any("fcstd").unwrap().arenas()["document"][0].id().to_string();
         let [(_, links)] = unread(&ir).try_into().unwrap();
         (result, links == serde_json::json!([document]))
     };
