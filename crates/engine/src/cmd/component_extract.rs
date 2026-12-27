@@ -5850,7 +5850,7 @@ mod tests {
     #[test]
     fn extract_keeps_parameter_used_only_by_suppress_expr() {
         let mut s = Session::default();
-        let dir = temp_dir("extract_suppress_expr");
+        let dir = folder("extract-suppress-expr");
         run(&mut s, "parameters.add", json!({"name": "toggle", "expression": "1", "unit": ""}));
         run(&mut s, "parameters.add", json!({"name": "unused_p", "expression": "5", "unit": ""}));
         let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();

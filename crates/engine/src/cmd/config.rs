@@ -1243,7 +1243,7 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Fai
             .collect();
         // Switched to anyway, the row reports its joints (`problems_now`, #28994).
         if failures == Failures::Refuse && !new_joint_problems.is_empty() {
-            s.doc = before_doc;
+            s.restore_doc(before_doc);
             s.refresh();
             let row = s.doc.configs.row(key).map(|r| r.name.as_str()).unwrap_or("");
             return Err(bad(cmd, format!("configuration `{row}` would break assembly joints: {}", new_joint_problems.join("; "))));

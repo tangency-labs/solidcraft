@@ -4334,7 +4334,7 @@ fn reach_on_past_a_contact(
     let ran = driven.as_ref().ok().and_then(|(out, _)| stop_in::<BudgetStop>(out, "stopped_by_budget", "joint.reach").ok().flatten());
     if driven.is_err() || miss(s) > from + joints::REACH_TOL {
         // Back to the whole design as it was, which the drive before found clear.
-        s.doc = was;
+        s.restore_doc(was);
         s.doc_mut();
         return (Vec::new(), None, None);
     }

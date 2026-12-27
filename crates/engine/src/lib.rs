@@ -3865,6 +3865,14 @@ impl Session {
         self.doc = Arc::new(doc);
     }
 
+    /// Put an earlier or already-settled design back into the session without treating the
+    /// parameter difference against the abandoned state as a live edit for feature suppression
+    /// expressions.
+    pub(crate) fn restore_doc(&mut self, doc: Arc<Document>) {
+        self.doc = doc;
+        self.suppress_expr_params = None;
+    }
+
     /// Before the document changes: the placement index keeps the document alive with its
     /// answers; let it go, so an in-place edit stays in place (a shared handle would clone the
     /// document to a new address behind the crash journal's back, #7502) and no stale lookup
@@ -7233,8 +7241,7 @@ impl Session {
                     let render_only = self.replacements == replacements && self.render_only_change(&before);
                     let previous_doc = self.doc.clone();
                     self.doc_generation = self.doc_generation.wrapping_add(1);
-                    self.doc = before.doc;
-                    self.suppress_expr_params = None;
+                    self.restore_doc(before.doc);
                     self.active_sketch = before.active_sketch;
                     self.pending_moves = before.pending_moves;
                     self.exploded = before.exploded;
@@ -7508,8 +7515,7 @@ impl Session {
             restored
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
-        self.doc = c.doc;
-        self.suppress_expr_params = None;
+        self.restore_doc(c.doc);
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.

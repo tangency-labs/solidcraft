@@ -831,7 +831,7 @@ impl DesignSnapshot {
     }
 
     fn restore(self, s: &mut Session) {
-        s.doc = self.doc;
+        s.restore_doc(self.doc);
         s.model = self.model;
         s.revision = self.revision;
         s.evaluations = self.evaluations;

@@ -4385,7 +4385,7 @@ pub(super) fn rename_import_bodies_batch(
 
     if apply_feature_body_renames(s, cmd, fid, &pairs, &renames_btree, &st).is_err() {
         // Fall back to sequential per-body renames to isolate a single body's anchor/JSON error.
-        s.doc = before_doc;
+        s.restore_doc(before_doc);
         let mut any = false;
         for (old, name, target, clash) in &planned {
             let before = s.doc.clone();
@@ -4398,7 +4398,7 @@ pub(super) fn rename_import_bodies_batch(
                     }
                 }
                 Err(e) => {
-                    s.doc = before;
+                    s.restore_doc(before);
                     s.refresh();
                     warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
                 }

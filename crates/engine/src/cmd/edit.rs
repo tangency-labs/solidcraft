@@ -622,7 +622,6 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         }
     }
     snap.doc = Session::refreshed_sheet_fill_history_document(&s.doc, &snap.doc, snap.part, cmd)?;
-    s.suppress_expr_params = None;
     let same = Arc::ptr_eq(&s.doc, &snap.doc);
     let entering_sketch = s.active_sketch != snap.active_sketch;
     let moved = s.active_sketch != snap.active_sketch
@@ -635,7 +634,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     if let Some(section) = snap.section.take() {
         s.set_section_state(section);
     }
-    s.doc = snap.doc;
+    s.restore_doc(snap.doc);
     // A step that switched components (making one activates it) takes the session back to the
     // component it was made in, and Redo on to the new one, unless it has moved on since.
     if let Some(switch) = snap.active_switch.as_ref().filter(|_| snap.part.is_none()) {
@@ -5912,7 +5911,7 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
         // A refused rename may have changed some names already: the document goes back as it was.
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
-            s.doc = before;
+            s.restore_doc(before);
         }
     }
     Ok(())

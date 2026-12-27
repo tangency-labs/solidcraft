@@ -8075,6 +8075,15 @@ fn timeline_suppress_by_expression_follows_parameters_rename_undo_and_roundtrip(
     // Unrelated parameter edits do not override the manual suppression.
     run(&mut s, "parameters.change", json!({"name": "unrelated", "expression": "20 mm"}));
     assert!(s.doc.feature(rib_id).unwrap().suppressed);
+    // Cancelling a sketch after changing a referenced parameter inside it restores the manual
+    // suppression state instead of treating the rollback as a live parameter edit.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "TempSketch"}));
+    run(&mut s, "parameters.change", json!({"name": "plate_len", "expression": "160 mm"}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed, "live change inside sketch re-evaluates expression");
+    run(&mut s, "sketch.cancel", json!({}));
+    assert_eq!(s.doc.param("plate_len").map(|p| p.expr.as_str()), Some("140 mm"));
+    assert!(s.doc.feature(rib_id).unwrap().suppressed, "sketch.cancel keeps Rib manually suppressed");
+    assert_eq!(s.doc.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
     // Manual unsuppress keeps the expression intact.
     run(&mut s, "timeline.suppress", json!({"feature": "Rib", "suppressed": false}));
     assert!(!s.doc.feature(rib_id).unwrap().suppressed);

@@ -1479,7 +1479,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         Ok((cid, Some(pname)))
     })?;
     if !driven && let Err(err) = s.doc.check_driven_timeline() {
-        s.doc = start;
+        s.restore_doc(start);
         s.refresh();
         return Err(bad(cmd, format!("value: {err}")));
     }
@@ -1489,7 +1489,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     // it is placed so without asking.
     let after = sk.clone().solve_wires(None);
     if !driven && dof_before.is_some_and(|before| !after.uncounted && after.dof >= before) {
-        s.doc = start;
+        s.restore_doc(start);
         if p.get("if_redundant").and_then(Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("driven")) {
             let mut q = p.clone();
             q["driven"] = json!(true);
@@ -1646,7 +1646,7 @@ pub(super) fn toggle_driven_3d(
         Ok(None)
     })?;
     if !driven && c.driven && sketch_store::read(&s.doc, id)?.clone().solve_wires(None).dof >= freed {
-        s.doc = start;
+        s.restore_doc(start);
         return Err(bad(cmd, "that dimension is already determined by the sketch's other 3D constraints; it stays driven"));
     }
     s.doc_mut().prune_model_params();
