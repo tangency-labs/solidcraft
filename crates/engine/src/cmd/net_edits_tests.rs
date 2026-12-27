@@ -1462,7 +1462,8 @@ fn a_saved_knot_follows_a_sheet_that_an_extend_of_its_neighbour_swapped_or_is_re
     let sides = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
     // the sense of the patch, the face with a point off the plane z = 0
     let sense = |s: &Session, body: &str| {
-        let body = &s.model.state().body(body).unwrap().body;
+        let state = s.model.state();
+        let body = &state.body(body).unwrap().body;
         let nets = (0..body.face_count()).filter_map(|f| crate::kernel::nets::face_net(body, f, usize::MAX).ok());
         nets.filter(|net| net.points.iter().any(|p| !near(p[2], 0.0))).map(|net| net.same_sense).next().unwrap()
     };

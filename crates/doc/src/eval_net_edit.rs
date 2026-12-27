@@ -266,10 +266,11 @@ pub(crate) enum NetRuns {
 /// The net, which rules a swap out where it is as it was and would not be with u and v swapped.
 ///
 /// So: directions as they were, and nothing that turned the sense: as it was. A swap's directions and
-/// net, and something that turned the sense: swapped. Directions that read as neither leave it as it was only where the net
-/// or the side rules a swap out. The side doesn't where u turns to v the same way round: two swaps of
-/// the sense at once (a loft turned the other way round, under a Rebuild that then swaps no more) read
-/// so, as a body turned a quarter does, and the sense, the side and a square net are all as they were.
+/// net, and something that turned the sense: swapped. Directions that read as neither leave it as it
+/// was only where the net or the side rules a swap out. The side doesn't where u turns to v the same
+/// way round: two turns of the sense at once (a loft turned the other way round, under a Rebuild that
+/// then swaps no more) read so, as a body turned a quarter does, and the sense, the side and a square
+/// net are all as they were.
 pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> {
     let net_kept =
         now.degree == made_on.degree && now.count == made_on.count && near(&made_on.knots.u, &now.knots.u) && near(&made_on.knots.v, &now.knots.v);
