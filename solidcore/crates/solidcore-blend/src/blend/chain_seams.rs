@@ -506,8 +506,8 @@ fn chain_seam_turns(
         let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
-        let Some((turned, _, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
-            .filter(|&(_, by, width)| {
+        let Some((turned, _, _)) =
+            seam_in_gap(k, b, f, &on, tol, stored_arc)?.filter(|&(_, by, width)| {
                 by.min(360.0 - by) > k.tolerances.ang_tol_deg && is_wide_gap(k, width)
             })
         else {
