@@ -11,7 +11,9 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
+use solidcraft_kernel_api::{
+    FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, TouchingFace, WallLimits,
+};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
@@ -534,6 +536,14 @@ impl Body {
     /// Always, in the stub build: it reads no face.
     pub fn faces_flush_with(&self, _face: usize, _among: &[usize]) -> Result<Vec<usize>> {
         refused("the faces flush with a face")
+    }
+
+    /// Each face against the faces of the body's other solids.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn touching_faces(&self) -> Result<Option<Vec<TouchingFace>>> {
+        refused("the faces of touching solids")
     }
 
     /// The surface and trims of face `face`, read once for `measure`.
@@ -2165,6 +2175,37 @@ pub fn overlap_witness(_a: &DistanceShape, _b: &DistanceShape) -> Result<Option<
     refused("an overlap between bodies")
 }
 
+/// The first two of `bodies` that are solids sharing material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn first_overlap(_bodies: &[&Body], _tol: f64) -> Result<Option<[usize; 2]>> {
+    refused("an overlap between bodies")
+}
+
+/// Whether two pieces of `body` share material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn pieces_overlap(_body: &Body, _tol: f64) -> Result<bool> {
+    refused("an overlap between a body's pieces")
+}
+
+/// Why a shared part of this volume and box can't be that of two bodies of these volumes and
+/// boxes: always given in the stub build, which measures no body.
+pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &cad_geom::Aabb3), _b: (f64, &cad_geom::Aabb3)) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
+/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
+
+/// Why a shared part as big as the smaller of two bodies can't be theirs: always given in the
+/// stub build, which classifies no point.
+pub fn whole_body_overlap_contradicted(_volume: f64, _centroid: Vec3, _volumes: (f64, f64), _a: &Body, _b: &Body) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
 /// Every planar face of `body` lying in `plane` within `tolerance`.
 ///
 /// # Errors
@@ -2411,6 +2452,14 @@ pub fn split_body_by_sheet_where_it_cuts(_body: &Body, _sheet: &Body, _face: usi
 /// Always, in the stub build.
 pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDistance>> {
     refused("closest point")
+}
+
+/// The point of `b` farthest from `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
+    refused("farthest point")
 }
 
 /// The points of `body`'s members `to` and of the segment closest to each other.
