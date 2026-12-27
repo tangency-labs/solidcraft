@@ -3,7 +3,9 @@
 //! it on either side, or on one side only where it also takes the line the round ends at.
 //!
 //! Neither piece is a blend between two faces any more, so none follows the move: the side would
-//! move and its corner stay behind.
+//! move and its corner stay behind. A round hole is filled for the move and drilled again
+//! (`cut_rounds`, tangency-labs/solidcraft#41611), before this is asked; what is left for it are a slot
+//! or a notch, and a hole that cannot be filled.
 
 use std::collections::BTreeSet;
 
