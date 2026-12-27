@@ -59,11 +59,9 @@
 //! overlap over the faces' common heights is greatest at an end and within the contact
 //! tolerance, they touch at the end circles' touching points instead of going to the general
 //! intersection, which traced the thin lens between the end circles' crossings.
-//! Not upstream (#34987): where both surfaces are faces', a plane's whole ellipse that
-//! starts within their tolerances of the seam starts on the seam ([`Cone::seam_start`],
-//! docs/ssi.md §5, "Where a closed section starts").
 //! No input-driven recursion is introduced.
 
+use super::p2::Lies;
 use super::{Cone, ConeStepInversion};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
@@ -637,7 +635,7 @@ fn add_plane_ellipses(k: &Kernel, out: &mut SurfaceIntersection, curves: Vec<Cur
 }
 
 /// `sm_GetEllipseTrimIntervals` ([`super::p2::ellipse_trim_intervals`]) with the
-/// ellipse's angular interval.
+/// ellipse's angular interval, and how the ellipse lies to the wall.
 fn ellipse_trim_intervals(
     k: &Kernel,
     center: Point3,
@@ -649,8 +647,9 @@ fn ellipse_trim_intervals(
     cone: &Cone,
     domain: &Extent2d,
     tol: f64,
+    lies: Lies,
 ) -> Result<Vec<Extent1d>> {
-    super::p2::ellipse_trim_intervals(
+    super::p2::ellipse_trim_intervals_on(
         k,
         center,
         x,
@@ -662,6 +661,7 @@ fn ellipse_trim_intervals(
         cone,
         domain,
         tol,
+        lies,
     )
 }
 
@@ -1001,12 +1001,7 @@ impl Cone {
                 let vec = center - bottom;
                 let t = vec.dot(axis);
                 let radius = (self.top_radius() - bot_radius) * t / height + bot_radius;
-                // The centre's distance from the axis, squared, from the vector across it.
-                // Not upstream (#34987): upstream takes `|vec|^2 - t^2`, whose rounding is that
-                // of the height squared: at a height of 20 the minor radius of a section 2e-5
-                // below the apex, 1.5e-5, came out up to 1e-9 wrong.
-                let across = vec - t * axis;
-                sqrt(radius * radius - across.length_squared())
+                sqrt(radius * radius - (vec.length_squared() - t * t))
             };
             // The upstream call deliberately uses the natural domain here.
             let intervals = ellipse_trim_intervals(
@@ -1020,16 +1015,9 @@ impl Cone {
                 self,
                 &self.rev().base().natural_uv_domain(),
                 tol,
+                Lies::OnWall,
             )?;
-            for mut interval in intervals {
-                // Not upstream (#34987): a whole ellipse that starts beside the seam starts on it
-                if contact > 0.0 && interval.is_closed(360.0) {
-                    let reach = zone_tols.iter().flatten().sum();
-                    let ellipse = [x * major, y * minor];
-                    if let Some(start) = self.seam_start(center, ellipse, normal, reach)? {
-                        interval = Extent1d::from_min_max(start, start + 360.0);
-                    }
-                }
+            for interval in intervals {
                 let curves = plane.make_new_plane_ellipse_in_contact(
                     k,
                     other_domain,
@@ -1046,48 +1034,6 @@ impl Cone {
             }
         }
         Ok((false, out))
-    }
-
-    /// Not upstream (#34987): the angle, in degrees, at which the section `center + cos(t) a +
-    /// sin(t) b` of the plane of normal `normal` crosses the seam, for a section of a whole
-    /// turn that starts (t = 0) within `reach` of the seam but not on it; `None` for any other.
-    ///
-    /// The start of a closed section is no point of either face, only where its angle is
-    /// counted from. Within the two faces' tolerances of the seam it was taken for the
-    /// crossing, up to `reach` away: beside the apex, where the whole section is no wider than
-    /// a few tolerances, that is a good part of a turn, and the section's loop on the cone did
-    /// not close. The seam is a generator, so its crossing is a line's with the plane.
-    fn seam_start(
-        &self,
-        center: Point3,
-        [a, b]: [Vec3; 2],
-        normal: Vec3,
-        reach: f64,
-    ) -> Result<Option<f64>> {
-        let (from, to) = (self.rev().start_angle_deg(), self.rev().end_angle_deg());
-        if to - from < 360.0 {
-            return Ok(None);
-        }
-        let step = self.rev().step_uv_domain();
-        let foot = self.evaluate_step_point(Point2::new(from, step.v_min()))?;
-        let seam = self.evaluate_step_point(Point2::new(from, step.v_max()))? - foot;
-        let start = center + a;
-        let beside = start - foot;
-        let off = beside - seam * (beside.dot(seam) / seam.length_squared());
-        if off.length().is_nan() || off.length() > reach {
-            return Ok(None);
-        }
-        let Some(t) = ignored(line_plane_intersect(foot, seam, center, normal))? else {
-            return Ok(None);
-        };
-        let crossing = foot + t * seam;
-        let zero = EFF_ZERO * (1.0 + start.max_dimension());
-        if !(0.0..=1.0).contains(&t) || crossing.distance(start) <= zero {
-            return Ok(None);
-        }
-        let d = crossing - center;
-        let angle = det::atan2(d.dot(b) / b.length_squared(), d.dot(a) / a.length_squared());
-        Ok(Some(angle * 180.0 / PI))
     }
 
     /// Analytic intersection with another cone (including cylinders).
@@ -1779,9 +1725,32 @@ fn add_ellipse_intervals_trimmed_to_two_cones(
     degenerate: &mut Vec<Curve>,
 ) -> Result<()> {
     let zero_ang = EFF_ZERO * 100.0 * (1.0 + 360.0);
-    let intervals = ellipse_trim_intervals(k, center, x, y, rx, ry, angles, cone, domain, tol)?;
-    let other_intervals =
-        ellipse_trim_intervals(k, center, x, y, rx, ry, angles, other, other_domain, tol)?;
+    let intervals = ellipse_trim_intervals(
+        k,
+        center,
+        x,
+        y,
+        rx,
+        ry,
+        angles,
+        cone,
+        domain,
+        tol,
+        Lies::OnWall,
+    )?;
+    let other_intervals = ellipse_trim_intervals(
+        k,
+        center,
+        x,
+        y,
+        rx,
+        ry,
+        angles,
+        other,
+        other_domain,
+        tol,
+        Lies::Beside,
+    )?;
     for interval in intervals {
         for other_interval in &other_intervals {
             for intersection in interval.intersect_periodic(other_interval, 360.0, false)? {
@@ -2081,6 +2050,55 @@ mod tests {
                     angle_in_sweep(&cone, Vec3::Z, direction, 3.6e-8).unwrap(),
                     end == 450.0,
                     "gap={gap}, end={end}"
+                );
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#40994: cylinders about z and about y, their radii (5) and their
+    /// axes 4.9e-6 apart with a tolerance of 5e-6, meet in two whole ellipses wherever the
+    /// second's seam is: two full turns about the first's axis. With the seam opposite the side where the walls
+    /// are 9.8e-6 apart, none was left.
+    #[test]
+    fn near_equal_cylinders_meet_in_both_ellipses_wherever_the_seam_is() {
+        let k = Kernel::default();
+        let rod = |origin: Vec3, x: Vec3, y: Vec3, radius: f64| {
+            let mut c = Cone::new_cylinder_bounded(
+                origin, x, y, radius, 0.0, 360.0, 40.0, false, false, false,
+            );
+            c.make_nurb(&k).unwrap();
+            c
+        };
+        let first = rod(Vec3::new(0.0, 0.0, -20.0), Vec3::X, Vec3::Y, 5.0);
+        let domain = first.rev().base().natural_uv_domain();
+        for (wider, miss) in [(4.9e-6, 4.9e-6), (4.9e-6, -4.9e-6), (-4.9e-6, 4.9e-6)] {
+            for turn in 0..36_u8 {
+                let (s, c) = det::sin_cos(PI * f64::from(turn) / 18.0);
+                let (x, y) = (Vec3::new(c, 0.0, s), Vec3::new(s, 0.0, -c));
+                let origin = Vec3::new(miss, -20.0, 0.0);
+                let second = rod(origin, x, y, 5.0 + wider);
+                let over = second.rev().base().natural_uv_domain();
+                let (more, found) = first
+                    .intersect_with_cone(&k, &domain, &second, &over, Some(5e-6))
+                    .unwrap();
+                assert!(!more, "{wider:e} {miss:e} {turn}");
+                // the turn each curve makes about the first's axis, in steps of its parameter
+                let mut swept = 0.0;
+                for curve in &found.curves_3d {
+                    let over = curve.natural_interval();
+                    let at = |i: u8| {
+                        let t = over.min() + f64::from(i) / 64.0 * over.length();
+                        curve.evaluate_point(&k, t).unwrap()
+                    };
+                    for i in 0..64 {
+                        let (p, q) = (at(i), at(i + 1));
+                        let (cross, dot) = (p.x * q.y - p.y * q.x, p.x * q.x + p.y * q.y);
+                        swept += det::atan2(cross, dot).abs();
+                    }
+                }
+                assert!(
+                    (swept - 4.0 * PI).abs() < 1e-6,
+                    "{wider:e} {miss:e} {turn}: {swept}"
                 );
             }
         }
@@ -2527,94 +2545,6 @@ mod tests {
             assert!(!more);
             assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
         }
-    }
-
-    /// #34987: the ellipse a leaning plane cuts 2e-5 below a cone's apex starts at its vertex,
-    /// a few 1e-5 at most from the seam wherever that lies. Between two faces it starts on the
-    /// seam when that vertex is within their tolerances of it, and at the vertex otherwise; it
-    /// is the same ellipse either way, on the cone and on the plane.
-    #[test]
-    fn a_section_that_starts_beside_the_seam_starts_on_it() {
-        let k = Kernel::default();
-        let (s, c) = (0.342_020_143_325_668_7, 0.939_692_620_785_908_4);
-        let normal = Vec3::new(0.0, s, c);
-        let apex = Vec3::new(0.0, 0.0, 20.0);
-        let at = apex - 2e-5 * normal;
-        let plane_domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
-        let mut moved = 0;
-        for (p, q) in [
-            (1.0, 0.0),
-            (0.6, 0.8),
-            (0.0, 1.0),
-            (-0.6, 0.8),
-            (-1.0, 0.0),
-            (-0.6, -0.8),
-            (0.0, -1.0),
-            (0.6, -0.8),
-        ] {
-            let seam = Vec3::new(p, q, 0.0);
-            let across = Vec3::new(-q, p, 0.0);
-            let mut cone = Cone::new_bounded(
-                Vec3::ZERO,
-                seam,
-                across,
-                15.0,
-                0.0,
-                0.0,
-                360.0,
-                20.0,
-                false,
-                false,
-                false,
-            );
-            cone.make_nurb(&k).unwrap();
-            let start = |zone: Option<f64>| {
-                let (more, out) = cone
-                    .intersect_with_plane_owned(
-                        &k,
-                        &axial_domain(&k, &cone, 0.0, 20.0),
-                        &Plane::from_normal(at, normal),
-                        PlaneOwner::NoFace,
-                        &plane_domain,
-                        Some(1e-7),
-                        [zone, zone],
-                    )
-                    .unwrap();
-                assert!(!more && out.curves_3d.len() == 1, "{:?}", out.curve_types);
-                let curve = &out.curves_3d[0];
-                let ivl = curve.natural_interval();
-                let point = |i: i32| {
-                    let t = ivl.min() + ivl.length() * f64::from(i) / 16.0;
-                    curve.evaluate_point(&k, t).unwrap()
-                };
-                for i in 0..=16 {
-                    let d = point(i) - apex;
-                    let off_cone = det::hypot(d.x, d.y) + 0.75 * d.z;
-                    assert!(off_cone.abs() < 1e-13, "{off_cone}");
-                    assert!((point(i) - at).dot(normal).abs() < 1e-13);
-                }
-                assert!(point(0).distance(point(16)) < 1e-13, "closed");
-                point(0)
-            };
-            // the distance from the seam, the generator from the apex to `15 seam`
-            let generator = (15.0 * seam - apex) / 25.0;
-            let off = |point: Point3| {
-                let d = point - apex;
-                (d - generator * d.dot(generator)).length()
-            };
-            let vertex = start(None);
-            let faces = start(Some(1e-5));
-            assert!(off(vertex) < 4e-5);
-            if (1e-10..2e-5).contains(&off(vertex)) {
-                moved += 1;
-                assert!(off(faces) < 1e-13, "{} off the seam", off(faces));
-            } else {
-                assert_eq!(faces, vertex, "{} off the seam", off(vertex));
-            }
-        }
-        // the vertex, 2.09e-5 from the apex along the generator facing (0, -1), is 7.8e-6 to
-        // 1.96e-5 from six of the seams, on that one and 2.006e-5 from the one across
-        assert_eq!(moved, 6);
     }
 
     /// WR-510 (#1525): a plane parallel to a cylinder's axis, turned a hair off its wall,

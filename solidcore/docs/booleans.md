@@ -590,6 +590,18 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 
 **Two open edges tangent at a shared end.** Where a round runs out tangentially into a floor, the side face next to both is bounded by the round's end curve and by the floor's end line, tangent at their common end. They part with the square of the distance from it, so the curve/B-rep solve of a face-by-face merge can report them as one stretch (5 um long at a 0.5 mm radius) or as the end alone, depending on rounding. Taken as shared, the stretch splits both edges where they part, and the side face keeps it twice in its boundary: the merged shell then has edges with one face (a drafted L with a round ending at its inner corner was refused at walls of 2.499 and 2.5 mm and built at 2.501 mm). A stretch from an end of both edges to a point inside both is replaced by that end when the distance between the curves at its far end is the one their tangents and curvatures at the touch predict, at least half of it from the curvatures (`touches_not_stretches`, `boolean/topology_intersector/edge_touch.rs`). Edges that share a stretch have one curvature along it and are never taken for a touch. The point where the curve leaves the band of a face that edge bounds, which the solve can report beside the stretch or alone, is dropped as well.
 
+**The corner of a touching cut follows the refined curves.** Where a curve meets an edge and either is
+off its surfaces, the meeting is moved to a point of the surfaces, the curve that was off is made to
+pass through it, and the two curves are intersected again
+(`refine_large_gap`, `intersect/curve_class/p2.rs`). Where they cross, the new solution is that point.
+Where they only touch, as a level plane's cut and the rim of a bar whose top it touches, they run
+within the tolerance of each other, and the solution can lie farther along them (1.6e-4 mm on a bar of
+radius 5 mm). The curve was cut at the solution and the edge at the point, so the two shared the
+stretch between and the split was refused ("partially Coincident Edges"). When the two are apart by more
+than half the intersection tolerance, the solution's point is now the corner of both.
+`a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole` (`solidcore-ops`
+`split/tests.rs`) is the case.
+
 **Which of two glued vertices stays.** Two definitions of one proto vertex can leave two vertices
 within tolerance in each operand, and `glue_coincident_brep_vertices` (`proto_topology/p3.rs`) glues
 them into one. The first definition's vertex stays, unless only the other's lies on a seam: the
@@ -1532,9 +1544,9 @@ volume, the same edges on the round, and every such edge on S within its own tol
 - A curve from a closed form (a line, circle or ellipse, [ssi.md](ssi.md) §5) has no UV curves; its
   trims are made by dropping the 3D curve onto each surface (`Surface::drop_curve`,
   `intersect/surface_drop_lib`), which traces and fits a cubic within the drop tolerance. So an exact
-  edge can carry fitted trims. The exact pcurve of a plane section on a cylinder or a cone
-  (`surface_drop_lib/cylinder_section.rs`) replaces one class of them, on a cone only where the
-  body check takes the exact curve's shape ([ssi.md](ssi.md) §5); sphere and torus sections are open.
+  edge can carry fitted trims. The exact pcurve of a plane section on a cylinder
+  (`surface_drop_lib/cylinder_section.rs`) replaces one class of them; sphere, cone and torus
+  sections are open.
 - A traced SSI curve's UV curves are cubic Hermite interpolants, checked at samples and not certified
   ([ssi.md](ssi.md) §6.1); the imprint passes a copy of them to `MakeEdgeInFace`
   (`topology_intersector/p1.rs`, "Intersection trims").
