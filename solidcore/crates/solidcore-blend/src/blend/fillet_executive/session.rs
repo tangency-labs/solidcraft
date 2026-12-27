@@ -107,7 +107,6 @@ mod concave_nxn;
 mod corner_marks;
 mod ease;
 mod edge_refusals;
-mod end_past_valley;
 mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
@@ -592,6 +591,10 @@ struct SessionObjects<'target> {
     /// target's faces before filleting, which the clean-up reads to leave the target's own
     /// faces, and which are removed when filleting ends.
     cleanup_face_marks: Vec<AttributeHandle>,
+    /// (not upstream, tangency-labs/solidcore#3771) Each marked target face's own tolerance, at
+    /// the place its mark names, as it was before the fillet's faces were merged into the
+    /// target's; empty until then.
+    target_face_tolerances: Vec<f64>,
     /// WR-661: the target's boundary (lamina edges) and faces before filleting, which an
     /// open result must keep to be kept ([`finish::OpenInput`]).
     open_input: finish::OpenInput,
@@ -2451,6 +2454,7 @@ impl<'target> FilletSession<'target> {
                 attributes_before,
                 merge_attributes: None,
                 cleanup_kept: None,
+                target_face_tolerances: Vec::new(),
                 cleanup_face_marks: Vec::new(),
                 open_input: finish::OpenInput::default(),
                 vertices_before: BTreeSet::new(),
@@ -5223,7 +5227,6 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 vertex: FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex)),
                 end_face: FilletObject::Topology(FilletBody::Target, EntityRef::Face(end_face)),
                 section,
-                ends_on: Vec::new(),
             });
             Ok(())
         };
