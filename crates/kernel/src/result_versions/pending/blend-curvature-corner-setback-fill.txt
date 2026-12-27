@@ -1,0 +1,1 @@
+blend: a curvature-continuous fillet's corners are solidcore's own G2 setback fill where it builds one, instead of the fitted patch (#34121)
