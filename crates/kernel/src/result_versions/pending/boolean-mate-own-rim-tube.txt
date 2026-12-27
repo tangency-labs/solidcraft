@@ -1,1 +1,1 @@
-boolean: a rim lends its tolerance to an edge mate only when it covers both curves; a sheet thickened inward by two tolerances is refused instead of returning broken topology (#42483)
+boolean: two rims are taken for one edge within the largest tolerance of the curve, the face and the edges, no longer within the sum of two; a sheet thickened inward by two tolerances is refused instead of returning broken topology (#42483)

@@ -1809,18 +1809,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Imprinted beside the prism's rim, the circle was a second edge for the hole's rim:
     /// "another entity is already related to the other one".
     ///
-    /// First both the definition's curve and the proposed mate must be proved inside
-    /// `own_edge`'s own tolerance tube.
-    /// A final edge records an earlier reuse, not that proof: tolerance overlap is not
-    /// transitive. Adding the face's tolerance here could reach a separate rim before
-    /// borrowing the mate's tolerance below, even though neither rim covers that curve.
-    ///
-    /// The edge is then taken only where the definition's curve is proved within the tolerances the
-    /// entities have of it over the whole of both ([`Curve::proved_together`], an enclosure,
-    /// never samples): `along_tol` (the face's or the definition's, the larger) plus the larger
-    /// tolerance of the two edges, which `Relate` gives them both. A definition on another edge
-    /// of the other B-rep is a curve of its own, however near (the two rims of a sheet shelled
-    /// to `2 * tolerance`).
+    /// The edge is taken only where the definition's curve is proved within the largest
+    /// tolerance the entities have of it over the whole of both ([`Curve::proved_together`], an
+    /// enclosure, never samples): `along_tol` (the face's or the definition's, the larger) or
+    /// that of either edge, whichever is widest. They are not added up: the two rims of a sheet
+    /// shelled to `2 * tolerance` are within the sum of two of them, and are two edges (#42483).
+    /// A definition on another edge of the other B-rep is a curve of its own, however near.
     ///
     /// # Errors
     ///
@@ -1863,13 +1857,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let curve = curve_of(brep, d.xsect_curve_3d())?;
         let interval = d.xsect_interval();
         let own_tolerance = tolerance(own_edge)?;
-        let own_curve = curve_of(brep, Some(edge_curve_of(brep, own_edge)?))?;
-        let own_interval = brep
-            .edge_interval(own_edge)
-            .ok_or(dangling("edge handle is unknown"))?;
-        if !curve.proved_near(k, &interval, own_curve, &own_interval, own_tolerance, &[])? {
-            return Ok(None);
-        }
         let proto_edges = self
             .proto_vertex(ends.0)
             .ok_or(dangling("proto vertex is deleted"))?
@@ -1911,17 +1898,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let edge_interval = brep
                     .edge_interval(edge)
                     .ok_or(dangling("edge handle is unknown"))?;
-                if !edge_curve.proved_near(
-                    k,
-                    &edge_interval,
-                    own_curve,
-                    &own_interval,
-                    own_tolerance,
-                    &[],
-                )? {
-                    continue;
-                }
-                let radius = along_tol + max2(own_tolerance, tolerance(edge)?);
+                let radius = max2(along_tol, max2(own_tolerance, tolerance(edge)?));
                 if curve.proved_together(k, &interval, edge_curve, &edge_interval, radius, &[])? {
                     return Ok(Some(edge));
                 }
@@ -6254,7 +6231,7 @@ mod tests {
         for ed in [query, mate] {
             m.add_edge_definition(&k, &mut geo, pe, ed).unwrap();
         }
-        // The old candidate-only proof admits every case below, even the separate rim.
+        // The sum of two tolerances admits every case below, even the separate rim.
         assert!(geo.curves[2]
             .proved_together(
                 &k,
@@ -6277,8 +6254,8 @@ mod tests {
         .unwrap()
     }
 
-    /// #42483: an earlier reuse cannot make tolerance overlap transitive. Both the exact
-    /// two-tolerance limit and the rounded gap at z = 1 remain outside the rim's own tube.
+    /// #42483: tolerances are not added up. Both the exact two-tolerance gap and the rounded
+    /// gap at z = 1 are wider than the largest tolerance of the curve, the face and the edges.
     #[test]
     fn a_mate_does_not_borrow_tolerance_for_a_separate_rim() {
         for gap in [2e-6, 1.0 - (1.0 - 2e-6)] {
@@ -6295,9 +6272,8 @@ mod tests {
         }
     }
 
-    /// #37948: the circle cut in a face belongs to the imported rim's own wide tube,
-    /// although it is outside the prism rim's tube. The mate can borrow that tolerance
-    /// only while its curve belongs to the same tube too.
+    /// #37948: the circle cut in a face is within the imported rim's wide tolerance, although
+    /// it is outside the prism rim's, so the prism's rim is taken for it.
     #[test]
     fn a_mate_keeps_the_tolerance_of_its_own_loose_rim() {
         for gap in [0.0, 5e-4, 2.26e-3] {
