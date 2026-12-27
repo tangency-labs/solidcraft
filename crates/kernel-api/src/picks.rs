@@ -122,6 +122,10 @@ pub struct PieceSides {
     /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
     /// on the other, `None` where it can't be told.
     pub sides: Vec<Vec<Option<bool>>>,
+    /// The edges that lie along the tool between a face asked about and one that was not, in
+    /// ascending order: there the tool ran along an edge the body already had (a cylinder's seam)
+    /// and cut nothing.
+    pub along: Vec<usize>,
 }
 
 /// The face and edge picks of one kernel ([`crate::OpKind::Query`]).
