@@ -661,8 +661,8 @@ component, and **Update Links** follows them as well. A design with mesh bodies 
 linked yet. The link is stored relative to the assembly's folder once the assembly is saved.
 For scripts, `translate: [x,y,z]` places the design's origin in millimetres from the destination
 parent's origin (the active component unless `parent` is supplied). It defaults to `[0,0,0]`.
-The **Parts library** uses `reuse: true` for saved designs. This places a free occurrence even
-on the first insertion and reuses a link to the same file and configuration when available.
+The **Parts library** uses `reuse: true` for saved designs. Even the first occurrence starts free.
+SolidCraft reuses a link only when the file, configuration and parameter overrides match.
 The new occurrence uses the coordinates you give it. It does not inherit another occurrence's
 position or rotation. For example, inserts at
 `[20,0,0]` and `[40,0,0]` place the two origins at 20 and 40 mm, even when the second reuses the link.
