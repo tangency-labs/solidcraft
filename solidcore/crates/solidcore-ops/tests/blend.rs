@@ -21665,10 +21665,9 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_whole_only_where_its_pieces_leav
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A smooth variable round of a pie slice's arc, split at its law's knots as the rims above, and
-/// the slice then hollowed to a wall of 0.031 mm, open at the bottom. At the first tolerance the
-/// split round has a face between two edges that lie on each other, which the body's check refuses;
-/// at the looser one it is sound. Built in one piece it does not hollow.
+/// A smooth variable round of a pie slice's arc, and the slice then hollowed to a wall of 0.031 mm,
+/// open at the bottom. The arc is an open edge, so its round is made in one piece first
+/// (solidcraft#39682), not split at its law's knots as those of the closed rims above are.
 ///
 /// The round takes off the area of the test above along the arc. The hollow is the slice between
 /// walls moved in by `t`: a circle of radius R - t, less a strip of width `t` along each straight
@@ -21717,8 +21716,8 @@ fn a_smooth_variable_round_of_a_pie_slices_arc_hollows_to_a_thin_wall() {
     let arc = edge_at(&b, [radius * half.cos(), radius * half.sin(), height]);
     let start = vertex_at(&b, [radius, 0.0, height]);
     fillet_variable(&b, arc, start, 3, &knots, &radii).unwrap();
-    // the slice's five faces and the round's pieces
-    assert!(b.counts().unwrap()[0] > 6);
+    // the slice's five faces and the round's one
+    assert_eq!(b.counts().unwrap()[0], 6);
     let (b, order) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
