@@ -3891,7 +3891,7 @@ fn extrude_between_sketch_curves_follows_them_through_history() {
     run(&mut s, "sketch.create", json!({"plane": "Roof", "name": "Upper"}));
     run(&mut s, "sketch.line", json!({"points": [[50, 0], [60, 0]], "ids": ["Stop"]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "name": "Lower"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Lower"}));
     run(&mut s, "sketch.line", json!({"points": [[50, 0], [60, 0]], "ids": ["Start"]}));
     run(&mut s, "sketch.finish", json!({}));
     let mut params = json!({"sketch": "Base", "from": {"sketch": "Lower", "curve": "Start"}, "to": {"sketch": "Upper", "curve": "Stop"}, "to_offset": 2, "body_name": "Post"});
@@ -3984,7 +3984,7 @@ fn extrude_to_an_axis_follows_its_height_and_refuses_an_axis_without_an_end() {
 fn extrude_second_side_to_a_curve_and_from_a_vertex_use_the_same_reference_rules() {
     let mut s = base_rectangle();
     s.param_check = crate::schema::ParamCheck::Strict;
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -10], "normal": [0, 0, 1]}, "name": "Below"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Below"}));
     run(&mut s, "sketch.line", json!({"points": [[50, 0], [60, 0]], "ids": ["Low"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 20, "to2": {"sketch": "Below", "curve": "Low"}, "to_offset2": 2, "body_name": "Two"}));

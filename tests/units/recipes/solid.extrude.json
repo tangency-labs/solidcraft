@@ -280,7 +280,7 @@
         }
       }
     },
-    "field": ".from.plane<Plane>.origin",
+    "field": ".from<GeoRef>.plane<Plane>.origin",
     "read": {
       "bbox": "z",
       "stat": "min"
@@ -342,7 +342,7 @@
         }
       }
     },
-    "field": ".from.plane<Plane>.origin<PointExpr3>.x",
+    "field": ".from<GeoRef>.plane<Plane>.origin<PointExpr3>.x",
     "read": {
       "bbox": "z",
       "stat": "min"
@@ -404,7 +404,7 @@
         }
       }
     },
-    "field": ".from.plane<Plane>.origin<PointExpr3>.y",
+    "field": ".from<GeoRef>.plane<Plane>.origin<PointExpr3>.y",
     "read": {
       "bbox": "z",
       "stat": "min"
@@ -466,7 +466,7 @@
         }
       }
     },
-    "field": ".from.plane<Plane>.origin<PointExpr3>.z",
+    "field": ".from<GeoRef>.plane<Plane>.origin<PointExpr3>.z",
     "read": {
       "bbox": "z",
       "stat": "min"
@@ -528,7 +528,7 @@
         }
       }
     },
-    "field": ".from.plane<Plane>.origin<PointExpr3>[]",
+    "field": ".from<GeoRef>.plane<Plane>.origin<PointExpr3>[]",
     "read": {
       "bbox": "z",
       "stat": "min"
@@ -885,7 +885,7 @@
         }
       }
     },
-    "field": ".to.plane<Plane>.origin",
+    "field": ".to<GeoRef>.plane<Plane>.origin",
     "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
     "read": {
       "bbox": "z",
@@ -947,7 +947,7 @@
         }
       }
     },
-    "field": ".to.plane<Plane>.origin<PointExpr3>.x",
+    "field": ".to<GeoRef>.plane<Plane>.origin<PointExpr3>.x",
     "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
     "read": {
       "bbox": "z",
@@ -1009,7 +1009,7 @@
         }
       }
     },
-    "field": ".to.plane<Plane>.origin<PointExpr3>.y",
+    "field": ".to<GeoRef>.plane<Plane>.origin<PointExpr3>.y",
     "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
     "read": {
       "bbox": "z",
@@ -1071,7 +1071,7 @@
         }
       }
     },
-    "field": ".to.plane<Plane>.origin<PointExpr3>.z",
+    "field": ".to<GeoRef>.plane<Plane>.origin<PointExpr3>.z",
     "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
     "read": {
       "bbox": "z",
@@ -1133,7 +1133,7 @@
         }
       }
     },
-    "field": ".to.plane<Plane>.origin<PointExpr3>[]",
+    "field": ".to<GeoRef>.plane<Plane>.origin<PointExpr3>[]",
     "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
     "read": {
       "bbox": "z",
