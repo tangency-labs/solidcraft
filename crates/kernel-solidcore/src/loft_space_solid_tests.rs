@@ -547,7 +547,9 @@ fn a_loose_end_beside_a_short_side_still_meets_the_walls() {
 
 /// Eleven corners, about 203 across, that no grid follows closer than about 0.0126 (0.0141 with the
 /// first corner rounded), by a separate reckoning of the fit: the end is taken at 1e-4 of the size, about
-/// 0.02, and sewn across ten times that. The shadow's area is 24254.5 by the shoelace formula.
+/// 0.02, and sewn across ten times that. The shadow's area is 24254.5 by the shoelace formula. The heights
+/// change so much from corner to corner that the smooth end rises to between 610 and 690 inside the loop,
+/// by the same reckoning, also with the corner rounded or a notch cut: a flat section over it is at 800.
 const JAGGED: [[f64; 3]; 11] = [
     [92.0, -13.0, 5.0],
     [78.0, 55.0, -14.0],
@@ -601,16 +603,16 @@ fn a_round_shorter_than_the_ends_are_sewn_across_is_refused() {
 }
 
 /// The ends' sewing reaches the whole body, so a short edge at the other end counts too: [`JAGGED`] is
-/// lofted to its flat shadow (200 more of height add its area times 200), but not to the shadow with its first
+/// lofted to its flat shadow at 800 and 1000 (200 more of height add its area times 200), but not to the shadow with its first
 /// corner cut by a side of 0.1 (0.06 by 0.08).
 #[test]
 fn a_short_side_at_the_other_end_from_a_loose_one_is_refused() {
     let on = |z: f64| volume(&loft(&[ring(&JAGGED, 0, false), flat(&JAGGED, z)]).unwrap().0, "jagged");
-    let between = on(260.0) - on(60.0);
+    let between = on(1000.0) - on(800.0);
     assert!(close(between, 24254.5 * 200.0, 1e-6), "{between}");
     let mut cut = JAGGED.to_vec();
     cut.insert(1, [91.94, -12.92, 5.0]);
-    too_near(&[ring(&JAGGED, 0, false), flat(&cut, 60.0)], "0.1000");
+    too_near(&[ring(&JAGGED, 0, false), flat(&cut, 800.0)], "0.1000");
     too_near(&[flat(&cut, -60.0), ring(&JAGGED, 0, false)], "0.1000");
 }
 
@@ -635,17 +637,17 @@ fn a_notch_with_a_mouth_narrower_than_the_ends_are_sewn_across_is_refused() {
     };
     let wide = notched(10.0);
     let on = |z: f64| volume(&loft(&[ring(&wide, 0, false), flat(&wide, z)]).unwrap().0, "a wide mouth");
-    let between = on(260.0) - on(60.0);
+    let between = on(1000.0) - on(800.0);
     assert!(close(between, (24254.5 - 100.0 * s) * 200.0, 1e-6), "{between}");
     let narrow = notched(0.1);
-    too_near(&[ring(&narrow, 0, false), flat(&narrow, 60.0)], "0.0986");
+    too_near(&[ring(&narrow, 0, false), flat(&narrow, 800.0)], "0.0986");
 }
 
 /// A corner near the middle of a side it does not end is kept off it as well, though no two corners are
 /// near: the sewing would split the side there. A notch in the same side of [`JAGGED`], widths t along the
 /// side from its middle and w square to it in plan, runs (4, 0), (4, 4), (-10, `off`), (-10, 10), (14, 10),
 /// (14, 0): its third corner is `off` from the side, which runs on from t = -26.8 to 4 there, and 8 or more
-/// from every other corner. The fit follows the loop within 0.0166 (by the separate reckoning), so it is
+/// from every other corner. The fit follows the loop within 0.014 (by the separate reckoning), so it is
 /// taken at 1e-4 of the size and sewn across about 0.2.
 ///
 /// `off` = 0.1 is refused by name, at the other end from the loose one too. With `off` = 2, 200 more of height
@@ -665,10 +667,10 @@ fn a_corner_near_the_middle_of_another_side_is_refused() {
     };
     let clear = hooked(2.0);
     let on = |z: f64| volume(&loft(&[ring(&clear, 0, false), flat(&clear, z)]).unwrap().0, "2 off the side");
-    let between = on(260.0) - on(60.0);
+    let between = on(1000.0) - on(800.0);
     assert!(close(between, (24254.5 - 198.0 * s) * 200.0, 1e-6), "{between}");
     let near = hooked(0.1);
-    for sections in [[ring(&near, 0, false), flat(&near, 60.0)], [flat(&near, -60.0), ring(&near, 0, false)]] {
+    for sections in [[ring(&near, 0, false), flat(&near, 800.0)], [flat(&near, -60.0), ring(&near, 0, false)]] {
         let refused = loft(&sections).unwrap_err();
         let want = "the loft has a corner or side only 0.1000 mm from another side it does not meet";
         assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(want)), "{refused:?}");
