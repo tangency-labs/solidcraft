@@ -386,6 +386,57 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    grazes: Grazes,
+}
+
+/// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
+/// both, by how far apart the edge's angles to the face show them to be, or only where the points
+/// are within half of that (not upstream, tangency-labs/solidcraft#37299 and #39190). Either can be
+/// the way that builds: kept apart they can leave an edge shorter than its tolerance, and one
+/// vertex for both can swallow the piece of the edge between them. So an operation that is refused
+/// with them apart, and kept some apart, is done again with them shared. A clone notes into the
+/// same record.
+#[derive(Clone, Debug, Default)]
+pub struct Grazes {
+    shared: bool,
+    kept_apart: Arc<AtomicBool>,
+}
+
+impl Grazes {
+    /// The two crossings share a vertex wherever one can hold both.
+    #[must_use]
+    pub fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::shared`].
+    #[must_use]
+    pub const fn are_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Whether two crossings that one vertex can hold are to share it; notes that they were kept
+    /// apart where they are not.
+    pub(crate) fn share_a_vertex(&self) -> bool {
+        if !self.shared {
+            self.note_kept_apart();
+        }
+        self.shared
+    }
+
+    /// Notes that two crossings one vertex could hold were kept apart.
+    pub fn note_kept_apart(&self) {
+        self.kept_apart.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether two crossings one vertex could hold were kept apart.
+    #[must_use]
+    pub fn kept_apart(&self) -> bool {
+        self.kept_apart.load(Ordering::Relaxed)
+    }
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -550,6 +601,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_grazes(self, grazes: &Grazes) -> Self {
+        Self {
+            grazes: grazes.clone(),
+            ..self
+        }
+    }
+
+    /// How an edge's two crossings of a face it grazes are held.
+    pub(crate) const fn grazes(&self) -> &Grazes {
+        &self.grazes
     }
 
     /// What these do with the crossings a curve's solve left out.
@@ -828,6 +894,11 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
+    /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
+    /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
+    /// is of the B-reps this kernel is working on. Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) face_outline_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
@@ -948,6 +1019,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            face_outline_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             sample_long_trim_raise: false,
@@ -1130,6 +1202,7 @@ pub struct WorkCounters {
     mass_closure_evaluations: Cell<u64>,
     mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
+    coincidence_direction_tests: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
@@ -1388,6 +1461,14 @@ impl WorkCounters {
     #[must_use]
     pub fn coincident_curves_classified(&self) -> u64 {
         self.coincident_curves_classified.get()
+    }
+
+    /// Directions the exact B-spline coincidence proof tested against others to show that two
+    /// surfaces fold over nowhere (`surface::bspline_coincide`), for the coincidence checks.
+    /// Not upstream.
+    #[must_use]
+    pub fn coincidence_direction_tests(&self) -> u64 {
+        self.coincidence_direction_tests.get()
     }
 
     /// Edge curves the loop containment test (`query::loop::contains_uv_point`) drops the
@@ -2091,6 +2172,7 @@ impl WorkCounters {
         self.mass_closure_evaluations.set(0);
         self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
+        self.coincidence_direction_tests.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
@@ -2655,6 +2737,7 @@ impl WorkCounters {
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
+            coincidence_direction_tests,
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
@@ -2761,6 +2844,7 @@ impl WorkCounters {
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
+            coincidence_direction_tests,
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
@@ -2882,6 +2966,12 @@ impl WorkCounters {
     pub(crate) fn add_coincident_curve_classified(&self) {
         self.coincident_curves_classified
             .set(self.coincident_curves_classified.get().saturating_add(1));
+    }
+
+    /// Counts `n` directions the exact coincidence proof tested against others.
+    pub(crate) fn add_coincidence_direction_tests(&self, n: u64) {
+        self.coincidence_direction_tests
+            .set(self.coincidence_direction_tests.get().saturating_add(n));
     }
 
     /// Counts one drop of a containment test's point onto an edge curve.
