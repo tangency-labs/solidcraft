@@ -271,7 +271,7 @@ impl Surface {
             }) if name_reach && (reached.is_none() || asked.len() > 1) => {
                 // A reach measured for one side may be too far for a later side. Check the
                 // complete operation, using a shorter certified reach when a side gives one.
-                let named = name_reach(distance, reached, |tried| {
+                let named = certified_reach(distance, reached, |tried| {
                     // Below every side's resolution the operation extends nothing.
                     let e = self.extended_in_turn(k, asked, how, tried, runs)?;
                     Ok(e.sides.iter().any(|s| {
@@ -496,7 +496,7 @@ impl Surface {
 /// A stop of a try (cancelled, out of fuel): it is the operation's, not one more distance that
 /// failed, since a caller that takes the refusal as optional would lose it (#35649 review: a
 /// wide seam's repair). Pinned by `a_stop_while_naming_a_reach_is_the_operations`.
-pub(super) fn name_reach(
+pub(super) fn certified_reach(
     distance: f64,
     reached: Option<f64>,
     mut extends: impl FnMut(f64) -> Result<bool>,

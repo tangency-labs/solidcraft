@@ -4299,7 +4299,7 @@ fn a_ruled_extension_that_would_merge_source_knots_names_a_distance_that_works()
 /// went on to 0.15, which extends here, and named it. With no stop, the same tries name 0.3.
 #[test]
 fn a_stop_while_naming_a_reach_is_the_operations() {
-    use super::sides::name_reach;
+    use super::sides::certified_reach;
     let refused = || SolidError::ExtendRefused {
         operation: "extend",
         refusal: ExtendRefusal::NotExact,
@@ -4318,7 +4318,7 @@ fn a_stop_while_naming_a_reach_is_the_operations() {
     for stop in stops {
         let mut tries = Vec::new();
         let mut stop = Some(stop);
-        let named = name_reach(1.0, None, |tried| {
+        let named = certified_reach(1.0, None, |tried| {
             tries.push(tried);
             match tries.len() {
                 1 => Err(refused()),
@@ -4332,7 +4332,7 @@ fn a_stop_while_naming_a_reach_is_the_operations() {
         assert!(e.is_cancelled(), "{e:?}");
         assert_eq!(tries, [0.5, 0.3]);
     }
-    let named = name_reach(1.0, None, |tried| {
+    let named = certified_reach(1.0, None, |tried| {
         if tried > 0.4 {
             Err(refused())
         } else {
