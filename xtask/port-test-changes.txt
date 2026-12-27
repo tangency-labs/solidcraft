@@ -183,6 +183,8 @@ crates/engine/src/cmd/surface_boundary_tests.rs::a_network_of_curves_that_run_pa
 crates/engine/src/kernel_case_tests.rs::wall PF5383 the refused fillet was the two top edges of a 30 x 2 x 10 wall at R1.5, which rule B builds as the two...
 crates/engine/src/plugin/tests.rs::nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/schema/features_tests.rs::fillet_replies_match_its_output_schema D39 r 15 on the plate's edge builds under rule B, so it applies no reduced radius
+crates/engine/src/schema/inspect_tests.rs::check_body_gives_the_kernels_reason_for_a_body_it_refuses unknown main moves a corner in the cube's record; scx has no such record, so the refused body is the kernel's block with an edge off its face
+crates/engine/src/schema/inspect_tests.rs::check_body_tells_an_edge_of_three_faces_from_an_open_one D116 scx's Stitch joins all three walls in one edge, so the record edit that made it goes
 crates/engine/src/schema/inspect_tests.rs::classify_points_counts_both_tolerances_at_a_plane_bore_and_ball D107 main adds the point's tolerance and the face's (on up to 2e-5 mm); scx takes the larger (on up to 1e-5 mm)
 crates/engine/src/schema/tests.rs::recipe_shards D14 goldens removed by owner ruling 2026-12-09
 crates/engine/src/tests.rs::a_chamfer_along_a_tangent_chain_into_a_round_is_not_refused_as_overlapping_itself PF8867 the chamfer took off more than the edge's length times its largest section; the volume is now the drawn shape's

@@ -911,10 +911,10 @@ fn verdict(what: &str, check: Result<Verdict>) -> Result<()> {
 
 /// The sweeps among a feature's tools that fold through themselves at a bend of the path
 /// ([`noted_folds`]), kept to say why an operation with them failed (main's #38767).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct NotedFolds {
-    /// The first one's words ([`crate::folded_sweep_words`]).
-    folded: Option<String>,
+    /// The first one's words and the place they name ([`crate::folded_sweep_said`]).
+    folded: Option<(String, crate::failure::location::Placed)>,
 }
 
 impl NotedFolds {
@@ -922,13 +922,13 @@ impl NotedFolds {
     /// ([`crate::folded_sweep_words`]); `None` where none does.
     #[must_use]
     pub fn refusal(&self) -> Option<KernelError> {
-        self.folded.clone().map(KernelError::Invalid)
+        self.folded.clone().map(|(why, at)| KernelError::Invalid(why).at(at))
     }
 }
 
 /// The sweeps of `bodies` that fold through themselves ([`Body::is_folded_sweep`]).
 pub fn noted_folds<'a>(bodies: impl IntoIterator<Item = &'a Body>) -> NotedFolds {
-    let words = |b: &Body| crate::folded_sweep_words(b).unwrap_or_else(|| crate::FOLDED_SWEEP.into());
+    let words = |b: &Body| crate::folded_sweep_said(b).unwrap_or_else(|| (crate::FOLDED_SWEEP.into(), Default::default()));
     NotedFolds { folded: bodies.into_iter().find(|b| b.is_folded_sweep()).map(words) }
 }
 

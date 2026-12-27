@@ -5,13 +5,7 @@
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel_api::Vec3;
 
-/// Twice the triangle area and its signed six-volume contribution about the
-/// supplied origin. Translating the volume reference does not change a closed
-/// oriented shell's total, but a nearby origin reduces cancellation.
-#[must_use]
-pub fn area_and_signed_volume6([a, b, c]: [Vec3; 3], origin: Vec3) -> (f64, f64) {
-    ((b - a).cross(c - a).len(), (a - origin).dot((b - origin).cross(c - origin)))
-}
+pub use solidcraft_math::mass::area_and_signed_volume6;
 
 type Packed = [f32; 3];
 

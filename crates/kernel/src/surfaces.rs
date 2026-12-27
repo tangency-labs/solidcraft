@@ -1029,7 +1029,8 @@ pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Bod
         let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
         let faces = use_faces(body, e);
         if faces.len() < 2 {
-            return Err(invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) bounds one face only: it is open already", p.x, p.y, p.z)));
+            let site = crate::failure::location::Site { point: Some(*p), edge: Some(e), body: Some(body.clone()), ..Default::default() };
+            return Err(invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) bounds one face only: it is open already", p.x, p.y, p.z)).at(site));
         }
         if faces.iter().enumerate().any(|(i, f)| faces.iter().skip(i + 1).any(|g| f == g)) {
             return Err(unported(Gap::SheetsAndWires, "opening a face along its own seam: split the face there instead").into());

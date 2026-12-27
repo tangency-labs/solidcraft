@@ -401,7 +401,7 @@ fn view_automatic(
     };
     let kinds = drawing.auto_kinds(id);
     let line_group = view.line_group.value;
-    let cross = |mark: &MarkCandidate| {
+    let centre_cross = |mark: &MarkCandidate| {
         let centre = frame.to_paper(view.basis.to_world(mark.center)) + at;
         let radius = mark.radius * frame.scale().factor();
         let result = group_ends(id, centre, [radius; 2], [style.extension_mm; 4], line_group, iso, style, None);
@@ -412,11 +412,11 @@ fn view_automatic(
     let hidden: Vec<bool> = candidates.iter().map(|mark| is_excluded(&mark.sources)).collect();
     let holes = hole_marks(&candidates, &edges);
     let kept = candidates.iter().zip(&hidden).zip(&holes).filter(|((mark, hidden), hole)| !**hidden && kinds.keeps_mark(mark.radius, **hole));
-    let mut out: Vec<AutoDrawn> = kept.map(|((mark, _), _)| cross(mark)).collect();
+    let mut out: Vec<AutoDrawn> = kept.map(|((mark, _), _)| centre_cross(mark)).collect();
     // Arcs short of a whole circle, when the kinds take them: never a hole's, so kept as round edges.
     if let Some(least) = kinds.min_arc() {
         let arcs = arc_candidates(&edges, least).map_err(|e| bad(CMD, e.to_string()))?;
-        out.extend(arcs.iter().filter(|arc| kinds.keeps_mark(arc.radius, false) && !is_excluded(&arc.sources)).map(cross));
+        out.extend(arcs.iter().filter(|arc| kinds.keeps_mark(arc.radius, false) && !is_excluded(&arc.sources)).map(centre_cross));
     }
     // The circle through the centres of holes laid evenly round one circle, and the centre lines
     // through the rows and columns of holes laid out as a grid, read from every hole whatever the

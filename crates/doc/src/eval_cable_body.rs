@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection};
+use crate::scx_values::{sv, xv};
 use solidcraft_feature_route::ribbon::{Lay, Station};
 use solidcraft_feature_route::shape::{Hold, PathSpan, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, body_corners, laid_arcs};
@@ -329,9 +330,9 @@ pub fn installation_now(doc: &Document, route: &CableRoute) -> Result<(Shape, Ve
 /// The frame a cable is solved in: the part placed by `m` (its first anchor's), at `origin`
 /// (that anchor's point). `None` where the placement does not keep three axes apart.
 pub fn part_frame(m: &Mat, origin: Vec3) -> Option<Rigid3> {
-    let [x, y] = [m[0], m[1]].map(|[x, y, z, _]| [x, y, z]);
-    let [x, y, _] = solidcraft_math::frame::frame(x, y)?;
-    Rigid3::frame(origin, Vec3::from(x), Vec3::from(y))
+    let [x, y] = [m[0], m[1]].map(|[x, y, z, _]| Vec3::new(x, y, z));
+    let [x, y, _] = scx_num::affine_fit::frame(xv(x), xv(y))?;
+    Rigid3::frame(origin, sv(x), sv(y))
 }
 
 /// The frame route `route`'s cable is solved in, with its anchors placed at `placed`.
@@ -531,7 +532,7 @@ mod tests {
             accepted: None,
         };
         let home = Rigid3::IDENTITY;
-        let [x, y, _] = solidcraft_math::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();
+        let [x, y, _] = solidcraft_math::vector::unit_ortho_vectors([0.3, -0.8, 0.5], Some([0.9, 0.4, 0.1])).unwrap();
         let turn = Rigid3::frame(v(40.0, -7.0, 3.0), Vec3::from(x), Vec3::from(y)).unwrap();
         let placed = |f: Rigid3| local.iter().map(|&(p, d)| (f.point(p), d.map(|d| f.vector(d)))).collect::<Vec<_>>();
         let lengths = [30.0, 20.0];

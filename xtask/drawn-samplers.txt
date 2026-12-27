@@ -52,7 +52,7 @@ crates/doc/src/sheet_surface_fold.rs:Folded::split_wide_roll_segs sampling
 crates/doc/src/sheet_surface_fold.rs:TWIN_TOL tolerance
 crates/doc/src/sheet_surface_fold.rs:solid_of sampling
 # main #34546's wall alignment tolerance (sheet cut across a bend) goes when scx gives the angle tolerance it stands for (scx PF6012, c19).
-crates/doc/src/sheet_surface_shadow.rs:walls_aligned::ALIGN_TOL tolerance
+crates/doc/src/sheet_surface_shadow.rs:ALIGN_TOL tolerance
 crates/doc/src/sketch_equation.rs:DEFAULT_TOLERANCE tolerance
 crates/doc/src/sketch_equation.rs:MAX_TOLERANCE tolerance
 crates/doc/src/sketch_equation.rs:MIN_TOLERANCE tolerance
@@ -273,6 +273,8 @@ crates/sketch/src/profiles.rs:CONTAINS_TOL tolerance
 crates/sketch/src/profiles.rs:ENDPOINT_JOIN_TOL tolerance
 crates/sketch/src/profiles.rs:JUNCTION_TOL tolerance
 crates/sketch/src/profiles.rs:MERGE_TOL tolerance
+# main's #38346 names the profile search's 1e-5 mm node distance, until now a local value there: nothing of scx's or ours has that value and meaning (c36).
+crates/sketch/src/profiles.rs:NODE_TOL tolerance
 crates/sketch/src/profiles.rs:ON_CARRIER_TOL tolerance
 crates/sketch/src/profiles.rs:SAMPLE_TOL tolerance
 crates/sketch/src/profiles.rs:TANGENT_ANGLE_TOL tolerance

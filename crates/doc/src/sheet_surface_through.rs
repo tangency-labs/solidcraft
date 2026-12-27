@@ -1,11 +1,11 @@
 //! Whether a sheet, folded, runs through itself (#28885): a flange too long or too steep for the
 //! part comes down through a wall it is not joined to, and no folding makes that.
 
-use solidcraft_values::{Region2, Seg2, Vec3};
 use solidcraft_feature_sheet_metal::Surface;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Body, BoolOp};
+use solidcraft_values::{Region2, Seg2, Vec3};
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, PieceSource};
@@ -34,7 +34,8 @@ pub(crate) fn watched(
     eval(st, warning)?;
     for (sheet, first) in st.surface_sheets.iter().zip(before) {
         if let Some(at) = sheet.runs_through(first) {
-            let near = format!("({:.3}, {:.3}, {:.3})", at.x, at.y, at.z);
+            let near =
+                crate::kernel::warned_at(format!("({:.3}, {:.3}, {:.3})", at.x, at.y, at.z), crate::kernel::failure::location::Site::point(at));
             crate::eval::append_warning(warning, format!("folded, this {what} {RUNS_THROUGH} near {near}: make it shorter or turn it away"));
         }
     }

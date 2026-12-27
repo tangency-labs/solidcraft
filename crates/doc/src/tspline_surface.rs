@@ -1624,7 +1624,7 @@ pub fn fill_note(made: &kt::TFilled<Body>, start: &Start) -> Option<String> {
 fn told_note(seams: &[kt::TSeam], turned_over: Option<Vec3>, start: &Start) -> Option<String> {
     let point = |p: Vec3| {
         let mm = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
-        format!("({}, {}, {})", mm(p.x), mm(p.y), mm(p.z))
+        crate::kernel::warned_at(format!("({}, {}, {})", mm(p.x), mm(p.y), mm(p.z)), crate::kernel::failure::location::Site::point(p))
     };
     let corners = || seams.iter().filter_map(|s| s.tight_corners);
     let count: usize = corners().map(|c| c.count).sum();
@@ -2459,7 +2459,8 @@ impl Definition {
                     rounded(at.x),
                     rounded(at.y),
                     rounded(at.z)
-                )));
+                ))
+                .at(crate::kernel::failure::location::Site::point(at)));
             }
         }
         let made = kt::weighted(&self.local_spline()?, picks, change).map_err(spline_err)?;

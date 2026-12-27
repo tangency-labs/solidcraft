@@ -3255,7 +3255,14 @@ pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize], si
         return e;
     }
     match loose_imported_edge(body, edges, sizes) {
-        Some((at, tolerance)) => crate::failure::and_said(e, &format!(" ({})", loose_edge_note(at, tolerance, body.tolerance()))),
+        Some((at, tolerance)) => {
+            let code = crate::failure::code_for(&e);
+            let (note, place) = loose_edge_note(at, tolerance, body.tolerance());
+            let error = crate::failure::and_said(e, &format!(" ({note})"));
+            // Where the loose edge is, where the refusal names no place of its own.
+            let error = if error.is_located() { error } else { error.at(place) };
+            crate::failure::remember(error, code)
+        }
         None => e,
     }
 }
@@ -3306,16 +3313,20 @@ fn loosest_imported_edge(
 const LOOSE_EDGE: &str = "meets its faces only to within";
 
 /// A failure's words on the edge through `at`, whose tolerance is `tolerance` mm in a body accurate
-/// to `body` mm, and what to change. The tolerance covers the gap the import found and a margin.
-fn loose_edge_note(at: Vec3, tolerance: f64, body: f64) -> String {
-    format!(
-        "the edge at ({:.3}, {:.3}, {:.3}) {LOOSE_EDGE} {} mm, in a part accurate to {} mm, which may be why: rebuild \
-         the faces at that edge in the program that made the file so that they meet, then export it again",
-        at.x,
-        at.y,
-        at.z,
-        short_mm(tolerance),
-        short_mm(body)
+/// to `body` mm, and what to change, with the place. The tolerance covers the gap the import found
+/// and a margin.
+fn loose_edge_note(at: Vec3, tolerance: f64, body: f64) -> (String, crate::failure::location::Placed) {
+    crate::failure::location::place(
+        format!(
+            "the edge at ({:.3}, {:.3}, {:.3}) {LOOSE_EDGE} {} mm, in a part accurate to {} mm, which may be why: rebuild \
+             the faces at that edge in the program that made the file so that they meet, then export it again",
+            at.x,
+            at.y,
+            at.z,
+            short_mm(tolerance),
+            short_mm(body)
+        ),
+        crate::failure::location::Site::point(at),
     )
 }
 

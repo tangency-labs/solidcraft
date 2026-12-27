@@ -115,6 +115,7 @@ use crate::display_units::{
 };
 use crate::expr;
 use crate::format::MAX_REAL;
+use crate::scx_values::{sp, xp, xv};
 use crate::tolerance::{
     DIAMETER_SIGN, DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, SPHERICAL_DIAMETER, Tolerance, TolerancePresentation,
     ToleranceText, format_dimension, format_limits_pair,
@@ -3638,7 +3639,7 @@ impl<'a> Lookup<'a> {
                 let (_, [at, ..], hole_exact) = self.whole_arc(hole, basis)?;
                 // The circle's centre lies in the view's plane and its holes face the view: the
                 // radius runs in that plane, so its true direction is the one the view draws.
-                Ok(([centre, circle_points::onto_plane(at, centre, basis.normal())], circle_exact && hole_exact))
+                Ok(([centre, sp(xp(at).project_point_to_plane(xp(centre), xv(basis.normal())))], circle_exact && hole_exact))
             }
         }
     }

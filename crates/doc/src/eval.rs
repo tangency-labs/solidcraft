@@ -18718,8 +18718,8 @@ fn apply_traced_with(
         }
         // A sweep that folds through itself is taken by a cut only (sc-911 G16).
         if let Some(folded) = tools.iter().find(|t| t.body.is_folded_sweep()) {
-            let why = kernel::folded_sweep_words(&folded.body).unwrap_or_else(|| kernel::FOLDED_SWEEP.into());
-            return Err(DocError::Invalid(why));
+            let (why, at) = kernel::folded_sweep_said(&folded.body).unwrap_or_else(|| (kernel::FOLDED_SWEEP.into(), Default::default()));
+            return Err(DocError::Invalid(why).at(at));
         }
         let tools = if op == Operation::NewBody { one_body_tools(f, tools)? } else { tools };
         // A feature pattern's copies of a feature that made a new body are named after that body,
@@ -29484,8 +29484,9 @@ impl CopiedEdges {
         let edges = self.on(&mb.body, images).map_err(|e| copied_edge_missing(e.into(), src, f))?;
         let at = |((_, _, p), edge): (&(usize, Mat, Vec3), Option<(usize, Vec3)>)| {
             edge.map(|(_, at)| at).ok_or_else(|| {
-                let none = format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
-                copied_edge_missing(DocError::Kernel(kernel::KernelError::Invalid(none)), src, f)
+                let none = kernel::KernelError::Invalid(format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
+                    .at(kernel::failure::location::Site::point(*p));
+                copied_edge_missing(DocError::Kernel(none), src, f)
             })
         };
         images.iter().zip(edges).map(at).collect()
@@ -43881,7 +43882,10 @@ fn eval_feature_kind(
                 // The kernel says only that there is a bad edge: say how many, and where to look (#36617).
                 kernel::KernelError::Invalid(why) if why.contains("more than two triangles use it") || why.contains("runs a shared edge") => {
                     match solidcraft_feature_mesh_fit::bad_edges::bad_edges(positions, triangles) {
-                        Some(bad) => DocError::Invalid(format!("the mesh can't be reduced: {bad}")),
+                        Some(bad) => {
+                            let (bad, at) = bad.said();
+                            DocError::Invalid(format!("the mesh can't be reduced: {bad}")).at(at)
+                        }
                         None => kernel::KernelError::Invalid(why).into(),
                     }
                 }
@@ -47488,12 +47492,16 @@ fn pinched_words(failed: Option<&DocError>, tool: &str, body: &crate::BodyName, 
     // to a thousandth of a millimetre; adding zero drops the sign of a minus zero
     let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
     let (x, y, z) = (mm(at.x), mm(at.y), mm(at.z));
-    let place = format!("a place where `{body}` has no thickness, at ({x}, {y}, {z}) mm: an edge of the body touches another face there");
+    let (place, site) = kernel::failure::location::place(
+        format!("a place where `{body}` has no thickness, at ({x}, {y}, {z}) mm: an edge of the body touches another face there"),
+        kernel::failure::location::Site::point(at),
+    );
     let remedy = "Move those faces apart, or make them overlap";
     DocError::Invalid(match failed {
         Some(e) => format!("{e}. {tool} also crosses {place}, which may be why. {remedy}"),
         None => format!("{tool} crosses {place}, so the cut face would be pinched to a point. {remedy}"),
     })
+    .at(site)
 }
 
 /// The part of `input` on one side of a plane (`None` when nothing is there), with its history.

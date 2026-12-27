@@ -11,8 +11,8 @@
 //! between centres reads are here as well: a radius's way out from its circle's centre
 //! ([`ray_out`]), two pieces of one radial line ([`same_ray`]), and a centre line's end carried
 //! past its point in model space ([`moved_along_3d`]). A pitch circle's centre is carried to its
-//! holes' one depth ([`common_depth`]), and a hole's centre onto the centre's plane
-//! ([`onto_plane`]).
+//! holes' one depth ([`common_depth`]); a hole's centre goes onto the centre's plane by scx
+//! (`Point3::project_point_to_plane`).
 
 use crate::prelude::*;
 use solidcraft_values::{Plane, Vec2, Vec3};
@@ -87,43 +87,21 @@ pub type GappedCross = ([[Vec2; 2]; 4], [[Vec2; 2]; 2]);
 /// from -y to +y. `None` when an arm doesn't reach past the gap (a circle too small for it, so the
 /// caller keeps the plain cross), or when a value isn't finite, or `mark` or `gap` is negative.
 #[must_use]
-pub fn gapped_cross(
-    centre: Vec2,
-    radius: f64,
-    overshoot: [f64; 4],
-    mark: f64,
-    gap: f64,
-) -> Option<GappedCross> {
+pub fn gapped_cross(centre: Vec2, radius: f64, overshoot: [f64; 4], mark: f64, gap: f64) -> Option<GappedCross> {
     let half = mark / 2.0;
     let inner = half + gap;
     // Written so a NaN fails each test: an arm reaches past the gap only when its end is beyond it.
     let sound = centre.is_finite() && radius.is_finite() && half >= 0.0 && gap >= 0.0;
-    if !sound
-        || !inner.is_finite()
-        || !overshoot
-            .iter()
-            .all(|o| o.is_finite() && radius + o > inner)
-    {
+    if !sound || !inner.is_finite() || !overshoot.iter().all(|o| o.is_finite() && radius + o > inner) {
         return None;
     }
-    let ways = [
-        Vec2::new(1.0, 0.0),
-        Vec2::new(0.0, 1.0),
-        Vec2::new(-1.0, 0.0),
-        Vec2::new(0.0, -1.0),
-    ];
+    let ways = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, -1.0)];
     let mut arms = [[centre; 2]; 4];
     for ((arm, way), o) in arms.iter_mut().zip(ways).zip(overshoot) {
         *arm = [centre + way * inner, centre + way * (radius + o)];
     }
     let (across, up) = (Vec2::new(half, 0.0), Vec2::new(0.0, half));
-    Some((
-        arms,
-        [
-            [centre - across, centre + across],
-            [centre - up, centre + up],
-        ],
-    ))
+    Some((arms, [[centre - across, centre + across], [centre - up, centre + up]]))
 }
 
 /// The way a centre mark's +x arm points once the mark is turned to lie along the straight edge
@@ -149,14 +127,7 @@ pub fn cross_turn(ends: [Vec2; 2], tol: f64) -> Option<Vec2> {
     let below = |v: Vec2| v.y < v.x * (1.0 - 1e-9);
     let next = |v: Vec2| Vec2::new(-v.y, v.x);
     // The edge's way and its three quarter turns.
-    [
-        u,
-        Vec2::new(-u.y, u.x),
-        Vec2::new(-u.x, -u.y),
-        Vec2::new(u.y, -u.x),
-    ]
-    .into_iter()
-    .find(|&v| below(v) && !below(next(v)))
+    [u, Vec2::new(-u.y, u.x), Vec2::new(-u.x, -u.y), Vec2::new(u.y, -u.x)].into_iter().find(|&v| below(v) && !below(next(v)))
 }
 
 /// `basis` turned in its own plane so its x runs as the +x arm of a mark that lies along the
@@ -166,11 +137,7 @@ pub fn turned_plane(basis: &Plane, ends: [Vec3; 2]) -> Plane {
     let Some(way) = cross_turn(ends.map(|p| basis.to_local(p)), 0.0) else {
         return *basis;
     };
-    Plane {
-        origin: basis.origin,
-        x: basis.x * way.x + basis.y * way.y,
-        y: basis.y * way.x - basis.x * way.y,
-    }
+    Plane { origin: basis.origin, x: basis.x * way.x + basis.y * way.y, y: basis.y * way.x - basis.x * way.y }
 }
 
 /// `p` turned about `centre` by the turn that takes the plane's +x to the unit `x`: a centre mark
@@ -258,23 +225,12 @@ pub fn common_depth(origin: Vec3, normal: Vec3, points: &[Vec3], tol: f64) -> Op
     (at.is_finite() && rest.iter().all(|p| (depth(p) - at).abs() <= tol)).then_some(at)
 }
 
-/// `p` carried along the unit `normal` onto the plane through `origin`: a hole's centre brought
-/// to the plane of its pitch circle's centre, so the radius between them runs in that plane.
-#[must_use]
-pub fn onto_plane(p: Vec3, origin: Vec3, normal: Vec3) -> Vec3 {
-    p - normal * (p - origin).dot(normal)
-}
-
 /// The unit way out from `vertex` along the segment `[p, q]`, through whichever end is farther
 /// from it: a radius of a pitch circle drawn from its centre to a hole, read either way round.
 /// `None` when both ends sit on `vertex`.
 #[must_use]
 pub fn ray_out(vertex: Vec2, [p, q]: [Vec2; 2]) -> Option<Vec2> {
-    let far = if p.dist(vertex) >= q.dist(vertex) {
-        p
-    } else {
-        q
-    };
+    let far = if p.dist(vertex) >= q.dist(vertex) { p } else { q };
     (far - vertex).normalized()
 }
 
@@ -378,27 +334,19 @@ impl HoleGrid {
         let at = |i: usize, j: usize| self.origin + self.along * i as f64 + self.across * j as f64;
         let [count, rows] = self.counts;
         let on = |keep: &dyn Fn([usize; 2]) -> bool, order: &dyn Fn([usize; 2]) -> usize| {
-            let mut found: Vec<usize> = (0..self.places.len())
-                .filter(|k| self.places.get(*k).is_some_and(|place| keep(*place)))
-                .collect();
+            let mut found: Vec<usize> = (0..self.places.len()).filter(|k| self.places.get(*k).is_some_and(|place| keep(*place))).collect();
             found.sort_by_key(|k| self.places.get(*k).map_or(0, |place| order(*place)));
             found
         };
         let mut lines = Vec::new();
         if count >= 2 {
             for j in 0..rows {
-                lines.push((
-                    [at(0, j), at(count - 1, j)],
-                    on(&|[_, b]| b == j, &|[a, _]| a),
-                ));
+                lines.push(([at(0, j), at(count - 1, j)], on(&|[_, b]| b == j, &|[a, _]| a)));
             }
         }
         if rows >= 2 {
             for i in 0..count {
-                lines.push((
-                    [at(i, 0), at(i, rows - 1)],
-                    on(&|[a, _]| a == i, &|[_, b]| b),
-                ));
+                lines.push(([at(i, 0), at(i, rows - 1)], on(&|[a, _]| a == i, &|[_, b]| b)));
             }
         }
         lines
@@ -422,16 +370,10 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
         return None;
     }
     let middle = points.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * (1.0 / total as f64);
-    let origin = *points
-        .iter()
-        .max_by(|p, q| p.dist(middle).total_cmp(&q.dist(middle)))?;
+    let origin = *points.iter().max_by(|p, q| p.dist(middle).total_cmp(&q.dist(middle)))?;
     // The point nearest the corner, of those `skip` leaves, other than the corner itself.
     let nearest = |skip: &dyn Fn(Vec2) -> bool| {
-        points
-            .iter()
-            .filter(|p| p.dist(origin) > tol && !skip(**p))
-            .min_by(|p, q| p.dist(origin).total_cmp(&q.dist(origin)))
-            .map(|p| *p - origin)
+        points.iter().filter(|p| p.dist(origin) > tol && !skip(**p)).min_by(|p, q| p.dist(origin).total_cmp(&q.dist(origin))).map(|p| *p - origin)
     };
     let along = nearest(&|_| false)?;
     let way = along.normalized()?;
@@ -447,9 +389,7 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
             return Some(0);
         }
         let whole = (d.dot(step) / (length * length)).round();
-        (0.0..total as f64)
-            .contains(&whole)
-            .then_some(whole as usize)
+        (0.0..total as f64).contains(&whole).then_some(whole as usize)
     };
     let mut places = Vec::new();
     for p in points {
@@ -476,13 +416,7 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
         }
         *slot = true;
     }
-    Some(HoleGrid {
-        origin,
-        along,
-        across,
-        counts: [count, rows],
-        places,
-    })
+    Some(HoleGrid { origin, along, across, counts: [count, rows], places })
 }
 
 #[cfg(test)]
@@ -499,11 +433,7 @@ mod tests {
     /// normal, however far the edge stands off the plane; an edge seen end on turns nothing.
     #[test]
     fn a_plane_turns_its_x_along_an_edge() {
-        let basis = Plane {
-            origin: Vec3::new(1.0, 2.0, 3.0),
-            x: Vec3::Y,
-            y: Vec3::Z,
-        };
+        let basis = Plane { origin: Vec3::new(1.0, 2.0, 3.0), x: Vec3::Y, y: Vec3::Z };
         let from = Vec3::new(7.0, 2.0, 3.0);
         let turned = turned_plane(&basis, [from, from + Vec3::new(5.0, 8.0, 6.0)]);
         let near = |a: Vec3, b: Vec3| (a - b).len() < 1e-12;
@@ -618,57 +548,26 @@ mod tests {
     fn a_gapped_cross_starts_its_arms_past_the_small_cross_and_the_gap() {
         let centre = Vec2::new(10.0, 20.0);
         let (arms, small) = gapped_cross(centre, 3.0, [2.0, 1.0, 4.0, 0.0], 2.0, 0.5).unwrap();
-        let want = [
-            [(11.5, 20.0), (15.0, 20.0)],
-            [(10.0, 21.5), (10.0, 24.0)],
-            [(8.5, 20.0), (3.0, 20.0)],
-            [(10.0, 18.5), (10.0, 17.0)],
-        ];
+        let want = [[(11.5, 20.0), (15.0, 20.0)], [(10.0, 21.5), (10.0, 24.0)], [(8.5, 20.0), (3.0, 20.0)], [(10.0, 18.5), (10.0, 17.0)]];
         for (arm, [inner, outer]) in arms.iter().zip(want) {
-            assert!(
-                arm[0].dist(Vec2::new(inner.0, inner.1)) < 1e-12
-                    && arm[1].dist(Vec2::new(outer.0, outer.1)) < 1e-12,
-                "{arm:?}"
-            );
+            assert!(arm[0].dist(Vec2::new(inner.0, inner.1)) < 1e-12 && arm[1].dist(Vec2::new(outer.0, outer.1)) < 1e-12, "{arm:?}");
         }
         let [across, up] = small;
-        assert!(
-            across[0].dist(Vec2::new(9.0, 20.0)) < 1e-12
-                && across[1].dist(Vec2::new(11.0, 20.0)) < 1e-12
-        );
-        assert!(
-            up[0].dist(Vec2::new(10.0, 19.0)) < 1e-12 && up[1].dist(Vec2::new(10.0, 21.0)) < 1e-12
-        );
+        assert!(across[0].dist(Vec2::new(9.0, 20.0)) < 1e-12 && across[1].dist(Vec2::new(11.0, 20.0)) < 1e-12);
+        assert!(up[0].dist(Vec2::new(10.0, 19.0)) < 1e-12 && up[1].dist(Vec2::new(10.0, 21.0)) < 1e-12);
         // No small cross: the arms start at the gap.
         let (arms, _) = gapped_cross(centre, 3.0, [2.0; 4], 0.0, 1.0).unwrap();
         assert!(arms[0][0].dist(Vec2::new(11.0, 20.0)) < 1e-12, "{arms:?}");
 
-        assert_eq!(
-            gapped_cross(centre, 1.0, [0.5, 2.0, 2.0, 2.0], 2.0, 0.5),
-            None,
-            "+x ends at the gap"
-        );
-        assert_eq!(
-            gapped_cross(centre, 1.0, [0.4, 2.0, 2.0, 2.0], 2.0, 0.5),
-            None,
-            "+x ends short of it"
-        );
-        assert!(
-            gapped_cross(centre, 1.0, [0.6, 2.0, 2.0, 2.0], 2.0, 0.5).is_some(),
-            "just past it"
-        );
+        assert_eq!(gapped_cross(centre, 1.0, [0.5, 2.0, 2.0, 2.0], 2.0, 0.5), None, "+x ends at the gap");
+        assert_eq!(gapped_cross(centre, 1.0, [0.4, 2.0, 2.0, 2.0], 2.0, 0.5), None, "+x ends short of it");
+        assert!(gapped_cross(centre, 1.0, [0.6, 2.0, 2.0, 2.0], 2.0, 0.5).is_some(), "just past it");
         assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], -1.0, 0.5), None);
         assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], 2.0, -0.5), None);
         for bad in [f64::NAN, f64::INFINITY] {
-            assert_eq!(
-                gapped_cross(Vec2::new(bad, 0.0), 3.0, [2.0; 4], 2.0, 0.5),
-                None
-            );
+            assert_eq!(gapped_cross(Vec2::new(bad, 0.0), 3.0, [2.0; 4], 2.0, 0.5), None);
             assert_eq!(gapped_cross(centre, bad, [2.0; 4], 2.0, 0.5), None);
-            assert_eq!(
-                gapped_cross(centre, 3.0, [2.0, bad, 2.0, 2.0], 2.0, 0.5),
-                None
-            );
+            assert_eq!(gapped_cross(centre, 3.0, [2.0, bad, 2.0, 2.0], 2.0, 0.5), None);
             assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], bad, 0.5), None);
             assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], 2.0, bad), None);
         }
@@ -685,40 +584,23 @@ mod tests {
         let near = |got: Option<Vec2>, want: Vec2| got.is_some_and(|got| got.dist(want) < 1e-12);
         let slope = Vec2::new(2.0, -1.0) * (1.0 / 5f64.sqrt());
         let (a, b) = (Vec2::new(70.0, 30.0), Vec2::new(80.0, 25.0));
-        assert!(
-            near(cross_turn([a, b], TOL), slope),
-            "{:?}",
-            cross_turn([a, b], TOL)
-        );
+        assert!(near(cross_turn([a, b], TOL), slope), "{:?}", cross_turn([a, b], TOL));
         assert!(near(cross_turn([b, a], TOL), slope), "either way round");
         let square = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 10.0)];
-        assert!(
-            near(cross_turn(square, TOL), slope),
-            "an edge square to it: the same cross"
-        );
+        assert!(near(cross_turn(square, TOL), slope), "an edge square to it: the same cross");
         let across = [Vec2::new(3.0, 4.0), Vec2::new(-9.0, 4.0)];
-        assert!(
-            near(cross_turn(across, TOL), Vec2::new(1.0, 0.0)),
-            "along x"
-        );
+        assert!(near(cross_turn(across, TOL), Vec2::new(1.0, 0.0)), "along x");
         let up = [Vec2::new(3.0, 4.0), Vec2::new(3.0, 11.0)];
         assert!(near(cross_turn(up, TOL), Vec2::new(1.0, 0.0)), "along y");
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let diagonal = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
-        assert!(
-            near(cross_turn(diagonal, TOL), Vec2::new(half, -half)),
-            "45 degrees: -45"
-        );
+        assert!(near(cross_turn(diagonal, TOL), Vec2::new(half, -half)), "45 degrees: -45");
 
         let point = Vec2::new(3.0, 4.0);
         assert_eq!(cross_turn([point, point], TOL), None, "end on");
         // From the origin, so the edge is exactly `tol` long: from `point`, (3 + TOL) - 3 rounds
         // to a hair over it.
-        assert_eq!(
-            cross_turn([Vec2::ZERO, Vec2::new(TOL, 0.0)], TOL),
-            None,
-            "tol long"
-        );
+        assert_eq!(cross_turn([Vec2::ZERO, Vec2::new(TOL, 0.0)], TOL), None, "tol long");
         assert!(cross_turn([point, point + Vec2::new(2.0 * TOL, 0.0)], TOL).is_some());
         assert_eq!(cross_turn([a, b], -1.0), None, "a negative tolerance");
         for bad in [f64::NAN, f64::INFINITY] {
@@ -737,10 +619,7 @@ mod tests {
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let near = |end: Vec2, want: Vec2| {
             let got = cross_turn([Vec2::ZERO, end], TOL);
-            assert!(
-                got.is_some_and(|got| got.dist(want) < 1e-12),
-                "{end:?}: {got:?}"
-            );
+            assert!(got.is_some_and(|got| got.dist(want) < 1e-12), "{end:?}: {got:?}");
         };
         for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
             for long in [0.1_f64, 1.0, 8.93, 1234.5] {
@@ -754,14 +633,8 @@ mod tests {
         for quarter in 0..4 {
             let turn = f64::from(quarter) * std::f64::consts::FRAC_PI_2;
             let diagonal = turn + std::f64::consts::FRAC_PI_4;
-            near(
-                Vec2::from_angle(diagonal - hair),
-                Vec2::from_angle(std::f64::consts::FRAC_PI_4 - hair),
-            );
-            near(
-                Vec2::from_angle(diagonal + hair),
-                Vec2::from_angle(hair - std::f64::consts::FRAC_PI_4),
-            );
+            near(Vec2::from_angle(diagonal - hair), Vec2::from_angle(std::f64::consts::FRAC_PI_4 - hair));
+            near(Vec2::from_angle(diagonal + hair), Vec2::from_angle(hair - std::f64::consts::FRAC_PI_4));
         }
     }
 
@@ -777,14 +650,8 @@ mod tests {
         let along = turned_about(centre, slope, p);
         assert!(along.dist(centre + slope * 3.0) < 1e-12, "{along:?}");
         let q = turned_about(centre, slope, centre + Vec2::new(0.0, 5.0));
-        assert!(
-            q.dist(centre + Vec2::new(3.0, 4.0)) < 1e-12,
-            "+y goes square to it: {q:?}"
-        );
-        assert!(
-            turned_about(centre, Vec2::new(1.0, 0.0), p).dist(p) < 1e-12,
-            "no turn"
-        );
+        assert!(q.dist(centre + Vec2::new(3.0, 4.0)) < 1e-12, "+y goes square to it: {q:?}");
+        assert!(turned_about(centre, Vec2::new(1.0, 0.0), p).dist(p) < 1e-12, "no turn");
     }
 
     /// A dragged end follows the pointer only along its own stroke: across it, nowhere; back
@@ -845,51 +712,20 @@ mod tests {
         assert!(back.dist(Vec3::new(1.0, 2.0, 2.0)) < 1e-12, "{back:?}");
         assert_eq!(moved_along_3d(from, from, 1.0), None, "no length");
         assert_eq!(moved_along_3d(from, end, f64::NAN), None);
-        assert_eq!(
-            moved_along_3d(from, Vec3::new(f64::INFINITY, 0.0, 0.0), 1.0),
-            None
-        );
+        assert_eq!(moved_along_3d(from, Vec3::new(f64::INFINITY, 0.0, 0.0), 1.0), None);
     }
 
     #[test]
     fn holes_at_one_depth_share_it_and_others_have_none() {
         let (origin, normal) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        let face = [
-            Vec3::new(30.0, 10.0, 0.0),
-            Vec3::new(5.0, 10.0, 25.0),
-            Vec3::new(-20.0, 10.0, 0.0),
-        ];
+        let face = [Vec3::new(30.0, 10.0, 0.0), Vec3::new(5.0, 10.0, 25.0), Vec3::new(-20.0, 10.0, 0.0)];
         assert_eq!(common_depth(origin, normal, &face, 1e-9), Some(10.0));
         let stepped = [face[0], Vec3::new(5.0, 12.0, 25.0)];
-        assert_eq!(
-            common_depth(origin, normal, &stepped, 1e-9),
-            None,
-            "two depths"
-        );
-        assert_eq!(
-            common_depth(origin, normal, &stepped, 2.0),
-            Some(10.0),
-            "within tol"
-        );
+        assert_eq!(common_depth(origin, normal, &stepped, 1e-9), None, "two depths");
+        assert_eq!(common_depth(origin, normal, &stepped, 2.0), Some(10.0), "within tol");
         assert_eq!(common_depth(origin, normal, &[], 1e-9), None, "no holes");
         let lost = [Vec3::new(0.0, f64::NAN, 0.0)];
-        assert_eq!(
-            common_depth(origin, normal, &lost, 1e-9),
-            None,
-            "not finite"
-        );
-    }
-
-    #[test]
-    fn a_point_drops_onto_the_plane_through_the_origin() {
-        let (origin, normal) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 1.0));
-        let p = onto_plane(Vec3::new(7.0, -4.0, 9.0), origin, normal);
-        assert!(p.dist(Vec3::new(7.0, -4.0, 3.0)) < 1e-12, "{p:?}");
-        let on = Vec3::new(-2.0, 5.0, 3.0);
-        assert!(
-            onto_plane(on, origin, normal).dist(on) < 1e-12,
-            "already on it"
-        );
+        assert_eq!(common_depth(origin, normal, &lost, 1e-9), None, "not finite");
     }
 
     #[test]
@@ -900,11 +736,7 @@ mod tests {
             let out = ray_out(vertex, radius).unwrap();
             assert!(out.dist(Vec2::new(0.6, 0.8)) < 1e-12, "{out:?}");
         }
-        assert_eq!(
-            ray_out(vertex, [vertex, vertex]),
-            None,
-            "both ends on the vertex"
-        );
+        assert_eq!(ray_out(vertex, [vertex, vertex]), None, "both ends on the vertex");
         let way = way_to(vertex, Vec2::new(1.0, 4.0)).unwrap();
         assert!(way.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{way:?}");
         assert_eq!(way_to(vertex, vertex), None);
@@ -913,11 +745,7 @@ mod tests {
         let x = Vec2::new(1.0, 0.0);
         assert!(same_ray(x, x, 1e-6));
         assert!(!same_ray(x, -x, 1e-6), "opposite ways are two rays");
-        assert!(!same_ray(
-            x,
-            Vec2::new(1e-3, 1.0).normalized().unwrap(),
-            1e-6
-        ));
+        assert!(!same_ray(x, Vec2::new(1e-3, 1.0).normalized().unwrap(), 1e-6));
         assert!(!same_ray(x, Vec2::new(f64::NAN, 0.0), 1e-6));
 
         // Segments at more than a right angle run apart; square ones, or less, don't.
@@ -931,10 +759,7 @@ mod tests {
         let (u, v) = (x, Vec2::new(0.0, 1.0));
         assert!(opens_towards(vertex, u, v, Vec2::new(2.0, 2.0)));
         assert!(!opens_towards(vertex, u, v, Vec2::new(0.0, 0.0)));
-        assert!(
-            opens_towards(vertex, u, v, Vec2::new(2.0, 0.0)),
-            "on the square line"
-        );
+        assert!(opens_towards(vertex, u, v, Vec2::new(2.0, 0.0)), "on the square line");
     }
 
     /// The arcs of one circle cover the union of their angles: a fillet's quarter turn either
@@ -945,16 +770,10 @@ mod tests {
     fn arc_cover_measures_the_union_of_arcs() {
         use std::f64::consts::{FRAC_PI_2, PI, TAU};
         let near = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < TOL);
-        assert!(
-            near(arc_cover(&[(0.0, FRAC_PI_2)]), FRAC_PI_2),
-            "a quarter turn"
-        );
+        assert!(near(arc_cover(&[(0.0, FRAC_PI_2)]), FRAC_PI_2), "a quarter turn");
         assert!(near(arc_cover(&[(PI, -FRAC_PI_2)]), FRAC_PI_2), "clockwise");
         assert!(near(arc_cover(&[(0.0, PI), (PI, PI)]), TAU), "two halves");
-        assert!(
-            near(arc_cover(&[(0.0, PI), (FRAC_PI_2, PI)]), 1.5 * PI),
-            "overlapping arcs count once"
-        );
+        assert!(near(arc_cover(&[(0.0, PI), (FRAC_PI_2, PI)]), 1.5 * PI), "overlapping arcs count once");
         assert!(near(arc_cover(&[(1.5 * PI, PI)]), PI), "across the start");
         assert!(near(arc_cover(&[(0.0, 3.0 * TAU)]), TAU), "at most a turn");
         assert!(near(arc_cover(&[(0.0, 0.0)]), 0.0));
@@ -971,26 +790,15 @@ mod tests {
     #[test]
     fn hole_grid_finds_full_rectangular_patterns() {
         let turn = |p: Vec2| turned_about(Vec2::new(5.0, -3.0), Vec2::new(0.6, 0.8), p);
-        let place = |i: u32, j: u32| {
-            turn(Vec2::new(
-                10.0 + 20.0 * f64::from(i),
-                7.0 + 12.0 * f64::from(j),
-            ))
-        };
-        let grid: Vec<Vec2> = [(2, 1), (0, 0), (1, 0), (2, 0), (0, 1), (1, 1)]
-            .iter()
-            .map(|&(i, j)| place(i, j))
-            .collect();
+        let place = |i: u32, j: u32| turn(Vec2::new(10.0 + 20.0 * f64::from(i), 7.0 + 12.0 * f64::from(j)));
+        let grid: Vec<Vec2> = [(2, 1), (0, 0), (1, 0), (2, 0), (0, 1), (1, 1)].iter().map(|&(i, j)| place(i, j)).collect();
         let found = hole_grid(&grid, TOL).unwrap();
         let mut counts = found.counts;
         counts.sort_unstable();
         assert_eq!(counts, [2, 3], "rows of three, two rows, either way round");
         let mut steps = [found.along.len(), found.across.len()];
         steps.sort_by(f64::total_cmp);
-        assert!(
-            (steps[0] - 12.0).abs() < TOL && (steps[1] - 20.0).abs() < TOL,
-            "{steps:?}"
-        );
+        assert!((steps[0] - 12.0).abs() < TOL && (steps[1] - 20.0).abs() < TOL, "{steps:?}");
         assert!(found.along.dot(found.across).abs() < TOL);
         for (p, [i, j]) in grid.iter().zip(&found.places) {
             let node = found.origin + found.along * *i as f64 + found.across * *j as f64;
@@ -1002,17 +810,10 @@ mod tests {
         assert_eq!(on, 12, "each point on one row and one column");
         for ([a, b], on) in &lines {
             let ends = [on.first().unwrap(), on.last().unwrap()].map(|k| grid[*k]);
-            assert!(
-                ends[0].dist(*a) < TOL && ends[1].dist(*b) < TOL,
-                "a line runs from its first point to its last"
-            );
+            assert!(ends[0].dist(*a) < TOL && ends[1].dist(*b) < TOL, "a line runs from its first point to its last");
         }
 
-        let row = [
-            Vec2::new(0.0, 0.0),
-            Vec2::new(10.0, 0.0),
-            Vec2::new(5.0, 0.0),
-        ];
+        let row = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(5.0, 0.0)];
         let found = hole_grid(&row, TOL).unwrap();
         assert_eq!((found.counts, found.across), ([3, 1], Vec2::ZERO));
         let lines = found.lines();
@@ -1020,25 +821,15 @@ mod tests {
         let mut on = lines[0].1.clone();
         on.sort_unstable();
         assert_eq!(on, vec![0, 1, 2]);
-        assert!(
-            (lines[0].0[0].dist(lines[0].0[1]) - 10.0).abs() < TOL,
-            "end to end"
-        );
+        assert!((lines[0].0[0].dist(lines[0].0[1]) - 10.0).abs() < TOL, "end to end");
 
         let none = |points: &[Vec2]| hole_grid(points, TOL).is_none();
         assert!(none(&grid[1..]), "a place missing");
-        assert!(
-            none(&[grid.clone(), vec![grid[0]]].concat()),
-            "a place taken twice"
-        );
+        assert!(none(&[grid.clone(), vec![grid[0]]].concat()), "a place taken twice");
         let between = [0.0, 10.0, 15.0, 20.0].map(|x| Vec2::new(x, 0.0));
         assert!(none(&between), "a point between places");
-        assert!(
-            none(&[0.0, 10.0, 25.0].map(|x| Vec2::new(x, 0.0))),
-            "uneven gaps: 25 is 5 from its nearest place"
-        );
-        let slanted =
-            [(0.0, 0.0), (10.0, 0.0), (5.0, 8.0), (15.0, 8.0)].map(|(x, y)| Vec2::new(x, y));
+        assert!(none(&[0.0, 10.0, 25.0].map(|x| Vec2::new(x, 0.0))), "uneven gaps: 25 is 5 from its nearest place");
+        let slanted = [(0.0, 0.0), (10.0, 0.0), (5.0, 8.0), (15.0, 8.0)].map(|(x, y)| Vec2::new(x, y));
         assert!(none(&slanted), "rows not square to their step");
         assert!(none(&row[..2]), "two points");
         assert!(none(&[row[0], row[1], Vec2::new(f64::NAN, 0.0)]));

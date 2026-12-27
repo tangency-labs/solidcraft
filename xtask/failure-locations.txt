@@ -21,7 +21,6 @@ crates/doc/src/midsurface.rs:edge_block a Midsurface report note (text in the re
 crates/doc/src/midsurface.rs:drafted_pair a Midsurface report note (text in the report), no place in the report yet: follow-up
 crates/doc/src/sheet_surface_convert.rs:read_surfaces Convert to Sheet's errors and notes say points through `at`: not converted yet, follow-up
 crates/doc/src/sheet_surface_convert.rs:settle Convert to Sheet's errors and notes say points through `at`: not converted yet, follow-up
-crates/doc/src/sheet_surface_convert.rs:unrelieved Convert to Sheet's notes say points through `at`: not converted yet, follow-up
 crates/engine/src/cmd/open_saved_model.rs:words why a saved body is not reused (the open's warning names where the comparison found it), not a failure
 crates/engine/src/cmd/sheet.rs:settle_side a command's parameter error (EngineError::BadParams), not a feature failure
 crates/io/src/lib.rs:mesh_topology_note an export's note on the mesh written (reply text), not a feature failure

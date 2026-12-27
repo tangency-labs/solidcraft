@@ -16,6 +16,7 @@ use solidcraft_kernel_api::{HeldBody, SweepOptions};
 use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::body::Body;
+use crate::failure::location::{Placed, Site, place};
 use crate::numbered::{NumberedLoop, NumberedRegion};
 use crate::scx::ScxBody;
 use crate::scx::ops::sweeps as xsweeps;
@@ -184,21 +185,30 @@ fn renamed(what: &str, made: Arc<dyn HeldBody>, numbers: Option<&[Vec<usize>]>, 
 /// of its tightest bend, the path's radius there and how far the profile reaches (main's #38478,
 /// #39597). `None` for any other body.
 pub fn folded_sweep_words(body: &Body) -> Option<String> {
+    folded_sweep_said(body).map(|(words, _)| words)
+}
+
+/// [`folded_sweep_words`] with the place they name.
+pub fn folded_sweep_said(body: &Body) -> Option<(String, Placed)> {
     let held = body.scx_held().ok()?;
     let folds = &held.folded.as_ref()?.faces.folds;
     folds.iter().min_by(|a, b| a.radius.total_cmp(&b.radius)).map(fold_words)
 }
 
-/// [`folded_sweep_words`] of one bend.
-pub(crate) fn fold_words(fold: &scx_paths::Fold) -> String {
+/// [`folded_sweep_said`] of one bend.
+pub(crate) fn fold_words(fold: &scx_paths::Fold) -> (String, Placed) {
     let mm = crate::blend::trimmed_mm;
-    format!(
-        "the profile reaches too far into a bend in the path: at ({}, {}, {}) the path's radius is {} mm and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
-        mm(fold.at.x),
-        mm(fold.at.y),
-        mm(fold.at.z),
-        mm(fold.radius),
-        mm(fold.reach)
+    let (x, y, z) = (fold.at.x, fold.at.y, fold.at.z);
+    place(
+        format!(
+            "the profile reaches too far into a bend in the path: at ({}, {}, {}) the path's radius is {} mm and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
+            mm(x),
+            mm(y),
+            mm(z),
+            mm(fold.radius),
+            mm(fold.reach)
+        ),
+        Site::at([x, y, z]),
     )
 }
 

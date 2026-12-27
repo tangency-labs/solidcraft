@@ -1781,7 +1781,9 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
 /// to see, but the wall beside it takes the room (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
     let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
-    sk.closes_corner_at(p).then(|| DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)))
+    sk.closes_corner_at(p).then(|| {
+        DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)).at(crate::kernel::failure::location::Site::point(p))
+    })
 }
 
 /// The free edge of sheet `sk` along the edge of its body (as `st` has it) that the model's edge
@@ -2959,9 +2961,12 @@ impl<'a> SheetFront<'a> {
         for (at, distance) in self.sheet.hem_bend_overruns_since(self.joints) {
             append_warning(
                 warning,
-                format!(
-                    "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs {distance:.3} mm past where the bend beside it starts: cut a notch in the sheet there before the hem",
-                    at.x, at.y, at.z
+                crate::kernel::warned_at(
+                    format!(
+                        "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs {distance:.3} mm past where the bend beside it starts: cut a notch in the sheet there before the hem",
+                        at.x, at.y, at.z
+                    ),
+                    crate::kernel::failure::location::Site::point(at),
                 ),
             );
         }

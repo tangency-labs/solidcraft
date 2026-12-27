@@ -1,5 +1,6 @@
 //! The edges of a mesh that keep Reduce Mesh from working on it, for its refusal.
 
+use solidcraft_kernel::failure::location::{self, Placed, Site};
 use solidcraft_values::Vec3;
 
 /// The edges of a mesh that don't join two triangles facing the same way. An open edge, on the rim
@@ -53,8 +54,10 @@ pub fn bad_edges(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<BadEdges>
     first.map(|first| BadEdges { crowded, flipped, first })
 }
 
-impl std::fmt::Display for BadEdges {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl BadEdges {
+    /// How many there are of each kind and where the first one runs, in words, with its place.
+    #[must_use]
+    pub fn said(&self) -> (String, Placed) {
         let mut parts = Vec::new();
         match self.crowded {
             0 => {}
@@ -68,7 +71,10 @@ impl std::fmt::Display for BadEdges {
         }
         let [a, b] = self.first;
         let place = if self.crowded + self.flipped == 1 { "it runs" } else { "the first runs" };
-        write!(f, "{}; {place} from ({}, {}, {}) to ({}, {}, {}) mm", parts.join(" and "), a.x, a.y, a.z, b.x, b.y, b.z)
+        location::place(
+            format!("{}; {place} from ({}, {}, {}) to ({}, {}, {}) mm", parts.join(" and "), a.x, a.y, a.z, b.x, b.y, b.z),
+            Site::point(a),
+        )
     }
 }
 
@@ -93,8 +99,10 @@ mod tests {
         // Three triangles on edge 0-1, and two on edge 5-6 that run along it the same way.
         let bad = bad_edges(&points(9), &[[5, 6, 7], [5, 6, 8], [0, 1, 2], [1, 0, 3], [0, 1, 4]]).expect("bad edges");
         assert_eq!((bad.crowded, bad.flipped), (1, 1));
+        let (said, place) = bad.said();
+        assert_eq!(place.at.point, Some([0.0, 0.0, 0.0]));
         assert_eq!(
-            bad.to_string(),
+            said,
             "1 edge belongs to more than two triangles and 1 edge joins two triangles that face opposite ways; the first runs from (0, 0, 0) to (1, 0, 0) mm"
         );
     }

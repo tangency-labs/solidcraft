@@ -559,7 +559,10 @@ impl HeldKernel for ScxKernel {
             }
             if let Some(tool) = &b.folded {
                 let done = with_cx(|cx| scx_paths::combine_folded(&a.body, tool, op, cx)).map_err(|e| match e {
-                    scx_paths::PathSweepCause::Folds(fold) => BackendError::Invalid(crate::sweeps::fold_words(&fold)),
+                    scx_paths::PathSweepCause::Folds(fold) => {
+                        let (why, at) = crate::sweeps::fold_words(&fold);
+                        BackendError::Invalid(why).at(at.into())
+                    }
                     e => failed("boolean of a folded sweep", format!("{e:?}")),
                 })?;
                 // Said by `pinched_boolean`, for a result that is one solid.
