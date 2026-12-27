@@ -2432,6 +2432,48 @@ fn as_built_animation_drives_the_new_shared_id_and_handles_exhaustion() {
     assert!(result.is_err() && !matches!(result, Err(solidcraft_engine::EngineError::Internal(..))), "{result:?}");
 }
 
+/// #41247: a joint plays while a minimum above the maximum is typed. The refusal stays on screen
+/// instead of coming and going with every step of the motion, and the joint plays on once the
+/// limits are right.
+#[test]
+fn a_playing_joint_stands_still_while_its_limits_are_refused() {
+    fn form(h: &mut crate::scenario::Harness) -> &mut JointForm {
+        match &mut h.app.dialog.as_mut().unwrap().kind {
+            Kind::Assembly(Asm::Joint(f)) => f,
+            other => panic!("expected a joint dialog, not {other:?}"),
+        }
+    }
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session = two_boxes().session;
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    h.app.start("joint.as_built");
+    form(&mut h).kind = 1;
+    h.frames(2);
+    form(&mut h).animate = true;
+    // The steps of a second of frames, and in how many of them a refusal shows.
+    let watch = |h: &mut crate::scenario::Harness| {
+        let (mut steps, mut refused) = (std::collections::BTreeSet::new(), 0);
+        for _ in 0..60 {
+            h.frames_after_preview(1);
+            steps.insert((form(h).phase * 48.0).round() as i64);
+            refused += usize::from(h.app.preview.error.is_some());
+        }
+        (steps.len(), refused)
+    };
+    let (steps, refused) = watch(&mut h);
+    assert!(steps > 10 && refused == 0, "it plays: {steps} steps, refused in {refused} frames");
+    form(&mut h).limits[0] = (true, "180 deg".into(), "90 deg".into());
+    h.frames_after_preview(4);
+    let error = h.app.preview.error.clone().expect("a minimum above the maximum is refused");
+    assert!(error.contains("minimum"), "{error}");
+    assert_eq!(watch(&mut h), (1, 60), "one step, its refusal shown in every frame");
+    form(&mut h).limits[0].2 = "270 deg".into();
+    h.frames_after_preview(4);
+    let (steps, refused) = watch(&mut h);
+    assert!(steps > 10 && refused == 0, "it plays on: {steps} steps, refused in {refused} frames");
+}
+
 /// Two boxes as separate bodies of the design (Body1, Body2), no component, and the New Component
 /// window opened on `picked` with the Name `name` and Activate `activate`.
 fn new_component_window(picked: &[&str], name: &str, activate: bool) -> (SolveApp, crate::dialogs::Dialog) {
