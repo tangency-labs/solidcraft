@@ -124,9 +124,10 @@ const PATCHES: [(f64, f64, f64, [[f64; 2]; 6], &str); 3] = [
 ];
 
 /// Walls whose corners are close to what they may leave open keep building. #34749 takes the start
-/// point of a trace, and the curve an edge is offset onto, by rules that make shells build; at each
-/// of these seven walls the one or the other left a corner more open than allowed, and the wall was
-/// refused, though the curves as traced close it. Such a wall is made once more with those.
+/// point of a trace and the curve an edge is offset onto, and closes a short gap at a corner, by rules
+/// that make shells build. At these walls one of them left a corner more open than allowed, or grew
+/// it until it reached the next one, and the wall was refused, though it builds without them. Such a
+/// wall is made once more without.
 ///
 /// The volume is worked out by hand as above. A patch has one `H`, whatever the wall, so
 /// `(V / |t| - A) / t` is `-H` for every wall `t` thick, on both sides: each wall is held to the

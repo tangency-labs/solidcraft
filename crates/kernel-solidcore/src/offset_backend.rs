@@ -361,8 +361,8 @@ fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, histor
     Err(failed(name, what, detail))
 }
 
-/// (#34749 review) `attempt`, the offset `name` of `b`, and where it is refused and an edge of it was
-/// taken by the rules of #34749 for start points and near curves, the same without them
+/// (#34749 review) `attempt`, the offset `name` of `b`, and where it is refused and an edge or a corner
+/// of it was made by the rules of #34749 for them, the same without those rules
 /// ([`solidcore_ops::session::settling_offset_edges`]): a wall whose corners are close to what they
 /// may leave open can build either way only. The first refusal is the one shown where neither builds.
 /// A result whose check is left to the end of the feature is checked here for that, and only where

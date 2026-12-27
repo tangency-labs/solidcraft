@@ -795,9 +795,9 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
-/// Runs `attempt`, an offset, and again where its answer does not stand (`stands`) and an edge of it
-/// came from a start point or a curve that the intersection's own order would not have given: then
-/// as the intersection gives them ([`OffsetEdges`], tangency-labs/solidcraft#34749). A wall close to
+/// Runs `attempt`, an offset, and again where its answer does not stand (`stands`) and an edge
+/// or a corner came from tangency-labs/solidcraft#34749's rules for them: then as the intersection
+/// gives them ([`OffsetEdges`]). A wall close to
 /// what its corners may leave open can build either way, and not the other. Where neither stands it
 /// is the first answer, with its failure's words and code. `stands` is as for [`settling_by`].
 ///

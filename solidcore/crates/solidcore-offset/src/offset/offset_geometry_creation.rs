@@ -3403,6 +3403,10 @@ fn drop_repeated_pieces(
     tol: f64,
 ) -> Result<()> {
     const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
+    let offset_edges = k.contact_readings().offset_edges();
+    if offset_edges.are_as_traced() {
+        return Ok(());
+    }
     let mut later = 1;
     while later < ssi.curves_3d.len() {
         let mut repeated = None;
@@ -3418,6 +3422,7 @@ fn drop_repeated_pieces(
             later += 1;
             continue;
         };
+        offset_edges.note_changed();
         let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(f64::INFINITY);
         // the pieces after the dropped one move down by one. With the later piece dropped,
         // `later` names the next piece not yet compared; with the earlier one dropped, the
