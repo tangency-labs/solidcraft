@@ -340,6 +340,73 @@ impl FaceSurface {
     }
 }
 
+/// The torus a face's B-spline or NURBS surface is ([`spline_torus`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplineTorus {
+    /// The centre of the ring.
+    pub centre: [f64; 3],
+    /// The axis.
+    pub axis: [f64; 3],
+    /// The ring's radius, above 0.
+    pub major: f64,
+    /// The tube's radius.
+    pub minor: f64,
+    /// Whether the face lies on the part of the torus past its axis from its tube's centre:
+    /// the lemon of a spindle torus (its tube wider than its ring).
+    pub past_axis: bool,
+}
+
+/// The torus face `face` of `record` lies on, where the record holds its surface as a
+/// B-spline or NURBS surface: the kernel's
+/// [`torus_of`](solidcore::surface::recognise::torus_of) over the face's parameter box, read
+/// off the surface's circles and proved on that part of it to the rounding of its stored
+/// points, or else fitted to it and holding every point of a dense grid within the model's
+/// zone tolerance (a surface written with fewer digits). A surface farther than that from a
+/// torus is none. `None` for a face the record holds as another surface, and for a surface
+/// that is no torus by either step.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a face past the record's, or a surface the conversion refuses; the
+/// kernel's refusals.
+pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
+    use solidcore::surface::implicit::Implicit;
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    if !matches!(
+        f.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) {
+        return Ok(None);
+    }
+    let label = solidcore_convert::surface(&f.surface).map_err(|_| Error::Argument)?;
+    let domain = f.domain;
+    run("face_surface::spline_torus", move |k: &mut Kernel| {
+        let made = face_surface(k, &label, None, domain, &[])?;
+        Ok(
+            match solidcore::surface::recognise::torus_of(k, &made.surface, &made.uv_domain)? {
+                Some(solidcore::surface::recognise::RecognisedTorus {
+                    implicit:
+                        Implicit::Torus {
+                            centre,
+                            axis,
+                            major,
+                            minor,
+                        },
+                    past_axis,
+                    ..
+                }) => Some(SplineTorus {
+                    centre: triple(centre),
+                    axis: triple(axis),
+                    major,
+                    minor,
+                    past_axis,
+                }),
+                _ => None,
+            },
+        )
+    })
+}
+
 /// An analytic surface by its parameters, for [`same_surface`] (the kernel's
 /// `query::same_surface::Analytic`). Directions need not be unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
