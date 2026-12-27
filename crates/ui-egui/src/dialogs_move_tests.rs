@@ -5383,3 +5383,32 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
+
+/// #42112: with Add to Timeline off, a turn by a parameter is not frozen at its value: it stays pending, as an entry
+/// alone can hold what it follows. The question before a save then makes that entry, or it would come back for ever.
+#[test]
+fn a_turn_that_follows_a_parameter_waits_for_an_entry_and_the_question_makes_it() {
+    let (mut h, occurrence) = click_cube_in_move(true, false);
+    h.app.run("parameters.add", json!({"name": "turn", "expression": "30 deg"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Add to Timeline"}})).unwrap();
+    h.frames(2);
+    set_angles(&mut h, ["0 deg", "0 deg", "turn"]);
+    let features = h.app.session.doc.features.len();
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.pending_moves.keys().copied().collect::<Vec<_>>(), [occurrence], "it is not kept as a number");
+    assert_eq!(h.app.session.doc.features.len(), features);
+
+    h.app.start("solid.extrude");
+    crate::browser::answer_capture(&mut h.app, "capture").unwrap();
+    assert!(h.app.session.pending_moves.is_empty() && h.app.tree.capture_prompt.is_none(), "the question is answered");
+    assert_eq!(h.app.session.doc.features.len(), features + 1, "an entry holds the turn");
+    let turned = |h: &crate::scenario::Harness| {
+        let placement = h.app.session.occurrence_placement(&[occurrence]).unwrap().world;
+        placement[0][1].det_atan2(placement[0][0]).to_degrees().abs()
+    };
+    assert!((turned(&h) - 30.0).abs() < 1e-6, "{}", turned(&h));
+    h.app.run("parameters.change", json!({"name": "turn", "expression": "50 deg"})).unwrap();
+    assert!((turned(&h) - 50.0).abs() < 1e-6, "and it still follows: {}", turned(&h));
+}

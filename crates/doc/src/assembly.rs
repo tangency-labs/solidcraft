@@ -2392,35 +2392,88 @@ impl Document {
 
     /// After the features `gone` were deleted from `before`: the placements that were put somewhere after one of
     /// those entries stand where they stood (#42112). An entry holds a move and not a place, so without this the part
-    /// would jump back by that move although it was placed again since.
-    pub fn keep_placed(&mut self, before: &Self, gone: &std::collections::BTreeSet<u64>) -> Result<()> {
-        let marker = before.marker.unwrap_or(usize::MAX);
-        let mut stay = Vec::new();
+    /// would jump back by that move although it was placed again since. An entry made after the placing goes with its
+    /// own move. The whole timeline counts, also past the marker, or the part would jump once it is rolled forward.
+    /// Where an entry left can't be worked out (its parameter is gone), the parts are left to it, and it says so.
+    pub fn keep_placed(&mut self, before: &Self, gone: &std::collections::BTreeSet<u64>) {
+        let whole = |doc: &Self| {
+            let mut doc = doc.clone();
+            doc.marker = None;
+            doc
+        };
+        let rolled = before.marker.is_some_and(|marker| marker < before.features.len());
+        // By the place of the last entry before the placing: the parts, with the entry left to them.
+        let mut held: std::collections::BTreeMap<usize, Vec<u64>> = Default::default();
         for (&occurrence, &last) in &before.placed_after {
-            let Some(at) = before.features.iter().position(|f| f.id == last).filter(|at| *at < marker) else { continue };
+            let Some(at) = before.features.iter().position(|f| f.id == last) else { continue };
             let moves = || before.features.iter().take(at + 1).filter(|f| !f.suppressed && captures(f, occurrence));
             if moves().any(|f| gone.contains(&f.id)) {
-                let left = moves().rfind(|f| !gone.contains(&f.id)).map(|f| f.id);
-                stay.extend(before.occurrences.iter().find(|o| o.id == occurrence).map(|o| (occurrence, o.transform, left)));
+                match moves().rfind(|f| !gone.contains(&f.id)) {
+                    Some(left) => self.placed_after.insert(occurrence, left.id),
+                    None => self.placed_after.remove(&occurrence),
+                };
+                held.entry(at).or_default().push(occurrence);
             }
         }
-        if stay.is_empty() {
-            return Ok(());
-        }
-        let (replayed, _) = self.replay_occurrence_transforms()?;
-        for (occurrence, place, left) in stay {
-            match left {
-                Some(entry) => self.placed_after.insert(occurrence, entry),
-                None => self.placed_after.remove(&occurrence),
-            };
-            if let Some(o) = self.occurrences.iter_mut().find(|o| o.id == occurrence) {
-                if let Some(now) = replayed.get(&occurrence) {
-                    o.adjust_base_for_direct_move(now, &place);
+        // Where each stands: as before, without what the entries deleted after its placing moved it by. Parents first,
+        // as a move in the world is worked out in the parent's place.
+        let mut stay: std::collections::BTreeMap<usize, Vec<(u64, Mat)>> = Default::default();
+        for (at, occurrences) in held {
+            let later = || before.features.iter().skip(at + 1).filter(|f| !f.suppressed && gone.contains(&f.id));
+            let moved_later = rolled || later().any(|f| matches!(f.kind, FeatureKind::CapturePosition { .. }));
+            let places = if moved_later {
+                let mut shown = whole(before);
+                for f in shown.features.iter_mut().skip(at + 1).filter(|f| gone.contains(&f.id)) {
+                    f.suppressed = true;
                 }
-                o.transform = place;
+                let Ok((places, _)) = shown.replay_occurrence_transforms() else { continue };
+                places
+            } else {
+                before.occurrences.iter().map(|o| (o.id, o.transform)).collect()
+            };
+            for occurrence in occurrences {
+                let Some(o) = self.occurrences.iter().find(|o| o.id == occurrence) else { continue };
+                if let Some(place) = places.get(&occurrence) {
+                    stay.entry(self.levels_above(o.parent)).or_default().push((occurrence, *place));
+                }
             }
         }
-        Ok(())
+        for parts in stay.values() {
+            // The moves left, from the origin: from the old base a part could pass the range placements have.
+            let mut from_origin = whole(self);
+            for o in &mut from_origin.occurrences {
+                if o.base_transform.is_some() && parts.iter().any(|(id, _)| *id == o.id) {
+                    o.base_transform = Some(IDENTITY);
+                }
+            }
+            let Ok((moved, _)) = from_origin.replay_occurrence_transforms() else { return };
+            for (occurrence, place) in parts {
+                let Some(o) = self.occurrences.iter_mut().find(|o| o.id == *occurrence) else { continue };
+                if let (Some(_), Some(moved)) = (o.base_transform, moved.get(occurrence)) {
+                    o.base_transform = Some(IDENTITY);
+                    o.adjust_base_for_direct_move(moved, place);
+                }
+                o.transform = *place;
+            }
+        }
+        if rolled && let Ok((shown, _)) = self.replay_occurrence_transforms() {
+            for (occurrence, _) in stay.values().flatten() {
+                if let (Some(o), Some(now)) = (self.occurrences.iter_mut().find(|o| o.id == *occurrence), shown.get(occurrence)) {
+                    o.transform = *now;
+                }
+            }
+        }
+    }
+
+    /// How many components `component` lies in, by the first placement of each.
+    fn levels_above(&self, mut component: u64) -> usize {
+        for level in 0..MAX_PLACEMENT_DEPTH {
+            match self.occurrences.iter().find(|o| o.component == component) {
+                Some(o) if component != 0 => component = o.parent,
+                _ => return level,
+            }
+        }
+        MAX_PLACEMENT_DEPTH
     }
 
     /// Replay `base_transform` plus active (`!suppressed && i < marker`) `CapturePosition` steps in

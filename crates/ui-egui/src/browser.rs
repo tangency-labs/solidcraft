@@ -6754,7 +6754,12 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
         "capture" => {
             // With a timeline entry or without one, as last chosen in Move/Copy (#42112).
             let (command, params) = crate::dialogs_move::capture_command(app.preferences.capture_in_timeline);
-            drop(app.run(&command, params));
+            let left = app.run(&command, params).ok().and_then(|out| out.get("pending").and_then(Value::as_u64));
+            // A move that follows a parameter needs an entry to hold it, or the question would come back for ever.
+            if left.is_some_and(|left| left > 0) {
+                let (command, params) = crate::dialogs_move::capture_command(true);
+                drop(app.run(&command, params));
+            }
         }
         "revert" => drop(app.run("component.revert_position", json!({}))),
         "cancel" => {

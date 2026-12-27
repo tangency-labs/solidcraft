@@ -978,6 +978,7 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         let capture = captures(d);
         let chained = chain(d).is_some();
         let has_expr = !chained && ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
+        let turns = p.get("angle").is_some_and(has_param_ref);
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
@@ -989,8 +990,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                     "occurrence": occurrence,
                     "path": path,
                     "space": "world",
-                    // Without an entry to hold it, a move that follows a parameter is kept by the placement.
-                    "capture": capture && has_expr && !in_timeline(app, d),
+                    // Without an entry to hold it, a move that follows a parameter is kept by the placement. It keeps
+                    // lengths alone: a turn that follows one stays pending, for an entry to hold.
+                    "capture": capture && has_expr && !turns && !in_timeline(app, d),
                 });
                 if is_grounded(app, occurrence) {
                     cmd_params["move_grounded"] = json!(true);

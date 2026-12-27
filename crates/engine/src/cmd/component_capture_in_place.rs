@@ -42,8 +42,9 @@ pub(super) fn capture(s: &mut Session, uncaptured: &BTreeMap<u64, Mat>) -> Resul
     reply(CapturePositionResult { captured: placed.len(), joints, feature: None, pending, param_warnings: Vec::new() })
 }
 
-/// Keep the joints' values. The value of a joint that a Capture Position entry sets comes from the last such entry, so
-/// that entry takes the new one. Returns how many joints were kept.
+/// Keep the joints' values. A joint that Capture Position entries set has its value from the last active one, and from
+/// its base where none is: all of them take the new value, so it is there after a reopen and stays when any of those
+/// entries is deleted, as a part's place does. Returns how many joints were kept.
 fn keep_joints(s: &mut Session) -> usize {
     let values = solidcraft_doc::joints::joint_values(&s.doc.assembly);
     let linked: BTreeSet<(u64, usize)> = s.doc.assembly.links.iter().map(|l| (l.b, l.ib)).collect();
@@ -67,13 +68,16 @@ fn keep_joints(s: &mut Session) -> usize {
         .collect();
     let doc = s.doc_mut();
     for (id, values, exprs) in driven {
-        let last = doc.features.iter_mut().take(marker).filter(|f| !f.suppressed).rev().find_map(|f| match &mut f.kind {
-            FeatureKind::CapturePosition { joints, .. } => joints.iter_mut().find(|j| j.joint == id),
-            _ => None,
-        });
-        if let Some(last) = last {
-            last.values = values;
-            last.exprs = exprs;
+        for f in doc.features.iter_mut().take(marker).filter(|f| !f.suppressed) {
+            let FeatureKind::CapturePosition { joints, .. } = &mut f.kind else { continue };
+            for entry in joints.iter_mut().filter(|j| j.joint == id) {
+                entry.values.clone_from(&values);
+                entry.exprs.clone_from(&exprs);
+            }
+        }
+        if let Some(joint) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+            joint.base_values = Some(values);
+            joint.base_exprs = exprs;
         }
     }
     let kept = super::super::joints::capture_values(s);

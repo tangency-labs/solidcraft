@@ -59,7 +59,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<HistoryVisibilityParams>(), &["component"]);
     assert_keys(input_schema_for::<CycleColorParams>(), &["component"]);
     assert_keys(input_schema_for::<SetColorParams>(), &["color", "component"]);
-    assert_keys(input_schema_for::<CapturePositionParams>(), &["joints", "moves", "name"]);
+    assert_keys(input_schema_for::<CapturePositionParams>(), &["joints", "moves", "name", "timeline"]);
     assert_keys(input_schema_for::<RevertPositionParams>(), &["occurrences"]);
     assert_keys(input_schema_for::<GroundParams>(), &["grounded", "occurrence", "path"]);
     assert_keys(input_schema_for::<CopyParams>(), &["component", "in_place", "occurrence", "parent", "parent_path", "path", "translate"]);
