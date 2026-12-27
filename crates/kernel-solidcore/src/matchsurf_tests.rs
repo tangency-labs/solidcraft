@@ -140,6 +140,19 @@ fn a_g2_match_meets_a_cylinder_with_its_own_curvature() {
     assert!(stray < 0.6, "the interior strays {stray} mm");
 }
 
+/// A target turned over by Reverse Normal gives its turned sense to the rebuilt face (#42459).
+#[test]
+fn a_match_takes_the_sense_of_a_turned_target() {
+    let (_, picks) = cylinder_and_picks();
+    let (sheet, pick) = sheet_and_pick();
+    let wall = cylinder_sheet(R_TARGET, SEAM_ANGLE - SPAN, SEAM_ANGLE, 9);
+    let turned = crate::reverse_faces(&wall, &[]).unwrap();
+    let shown = |body: &Body| crate::surfaces::face_sides(body.record())[0];
+    let plain = match_surface(&sheet, &pick, &wall, &picks, Continuity::G1).unwrap();
+    let after = match_surface(&sheet, &pick, &turned, &picks, Continuity::G1).unwrap();
+    assert_ne!(shown(&plain), shown(&after), "the rebuilt face turns with its target");
+}
+
 #[test]
 fn a_g1_match_holds_the_tangent_and_leaves_the_curvature_free() {
     let (target, picks) = cylinder_and_picks();
