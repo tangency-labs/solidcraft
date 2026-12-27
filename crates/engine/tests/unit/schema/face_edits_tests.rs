@@ -40,7 +40,10 @@ fn hole_wall() -> Value {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DeleteFaceParams>(), &["body", "body_name", "body_names", "faces", "grow", "heal", "name", "participants"]);
-    assert_keys(input_schema_for::<OffsetFaceParams>(), &["body", "body_name", "body_names", "distance", "faces", "name", "participants"]);
+    assert_keys(
+        input_schema_for::<OffsetFaceParams>(),
+        &["body", "body_name", "body_names", "distance", "faces", "name", "participants", "transfer_appearance"],
+    );
 }
 
 /// #12740: calls that fail today get the same message in strict. The faces fail on the shared

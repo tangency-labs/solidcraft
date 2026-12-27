@@ -123,6 +123,9 @@ pub struct FingerJointParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExtrudeParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// How far: the length one way; with `direction: symmetric`, the total thickness (per side
     /// with `convention: legacy_per_side`); with `distance2`, the first side's length. Required
     /// unless `through_all`, `to` or `to_next` is given.
@@ -324,6 +327,9 @@ pub struct ExtrudeParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RevolveParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// The axis to turn about.
     pub axis: RevolveAxis,
     /// How far to turn: its size is more than 0 and at most 360 degrees. A positive angle turns
@@ -809,6 +815,9 @@ pub struct PipeParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SweepParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// The sketch holding the profiles, by id or name. Default: the active sketch, else the last
     /// one.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1128,6 +1137,8 @@ fn feature_refs_non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Option<supe
 
 #[derive(Debug, Deserialize)]
 struct CombineParamsRaw {
+    #[serde(default)]
+    transfer_appearance: Option<bool>,
     #[serde(deserialize_with = "target_body")]
     target: String,
     #[serde(default, deserialize_with = "tool_bodies_opt")]
@@ -1163,6 +1174,9 @@ struct CombineParamsRaw {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = tools_or_features_required)]
 pub struct CombineParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// The body the tools combine with, by name.
     #[schemars(with = "String")]
     pub target: String,
@@ -1221,6 +1235,7 @@ impl<'de> Deserialize<'de> for CombineParams {
             return Err(D::Error::custom(whole(NO_TOOLS)));
         }
         Ok(CombineParams {
+            transfer_appearance: r.transfer_appearance,
             target: r.target,
             tools: r.tools,
             tool_features: r.tool_features,
@@ -1465,6 +1480,9 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
     /// the end to round and the parallel side. Other types round each face's eligible boundary
     /// edges, found again on replay.
@@ -1594,6 +1612,9 @@ fn face_or_edges(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = face_or_edges)]
 pub struct PressPullParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// A point on the face to move.
     #[serde(default)]
     pub face: Option<Point3>,
@@ -1657,6 +1678,9 @@ pub struct SetbackParam {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ChamferParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// The edges to bevel: a point on each, or `{body, index}`.
     pub edges: EdgeRefs,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
@@ -2482,6 +2506,9 @@ fn faces_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct ShellParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message; a `null` goes to `ShellFaces` (`present`), which refuses it the same way.
     #[serde(default, deserialize_with = "present")]
