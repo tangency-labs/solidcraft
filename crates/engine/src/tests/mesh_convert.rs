@@ -1848,6 +1848,40 @@ fn the_parts_an_edit_renames_keep_their_own_material_and_appearance() {
     assert_eq!(["A", "B", "C"].map(|part| of(&s, part)), before);
 }
 
+/// #38132 review: names exchanged between parts, in one edit, take nothing along: the material and
+/// appearance stay with the geometry, also where one name goes to a part after it and one is new, and
+/// where the conversion is suppressed as the names change.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn parts_that_exchange_names_keep_their_own_material_and_appearance() {
+    for suppressed in [false, true] {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","C"]}}));
+        for (part, material, color, name) in [("A", "Steel", "#ffffff", "white"), ("B", "Aluminum", "#ff0000", "red")] {
+            run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+            run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":name}));
+        }
+        let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+        let before = ["A", "B", "C"].map(|part| of(&s, part));
+        assert!(before[0] != before[1] && before[1] != before[2] && before[0] != before[2], "{before:?}");
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        }
+        for names in [["C", "A", "B"], ["A", "C", "B"], ["C", "D", "A"]] {
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+            assert_eq!(names.map(|part| of(&s, part)), before, "{names:?}, suppressed {suppressed}");
+        }
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        }
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), ["C", "D", "A"]);
+        assert_eq!(["C", "D", "A"].map(|part| of(&s, part)), before, "suppressed {suppressed}");
+    }
+}
+
 /// #38132 review: an edit that keeps the mesh beside its solids gives the first solid a new name. It
 /// takes the mesh's material and appearance with the others.
 #[test]

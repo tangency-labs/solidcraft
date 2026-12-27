@@ -2172,29 +2172,38 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// The bodies whose material, and those whose appearance, is a column of the active configuration.
+fn looks_set_by_row(doc: &solidcraft_doc::Document) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    use solidcraft_doc::config::Column;
+    let (mut materials, mut looks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    if doc.configs.active.is_some() {
+        for column in &doc.configs.columns {
+            match column {
+                Column::Material(name) => {
+                    materials.insert(name.clone());
+                }
+                Column::Appearance(name) => {
+                    looks.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    (materials, looks)
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it, and so does one whose material or
 /// appearance is a column of the active configuration: the row says what it has, also where that is
 /// the default ([`Session::inherit_new_copy_appearances`] does the same).
 fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
-    use solidcraft_doc::config::Column;
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
-    let columns: &[Column] = if s.doc.configs.active.is_some() { &s.doc.configs.columns } else { &[] };
-    let set_by_row: std::collections::BTreeSet<(bool, String)> = columns
-        .iter()
-        .filter_map(|column| match column {
-            Column::Material(name) => Some((true, name.clone())),
-            Column::Appearance(name) => Some((false, name.clone())),
-            _ => None,
-        })
-        .collect();
-    let own_material =
-        |doc: &solidcraft_doc::Document, piece: &str| doc.materials.contains_key(piece) || set_by_row.contains(&(true, piece.to_string()));
-    let own_look =
-        |doc: &solidcraft_doc::Document, piece: &str| doc.appearances.bodies.contains_key(piece) || set_by_row.contains(&(false, piece.to_string()));
+    let (material_set, look_set) = looks_set_by_row(&s.doc);
+    let own_material = |doc: &solidcraft_doc::Document, piece: &str| doc.materials.contains_key(piece) || material_set.contains(piece);
+    let own_look = |doc: &solidcraft_doc::Document, piece: &str| doc.appearances.bodies.contains_key(piece) || look_set.contains(piece);
     let needs = |piece: &str, from: &str| {
         (!own_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (!own_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
@@ -8383,6 +8392,52 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
         })
         .collect();
     carry_looks(s, &new);
+    if renamed {
+        carry_exchanged_looks(s, before, &parts);
+    }
+}
+
+/// Names that an edit gave to other parts than before (two exchanged, or each moved on by one) take
+/// the looks along: each part keeps its material, appearance and identification colour, whatever its
+/// name is now. All are read before any is written. A column of the active configuration goes by the
+/// name, and its row says what that name has.
+fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String]) {
+    let (material_set, look_set) = looks_set_by_row(&s.doc);
+    let moved: Vec<(&String, &String)> =
+        before.iter().zip(after).filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty() && before.contains(new)).collect();
+    let looks: Vec<_> = moved
+        .iter()
+        .map(|(old, _)| {
+            (s.doc.materials.get(*old).cloned(), s.doc.appearances.bodies.get(*old).cloned(), s.doc.identification.bodies.get(*old).cloned())
+        })
+        .collect();
+    let same = moved.iter().zip(&looks).all(|((_, new), (material, look, tint))| {
+        s.doc.materials.get(*new) == material.as_ref()
+            && s.doc.appearances.bodies.get(*new) == look.as_ref()
+            && s.doc.identification.bodies.get(*new) == tint.as_ref()
+    });
+    if same {
+        return;
+    }
+    let doc = s.doc_mut();
+    for ((_, new), (material, look, tint)) in moved.into_iter().zip(looks) {
+        if !material_set.contains(new) {
+            match material {
+                Some(material) => doc.materials.insert(new.clone(), material),
+                None => doc.materials.remove(new),
+            };
+        }
+        if !look_set.contains(new) {
+            match look {
+                Some(look) => doc.appearances.bodies.insert(new.clone(), look),
+                None => doc.appearances.bodies.remove(new),
+            };
+        }
+        match tint {
+            Some(tint) => doc.identification.bodies.insert(new.clone(), tint),
+            None => doc.identification.bodies.remove(new),
+        };
+    }
 }
 
 /// An edit gave the mesh conversion `id`, which makes no bodies now, names for its parts in place of
@@ -8405,9 +8460,12 @@ pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[Str
         .filter(|(_, name)| !name.is_empty() && !before.contains(name) && !elsewhere(name))
         .map(|(i, name)| (name.clone(), before.get(i).filter(|old| !old.is_empty() && !elsewhere(old)).unwrap_or(&body.0).clone()))
         .collect();
+    let ours = |names: &[String]| -> Vec<String> { names.iter().map(|name| if elsewhere(name) { String::new() } else { name.clone() }).collect() };
+    let (old_names, names) = (ours(before), ours(&f.body_names));
     let given_up: Vec<String> =
         before.iter().filter(|old| !old.is_empty() && **old != body.0 && !f.body_names.contains(old) && !elsewhere(old)).cloned().collect();
     carry_looks(s, &new);
+    carry_exchanged_looks(s, &old_names, &names);
     let kept = |doc: &solidcraft_doc::Document, name: &String| {
         doc.materials.contains_key(name) || doc.appearances.bodies.contains_key(name) || doc.identification.bodies.contains_key(name)
     };
