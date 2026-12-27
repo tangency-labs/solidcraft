@@ -8,7 +8,7 @@
 //! faces beside it: the walls there run away from the flat strips' planes, so no strip could run
 //! on to a sharp edge between wall and top.
 
-use super::one_face::{Edges, without};
+use super::one_face::{Edges, Taken, without};
 use super::*;
 
 /// The faces round strip `d`, and its corners: the flat strips either side, each with its corner
@@ -89,7 +89,7 @@ pub(super) fn heal(body: &Body, rec: &Brep, d: usize) -> Result<Option<Body>> {
         Some(curve) => edges.shared.conic(edges.asm, x, y, curve).map(Some),
         None => Ok(None),
     };
-    without(body, rec, asm, d, &moved, |edges, face, _, [(va, from), (vb, to)]| {
+    without(body, rec, asm, Taken { faces: &BTreeSet::from([d]), ends: &[] }, &moved, |edges, face, _, [(va, from), (vb, to)]| {
         if face == b.top.0 {
             // both ends go to the mitre's
             return Ok(Some(Vec::new()));

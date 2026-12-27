@@ -30,7 +30,9 @@
 //!
 //! The curved strip of a chamfer at a rounded corner, picked alone, goes by the flat ones beside it
 //! running on to a mitre where nothing else closes the gap ([`mitre`]). A flat strip whose curved
-//! ones are gone already goes by the walls under it running on ([`one_face`]).
+//! ones are gone already goes by the walls under it running on ([`one_face`]). Any other strip
+//! picked alone goes alone too: a strip beside it that bends or turns away from the gap is closed
+//! by a small flat end face, which goes along when the strip on its other side does.
 //!
 //! A face whose whole outline lies on the cylinder beside it goes by that cylinder running on over
 //! it ([`run_over`]), and so does a patch of that kind an extension closed the gap with.
@@ -854,15 +856,36 @@ pub use solidcraft_kernel_api::op_values::Growth;
 /// A Delete Face that may delete more than the pick, over solidcore's body: the interface's.
 pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 
+/// `body` without the chamfer strip `faces`, closed by end faces, where `healed` (the plain heal's
+/// result) turned a round or conical face beside the strip into a free-form one: no later Delete
+/// Face, dimension or sketch finds the round in that. `None` where `healed` keeps them all, or the
+/// strip's heal does not.
+fn with_its_surfaces_kept(body: &Body, faces: &[usize], healed: &Body) -> Option<Body> {
+    let [picked] = faces else { return None };
+    let free = |b: &Body, but: Option<usize>| {
+        let rec = crate::native::shared_brep_record(b).ok()?;
+        Some((0..rec.faces.len()).filter(|f| but != Some(*f) && surf_of(&rec, *f).is_none()).count())
+    };
+    let before = free(body, Some(*picked))?;
+    if free(healed, None)? <= before {
+        return None;
+    }
+    let (strip, added) = guard("delete face", || one_face::heal_with_ends(body, &BTreeSet::from([*picked]))).ok().flatten()?;
+    (added.is_empty() && free(&strip, None)? <= before).then(|| strip.inherit_split_lines(&[body]))
+}
+
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
-/// selection heals. The plain pick always runs first and its result is the answer, so no
-/// selection that heals on its own changes; if no rule heals, the plain refusal stands. A larger
+/// selection heals. The plain pick always runs first and its result is the answer (but for
+/// [`with_its_surfaces_kept`]), so no selection that heals on its own changes; if no rule heals, the plain refusal stands. A larger
 /// selection heals only by the heals main had: where only the cone run on or the flat cap closes
 /// it, it does not count, so a pick never grows into a result those alone make.
 /// A cone that the plain heal ran on past a hole's floor is trimmed there as in [`delete_faces`].
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces_plain(body, faces) {
-        Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
+        Ok(healed) => {
+            let body = with_its_surfaces_kept(body, faces, &healed).unwrap_or(healed);
+            return Ok(Grown { body, added: Vec::new(), growth: None });
+        }
         Err(e) if ends_in_the_gap(&e) => return Err(e),
         Err(e) => e,
     };
@@ -900,19 +923,19 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
             }
         }
     }
-    // The strips a chamfer's picked ones run into are stranded too, where they bend or turn away
-    // from the gap with nothing there to close against. Only as a chamfer run: the other heals
-    // would take a drafted wall off with the rounds beside it.
-    // The picked strips alone come first: at sharp corners the strips that stay run on to the walls.
-    for added in std::iter::once(Vec::new()).chain(chamfer_run::stranded_strips(&rec, &del)) {
-        let with = del.iter().chain(&added).copied().collect();
-        match guard("delete face", || chamfer_run::heal(body, &rec, &with)) {
-            Ok(Some(healed)) => {
+    // Then as strips of a chamfer, and only those picked: at sharp corners the strips that stay run
+    // on to the walls, and one that bends or turns away from the gap is closed by a small end face.
+    let as_run = || Ok(chamfer_run::heal(body, &rec, &del)?.map(|healed| (healed, Vec::new())));
+    let with_ends = || one_face::heal_with_ends(body, &del);
+    let ways: [&dyn Fn() -> Result<Option<(Body, Vec<usize>)>>; 2] = [&as_run, &with_ends];
+    for way in ways {
+        match guard("delete face", way) {
+            Ok(Some((healed, added))) => {
                 let growth = (!added.is_empty()).then_some(Growth::Stranded);
                 return Ok(Grown { body: healed.inherit_split_lines(&[body]), added, growth });
             }
             Err(e) if stopped() => return Err(e),
-            Err(e) => log::debug!("delete_faces: taking the strips beside the pick along failed: {e}"),
+            Err(e) => log::debug!("delete_faces: taking the pick off as strips of a chamfer failed: {e}"),
             Ok(None) => {}
         }
     }
@@ -6471,6 +6494,53 @@ mod tests {
         }
     }
 
+    /// Every strip of a chamfer round rounded corners goes when picked alone, and only that one. A
+    /// strip beside it that cannot reach the wall gets a flat end face, which goes with the strip
+    /// on its other side, so strip by strip, in any order, the part gets its sharp edge back.
+    #[test]
+    fn a_chamfer_goes_strip_by_strip_in_any_order_and_no_other_strip_with_it() {
+        use solidcore_record::{Seg2, Vec2};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        // An L with its inside corner and one outside corner rounded, the others sharp.
+        let segs = vec![
+            line((0.0, 0.0), (52.0, 0.0)),
+            Seg2::Arc { center: Vec2::new(52.0, 8.0), radius: 8.0, start: -quarter, sweep: quarter },
+            line((60.0, 8.0), (60.0, 20.0)),
+            line((60.0, 20.0), (25.0, 20.0)),
+            Seg2::Arc { center: Vec2::new(25.0, 25.0), radius: 5.0, start: -quarter, sweep: -quarter },
+            line((20.0, 25.0), (20.0, 60.0)),
+            line((20.0, 60.0), (0.0, 60.0)),
+            line((0.0, 60.0), (0.0, 0.0)),
+        ];
+        let (plain, chamfered) = plate_and_chamfered(segs, |_| true);
+        let strips = chamfer_strips(&chamfered, |_| true);
+        assert_eq!((plain.face_count(), strips.len()), (10, 8));
+        let volume = |b: &crate::Body| b.volume_at(1e-8).unwrap();
+        for (i, &first) in strips.iter().enumerate() {
+            // What each strip is now, by its place in the row.
+            let mut left: Vec<usize> = (0..8).map(|k| strips[(i + k * 3) % 8]).collect();
+            let mut body = chamfered.clone();
+            while !left.is_empty() {
+                let pick = left.remove(0);
+                let grown = super::delete_faces_grown(&body, &[pick]).unwrap_or_else(|e| panic!("from {first}, {} left: {e}", left.len()));
+                sound(&grown.body);
+                let rec = crate::brep_record(&grown.body).unwrap();
+                assert!((0..rec.faces.len()).all(|f| super::surf_of(&rec, f).is_some()), "from {first}: a wall went free-form");
+                let history = grown.body.history().unwrap().clone();
+                let count = left.len();
+                for f in &mut left {
+                    let is = |o: &super::FaceOrigin| matches!(o, super::FaceOrigin::Face { operand: 0, face } if face == f);
+                    let now = history.faces.iter().position(|h| h.origins.iter().any(is));
+                    *f = now.unwrap_or_else(|| panic!("from {first}, {count} left: strip {f} went along"));
+                }
+                body = grown.body;
+            }
+            assert_eq!(body.face_count(), plain.face_count(), "from {first}");
+            assert!((volume(&body) - volume(&plain)).abs() < 1e-3, "from {first}: {} vs {}", volume(&body), volume(&plain));
+        }
+    }
+
     /// A flat strip of a chamfer whose curved neighbour is gone already, picked alone beside a strip
     /// that stays: the wall under it runs up to the top, and the other strip ends on that wall, at
     /// an outside corner and at an inside one.
@@ -6618,26 +6688,64 @@ mod tests {
         }
     }
 
-    /// One flat strip picked alone is still refused by the plain entry (the curved strips beside
-    /// it bend away from the gap), and the grown one takes those two along.
+    /// One flat strip picked alone is still refused by the plain entry (the curved strips beside it
+    /// bend away from the gap). The grown one takes it off alone and closes each of those two with
+    /// an end face square to the edge, so just the 24 mm of the strip fill up again.
     #[test]
-    fn deleting_one_flat_strip_of_a_chamfer_takes_the_bends_beside_it_along() {
+    fn deleting_one_flat_strip_of_a_chamfer_closes_the_bends_beside_it() {
         let (_, chamfered) = chamfered_plate_with_a_slot();
         let end = chamfer_strips(&chamfered, |p| p.x > 51.99);
         let flat = chamfer_strips(&chamfered, |p| p.x > 58.9);
         assert_eq!((flat.len(), end.len()), (1, 3));
         assert!(delete_faces(&chamfered, &flat).is_err());
         let grown = super::delete_faces_grown(&chamfered, &flat).unwrap();
-        assert_eq!(grown.growth, Some(super::Growth::Stranded));
-        let bends: Vec<usize> = end.iter().copied().filter(|f| !flat.contains(f)).collect();
-        assert_eq!(grown.added, bends);
-        let together = delete_faces(&chamfered, &end).unwrap();
-        assert!((grown.body.volume_at(1e-8).unwrap() - together.volume_at(1e-8).unwrap()).abs() < 1e-9);
+        assert_eq!((grown.growth, &grown.added[..]), (None, &[][..]));
         sound(&grown.body);
-        // The strip with one of the two bends: the other goes along.
-        let grown = super::delete_faces_grown(&chamfered, &[flat[0], bends[0]]).unwrap();
-        assert_eq!((grown.growth, &grown.added[..]), (Some(super::Growth::Stranded), &bends[1..]));
-        assert!((grown.body.volume_at(1e-8).unwrap() - together.volume_at(1e-8).unwrap()).abs() < 1e-9);
+        assert_eq!(grown.body.face_count(), chamfered.face_count() + 1);
+        let volume = |b: &crate::Body| b.volume_at(1e-8).unwrap();
+        assert!((volume(&grown.body) - volume(&chamfered) - 12.0).abs() < 1e-6);
+        // The strip with one of the two bends: only the other is closed.
+        let bend = end.iter().copied().find(|f| !flat.contains(f)).unwrap();
+        let grown = super::delete_faces_grown(&chamfered, &[flat[0], bend]).unwrap();
+        assert_eq!((grown.growth, &grown.added[..]), (None, &[][..]));
+        sound(&grown.body);
+        assert_eq!(grown.body.face_count(), chamfered.face_count() - 1);
+    }
+
+    /// A round strip that meets a flat one at a sharp, narrow corner, where that one cannot run on
+    /// to the round wall, goes alone at either end of the part. The wall is chamfered at both ends,
+    /// so the other end's strip shares the wall whose outline is made anew.
+    #[test]
+    fn deleting_a_round_strip_beside_a_narrow_corner_leaves_the_strips_of_both_ends() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_geom::PlaneGeom;
+        let (sin, cos) = cad_geom::det::sin_cos(16f64.to_radians());
+        let tip = (6.0 * cos, 6.0 * sin);
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let round = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 6.0, start: 16f64.to_radians(), sweep: -196f64.to_radians() };
+        let to = [(-6.0, 12.0), (-12.0, 12.0), (-12.0, -10.0), (15.0, -10.0), (15.0, 12.0), (2.0, 12.0), (5.25, 0.6), tip];
+        let mut segs = vec![round, line((-6.0, 0.0), to[0])];
+        segs.extend(to.windows(2).map(|w| line(w[0], w[1])));
+        let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let plain = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
+        let rims: Vec<Vec3> = plain.edges(0.001).unwrap().into_iter().map(|e| e.mid).filter(|p| (p.z - 5.0).abs() > 4.9).collect();
+        let chamfered = chamfer(&plain, &rims, 0.5).unwrap();
+        assert_eq!(chamfered.face_count(), plain.face_count() + rims.len());
+        let mut body = chamfered.clone();
+        for z in [0.25, 9.75] {
+            let before = body.volume_at(1e-8).unwrap();
+            let (gap, pick) = body.nearest_face(Vec3::new(0.0, -6.25, z)).unwrap();
+            assert!(gap < 1e-3, "{gap}");
+            let grown = super::delete_faces_grown(&body, &[pick]).unwrap_or_else(|e| panic!("{z}: {e}"));
+            assert!(grown.added.is_empty(), "{z}");
+            sound(&grown.body);
+            // The strip's own part: a triangle 0.5 x 0.5 swept round 196 degrees, its middle 1/6 off
+            // the wall, and what the flat strip leaves at the narrow corner.
+            let swept = 0.125 * (6.0 + 0.5 / 3.0) * 196f64.to_radians();
+            let filled = grown.body.volume_at(1e-8).unwrap() - before;
+            assert!((filled - swept).abs() < 0.1, "{z}: {filled} vs {swept}");
+            body = grown.body;
+        }
     }
 
     /// The top and the walls would run on through an arm of the part that ends over the chamfer,
@@ -6727,11 +6835,11 @@ mod tests {
     }
 
     /// An L 60 x 60 x 10 with legs 20 wide, its inside corner rounded at radius 5, chamfered 1 mm
-    /// round the top. The round strip of the inside corner and a flat one beside it do not come off
-    /// alone: the wall runs away from the plane of the flat strip past the corner, which then goes
-    /// too. What is left is the L with only the other edges chamfered.
+    /// round the top. The round strip of the inside corner and a flat one beside it come off alone:
+    /// the wall runs away from the plane of the flat strip past the corner, which an end face
+    /// closes. What is left is the L with the other edges and that strip chamfered.
     #[test]
-    fn strips_round_an_inside_corner_take_the_one_past_the_corner_along() {
+    fn strips_round_an_inside_corner_leave_the_one_past_the_corner() {
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         use solidcraft_geom::PlaneGeom;
         let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
@@ -6757,10 +6865,11 @@ mod tests {
         assert_eq!((past.len(), picked.len()), (1, 2));
         assert!(delete_faces(&chamfered, &picked).is_err());
         let grown = super::delete_faces_grown(&chamfered, &picked).unwrap();
-        assert_eq!((grown.growth, &grown.added), (Some(super::Growth::Stranded), &past));
+        assert_eq!((grown.growth, &grown.added[..]), (None, &[][..]));
         sound(&grown.body);
-        assert_eq!(grown.body.face_count(), expected.face_count());
-        let (v, w) = (grown.body.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+        assert_eq!(grown.body.face_count(), expected.face_count() + 2);
+        // Its strip is 35 long, and where it meets the one across its end only one of them counts.
+        let (v, w) = (grown.body.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap() - (17.5 - 1.0 / 3.0));
         assert!((v - w).abs() < 1e-4, "{v} vs {w}");
     }
 
@@ -6789,15 +6898,12 @@ mod tests {
         assert_eq!(drafted.face_count(), 10);
         let wall = faces_where(&drafted, |p| p.x > 57.9);
         assert_eq!(wall.len(), 1);
-        let rec = crate::brep_record(&drafted).unwrap();
-        assert!(super::chamfer_run::stranded_strips(&rec, &wall.iter().copied().collect()).is_empty());
+        assert!(super::one_face::heal_with_ends(&drafted, &wall.iter().copied().collect()).unwrap().is_none());
         // under a straight band 2 high the band and the plate it stands on do meet
         let band = crate::extrude(&plane, std::slice::from_ref(&region), -2.0, 0.0).unwrap().pop().unwrap();
         let post = boolean(&band, &drafted, BoolOp::Union).unwrap().unwrap();
         let wall = faces_where(&post, |p| p.x > 57.9 && p.z > -0.1);
         assert_eq!((post.face_count(), wall.len()), (18, 1));
-        let rec = crate::brep_record(&post).unwrap();
-        assert!(super::chamfer_run::stranded_strips(&rec, &wall.iter().copied().collect()).is_empty());
         assert!(super::delete_faces_grown(&post, &wall).is_err());
     }
 

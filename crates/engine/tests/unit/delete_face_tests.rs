@@ -949,19 +949,29 @@ fn a_chamfer_round_rounded_corners_comes_off_in_one_pick() {
     assert!((v - plain).abs() < 1e-4, "{v} vs {plain}");
 }
 
-/// One flat strip of that chamfer: the round corners it runs into come off with it, the reply
-/// says so, and the strips on the next two sides stay.
+/// One flat strip of that chamfer goes alone, its 24 mm of edge sharp again, and the round corners
+/// it ran into end in a small flat face each. The next pick takes the round strip past one of them,
+/// and that end face with it, which the reply says.
 #[test]
-fn a_flat_strip_of_a_chamfer_takes_its_round_corners_and_says_so() {
-    let (mut s, plain) = chamfered_rounded_plate();
+fn a_flat_strip_of_a_chamfer_goes_alone_and_the_round_one_beside_it_next() {
+    let (mut s, _) = chamfered_rounded_plate();
     let chamfered = volume(&mut s, "Plate");
+    let grown = |s: &Session, r: &serde_json::Value| {
+        let id = r["feature"].as_u64().unwrap();
+        s.model.result(id).and_then(|r| r.state.grown_faces(id).cloned()).map(|g| g.notice())
+    };
     let r = run(&mut s, "face.delete", json!({"faces": [[59.5, 20, 9.5]], "body": "Plate"}));
-    assert_eq!(faces(&s, "Plate"), 15);
+    assert_eq!((faces(&s, "Plate"), grown(&s, &r)), (19, None));
     let v = volume(&mut s, "Plate");
-    assert!(v > chamfered + 1.0 && v < plain - 1.0, "{chamfered} {v} {plain}");
-    let id = r["feature"].as_u64().unwrap();
-    let grown = s.model.result(id).and_then(|r| r.state.grown_faces(id).cloned()).expect("the corners went too");
-    assert_eq!(grown.notice(), "Delete Face: also removed 2 faces (the faces left with nothing to close against)");
+    assert!((v - chamfered - 12.0).abs() < 1e-4, "{chamfered} {v}");
+    let c = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let r = run(&mut s, "face.delete", json!({"faces": [[52.0 + c, 8.0 - c, 9.5]], "body": "Plate"}));
+    let said = "Delete Face: also removed 1 face (the face left with nothing to close against)";
+    assert_eq!((faces(&s, "Plate"), grown(&s, &r).as_deref()), (18, Some(said)));
+    // a triangle of 1 x 1 swept a quarter turn round the corner, its middle 1/3 inside the wall
+    let bend = 0.5 * (8.0 - 1.0 / 3.0) * std::f64::consts::FRAC_PI_2;
+    let w = volume(&mut s, "Plate");
+    assert!((w - v - bend).abs() < 1e-4, "{v} {w}");
 }
 
 /// #25617: the round at the foot of a round boss, opened by cutting both sides of the plate off

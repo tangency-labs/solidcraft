@@ -245,11 +245,27 @@ pub(super) fn meeting(
     }
 }
 
-/// Puts the new circles round cylinder face `face`, or with `kept` the ones that stay, on the
-/// quarters of its frame, where a circle is a line of the face's form: square to the axis, and
-/// their ends on a quarter's end they miss only by round-off (a piece of no length there has no
-/// pcurve proved, or two control points in one place). Returns the edges it changed.
-fn circles_on_quarters(asm: &mut Assembly, face: &AFace, w: &Wrap, q: f64, kept: bool) -> BTreeSet<u32> {
+/// Edge `edge` and its corners take over the tolerance of edge `was`, which it replaces and whose
+/// faces may meet only within that, but at most `2 * tol`: the new edge is on both faces within
+/// `tol`, and a pcurve is proved within half its edge's tolerance, so a very loose edge can get a
+/// tighter one ([`hold_end_vertices`]: not where a corner kept is loose).
+pub(super) fn take_over_tolerance(asm: &mut Assembly, edge: u32, was: u32, tol: f64) {
+    let was = asm.edges.get(was as usize).map_or(0.0, |e| e.tolerance).min(2.0 * tol);
+    if let Some(e) = asm.edges.get_mut(edge as usize) {
+        e.tolerance = e.tolerance.max(was);
+        for v in e.vertices {
+            if let Some(v) = asm.vertices.get_mut(v as usize) {
+                v.tolerance = v.tolerance.max(was);
+            }
+        }
+    }
+}
+
+/// Puts the new circles round cylinder or cone face `face` about `axis`, or with `kept` the ones
+/// that stay, on the quarters of its frame, where a circle is a line of the face's form: square to
+/// the axis, and their ends on a quarter's end they miss only by round-off (a piece of no length
+/// there has no pcurve proved, or two control points in one place). Returns the edges it changed.
+fn circles_on_quarters(asm: &mut Assembly, face: &AFace, axis: [f64; 3], q: f64, kept: bool) -> BTreeSet<u32> {
     use solidcraft_kernel_services::brep::form;
     let mut changed = BTreeSet::new();
     let Some(on) = form::frame_of(&face.surface) else { return changed };
@@ -260,17 +276,99 @@ fn circles_on_quarters(asm: &mut Assembly, face: &AFace, w: &Wrap, q: f64, kept:
             continue;
         };
         let Curve::Circle { frame, radius } = &edge.curve else { continue };
+        let radius = *radius;
         let Some(ends) = solidcore_ops::label::curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval) else { continue };
-        let Some((x_axis, y_axis)) = solidcore_ops::cylinder_circle::square_axes(frame.x_axis, frame.y_axis, w.axis) else { continue };
-        let square = Curve::Circle { frame: Frame { origin: frame.origin, x_axis, y_axis }, radius: *radius };
+        let Some((x_axis, y_axis)) = solidcore_ops::cylinder_circle::square_axes(frame.x_axis, frame.y_axis, axis) else { continue };
+        let square = Curve::Circle { frame: Frame { origin: frame.origin, x_axis, y_axis }, radius };
         let (label, ends) = form::on_frame(&square, ends, &on, q * 10.0).unwrap_or((square, ends));
-        let ends = ends.map(|t| solidcore_ops::cylinder_circle::angle_to_quarter(t, w.radius, q));
+        let ends = ends.map(|t| solidcore_ops::cylinder_circle::angle_to_quarter(t, radius, q));
         if let Some((form, interval)) = form::curve(&label, ends) {
             (edge.curve, edge.nurbs, edge.interval) = (label, Some(form), interval);
             changed.insert(u.edge);
         }
     }
     changed
+}
+
+/// Cone `cone` with its angles measured from where those of `wall`, about the same axis, are.
+fn turned_to(cone: &Surface, wall: &Surface, tol: f64) -> Option<Surface> {
+    use solidcraft_kernel_services::brep::form;
+    let mut turned = cone.clone();
+    let Surface::Cone { frame, .. } = &mut turned else { return None };
+    let round = Curve::Circle { frame: frame.clone(), radius: 1.0 };
+    let (Curve::Circle { frame: on, .. }, _) = form::on_frame(&round, [0.0, 1.0], &form::frame_of(wall)?, tol)? else { return None };
+    *frame = on;
+    Some(turned)
+}
+
+/// Puts the cylinder faces of `rebuilt` (each with the index it stood at) on forms over their new
+/// boundaries, with their pcurves.
+pub(super) fn walls_on_new_boundaries(asm: &mut Assembly, rec: &Brep, rebuilt: &mut [(usize, AFace)], size: f64) -> Result<()> {
+    let (tol, q) = (size * 1e-6, size * 1e-7);
+    // A cylinder's old form ends where its old boundary did, and may run the other way round.
+    for i in 0..rebuilt.len() {
+        let Some((fi, mut face)) = rebuilt.get(i).cloned() else { continue };
+        let Some(Side::Cylinder(w)) = Side::of(rec, fi) else { continue };
+        circles_on_quarters(asm, &face, w.axis, q, false);
+        // On its frame's quarters, or on arcs of its own where a pcurve is not proved there.
+        let form = |asm: &mut Assembly, own: bool| {
+            let mut on = face.clone();
+            form_on_new_boundary(asm, rec, fi, &mut on, own, Some(tol), size).map(|()| on)
+        };
+        let made = form(asm, false).or_else(|e| {
+            log::debug!("delete_faces: face {fi} on its frame's quarters: {e}");
+            form(asm, true)
+        });
+        match made {
+            Ok(on) => face = on,
+            Err(e) => {
+                // A kept rim round more than half a turn may have its form in other pieces than
+                // the wall's: then it goes on the wall's quarters too, and every pcurve of it is
+                // made again.
+                log::debug!("delete_faces: face {fi} beside its kept circles as they are: {e}");
+                let mut again = circles_on_quarters(asm, &face, w.axis, q, true);
+                // A cone on the other side of such a rim (the chamfer at the round's far end) takes
+                // it on a form of its own again, with its other rim, both on the wall's quarters.
+                let on_rims = |f: &AFace, rims: &BTreeSet<u32>| f.loops.iter().flatten().any(|u| rims.contains(&u.edge));
+                let cones: Vec<(usize, [f64; 3])> = (0..rec.faces.len())
+                    .filter(|f| asm.faces.get(*f).and_then(Option::as_ref).is_some_and(|a| on_rims(a, &again)))
+                    .filter_map(|f| if let Some(Surf::Cone { a, .. }) = surf_of(rec, f) { Some((f, arr(a))) } else { None })
+                    .collect();
+                for (f, axis) in &cones {
+                    if let Some(mut cone) = asm.faces.get(*f).cloned().flatten() {
+                        if let Some(turned) = turned_to(&cone.surface, &face.surface, q * 10.0) {
+                            cone.surface = turned;
+                            if let Some(slot) = asm.faces.get_mut(*f) {
+                                *slot = Some(cone.clone());
+                            }
+                        }
+                        again.extend(circles_on_quarters(asm, &cone, *axis, q, true));
+                    }
+                }
+                let kept = asm.faces.iter_mut().flatten().chain(rebuilt.iter_mut().map(|(_, f)| f));
+                for u in kept.flat_map(|f| f.loops.iter_mut().flatten()).filter(|u| again.contains(&u.edge)) {
+                    u.given = None;
+                }
+                for (f, _) in cones {
+                    let Some(cone) = asm.faces.get(f).cloned().flatten() else { continue };
+                    match run_over::wall_form(asm, rec, f, &cone, size) {
+                        Ok(on) => {
+                            if let Some(slot) = asm.faces.get_mut(f) {
+                                *slot = Some(on);
+                            }
+                        }
+                        // (a strip that goes needs none)
+                        Err(e) => log::debug!("delete_faces: cone {f} beside a round's moved rim: {e}"),
+                    }
+                }
+                form_on_new_boundary(asm, rec, fi, &mut face, false, Some(tol), size)?;
+            }
+        }
+        if let Some((_, slot)) = rebuilt.get_mut(i) {
+            *slot = face;
+        }
+    }
+    Ok(())
 }
 
 /// The body with the strips `del` gone and the faces along them run on to meet, checked. `None`
@@ -379,19 +477,7 @@ pub(super) fn heal(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Opt
                         continue;
                     }
                     let Some(edge) = meeting(&mut shared, &mut asm, (own, across), x, y, mid, tol)? else { return Ok(None) };
-                    // The edge and its corners take over the tolerance of the edge replaced, whose faces
-                    // may meet only within that, but at most `2 * tol`: the new edge is on both faces
-                    // within `tol`, and a pcurve is proved within half its edge's tolerance, so a very
-                    // loose edge can get a tighter one ([`hold_end_vertices`]: not where a corner kept is loose).
-                    let was = asm.edges.get(u.edge as usize).map_or(0.0, |e| e.tolerance).min(2.0 * tol);
-                    if let Some(e) = asm.edges.get_mut(edge.edge as usize) {
-                        e.tolerance = e.tolerance.max(was);
-                        for v in e.vertices {
-                            if let Some(v) = asm.vertices.get_mut(v as usize) {
-                                v.tolerance = v.tolerance.max(was);
-                            }
-                        }
-                    }
+                    take_over_tolerance(&mut asm, edge.edge, u.edge, tol);
                     edges.push(edge);
                 }
             }
@@ -403,39 +489,7 @@ pub(super) fn heal(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Opt
         rebuilt.push((fi, AFace { loops, domain: None, ..f }));
         history.push((fi, crate::record::from_face(0, fi, Change::Modified)));
     }
-    // A cylinder's old form ends where its old boundary did, and may run the other way round.
-    for i in 0..rebuilt.len() {
-        let Some((fi, mut face)) = rebuilt.get(i).cloned() else { continue };
-        let Some(Side::Cylinder(w)) = Side::of(rec, fi) else { continue };
-        circles_on_quarters(&mut asm, &face, &w, q, false);
-        // On its frame's quarters, or on arcs of its own where a pcurve is not proved there.
-        let form = |asm: &mut Assembly, own: bool| {
-            let mut on = face.clone();
-            form_on_new_boundary(asm, rec, fi, &mut on, own, Some(tol), size).map(|()| on)
-        };
-        let made = form(&mut asm, false).or_else(|e| {
-            log::debug!("delete_faces: face {fi} on its frame's quarters: {e}");
-            form(&mut asm, true)
-        });
-        match made {
-            Ok(on) => face = on,
-            Err(e) => {
-                // A kept rim round more than half a turn may have its form in other pieces than
-                // the wall's: then it goes on the wall's quarters too, and every pcurve of it is
-                // made again.
-                log::debug!("delete_faces: face {fi} beside its kept circles as they are: {e}");
-                let again = circles_on_quarters(&mut asm, &face, &w, q, true);
-                let kept = asm.faces.iter_mut().flatten().chain(rebuilt.iter_mut().map(|(_, f)| f));
-                for u in kept.flat_map(|f| f.loops.iter_mut().flatten()).filter(|u| again.contains(&u.edge)) {
-                    u.given = None;
-                }
-                form_on_new_boundary(&mut asm, rec, fi, &mut face, false, Some(tol), size)?;
-            }
-        }
-        if let Some((_, slot)) = rebuilt.get_mut(i) {
-            *slot = face;
-        }
-    }
+    walls_on_new_boundaries(&mut asm, rec, &mut rebuilt, size)?;
     for f in del {
         if let Some(slot) = asm.faces.get_mut(*f) {
             *slot = None;
@@ -469,122 +523,4 @@ pub(super) fn clear_of_the_rest(healed: &Body) -> Result<bool> {
         log::debug!("delete_faces: the chamfer run could not be checked against the rest of the part: {e}");
     }
     Ok(matches!(crossing, Ok(None)))
-}
-
-/// The most flat strips a pick of one takes along ([`stranded_strips`]).
-const MOST_FLATS: usize = 2;
-
-/// The strips of a chamfer that are left with nothing to close against when strips `del` go: the
-/// sets of further faces to take along, the smallest first.
-///
-/// The curved strips a flat one runs into bend away from the gap, so they go up to the next flat
-/// strip each way, which runs on to the new sharp edge. Past an inside corner that one does not
-/// meet it either (the wall there runs away from the strip's plane): then it goes too, with the
-/// curved ones past it. At most [`MOST_FLATS`] flat strips go along, so that a pick of one does
-/// not take a long chamfer off. No flat strip goes along where the picked one runs into it with
-/// no curved one between: it closes the gap itself, or the pick is refused.
-///
-/// Empty where the pick is not strips of a chamfer running one way with others beside them, or a
-/// flat one is no narrower than the wall it was cut from: a drafted wall under a straight lip has
-/// planes and cones side by side as well.
-pub(super) fn stranded_strips(rec: &Brep, del: &BTreeSet<usize>) -> Vec<Vec<usize>> {
-    let flat = |f: usize| matches!(surf_of(rec, f), Some(Surf::Plane { .. }));
-    // A chamfer round a corner is a cone, or free-form: a round wall or hole is no such strip.
-    let bend = |f: usize| matches!(surf_of(rec, f), Some(Surf::Cone { .. }) | None);
-    // The faces across the four edges of a strip, in order round it.
-    let beside = |f: usize| -> Option<[usize; 4]> {
-        let [Loop::Edges { edges }] = &rec.faces.get(f)?.loops[..] else { return None };
-        let across = edges.iter().map(|u| faces_of(rec.edges.get(u.edge as usize)?).into_iter().find(|g| *g != f)).collect::<Option<Vec<_>>>()?;
-        across.try_into().ok()
-    };
-    // Whether flat strip `f` is narrower than the wall beside it, where it runs into curved strip
-    // `g`: its edge there against the wall's own (the ruling the wall runs into its round at).
-    let narrow = |f: usize, g: usize| -> bool {
-        let of = |e: &solidcore_record::brep::Edge, f: usize| faces_of(e).contains(&f);
-        let length = |e: &solidcore_record::brep::Edge| {
-            let [a, b] = e.vertices.map(|v| rec.vertices.get(v as usize).map(|v| Vec3::from(v.point)));
-            a.zip(b).map(|(a, b)| a.dist(b))
-        };
-        rec.edges.iter().filter(|e| of(e, f) && of(e, g)).any(|across| {
-            let wall = rec
-                .edges
-                .iter()
-                .filter(|e| !of(e, f) && !of(e, g) && e.vertices.iter().any(|v| across.vertices.contains(v)))
-                .filter_map(length)
-                .fold(0.0, f64::max);
-            length(across).is_some_and(|width| width <= wall)
-        })
-    };
-    // The strip past `f` for one who comes from `from`.
-    let next = |from: usize, f: usize| -> Option<usize> {
-        let around = beside(f)?;
-        let i = around.iter().position(|g| *g == from)?;
-        around.get((i + 2) % 4).copied()
-    };
-    if !del.iter().all(|&f| flat(f) || bend(f)) {
-        return Vec::new();
-    }
-    // Each end of the picked run: the picked strip there, and the one past it.
-    let mut ends: Vec<(usize, usize)> = Vec::new();
-    for &f in del {
-        let Some([a, b, c, d]) = beside(f) else { return Vec::new() };
-        let strip = |g: usize| bend(g) || (del.contains(&g) && (flat(f) || flat(g)));
-        let run = match (strip(a) || strip(c), strip(b) || strip(d)) {
-            (true, false) => [a, c],
-            (false, true) => [b, d],
-            _ => return Vec::new(),
-        };
-        if flat(f) && run.iter().any(|&g| bend(g) && !narrow(f, g)) {
-            return Vec::new();
-        }
-        ends.extend(run.into_iter().filter(|g| !del.contains(g)).map(|g| (f, g)));
-    }
-    // What goes at each end, step by step: the curved strips up to the next flat one; then that
-    // one with the curved ones past it, and so on.
-    let steps: Vec<Vec<Vec<usize>>> = ends
-        .iter()
-        .map(|&(mut from, mut f)| {
-            let mut taken: Vec<Vec<usize>> = vec![Vec::new()];
-            let mut flats = 0;
-            while !del.contains(&f) && !taken.iter().flatten().any(|g| *g == f) {
-                if flat(f) {
-                    flats += 1;
-                    if flats > MOST_FLATS || flat(from) {
-                        break;
-                    }
-                    taken.push(Vec::new());
-                } else if !bend(f) {
-                    break;
-                }
-                let Some(on) = next(from, f) else { break };
-                if let Some(step) = taken.last_mut() {
-                    step.push(f);
-                }
-                (from, f) = (f, on);
-            }
-            taken
-        })
-        .collect();
-    let first = || steps.iter().filter_map(|s| s.first()).flatten().copied();
-    let mut sets: Vec<BTreeSet<usize>> = vec![first().collect()];
-    // Further only for one flat strip, or one run of them: where several runs are picked, which
-    // of them needs more is not told apart.
-    if let [one, other] = &steps[..]
-        && del.iter().any(|&f| flat(f))
-    {
-        for flats in 1..=MOST_FLATS {
-            for i in 0..=flats {
-                if i < one.len() && flats - i < other.len() {
-                    sets.push(one.iter().take(i + 1).chain(other.iter().take(flats - i + 1)).flatten().copied().collect());
-                }
-            }
-        }
-    }
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    for set in sets.into_iter().map(|s| s.into_iter().collect::<Vec<usize>>()) {
-        if !set.is_empty() && !out.contains(&set) {
-            out.push(set);
-        }
-    }
-    out
 }
