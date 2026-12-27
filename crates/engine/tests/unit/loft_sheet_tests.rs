@@ -528,9 +528,10 @@ fn a_closed_surface_loft_kept_to_each_side_of_its_middle_section_is_halved() {
 
 /// Closed sections in one plane, each inside the next, make the flat ring between them (#33031), and
 /// kept between two of the three it is the ring between those two: squares 20, 30 and 60 wide,
-/// 30² − 20² = 500 and 60² − 30² = 2700 of the whole 60² − 20² = 3200, four flat walls each. The
-/// steps are not equal, so a part cut half way across would show. From the widest in the parts
-/// change places, and squares drawn in 3D sketches give the same.
+/// 30² − 20² = 500 and 60² − 30² = 2700 of the whole 60² − 20² = 3200. Each has four flat walls,
+/// which lie in one plane and so are measured as one face. The steps are not equal, so a part cut
+/// half way across would show. From the widest in the parts change places, and squares drawn in 3D
+/// sketches give the same.
 #[test]
 fn a_flat_ring_through_three_sections_is_kept_between_two_of_them() {
     let mut s = crate::session();
@@ -555,8 +556,8 @@ fn a_flat_ring_through_three_sections_is_kept_between_two_of_them() {
             assert!((got - want).abs() < 1e-6 * want, "{what}, {part}: {got} vs {want}");
         }
         for body in ["Whole", "First", "Second"] {
-            let types = face_types(&mut s, body);
-            assert_eq!(types["plane"].as_u64(), Some(4), "{what}: {body} {types}");
+            let m = run(&mut s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone();
+            assert_eq!((&m["face_types"], &m["kernel"]["faces"]), (&json!({"plane": 1}), &json!(4)), "{what}: {body} {m}");
         }
     }
 }
