@@ -102,9 +102,8 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
-use super::p1::{
-    flush_crv, span_speed, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt,
-};
+use super::folded_corner::{folded_corner, FoldedCorner};
+use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
 
@@ -224,7 +223,7 @@ fn not_le(a: f64, b: f64) -> bool {
 }
 
 /// `smsurf_DropVectors(du, dv, 1, &CrvDeriv, &UVDeriv(srf))` for both surfaces.
-pub(super) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
+pub(crate) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
     for s in [SrfIndex::First, SrfIndex::Second] {
         let v = drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?;
         *p.uv_deriv_mut(s) = v.first().copied().unwrap_or(Vec2::new(0.0, 0.0));
@@ -557,10 +556,12 @@ impl SurfaceIntersector<'_> {
     ) -> Result<()> {
         // 1. For each surface, store UVPoint values and compute and save surface
         //    values (pos, 1st & 2nd derivs, and unitized normal).
-        for ((s, uv), (u_side, v_side)) in [SrfIndex::First, SrfIndex::Second]
+        let mut folded = [None; 2];
+        for (((s, uv), (u_side, v_side)), slot) in [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(uv_values)
             .zip(sides)
+            .zip(&mut folded)
         {
             *point.uv_pos_mut(s) = uv;
             let flags = EvaluateFlags {
@@ -622,6 +623,14 @@ impl SurfaceIntersector<'_> {
 
             // save the unitized normal (status ignored)
             point.srf_eval_matrix_mut(s)[2][2] = norm.unitize_or_z();
+
+            // Not upstream (#37321): at a corner where the first derivatives are parallel, the
+            // normal the curves that cross them meet there
+            let folded = folded_corner(point.srf_eval_matrix(s), uv, self.domain(s));
+            if let Some(corner) = &folded {
+                point.srf_eval_matrix_mut(s)[2][2] = corner.normal;
+            }
+            *slot = folded;
         }
 
         // Classify the UVPoint Params
@@ -658,7 +667,7 @@ impl SurfaceIntersector<'_> {
             match previous {
                 None => {
                     // 3.a ensure the starter direction points into the surfaces
-                    drop_crv_deriv(point)?;
+                    self.drop_crv_deriv_at(&folded, point)?;
                     if leaves_domain(point) {
                         // negate the xsect starter direction
                         point.uv_curve_pv[0][1] = -point.uv_curve_pv[0][1];
@@ -778,7 +787,7 @@ impl SurfaceIntersector<'_> {
         }
 
         // 5. set IntersectCurve UV Tangents
-        drop_crv_deriv(point)?;
+        self.drop_crv_deriv_at(&folded, point)?;
 
         // 6. Compute/Store angle between normal vectors
         normal_angle(point)?;
@@ -829,7 +838,7 @@ impl SurfaceIntersector<'_> {
                     // opposite tangents: invert and recompute the UV tangents
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {
                         point.curve_pv[1] = -point.curve_pv[1];
-                        drop_crv_deriv(point)?;
+                        self.drop_crv_deriv_at(&folded, point)?;
                     }
                 } else if point.point_type == IntersectionPointType::Crossing
                     && point.tangent_plane_angle_rad < self.start_parallel_tol_radians
@@ -837,10 +846,30 @@ impl SurfaceIntersector<'_> {
                     // the surfaces are tangent: take the previous curve tangent
                     // (unitized, status ignored) and recompute the UV tangents
                     point.curve_pv[1] = prev.crv_deriv().unitize_or_z();
-                    drop_crv_deriv(point)?;
+                    self.drop_crv_deriv_at(&folded, point)?;
                     return Ok(());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// [`drop_crv_deriv`], with the derivative at a corner of `folded` from the corner
+    /// ([`FoldedCorner::uv_deriv`]) over a trace's first step.
+    fn drop_crv_deriv_at(
+        &self,
+        folded: &[Option<FoldedCorner>; 2],
+        p: &mut TsectPnt,
+    ) -> Result<()> {
+        let step = self.compute_step_size(0.0);
+        for (s, corner) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(folded) {
+            *p.uv_deriv_mut(s) = match corner.and_then(|c| c.uv_deriv(p.crv_deriv(), step)) {
+                Some(d) => d,
+                None => drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?
+                    .first()
+                    .copied()
+                    .unwrap_or(Vec2::new(0.0, 0.0)),
+            };
         }
         Ok(())
     }
@@ -1139,7 +1168,7 @@ impl SurfaceIntersector<'_> {
             // 2. the segment's Hermite end points and tangents (scaled by the span)
             let p1 = prev.crv_pos();
             let p4 = curr.crv_pos();
-            let scale = span_speed(prev, curr);
+            let scale = curr.curve_parameter - prev.curve_parameter;
             let d1 = prev.crv_deriv() * scale;
             let d2 = curr.crv_deriv() * scale;
 
@@ -1426,9 +1455,7 @@ impl SurfaceIntersector<'_> {
         };
         // the span after the corner as it is flushed: from the first corner's point to the control
         // point its second end's tangent gives
-        let mut start = second.clone();
-        start.curve_parameter = first.curve_parameter;
-        let third = span_speed(&start, next) / 3.0;
+        let third = (next.curve_parameter - first.curve_parameter) / 3.0;
         let leaving = second.crv_pos() + second.crv_deriv() * third - first.crv_pos();
         let straight = |a: Vec3, b: Vec3| match (a.unitize(), b.unitize()) {
             (Ok(a), Ok(b)) => a.dot(b) > COSINE_TOL,
@@ -1467,7 +1494,7 @@ impl SurfaceIntersector<'_> {
 /// all lie within `pole_tol` of `p1` (the exact condition checked by
 /// `BSplineCurve::has_internal_pole` / `SmBSplineCurve::Test #15 Bad Repeated CPts`).
 fn span_is_internal_pole(a: &TsectPnt, b: &TsectPnt, pole_tol: f64) -> bool {
-    let scale = span_speed(a, b);
+    let scale = b.curve_parameter - a.curve_parameter;
     if !scale.is_finite() {
         return false;
     }
@@ -1779,7 +1806,7 @@ impl SurfaceIntersector<'_> {
     }
 
     /// `m_vUVDomain[srf]`.
-    const fn domain(&self, s: SrfIndex) -> &Extent2d {
+    pub(crate) const fn domain(&self, s: SrfIndex) -> &Extent2d {
         match s {
             SrfIndex::First => &self.uv_domains[0],
             SrfIndex::Second => &self.uv_domains[1],
@@ -2648,73 +2675,6 @@ mod tests {
             }
             let id = si.alloc_point(p);
             si.add_point_to_curve(id).unwrap();
-        }
-    }
-
-    /// Two points `chord` apart, both with the unit tangent -z and the UV tangent -v, the
-    /// step between them as long as the chord (as the trace counts it).
-    fn flushed_span(chord: Vec3) -> TsectCurves {
-        let k = &Kernel::default();
-        let (a, b) = two_planes();
-        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
-        for (at, t) in [(Vec3::ZERO, 0.0), (chord, chord.length())] {
-            let mut p = TsectPnt::new();
-            p.curve_pv = [at, Vec3::new(0.0, 0.0, -1.0)];
-            for uv in &mut p.uv_curve_pv {
-                *uv = [Vec2::new(at.x, at.z), Vec2::new(0.0, -1.0)];
-            }
-            p.point_type = IntersectionPointType::Crossing;
-            p.curve_parameter = t;
-            let id = si.alloc_point(p);
-            si.add_point_to_curve(id).unwrap();
-        }
-        let mut out = TsectCurves::default();
-        si.flush_curve(k, &mut out).unwrap();
-        out
-    }
-
-    /// A step that lands 4e-3 to the side of its tangents and only 5e-4 along them (the start
-    /// of the G2 round of radius 9 at a boss foot, whose wall it nearly touches there) runs
-    /// down all the way, in 3D and in UV. With derivatives as long as the step, z is
-    /// `-A (3t² - 2t³) - L (t - 3t² + 2t³)` for the advance A and the step L: -4.7e-4 at a
-    /// quarter of the way and back at -3e-5 at three quarters.
-    #[test]
-    fn a_span_that_lands_beside_its_tangents_does_not_double_back() {
-        let k = &Kernel::default();
-        let (across, down) = (4.149e-3, 5e-4);
-        let out = flushed_span(Vec3::new(across, 0.0, -down));
-        let length = Vec3::new(across, 0.0, -down).length();
-        let (mut z, mut v) = (0.0, 0.0);
-        for i in 1..=64 {
-            let t = length * f64::from(i) / 64.0;
-            let p = out.curves_3d[0].evaluate_point(k, t).unwrap();
-            assert!(p.z < z, "z {} after {z} at {t}", p.z);
-            z = p.z;
-            for uv in &out.uv_curves {
-                let q = uv[0].evaluate_point(k, t).unwrap();
-                assert!(
-                    (q.x - p.x).abs() < 1e-15 && (q.y - p.z).abs() < 1e-15,
-                    "{q:?} {p:?}"
-                );
-            }
-            v = p.x;
-        }
-        assert!((z + down).abs() < 1e-15 && (v - across).abs() < 1e-15);
-    }
-
-    /// A span whose tangents run along its chord, or up to three times off it, keeps the
-    /// derivatives of its step's length, bit for bit.
-    #[test]
-    fn a_span_that_follows_its_tangents_keeps_its_derivatives() {
-        for chord in [Vec3::new(0.0, 0.0, -1.0), Vec3::new(2.0, 0.0, -1.0)] {
-            let out = flushed_span(chord);
-            let crate::curve::curve::CurveKind::BSpline(c) = out.curves_3d[0].kind() else {
-                panic!("not a B-spline");
-            };
-            let second = c.nurb_ref().unwrap().cpts()[1];
-            assert_eq!((second.x, second.y), (0.0, 0.0));
-            assert_eq!(second.z.to_bits(), (0.0 + -chord.length() / 3.0).to_bits());
         }
     }
 

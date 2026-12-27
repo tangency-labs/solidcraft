@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a blend of straight edges running into an open run of walls square to its face builds it cut off by those walls as a fillet does (tangency-labs/solidcore#3466)

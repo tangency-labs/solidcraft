@@ -15,7 +15,10 @@
 //! identities are caller-owned. Kernel-context entrypoints bind those stores to
 //! the actual kernel context at notification sites; legacy environments retain
 //! their external context, including null. Editing state is part 1's `Brep::editing_enabled`.
-//! Ordinary split failures retain the nearby vertex alongside their status. All six
+//! Ordinary split failures retain the nearby vertex alongside their status. Not upstream:
+//! the split's near-end test is its own function, which the split calls and [`split_lands`]
+//! answers as a query (no edit, no notification), so a caller asking where a cut falls and
+//! the split always agree. All six
 //! owned bodies are present; individual dependency calls defer to their owners.
 //! `FindInfiniteRegion` retries a failed `SmShell::RayFire` as upstream, but propagates
 //! errors that have no upstream status (unported, stale id, pending preparation, any
@@ -68,7 +71,9 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
+use crate::query::face::p2::FaceClassifyIndex;
 use crate::surface::surface::Surface;
+use crate::topology::brep::p2::RayFireResult;
 use crate::topology::edge;
 use crate::topology::vertex;
 use crate::topology::vertexuse;
@@ -386,7 +391,8 @@ pub fn find_infinite_region(
             let mut fire = |b: &mut Brep, start: Point3, direction: Vec3| {
                 brep_ray_fire(k, query, b, start, direction, tolerance, &mut state)
             };
-            if !fire(b, ray_start, direction)? {
+            let mut hit = fire(b, ray_start, direction)?.map(|hit| (hit, direction));
+            if hit.is_none() {
                 // Native retries use edges[0], not the closest sampled edge.
                 let edge_id = *required(edges.first(), "missing first ray edge")?;
                 let record = b.edge(edge_id)?;
@@ -395,12 +401,23 @@ pub fn find_infinite_region(
                     required(record.curve.as_ref(), "ray target edge without curve")?.clone();
                 let interval = record.interval;
                 let point = curve.evaluate_point(k, interval.evaluate(0.789))?;
-                if !fire(b, ray_start, point - ray_start)? {
+                let ray = point - ray_start;
+                hit = fire(b, ray_start, ray)?.map(|hit| (hit, ray));
+                if hit.is_none() {
                     let point = curve.evaluate_point(k, interval.evaluate(0.189))?;
                     let start = bounds.min() - (bounds.max() - bounds.min()) * 0.5;
-                    if !fire(b, start, point - start)? {
-                        return Err(failure(TopologyFailure::RayFoundNoRegion));
-                    }
+                    let ray = point - start;
+                    hit = fire(b, start, ray)?.map(|hit| (hit, ray));
+                }
+            }
+            let Some((hit, ray)) = hit else {
+                return Err(failure(TopologyFailure::RayFoundNoRegion));
+            };
+            if meets_clearly(k, b, &hit, ray)? == Some(false) {
+                if let Some(region) =
+                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                {
+                    return Ok(Some(region));
                 }
             }
         }
@@ -517,8 +534,139 @@ fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     crate::topology::brep::p1::edges(b, None)
 }
 
+/// How many more rays [`region_by_clear_rays`] fires.
+const CLEAR_RAYS: usize = 24;
+
+/// Not upstream (solidcraft#38764): whether `ray` meets the curved faces at its `hit` on `b` at
+/// a clear angle (`SECTOR_CLEAR_ANGLE`, as the sectors of an edge are read). The rays of
+/// [`find_infinite_region`] aim at edges, and the side a ray comes from is read by steps back
+/// along it: beside a curved face it runs almost along, they can read the face's other side. A
+/// plane does not bend back towards the ray and is not asked. `None` where it cannot be told.
+///
+/// # Errors
+///
+/// Those of the topology queries and evaluations with no upstream status.
+fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result<Option<bool>> {
+    let found = &hit.intersection;
+    let (faces, point) = match found.object() {
+        Some(EntityRef::Face(f)) => (vec![f], None),
+        Some(EntityRef::Edge(e)) => {
+            let Some(curve) = b.edge(e)?.curve.as_ref() else {
+                return Ok(None);
+            };
+            let point = curve.evaluate_point(k, found.t_param());
+            (
+                edge::faces(b, e, None)?,
+                crate::error::native_failure(point)?,
+            )
+        }
+        Some(EntityRef::Vertex(v)) => (vertex::faces(b, v)?, Some(b.vertex(v)?.point)),
+        _ => return Ok(None),
+    };
+    let Ok(ray) = ray.unitize() else {
+        return Ok(None);
+    };
+    let clear = crate::math::det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    for f in faces {
+        let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+            return Ok(None);
+        };
+        if matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::Plane(_)
+        ) {
+            continue;
+        }
+        let uv = match point {
+            Some(p) => {
+                let foot = crate::query::api_queries::surface_closest_point(k, surface, p);
+                crate::error::native_failure(foot)?.and_then(|foot| foot.uvs.first().copied())
+            }
+            None => Some(found.uv_param()),
+        };
+        let Some(uv) = uv else { return Ok(None) };
+        let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default();
+        let Some(d) = crate::error::native_failure(surface.evaluate(k, uv, 1, 1, flags))? else {
+            return Ok(None);
+        };
+        let (Some(&du), Some(&dv)) = (
+            d.get(1).and_then(|r| r.first()),
+            d.first().and_then(|r| r.get(1)),
+        ) else {
+            return Ok(None);
+        };
+        let Ok(normal) = du.cross(dv).unitize() else {
+            return Ok(None);
+        };
+        if normal.dot(ray).abs() < clear {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
+}
+
+/// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
+/// all of up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it.
+/// They aim at points spread evenly over those of `edges` at `parameters`. One alone does not
+/// decide: a few clear rays are read wrong too, at an edge whose faces meet almost flat, and their
+/// targets lie side by side. `None` where no region has more than three quarters of the clear
+/// rays: where the walls of a body cross they disagree (6 to 3 on a loft that pinches through
+/// itself), and most of them prove nothing. They are fired at a copy: a ray fire may add UV trim
+/// curves, and what is built from `b` later would come out differently for having been asked.
+///
+/// # Errors
+///
+/// A cancellation; those of the copy, the evaluations, and of the rays with no upstream status.
+fn region_by_clear_rays(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &Brep,
+    edges: &[EdgeId],
+    parameters: &[f64],
+    start: Point3,
+) -> Result<Option<RegionId>> {
+    let mut copy = b.clone_standing_for_self()?;
+    let query = BrepQuery::new(query.effective_identity());
+    let targets: Vec<(EdgeId, f64)> = edges
+        .iter()
+        .flat_map(|&e| parameters.iter().map(move |&parameter| (e, parameter)))
+        .collect();
+    let fired = targets.len().min(CLEAR_RAYS);
+    let tolerance = b.tolerance();
+    let mut votes: Vec<(RegionId, usize)> = Vec::new();
+    let mut clear = 0;
+    for ray in 0..fired {
+        k.check_cancelled(OP)?;
+        let target = (ray * targets.len()).checked_div(fired);
+        let Some(&(e, parameter)) = target.and_then(|i| targets.get(i)) else {
+            continue;
+        };
+        let record = b.edge(e)?;
+        let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+        let aim = curve.evaluate_point(k, record.interval.evaluate(parameter))? - start;
+        let Ok(aim) = aim.unitize() else { continue };
+        let hit = query.ray_fire_live(k, &mut copy, start, aim, tolerance, None);
+        let Some(hit) = crate::error::native_failure(hit)? else {
+            continue;
+        };
+        let Some(region) = hit.region else { continue };
+        if meets_clearly(k, &copy, &hit, aim)? != Some(true) {
+            continue;
+        }
+        clear += 1;
+        match votes.iter_mut().find(|(voted, _)| *voted == region) {
+            Some((_, count)) => *count += 1,
+            None => votes.push((region, 1)),
+        }
+    }
+    Ok(votes
+        .into_iter()
+        .find(|&(_, count)| 4 * count > 3 * clear)
+        .map(|(region, _)| region))
+}
+
 /// `this->RayFire(start, direction, tolerance, pRegion, sPC)` (unit `topology.brep_p2`)
-/// on `query`'s cache: `Ok(true)` with the region in `state` on success, `Ok(false)` on
+/// on `query`'s cache: the hit, with the region in `state`, on success, `None` on
 /// an ordinary failure (the caller tries its next ray). Errors with no upstream status
 /// propagate, as for the shell ray fires. The intersection is not read
 /// after the ray fires, so `state.classification` stays as it was.
@@ -530,15 +678,13 @@ fn brep_ray_fire<O>(
     direction: Vec3,
     tolerance: f64,
     state: &mut crate::topology::shell::ShellRayState<O>,
-) -> Result<bool> {
+) -> Result<Option<RayFireResult>> {
     let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
-    match crate::error::native_failure(fired)? {
-        Some(hit) => {
-            state.region = hit.region;
-            Ok(true)
-        }
-        None => Ok(false),
+    let hit = crate::error::native_failure(fired)?;
+    if let Some(hit) = &hit {
+        state.region = hit.region;
     }
+    Ok(hit)
 }
 
 fn ray_direction(direction: Vec3) -> Result<Vec3> {
@@ -1096,6 +1242,7 @@ struct SplitUvInput {
     scaled_zero: f64,
     orientation: OrientType,
     for_tessellation: bool,
+    moved_ends: [f64; 2],
 }
 
 /// `sm_MakeVertexSplitUVTrimCurve` for one original edge use and its new piece.
@@ -1117,6 +1264,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         scaled_zero,
         orientation,
         for_tessellation,
+        moved_ends,
     } = input;
     let split = crate::topology::brep::p1::make_vertex_split_uv_trim_curve(
         k,
@@ -1128,6 +1276,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         scaled_zero,
         orientation,
         for_tessellation,
+        moved_ends,
     );
     // `error::ignored`, not `native_failure`, on purpose: the edge split must
     // complete even when a trim split fails.
@@ -1276,6 +1425,146 @@ pub fn make_vertex_split_edge_with_kernel_curve_identity(
     )
 }
 
+/// Where [`make_vertex_split_edge`] puts a split of an edge at a parameter, by its own
+/// near-end test ([`split_lands`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitLands {
+    /// Strictly inside the edge: the split makes a new vertex there.
+    Inside,
+    /// Onto the edge's start vertex: the split is refused and returns that vertex.
+    AtStart(VertexId),
+    /// Onto the edge's end vertex (the start wins where both ends are near).
+    AtEnd(VertexId),
+}
+
+/// The split's near-end test at a parameter inside the edge's interval: whether it falls on
+/// the start, on the end, and the end vertices it reached by arc length and not by parameter
+/// (start, end), which the split marks inexact.
+#[derive(Debug, Clone, Copy)]
+struct NearEnds {
+    start: bool,
+    end: bool,
+    by_length: [Option<VertexId>; 2],
+}
+
+/// The near-end test of [`make_vertex_split_edge`] of `edge_id` at `parameter`, a parameter of
+/// `interval` (the edge's, widened by `scaled_zero`), with no edit: the scaled parameter gap,
+/// then the 2-sample and 10-sample arc lengths to each end against that end vertex's tolerance.
+/// It reads `b` and evaluates the edge's curve, which reads no Boolean state of the kernel's
+/// context, so the split (under that state) and [`split_lands`] (outside it) agree.
+fn near_ends(
+    k: &Kernel,
+    b: &Brep,
+    edge_id: EdgeId,
+    parameter: f64,
+    interval: Extent1d,
+    scaled_zero: f64,
+) -> Result<NearEnds> {
+    // A split strictly inside the interval (beyond the curve's trim knot-snap floor)
+    // may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances
+    // away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5 split on an
+    // R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length against the end
+    // vertex's tolerance before collapsing onto the end vertex; keep the parameter-zero
+    // snap when the end vertex carries no positive tolerance. Curves whose trim
+    // delegates to a 2D curve (such as `CrvOnSurf`) still use the 2D `100 * scaled_zero`
+    // snap band, so gate them at that band so both split pieces meet at the new vertex.
+    let has_3d_trim_floor = matches!(
+        b.edge(edge_id)?.curve.as_ref().map(Curve::kind),
+        Some(
+            crate::curve::curve::CurveKind::BSpline(_)
+                | crate::curve::curve::CurveKind::Ellipse(_)
+                | crate::curve::curve::CurveKind::Hyperbola(_)
+                | crate::curve::curve::CurveKind::Parabola(_)
+                | crate::curve::curve::CurveKind::Line(_)
+        )
+    );
+    let min_param_gap = if has_3d_trim_floor {
+        crate::geom::tol::scaled_zero2(&interval.min(), &interval.max())
+            .max(crate::math::EFF_ZERO * (1.0 + parameter.abs()))
+    } else {
+        100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs())
+    };
+    let mut near_start = parameter < interval.min() + min_param_gap;
+    let mut near_end = parameter > interval.max() - min_param_gap;
+    let mut by_length = [None, None];
+    if !near_start && !near_end {
+        let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
+        let end_ivl = Extent1d::from_min_max(parameter, interval.max());
+        let curve = required(b.edge(edge_id)?.curve.as_ref(), "split edge has no curve")?;
+        let dist_to_start = curve.approximate_length(k, &start_ivl, 2, false)?.0;
+        let dist_to_end = curve.approximate_length(k, &end_ivl, 2, false)?.0;
+        let start = required(
+            edge::start_vertex(b, edge_id)?,
+            "split edge has no start vertex",
+        )?;
+        let end = required(
+            edge::other_vertex(b, edge_id, Some(start))?,
+            "split edge has no end vertex",
+        )?;
+        let start_tol = b.vertex(start)?.tolerance;
+        let end_tol = b.vertex(end)?.tolerance;
+        let param_near_start = parameter < interval.min() + scaled_zero;
+        let param_near_end = parameter > interval.max() - scaled_zero;
+        if (start_tol <= crate::math::EFF_ZERO && param_near_start)
+            || (dist_to_start < start_tol
+                && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
+        {
+            near_start = true;
+        }
+        if (end_tol <= crate::math::EFF_ZERO && param_near_end)
+            || (dist_to_end < end_tol
+                && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
+        {
+            near_end = true;
+        }
+        if near_start && !param_near_start {
+            by_length[0] = Some(start);
+        }
+        if near_end && !param_near_end {
+            by_length[1] = Some(end);
+        }
+    }
+    Ok(NearEnds {
+        start: near_start,
+        end: near_end,
+        by_length,
+    })
+}
+
+/// Where a split of `edge_id` at `parameter` falls, by [`make_vertex_split_edge`]'s own
+/// near-end test, without splitting: a query that edits and notifies nothing, so it does not
+/// mark an end it reaches by arc length inexact, as the split does.
+///
+/// Not upstream: SMLib has the test only inside `MakeVertexSplitEdge`.
+///
+/// # Errors
+/// [`SolidError::invalid_input`] for a parameter outside the edge's interval (by the split's
+/// scaled zero; the split returns no vertex there); an invalid graph; evaluator errors.
+pub fn split_lands(k: &Kernel, b: &Brep, edge_id: EdgeId, parameter: f64) -> Result<SplitLands> {
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + parameter.abs());
+    let interval = b.edge(edge_id)?.interval;
+    if !interval.contains_value(parameter, scaled_zero) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "split parameter outside the edge's interval",
+        ));
+    }
+    let near = near_ends(k, b, edge_id, parameter, interval, scaled_zero)?;
+    if near.start {
+        return Ok(SplitLands::AtStart(required(
+            edge::start_vertex(b, edge_id)?,
+            "split edge has no start vertex",
+        )?));
+    }
+    if near.end {
+        return Ok(SplitLands::AtEnd(required(
+            edge::end_vertex(b, edge_id)?,
+            "split edge has no end vertex",
+        )?));
+    }
+    Ok(SplitLands::Inside)
+}
+
 pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1294,76 +1583,18 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        // A split strictly inside the interval (beyond the curve's trim knot-snap floor)
-        // may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances
-        // away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5 split on an
-        // R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length against the end
-        // vertex's tolerance before collapsing onto the end vertex; keep the parameter-zero
-        // snap when the end vertex carries no positive tolerance. Curves whose trim
-        // delegates to a 2D curve (such as `CrvOnSurf`) still use the 2D `100 * scaled_zero`
-        // snap band, so gate them at that band so both split pieces meet at the new vertex.
-        let has_3d_trim_floor = matches!(
-            b.edge(edge_id)?.curve.as_ref().map(Curve::kind),
-            Some(
-                crate::curve::curve::CurveKind::BSpline(_)
-                    | crate::curve::curve::CurveKind::Ellipse(_)
-                    | crate::curve::curve::CurveKind::Hyperbola(_)
-                    | crate::curve::curve::CurveKind::Parabola(_)
-                    | crate::curve::curve::CurveKind::Line(_)
-            )
-        );
-        let min_param_gap = if has_3d_trim_floor {
-            crate::geom::tol::scaled_zero2(&interval.min(), &interval.max())
-                .max(crate::math::EFF_ZERO * (1.0 + parameter.abs()))
-        } else {
-            100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs())
-        };
-        let mut near_start = parameter < interval.min() + min_param_gap;
-        let mut near_end = parameter > interval.max() - min_param_gap;
-        if !near_start && !near_end {
-            let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
-            let end_ivl = Extent1d::from_min_max(parameter, interval.max());
-            let curve = required(b.edge(edge_id)?.curve.as_ref(), "split edge has no curve")?;
-            let dist_to_start = curve.approximate_length(k, &start_ivl, 2, false)?.0;
-            let dist_to_end = curve.approximate_length(k, &end_ivl, 2, false)?.0;
-            let start = required(
-                edge::start_vertex(b, edge_id)?,
-                "split edge has no start vertex",
-            )?;
-            let end = required(
-                edge::other_vertex(b, edge_id, Some(start))?,
-                "split edge has no end vertex",
-            )?;
-            let start_tol = b.vertex(start)?.tolerance;
-            let end_tol = b.vertex(end)?.tolerance;
-            let param_near_start = parameter < interval.min() + scaled_zero;
-            let param_near_end = parameter > interval.max() - scaled_zero;
-            if (start_tol <= crate::math::EFF_ZERO && param_near_start)
-                || (dist_to_start < start_tol
-                    && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
-            {
-                near_start = true;
-            }
-            if (end_tol <= crate::math::EFF_ZERO && param_near_end)
-                || (dist_to_end < end_tol
-                    && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
-            {
-                near_end = true;
-            }
-            if near_start && !param_near_start {
-                vertex::set_exact(b, start, false)?;
-            }
-            if near_end && !param_near_end {
-                vertex::set_exact(b, end, false)?;
-            }
+        let near = near_ends(k, b, edge_id, parameter, interval, scaled_zero)?;
+        // an end reached by arc length and not by parameter is no longer exact (start first)
+        for v in near.by_length.into_iter().flatten() {
+            vertex::set_exact(b, v, false)?;
         }
-        if near_start {
+        if near.start {
             return Ok(SplitEdgeOutput {
                 vertex: edge::start_vertex(b, edge_id)?,
                 ..out
             });
         }
-        if near_end {
+        if near.end {
             return Ok(SplitEdgeOutput {
                 vertex: edge::end_vertex(b, edge_id)?,
                 ..out
@@ -1649,6 +1880,8 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             .attributes
             .find_attribute(b.key(), crate::geom::attribute::ids::TESSELLATING)
             .is_some();
+        // (the trims above end at a knot within a pole of the edge's own ends)
+        let moved_ends = [ivl1.min() - interval.min(), ivl2.max() - interval.max()];
         for (old_pair, new_pair) in original_uses.chunks_exact(2).zip(new_uses.chunks_exact(2)) {
             let old1 = *required(old_pair.first(), "missing original pair")?;
             let orientation = b.edgeuse(old1)?.orientation;
@@ -1664,6 +1897,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
                         scaled_zero: 100.0 * crate::math::EFF_ZERO * (1.0 + split_parameter.abs()),
                         orientation,
                         for_tessellation,
+                        moved_ends,
                     },
                 )?;
             }
@@ -2944,6 +3178,14 @@ fn redistribute_inner_loops(
     // writes it, so they are the boxes the face had here.
     let mut boxes = None;
 
+    // Not upstream: the classifications below are by the two faces' outer loops, which stay
+    // as they are while inner loops move, so past the first one each face's outer loop is
+    // indexed ([`OuterLoops`]).
+    let mut outer_loops = OuterLoops::default();
+    // whether the two outer loops share an edge or one has none, and an edge of the other
+    // face's: taken once too, for the same reason
+    let mut nesting = None;
+
     // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
     // moves is decided from its own sample point against the two faces' outer loops (both
     // classifications are `outer_only`, the boxes are those of the outer loops), which a
@@ -2972,83 +3214,71 @@ fn redistribute_inner_loops(
         }
         // (#12063) a move - the test point is outside the kept face's outer loop box, even
         // at the retry tolerance below
-        let need_move = if kept_outer_box
-            .is_some_and(|bbox| !bbox.contains_point(point, tolerance * 100.0))
-        {
-            true
-        } else {
-            // (the SolidCraft fork's work count)
-            k.work_counters.add_loop_classified();
-            let target = if classify_to_original { face } else { new_face };
-            let other = if classify_to_original { new_face } else { face };
-            let mut pc = PointClassification::<EntityRef>::new(tolerance);
-            if missing_new && missing_original {
-                // Both statuses and the drop's success flag are ignored natively; the
-                // statuses are passed on here (WR-658).
-                computed_uv_domain(k, b, face)?;
-                let new_domain = computed_uv_domain(k, b, new_face)?;
-                let surface =
-                    required(b.face(face)?.surface.as_ref(), "split face without surface")?;
-                let uv = surface
-                    .drop_point::<crate::topology::ObjectHandle>(
-                        k,
-                        point,
-                        &surface.natural_uv_domain_with_nurb(k)?,
-                        &crate::surface::surface::p5::DropPointOptions::default(),
-                    )?
-                    .result_uv;
-                new_domain.contains_point(uv, 0.0)
+        let need_move =
+            if kept_outer_box.is_some_and(|bbox| !bbox.contains_point(point, tolerance * 100.0)) {
+                true
             } else {
-                classify_with_retries(
-                    k,
-                    b,
-                    FacePointInput {
-                        face: target,
-                        point,
-                        tolerance,
-                        intersect_boundaries: false,
-                        guess: None,
-                        outer_only: true,
-                    },
-                    classify_to_original,
-                    &mut pc,
-                )?;
-                if classify_to_original && pc.point_class() == PointClassType::Unknown {
-                    true
-                } else if classify_to_original && pc.point_class() != PointClassType::Unknown {
-                    let target_edges = face_outer_edges(b, target)?;
-                    let other_edges = face_outer_edges(b, other)?;
-                    let no_nesting = target_edges.is_empty()
-                        || other_edges.is_empty()
-                        || target_edges.iter().any(|e| other_edges.contains(e));
-                    if no_nesting {
-                        false
-                    } else {
-                        classify_with_retries(
+                // (the SolidCraft fork's work count)
+                k.work_counters.add_loop_classified();
+                let target = if classify_to_original { face } else { new_face };
+                let other = if classify_to_original { new_face } else { face };
+                let mut pc = PointClassification::<EntityRef>::new(tolerance);
+                if missing_new && missing_original {
+                    // Both statuses and the drop's success flag are ignored natively; the
+                    // statuses are passed on here (WR-658).
+                    computed_uv_domain(k, b, face)?;
+                    let new_domain = computed_uv_domain(k, b, new_face)?;
+                    let surface =
+                        required(b.face(face)?.surface.as_ref(), "split face without surface")?;
+                    let uv = surface
+                        .drop_point::<crate::topology::ObjectHandle>(
                             k,
-                            b,
-                            FacePointInput {
-                                face: other,
-                                point,
-                                tolerance,
-                                intersect_boundaries: false,
-                                guess: None,
-                                outer_only: true,
-                            },
-                            classify_to_original,
-                            &mut pc,
-                        )?;
-                        if pc.point_class() == PointClassType::Unknown {
+                            point,
+                            &surface.natural_uv_domain_with_nurb(k)?,
+                            &crate::surface::surface::p5::DropPointOptions::default(),
+                        )?
+                        .result_uv;
+                    new_domain.contains_point(uv, 0.0)
+                } else {
+                    outer_loops.classify_with_retries(
+                        k,
+                        b,
+                        [face, new_face],
+                        FacePointInput {
+                            face: target,
+                            point,
+                            tolerance,
+                            intersect_boundaries: false,
+                            guess: None,
+                            outer_only: true,
+                        },
+                        classify_to_original,
+                        &mut pc,
+                    )?;
+                    if classify_to_original && pc.point_class() == PointClassType::Unknown {
+                        true
+                    } else if classify_to_original && pc.point_class() != PointClassType::Unknown {
+                        let (no_nesting, other_edge) = if let Some(known) = nesting {
+                            known
+                        } else {
+                            let target_edges = face_outer_edges(b, target)?;
+                            let other_edges = face_outer_edges(b, other)?;
+                            let other: std::collections::BTreeSet<EdgeId> =
+                                other_edges.iter().copied().collect();
+                            let no_nesting = target_edges.is_empty()
+                                || other_edges.is_empty()
+                                || target_edges.iter().any(|e| other.contains(e));
+                            *nesting.insert((no_nesting, other_edges.first().copied()))
+                        };
+                        if no_nesting {
                             false
                         } else {
-                            let edge =
-                                *required(other_edges.first(), "nested other face without edge")?;
-                            (point, tolerance) = edge_sample(k, b, edge)?;
-                            classify_with_retries(
+                            outer_loops.classify_with_retries(
                                 k,
                                 b,
+                                [face, new_face],
                                 FacePointInput {
-                                    face: target,
+                                    face: other,
                                     point,
                                     tolerance,
                                     intersect_boundaries: false,
@@ -3058,16 +3288,36 @@ fn redistribute_inner_loops(
                                 classify_to_original,
                                 &mut pc,
                             )?;
-                            pc.point_class() != PointClassType::Unknown
+                            if pc.point_class() == PointClassType::Unknown {
+                                false
+                            } else {
+                                let edge = required(other_edge, "nested other face without edge")?;
+                                (point, tolerance) = edge_sample(k, b, edge)?;
+                                outer_loops.classify_with_retries(
+                                    k,
+                                    b,
+                                    [face, new_face],
+                                    FacePointInput {
+                                        face: target,
+                                        point,
+                                        tolerance,
+                                        intersect_boundaries: false,
+                                        guess: None,
+                                        outer_only: true,
+                                    },
+                                    classify_to_original,
+                                    &mut pc,
+                                )?;
+                                pc.point_class() != PointClassType::Unknown
+                            }
                         }
+                    } else {
+                        // With a missing seam, an inside-new-face classification moves
+                        // the loop; UNKNOWN keeps it (the rest of that branch is debug).
+                        pc.point_class() != PointClassType::Unknown
                     }
-                } else {
-                    // With a missing seam, an inside-new-face classification moves
-                    // the loop; UNKNOWN keeps it (the rest of that branch is debug).
-                    pc.point_class() != PointClassType::Unknown
                 }
-            }
-        };
+            };
         if need_move {
             face_notify(b, face, env, NotifyOperation::PreEdit)?;
             face_notify(b, new_face, env, NotifyOperation::PreEdit)?;
@@ -3462,10 +3712,11 @@ fn edge_sample(k: &Kernel, b: &Brep, edge: EdgeId) -> Result<(Point3, f64)> {
 fn face_outer_edges(b: &Brep, face: FaceId) -> Result<Vec<EdgeId>> {
     // SmFace::GetEdges(..., NULL, TRUE): only the upward outer loop, unique edges.
     let mut result = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for loop_ in crate::topology::face::p2::outer_loops(b, face)? {
         for edge in crate::topology::loopuse::loop_edges(b, loop_)? {
             let edge = required(edge, "outer loop without edge")?;
-            if !result.contains(&edge) {
+            if seen.insert(edge) {
                 result.push(edge);
             }
         }
@@ -3496,27 +3747,97 @@ struct FacePointInput {
     outer_only: bool,
 }
 
-fn classify_with_retries(
-    k: &Kernel,
-    b: &mut Brep,
-    mut input: FacePointInput,
-    classify_to_original: bool,
-    pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
-) -> Result<()> {
-    if !ray_success(&point_3d_classify(k, b, &input, pc))? {
-        input.tolerance *= 100.0;
-        if !ray_success(&point_3d_classify(k, b, &input, pc))? {
-            pc.set_class_object(
-                if classify_to_original {
-                    crate::intersect::point_class::PointClassType::Unknown
-                } else {
-                    crate::intersect::point_class::PointClassType::Face
-                },
-                None,
-            );
+/// Not upstream: the outer loops of the two faces of a split, for the classifications of the
+/// inner loops [`redistribute_inner_loops`] places. Each classification checks the
+/// coordinates of its whole face and walks the outer loop; a face cut out of a detailed
+/// outline holds many inner loops at many splits. Past the first one, the check is made once
+/// for both faces (their loops only move from one to the other, so none comes in unchecked)
+/// and the outer loop is indexed.
+#[derive(Default)]
+struct OuterLoops {
+    asked: bool,
+    /// Whether both faces' coordinates pass the check.
+    checked: Option<bool>,
+    indices: [Option<(FaceId, Option<FaceClassifyIndex>)>; 2],
+}
+
+impl OuterLoops {
+    fn classify_with_retries(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        faces: [FaceId; 2],
+        mut input: FacePointInput,
+        classify_to_original: bool,
+        pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
+    ) -> Result<()> {
+        if !ray_success(&self.classify(k, b, faces, &input, pc))? {
+            input.tolerance *= 100.0;
+            if !ray_success(&self.classify(k, b, faces, &input, pc))? {
+                pc.set_class_object(
+                    if classify_to_original {
+                        crate::intersect::point_class::PointClassType::Unknown
+                    } else {
+                        crate::intersect::point_class::PointClassType::Face
+                    },
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// [`point_3d_classify`] of an `outer_only` input on one of `faces`.
+    fn classify(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        faces: [FaceId; 2],
+        input: &FacePointInput,
+        pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
+    ) -> Result<()> {
+        if !self.asked {
+            self.asked = true;
+            return point_3d_classify(k, b, input, pc);
+        }
+        let check = |f| crate::query::face::p3::check_face_coordinates(k, b, f, OP).is_ok();
+        let checked = *self
+            .checked
+            .get_or_insert_with(|| faces.into_iter().all(check));
+        let slot = self
+            .indices
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_none_or(|(f, _)| *f == input.face));
+        let (true, true, Some(slot)) = (checked, input.outer_only, slot) else {
+            return point_3d_classify(k, b, input, pc);
+        };
+        let (_, index) = slot.get_or_insert_with(|| {
+            let index = FaceClassifyIndex::new(k, b, input.face, true);
+            (input.face, index)
+        });
+        crate::query::face::p1::point_3d_classify_checked(
+            k,
+            b.into(),
+            input.face,
+            input.point,
+            input.tolerance,
+            input.intersect_boundaries,
+            pc,
+            input.options(),
+            index.as_ref(),
+        )
+        .map(|_| ())
+    }
+}
+
+impl FacePointInput {
+    fn options(&self) -> crate::query::face::p1::Point3dClassifyOptions<'static> {
+        crate::query::face::p1::Point3dClassifyOptions {
+            guess_uv: self.guess,
+            tgt_loops_only: self.outer_only,
+            ..crate::query::face::p1::Point3dClassifyOptions::default()
         }
     }
-    Ok(())
 }
 
 /// `pTgtFace->Point3DClassify(point, tol, bDoBoundaryIntersections, sPointClass,
@@ -3533,8 +3854,7 @@ fn point_3d_classify(
         point,
         tolerance,
         intersect_boundaries,
-        guess,
-        outer_only,
+        ..
     } = *input;
     crate::query::face::p1::point_3d_classify(
         k,
@@ -3544,11 +3864,7 @@ fn point_3d_classify(
         tolerance,
         intersect_boundaries,
         pc,
-        crate::query::face::p1::Point3dClassifyOptions {
-            guess_uv: guess,
-            tgt_loops_only: outer_only,
-            ..crate::query::face::p1::Point3dClassifyOptions::default()
-        },
+        input.options(),
     )
 }
 
@@ -3820,6 +4136,47 @@ mod tests {
         );
         assert_eq!(
             find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            outside
+        );
+    }
+
+    /// A ray that meets a cylinder's wall 8 degrees from its tangent does not meet it clearly; one
+    /// straight at the wall does, and so does one that runs almost along the flat end
+    /// (tangency-labs/solidcraft#38764). The clear rays find the outside of the cylinder from a
+    /// point beside it.
+    #[test]
+    fn a_ray_almost_along_a_curved_wall_is_not_a_clear_one() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let along = 10.0 * det::cos(8.0 * std::f64::consts::PI / 180.0);
+        for (start, direction, clear) in [
+            ([-30.0, along, 9.0], [1.0, 0.0, 0.0], false),
+            ([-30.0, 1.0, 9.0], [1.0, 0.0, 0.0], true),
+            ([-30.0, 1.0, 22.0], [1.0, 0.0, -2.0 / 31.0], true),
+        ] {
+            let ([x, y, z], [dx, dy, dz]) = (start, direction);
+            let (start, ray) = (Point3::new(x, y, z), Vec3::new(dx, dy, dz));
+            let ray = ray.unitize().unwrap();
+            let tolerance = b.tolerance();
+            let hit = query
+                .ray_fire_live(&k, &mut b, start, ray, tolerance, None)
+                .unwrap();
+            assert_eq!(hit.region, outside, "{start:?}");
+            assert_eq!(
+                meets_clearly(&k, &b, &hit, ray).unwrap(),
+                Some(clear),
+                "{start:?}"
+            );
+        }
+        let edges = brep_edges(&b).unwrap();
+        let start = Point3::new(30.0, 30.0, 40.0);
+        assert_eq!(
+            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
         );
     }
@@ -5278,6 +5635,86 @@ mod tests {
                     touches_split,
                     "UV trim curve on {e:?} missed split point {split_pt:?}: ends {p_lo:?}, {p_hi:?}"
                 );
+            }
+        }
+    }
+
+    /// [`split_lands`] answers where [`make_vertex_split_edge`] puts a cut, by the split's own
+    /// near-end test: a box's line from (0, 0, 0) to (10, 0, 0) whose end vertices carry a
+    /// tolerance of 1e-3 (far above the edge's and the body's), cut inside and at multiples of
+    /// that tolerance from each end. The line's 2- and 10-sample lengths are its length, so a
+    /// cut less than the tolerance along it from an end falls on that end (by arc length: the
+    /// parameter gap is at least 2.5e-5, far outside the parameter band), and one at 1.01
+    /// tolerances or more splits; the query, on the body as it is, and the split, each on a
+    /// fresh body, always agree.
+    #[test]
+    fn split_lands_answers_where_the_split_puts_a_cut() {
+        let tol = 1e-3;
+        let fresh = |k: &mut Kernel| -> (Brep, EdgeId, VertexId, VertexId) {
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            b.set_editing_enabled(true);
+            let e = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let s = edge::start_vertex(&b, e).unwrap().unwrap();
+            let z = edge::other_vertex(&b, e, Some(s)).unwrap().unwrap();
+            for v in [s, z] {
+                b.vertex_mut(v).unwrap().tolerance = tol;
+            }
+            (b, e, s, z)
+        };
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+        let mut k = Kernel::default();
+        let (b, e, s, z) = fresh(&mut k);
+        let ivl = b.edge(e).unwrap().interval;
+        // the line is straight: its parameter per unit of length
+        let per = (ivl.max() - ivl.min()) / 10.0;
+        let mut cuts = vec![(ivl.min() + 5.0 * per, SplitLands::Inside)];
+        for (f, near) in [
+            (0.25, true),
+            (0.5, true),
+            (0.99, true),
+            (1.01, false),
+            (2.0, false),
+        ] {
+            let d = f * tol * per;
+            let (start, end) = if near {
+                (SplitLands::AtStart(s), SplitLands::AtEnd(z))
+            } else {
+                (SplitLands::Inside, SplitLands::Inside)
+            };
+            cuts.extend([(ivl.min() + d, start), (ivl.max() - d, end)]);
+        }
+        for (t, want) in cuts {
+            assert_eq!(split_lands(&k, &b, e, t).unwrap(), want, "{t}");
+            let (mut c, ce, cs, cz) = fresh(&mut k);
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = crate::geom::attribute::AttributeStore::default();
+            let mut env = edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            let out = make_vertex_split_edge(&mut k, &mut c, ce, t, &mut env, &curve_ref).unwrap();
+            match want {
+                SplitLands::Inside => assert!(out.split, "{t}"),
+                SplitLands::AtStart(_) => assert_eq!((out.split, out.vertex), (false, Some(cs))),
+                SplitLands::AtEnd(_) => assert_eq!((out.split, out.vertex), (false, Some(cz))),
             }
         }
     }

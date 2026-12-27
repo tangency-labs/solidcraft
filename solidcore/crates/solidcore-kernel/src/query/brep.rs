@@ -1955,7 +1955,9 @@ impl<'a> BrepQuery<'a> {
     /// lies on (`BrepPointSolve`, `SM_SO_INTERSECT`, single solution) is the answer when
     /// there is one. Otherwise the region: the only one when there is one, else the
     /// region a ray fire ([`bp2::ray_fire`]) from the point finds along `+x` (then `-x`
-    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. The ray
+    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. A ray whose
+    /// hit is on one face alone, on that face's boundary within tolerance, is passed over for
+    /// the next, and its region answers only where no other ray does. The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2092,7 +2094,8 @@ impl<'a> BrepQuery<'a> {
             self.cylinders.get_or_init(|| c)
         };
         let rays = classify_rays(cylinders, point, point_zone_tol_3d);
-        let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
+        // the region a ray finds, and whether its hit is certain; `None` where the ray fails
+        let mut fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
             let b = target.mutable()?;
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
@@ -2117,27 +2120,83 @@ impl<'a> BrepQuery<'a> {
                     },
                 )
             });
-            Ok(native_failure(fired)?.map(|r| r.region))
-        };
-        let mut region = None;
-        for (forward, backward) in rays {
-            region = match fire(forward)? {
-                Some(r) => r,
-                None => fire(backward)?.flatten(),
+            let Some(fired) = native_failure(fired)? else {
+                return Ok(None);
             };
+            let hit = &fired.intersection;
+            let certain = match (hit.point_class(), hit.object()) {
+                (PointClassType::Face, Some(EntityRef::Face(face))) => {
+                    let b = target.mutable()?;
+                    !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
+                }
+                _ => true,
+            };
+            Ok(Some((fired.region, certain)))
+        };
+        // Not upstream (solidcraft#36483): a face takes hits a tolerance beyond its edges, so a
+        // ray whose hit is on one face alone, on that face's boundary, may only pass by the
+        // face, and the side of that face says nothing certain about the start. The next ray is
+        // fired, and the first such answer is kept for a point no ray settles. A hit that two
+        // faces share is an edge or a vertex by now, and classified by it.
+        let mut region = None;
+        let mut uncertain = None;
+        for (forward, backward) in rays {
+            for direction in [forward, backward] {
+                match fire(direction)? {
+                    Some((found, true)) => {
+                        region = found;
+                        break;
+                    }
+                    Some((found, false)) => uncertain = uncertain.or(found),
+                    None => {}
+                }
+            }
             if region.is_some() {
                 break;
             }
         }
 
-        let region =
-            region.ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))?;
+        let region = region
+            .or(uncertain)
+            .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))?;
 
         // load output
         pc.set_class_object(PointClassType::Region, Some(EntityRef::Region(region)));
         pc.set_deviation(0.0); // SM_USE_OLDTOL
         pc.set_pre_snap_param(BIG_DOUBLE);
         Ok(pc)
+    }
+
+    /// Whether `uv` of face `f` is on one of the face's edges or vertices, within the tolerances
+    /// a ray's hits on the face are taken at. A classification the kernel cannot make says no.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and port errors of the classification.
+    fn on_face_boundary(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        uv: Point2,
+        zone_tol_3d: f64,
+    ) -> Result<bool> {
+        let mut pc = PointClassification::new(zone_tol_3d);
+        let options = crate::query::face::p2::PointClassifyOptions {
+            src_zone_tol_3d: zone_tol_3d,
+            do_boundary_intersections: true,
+            use_uv_classification: true,
+            ..Default::default()
+        };
+        let classified = native_failure(
+            self.face_caches
+                .point_classify(k, b, f, uv, &mut pc, options),
+        )?;
+        Ok(classified.is_some()
+            && matches!(
+                pc.point_class(),
+                PointClassType::Edge | PointClassType::Vertex
+            ))
     }
 }
 
@@ -2223,6 +2282,9 @@ pub enum LazyBrep<'a> {
     /// a copy; the query that would make one returns
     /// [`SolidError::PreparationRequired`] instead.
     Prepared(&'a Brep),
+    /// The caller's B-rep, lent copy on write: its first edit takes the snapshot that
+    /// [`Brep::with_rollback_on_write`] puts back.
+    Edit(BrepEdit<'a>),
 }
 
 impl<'a> From<&'a mut Brep> for LazyBrep<'a> {
@@ -2245,6 +2307,7 @@ impl LazyBrep<'_> {
             Self::Own(b) => b,
             Self::Shared { source, copy } => copy.as_deref().unwrap_or(source),
             Self::Prepared(b) => b,
+            Self::Edit(b) => b,
         }
     }
 
@@ -2254,7 +2317,8 @@ impl LazyBrep<'_> {
     /// # Errors
     ///
     /// Those of [`Brep::clone_standing_for_self`], at the first edit of a shared B-rep;
-    /// [`SolidError::PreparationRequired`] for a [`LazyBrep::Prepared`] one.
+    /// [`SolidError::PreparationRequired`] for a [`LazyBrep::Prepared`] one; those of
+    /// [`BrepEdit::edit`] for a [`LazyBrep::Edit`] one.
     pub fn get_mut(&mut self) -> Result<&mut Brep> {
         match self {
             Self::Own(b) => Ok(b),
@@ -2265,6 +2329,7 @@ impl LazyBrep<'_> {
             Self::Prepared(_) => Err(SolidError::PreparationRequired {
                 operation: OP_TIGHT_BOX,
             }),
+            Self::Edit(b) => b.edit(),
         }
     }
 }

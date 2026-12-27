@@ -1,1 +1,0 @@
-boolean: coincident curved faces take a boundary edge as in 0.70.0; the certified projection is taken out (#35013)
