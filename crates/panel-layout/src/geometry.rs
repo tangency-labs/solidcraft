@@ -938,11 +938,22 @@ pub fn intersect_rect(a: LogicalRect, b: LogicalRect) -> Option<LogicalRect> {
 
 /// Surfaces child resolves theme tokens. Invalid authored pairs retain raw import
 /// intent and last good tokens; they cannot be reported as accessible by recolouring.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ContrastOutcome {
     Readable { effective_background_alpha: f32 },
     RetainReadableFallback { reason: ContrastFailure },
+}
+
+impl<'de> Deserialize<'de> for ContrastOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "state")?.as_str() {
+            "readable" => Ok(Self::Readable { effective_background_alpha: crate::de::req(&mut map, "effective_background_alpha")? }),
+            "retain_readable_fallback" => Ok(Self::RetainReadableFallback { reason: crate::de::req(&mut map, "reason")? }),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

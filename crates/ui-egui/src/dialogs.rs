@@ -279,7 +279,7 @@ const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
 
 crate::dialog_descriptor::dialog_descriptors! {
-    #[derive(Clone, Debug)]
+    #[derive(solidcraft_derive::CloneNoInline, Debug)]
     pub enum Kind {
         // Faces to remove, or a body for a closed hollow with none (#794).
         Shell("solid.shell", "SHELL", [("Faces/Body", FACES | BODIES, true)],

@@ -554,7 +554,7 @@ fn read_closed(state: &mut WeldDialog, closed: bool) {
 /// default, or the last picks' sheet), each time the picks change; picks on no sheet keep it.
 fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
     let shown = |p: &WeldPanelState| if p.size_by_leg { p.size.z.clone() } else { p.size.a.clone() };
-    let key = format!("{items:?}");
+    let key = serde_json::to_string(items).unwrap_or_default();
     let (last_key, last) = state.auto_size.get_or_insert_with(|| (String::new(), shown(&state.panel))).clone();
     if key == last_key || shown(&state.panel) != last {
         return;
@@ -606,7 +606,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     if state.told_type.is_some_and(|t| t != state.panel.weld_type) {
         state.type_chosen = true;
     }
-    let from = format!("{items:?}");
+    let from = serde_json::to_string(&items).unwrap_or_default();
     // picks of several types: the welds one OK makes, a row each (#24180 W7); an edited weld is
     // one weld
     if state.editing.is_none() && from != state.mixed.from {

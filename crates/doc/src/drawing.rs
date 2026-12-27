@@ -168,7 +168,7 @@ pub enum Updates {
 }
 
 /// A drawing: its sheets and the designs they draw.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Drawing {
     /// `solidcraft-drawing/N`: the format this build writes, whatever the file said.
@@ -430,7 +430,7 @@ pub enum Units {
 }
 
 /// One sheet of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sheet {
     #[serde(with = "crate::ids")]

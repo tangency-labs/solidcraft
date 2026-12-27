@@ -299,7 +299,7 @@ impl ViewLetters {
 }
 
 /// What a view draws, and from where.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewKind {
     /// The design of `source`, seen from `view`.

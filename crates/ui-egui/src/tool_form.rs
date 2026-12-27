@@ -91,17 +91,27 @@ pub(crate) fn editing_value(ctx: &egui::Context, id: &str) -> bool {
         .is_some_and(|(key, editor)| key == egui::Id::unique(id) && ctx.memory(|m| m.has_focus(editor)))
 }
 
+#[inline]
 fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>, parent: Option<&str>) -> bool {
+    let mut fields = fields.into_iter();
+    render_fields_dyn(ui, &mut fields, parent)
+}
+
+#[inline(never)]
+fn render_fields_dyn<'a>(ui: &mut egui::Ui, fields: &mut dyn Iterator<Item = Field<'a>>, parent: Option<&str>) -> bool {
     let mut enter = false;
     #[cfg(test)]
     let fields = {
-        let fields: Vec<_> = fields.into_iter().collect();
+        let fields: Vec<_> = fields.collect();
         if let Err(reason) = solidcraft_ui_intent::form::validate(&fields) {
             panic!("invalid tool form: {reason}");
         }
         fields
     };
+    #[cfg(test)]
     let mut fields = fields.into_iter().peekable();
+    #[cfg(not(test))]
+    let mut fields = fields.peekable();
     let short_group = fields.size_hint().1.is_some_and(|count| count <= 4);
     let mut first = true;
     while let Some(Field { id, mut element, help, target, enabled, .. }) = fields.next() {

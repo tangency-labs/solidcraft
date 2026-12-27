@@ -5184,7 +5184,7 @@ pub struct FeatureChecksProgress {
 }
 
 /// Incremental evaluator: holds the state after every feature.
-#[derive(Clone, Debug, Default)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, Default)]
 pub struct Model {
     pub results: Vec<FeatureResult>,
     /// Only shows a state another build computed ([`Model::showing`]): never evaluated, never

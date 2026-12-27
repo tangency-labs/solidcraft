@@ -257,9 +257,7 @@ fn cache_key(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> u64 {
     form.flip_direction.hash(&mut h);
     for inp in &d.inputs {
         inp.items.len().hash(&mut h);
-        for sel in &inp.items {
-            format!("{sel:?}").hash(&mut h);
-        }
+        serde_json::to_string(&inp.items).ok().hash(&mut h);
     }
     h.finish()
 }

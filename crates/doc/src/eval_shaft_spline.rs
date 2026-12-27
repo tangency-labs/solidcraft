@@ -841,7 +841,15 @@ fn change_kept(st: &mut ModelState, body: &str, key: &str, op: BoolOp, what: &st
 
 /// All a tool of this feature is made from, but for what each tool adds: the numbers and where the face is.
 fn tool_key(n: &SplineNumbers, seat: &Seat) -> String {
-    format!("{n:?}|{:?}|{}|{}{KEY_END}", seat.plane, seat.inward, seat.radius)
+    let p = &seat.plane;
+    let plane = [p.origin.x, p.origin.y, p.origin.z, p.x.x, p.x.y, p.x.z, p.y.x, p.y.y, p.y.z];
+    format!(
+        "{}|{}|{}|{}{KEY_END}",
+        serde_json::to_string(n).unwrap_or_default(),
+        serde_json::to_string(&plane).unwrap_or_default(),
+        seat.inward,
+        seat.radius
+    )
 }
 
 /// Refused when the splined length is longer than the picked face.
@@ -1162,7 +1170,8 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
             }
             let chamfer = EndChamfer { radius: top, radial: old_radius - e.rim, axial: e.end, past: e.end, flush: None };
             let Ok(section) = chamfer_section(&chamfer, margin, true) else { continue };
-            change_kept(st, &seat.body, &format!("{key}|{name}|{chamfer:?}"), BoolOp::Cut, "the chamfer the shaft had on its end", || {
+            let chamfer_key = serde_json::to_string(&chamfer).unwrap_or_default();
+            change_kept(st, &seat.body, &format!("{key}|{name}|{chamfer_key}"), BoolOp::Cut, "the chamfer the shaft had on its end", || {
                 chamfer_tool(at, &section, seam, name)
             })?;
         }
@@ -1179,7 +1188,8 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
             }
             let Some(chamfer) = own_chamfer(e, top, size, true) else { continue };
             let section = chamfer_section(&chamfer, margin, true).map_err(|_| DocError::Invalid(keys.reaches_the_axis(size, top - margin)))?;
-            change_kept(st, &seat.body, &format!("{key}|{name}|{chamfer:?}"), BoolOp::Cut, "the chamfer on the end of the teeth", || {
+            let chamfer_key = serde_json::to_string(&chamfer).unwrap_or_default();
+            change_kept(st, &seat.body, &format!("{key}|{name}|{chamfer_key}"), BoolOp::Cut, "the chamfer on the end of the teeth", || {
                 chamfer_tool(at, &section, seam, name)
             })?;
             cut = true;

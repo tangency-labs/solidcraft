@@ -212,6 +212,51 @@ pub(crate) fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) 
     asked("restore a stored body", ask, false).and_then(crate::Result::ok)
 }
 
+#[cfg(feature = "solidcore")]
+#[inline(never)]
+fn asked_enter(what: &str) -> Option<(Arc<dyn HeldKernel>, &'static str)> {
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    FAILED.with(|f| f.borrow_mut().take());
+    let name = kernel.backend().0;
+    Some((kernel, name))
+}
+
+#[cfg(feature = "solidcore")]
+#[inline(never)]
+fn asked_made(what: &str, name: &'static str) {
+    solidcraft_kernel_api::asked::counted(what, name, solidcraft_kernel_api::asked::Outcome::Made);
+}
+
+#[cfg(feature = "solidcore")]
+#[cold]
+#[inline(never)]
+fn asked_declined(what: &str, name: &'static str, may_refuse: bool) -> Option<crate::KernelError> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with};
+    counted_with(what, name, Outcome::Declined, Some("does not take it"));
+    fell_back(&format!("{what}: {name} does not take it"));
+    (may_refuse && fallback() == Fallback::Refuse).then(|| crate::KernelError::Refused {
+        op: what.to_owned(),
+        kernel: name.to_owned(),
+        why: "does not take it".to_owned(),
+    })
+}
+
+#[cfg(feature = "solidcore")]
+#[cold]
+#[inline(never)]
+fn asked_failed(what: &str, name: &'static str, e: crate::KernelError, may_refuse: bool) -> Option<crate::KernelError> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with};
+    log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
+    counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
+    let fallback_kind = format!("{what}: {name} failed");
+    fell_back(&fallback_kind);
+    let refuse = may_refuse && fallback() == Fallback::Refuse;
+    if !refuse && may_refuse {
+        FAILED.with(|f| *f.borrow_mut() = Some((what.to_owned(), name, fallback_kind)));
+    }
+    refuse.then(|| crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why: format!("failed ({e})") })
+}
+
 /// [`ask`], refusing solidcore's answer under [`Fallback::Refuse`] only when `may_refuse`.
 #[cfg(feature = "solidcore")]
 fn asked<T>(
@@ -219,36 +264,18 @@ fn asked<T>(
     ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
     may_refuse: bool,
 ) -> Option<crate::Result<T>> {
-    use solidcraft_kernel_api::asked::{Outcome, counted, counted_with};
-    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
-    FAILED.with(|f| f.borrow_mut().take());
-    let name = kernel.backend().0;
+    let (kernel, name) = asked_enter(what)?;
     // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
     // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
     let answer = || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
-    let why = match crate::guard(what, answer) {
+    match crate::guard(what, answer) {
         Ok(Some(made)) => {
-            counted(what, name, Outcome::Made);
-            return Some(Ok(made));
+            asked_made(what, name);
+            Some(Ok(made))
         }
-        Ok(None) => {
-            counted_with(what, name, Outcome::Declined, Some("does not take it"));
-            fell_back(&format!("{what}: {name} does not take it"));
-            "does not take it".to_owned()
-        }
-        Err(e) => {
-            log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
-            counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
-            let fallback_kind = format!("{what}: {name} failed");
-            fell_back(&fallback_kind);
-            let refuse = may_refuse && fallback() == Fallback::Refuse;
-            if !refuse && may_refuse {
-                FAILED.with(|f| *f.borrow_mut() = Some((what.to_owned(), name, fallback_kind)));
-            }
-            format!("failed ({e})")
-        }
-    };
-    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+        Ok(None) => asked_declined(what, name, may_refuse).map(Err),
+        Err(e) => asked_failed(what, name, e, may_refuse).map(Err),
+    }
 }
 
 /// An operand of an operation the route sends to a kernel, as that kernel holds it: its own
@@ -351,16 +378,30 @@ thread_local! {
     static FAILED: std::cell::RefCell<Option<(String, &'static str, String)>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(feature = "solidcore")]
+#[inline(never)]
+fn reran_take(what: &str) -> Option<(String, &'static str, String)> {
+    FAILED.with(|f| f.borrow_mut().take_if(|(op, ..)| op == what))
+}
+
+#[cfg(feature = "solidcore")]
+#[cold]
+#[inline(never)]
+fn reran_refused_too(failed: (String, &'static str, String)) {
+    let (op, kernel, fallback) = failed;
+    solidcraft_kernel_api::asked::refused_too(&op, kernel, &fallback);
+}
+
 /// Solidcore's run of operation `what` (`run`). When the kernel the route asked failed it just
 /// before ([`ask`]) and solidcore refuses it too, both refuse it: counted as that
 /// ([`solidcraft_kernel_api::asked::refused_too`]), not as a fallback. When solidcore makes it,
 /// the fallback stands; so does one whose rerun never comes here.
 #[cfg(feature = "solidcore")]
 pub(crate) fn reran<T>(what: &str, run: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
-    let failed = FAILED.with(|f| f.borrow_mut().take_if(|(op, ..)| op == what));
+    let failed = reran_take(what);
     let made = run();
-    if let (Some((op, kernel, fallback)), Err(_)) = (failed, &made) {
-        solidcraft_kernel_api::asked::refused_too(&op, kernel, &fallback);
+    if let (Some(failed), Err(_)) = (failed, &made) {
+        reran_refused_too(failed);
     }
     made
 }

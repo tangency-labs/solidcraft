@@ -13,7 +13,7 @@ use crate::Document;
 use crate::document::BodyCreators;
 
 /// A look: a name (a library entry's, or "Custom"), sRGB colour and opacity (1 = opaque).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(try_from = "LookWire")]
 pub struct Look {
     pub name: String,

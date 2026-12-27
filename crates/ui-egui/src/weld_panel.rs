@@ -244,7 +244,7 @@ pub enum SpotRow {
 }
 
 /// The command adapter consumes the active draft.
-#[derive(Clone, Debug)]
+#[derive(solidcraft_derive::CloneNoInline, Debug)]
 pub struct WeldPanelState {
     pub number: String,
     pub weld_type: WeldType,

@@ -1216,24 +1216,47 @@ fn catch_worker_panic(message: &str) -> Result<std::thread::Result<()>> {
     }
 }
 
+struct GuardDepth;
+
+impl Drop for GuardDepth {
+    #[inline(never)]
+    fn drop(&mut self) {
+        GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
+    }
+}
+
+#[inline(never)]
+fn guard_enter() -> GuardDepth {
+    GUARDED.with(|g| g.set(g.get() + 1));
+    GuardDepth
+}
+
+#[cfg(not(any(target_arch = "wasm32", panic = "abort")))]
+#[cold]
+#[inline(never)]
+fn guard_panic(what: &str, p: Box<dyn std::any::Any + Send>) -> KernelError {
+    let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+    log::warn!("kernel panic in {what}: {msg}");
+    KernelError::Internal(format!("{what}: {msg}"))
+}
+
 /// Run vendored kernel code, converting a panic into an error.
 pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    struct Depth;
-    impl Drop for Depth {
-        fn drop(&mut self) {
-            GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
-        }
+    let depth = guard_enter();
+    #[cfg(any(target_arch = "wasm32", panic = "abort"))]
+    {
+        let _ = what;
+        let r = f();
+        drop(depth);
+        r
     }
-    GUARDED.with(|g| g.set(g.get() + 1));
-    let depth = Depth;
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    drop(depth);
-    match r {
-        Ok(r) => r,
-        Err(p) => {
-            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-            log::warn!("kernel panic in {what}: {msg}");
-            Err(KernelError::Internal(format!("{what}: {msg}")))
+    #[cfg(not(any(target_arch = "wasm32", panic = "abort")))]
+    {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        drop(depth);
+        match r {
+            Ok(r) => r,
+            Err(p) => Err(guard_panic(what, p)),
         }
     }
 }

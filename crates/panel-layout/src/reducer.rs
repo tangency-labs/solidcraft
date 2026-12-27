@@ -14,7 +14,7 @@ pub enum RelativePlacement {
     Below,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Destination {
     NewSection { section: SectionId, index: usize, location: SectionLocation, size: Size },
@@ -22,7 +22,30 @@ pub enum Destination {
     Relative { section: SectionId, placement: RelativePlacement, new_section: SectionId, new_column: Option<ColumnId>, size: Size },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+impl<'de> Deserialize<'de> for Destination {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "new_section" => Ok(Self::NewSection {
+                section: crate::de::req(&mut map, "section")?,
+                index: crate::de::req(&mut map, "index")?,
+                location: crate::de::req(&mut map, "location")?,
+                size: crate::de::req(&mut map, "size")?,
+            }),
+            "join_tab" => Ok(Self::JoinTab { section: crate::de::req(&mut map, "section")?, index: crate::de::req(&mut map, "index")? }),
+            "relative" => Ok(Self::Relative {
+                section: crate::de::req(&mut map, "section")?,
+                placement: crate::de::req(&mut map, "placement")?,
+                new_section: crate::de::req(&mut map, "new_section")?,
+                new_column: crate::de::opt(&mut map, "new_column")?,
+                size: crate::de::req(&mut map, "size")?,
+            }),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Mutation {
     Open {
@@ -123,6 +146,60 @@ fn unit_weight_scale() -> f32 {
     1.0
 }
 
+impl<'de> Deserialize<'de> for Mutation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "open" => Ok(Self::Open {
+                kind: crate::de::req(&mut map, "kind")?,
+                instance: crate::de::req(&mut map, "instance")?,
+                destination: crate::de::opt(&mut map, "destination")?,
+            }),
+            "close" => Ok(Self::Close { instance: crate::de::req(&mut map, "instance")? }),
+            "destroy" => Ok(Self::Destroy { instance: crate::de::req(&mut map, "instance")? }),
+            "move" => Ok(Self::Move { instance: crate::de::req(&mut map, "instance")?, destination: crate::de::req(&mut map, "destination")? }),
+            "activate" => Ok(Self::Activate { instance: crate::de::req(&mut map, "instance")? }),
+            "focus" => Ok(Self::Focus { instance: crate::de::req(&mut map, "instance")? }),
+            "peek" => Ok(Self::Peek { instance: crate::de::req(&mut map, "instance")? }),
+            "dismiss_peek" => Ok(Self::DismissPeek),
+            "collapse" => Ok(Self::Collapse { section: crate::de::req(&mut map, "section")?, collapsed: crate::de::req(&mut map, "collapsed")? }),
+            "set_size" => Ok(Self::SetSize { section: crate::de::req(&mut map, "section")?, size: crate::de::req(&mut map, "size")? }),
+            "set_column_width" => Ok(Self::SetColumnWidth { column: crate::de::req(&mut map, "column")?, width: crate::de::req(&mut map, "width")? }),
+            "reset_side_height" => Ok(Self::ResetSideHeight { section: crate::de::req(&mut map, "section")? }),
+            "set_bottom_height" => {
+                Ok(Self::SetBottomHeight { section: crate::de::req(&mut map, "section")?, height: crate::de::req(&mut map, "height")? })
+            }
+            "header_action" => {
+                Ok(Self::HeaderAction { instance: crate::de::req(&mut map, "instance")?, action: crate::de::req(&mut map, "action")? })
+            }
+            "set_floating_rect" => Ok(Self::SetFloatingRect {
+                section: crate::de::req(&mut map, "section")?,
+                origin: crate::de::req(&mut map, "origin")?,
+                size: crate::de::req(&mut map, "size")?,
+            }),
+            "resize_pair" => Ok(Self::ResizePair {
+                first: crate::de::req(&mut map, "first")?,
+                second: crate::de::req(&mut map, "second")?,
+                first_size: crate::de::req(&mut map, "first_size")?,
+                second_size: crate::de::req(&mut map, "second_size")?,
+            }),
+            "resize_allocated_pair" => Ok(Self::ResizeAllocatedPair {
+                first: crate::de::req(&mut map, "first")?,
+                second: crate::de::req(&mut map, "second")?,
+                first_size: crate::de::req(&mut map, "first_size")?,
+                second_size: crate::de::req(&mut map, "second_size")?,
+                first_weight: crate::de::req(&mut map, "first_weight")?,
+                second_weight: crate::de::req(&mut map, "second_weight")?,
+                other_weight_scale: crate::de::opt_or(&mut map, "other_weight_scale", unit_weight_scale)?,
+                prefer_allocated: crate::de::opt_or(&mut map, "prefer_allocated", bool::default)?,
+            }),
+            "reset_pair" => Ok(Self::ResetPair { first: crate::de::req(&mut map, "first")?, second: crate::de::req(&mut map, "second")? }),
+            "native_close" => Ok(Self::NativeClose { host: crate::de::req(&mut map, "host")? }),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
+}
+
 /// Content actions have their own controller transaction, never placement admission.
 pub fn validate_header_action_transaction(mutations: &[Mutation]) -> PanelResult<()> {
     if mutations.len() > MAX_MUTATIONS {
@@ -134,7 +211,7 @@ pub fn validate_header_action_transaction(mutations: &[Mutation]) -> PanelResult
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayoutAction {
     Inspect,
@@ -150,8 +227,25 @@ pub enum LayoutAction {
     },
 }
 
+impl<'de> Deserialize<'de> for LayoutAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "inspect" => Ok(Self::Inspect),
+            "apply" => Ok(Self::Apply {
+                expected_revision: crate::de::opt(&mut map, "expected_revision")?,
+                mutations: crate::de::req(&mut map, "mutations")?,
+            }),
+            "replace" => {
+                Ok(Self::Replace { expected_revision: crate::de::opt(&mut map, "expected_revision")?, layout: crate::de::req(&mut map, "layout")? })
+            }
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
+}
+
 /// Stable targets for a later command adapter; none are registered with Session yet.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum LayoutTarget {
     Workspace(WorkspaceId),
@@ -161,7 +255,21 @@ pub enum LayoutTarget {
     NativeHost(HostId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+impl<'de> Deserialize<'de> for LayoutTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "workspace" => Ok(Self::Workspace(crate::de::req(&mut map, "id")?)),
+            "instance" => Ok(Self::Instance(crate::de::req(&mut map, "id")?)),
+            "section" => Ok(Self::Section(crate::de::req(&mut map, "id")?)),
+            "column" => Ok(Self::Column(crate::de::req(&mut map, "id")?)),
+            "native_host" => Ok(Self::NativeHost(crate::de::req(&mut map, "id")?)),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostEffect {
     Focus { instance: InstanceId },
@@ -171,6 +279,24 @@ pub enum HostEffect {
     RebindNative { host: HostId, section: SectionId },
     ReleaseNative { host: HostId },
     HeaderAction { instance: InstanceId, action: ControlId },
+}
+
+impl<'de> Deserialize<'de> for HostEffect {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "focus" => Ok(Self::Focus { instance: crate::de::req(&mut map, "instance")? }),
+            "peek" => Ok(Self::Peek { instance: crate::de::req(&mut map, "instance")? }),
+            "dismiss_peek" => Ok(Self::DismissPeek),
+            "create_native" => Ok(Self::CreateNative { host: crate::de::req(&mut map, "host")?, section: crate::de::req(&mut map, "section")? }),
+            "rebind_native" => Ok(Self::RebindNative { host: crate::de::req(&mut map, "host")?, section: crate::de::req(&mut map, "section")? }),
+            "release_native" => Ok(Self::ReleaseNative { host: crate::de::req(&mut map, "host")? }),
+            "header_action" => {
+                Ok(Self::HeaderAction { instance: crate::de::req(&mut map, "instance")?, action: crate::de::req(&mut map, "action")? })
+            }
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

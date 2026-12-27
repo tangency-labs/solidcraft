@@ -45,12 +45,35 @@ use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Expr, Fields, Ident, Member, parse_macro_input};
 
 mod json;
+mod no_inline;
 
 /// `json!`: the value `serde_json::json!` gives, for much less compiled code (see `json.rs`). For
 /// tests: it reads the parts written out in full from one JSON text when the test runs.
 #[proc_macro]
 pub fn json(input: TokenStream) -> TokenStream {
     json::expand(input.into()).into()
+}
+
+/// `#[derive(CloneNoInline)]`: non-inline `Clone` impl for large enums/structs so downstream crates
+/// share one symbol instead of re-emitting the full match body.
+#[proc_macro_derive(CloneNoInline)]
+pub fn derive_clone_no_inline(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match no_inline::expand_clone(&input) {
+        Ok(t) => t.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `#[derive(PartialEqNoInline)]`: non-inline `PartialEq` impl for large enums/structs so
+/// downstream crates share one symbol instead of re-emitting the full match body.
+#[proc_macro_derive(PartialEqNoInline)]
+pub fn derive_partial_eq_no_inline(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match no_inline::expand_partial_eq(&input) {
+        Ok(t) => t.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
 }
 
 #[proc_macro_derive(Walk, attributes(walk))]

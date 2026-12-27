@@ -13,7 +13,7 @@ use crate::{DocError, Result};
 pub const MAX_RENDER_SETUPS: usize = 32;
 pub const MAX_SETUP_NAME_BYTES: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderSetup {
     pub backend: BackendId,
@@ -279,7 +279,7 @@ impl RenderSetup {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, Default, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedSettings")]
 pub struct RenderSettings {
     pub setups: BTreeMap<String, RenderSetup>,

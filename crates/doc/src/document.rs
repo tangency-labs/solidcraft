@@ -97,7 +97,7 @@ pub struct PlaneTrimPiece {
 }
 
 /// Where a sketch lies.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlaneRef {
     /// `XY`, `XZ` or `YZ`.
@@ -1576,7 +1576,7 @@ pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or e
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
 // other variants. Boxing them would cost an allocation each, and a design holds one value per feature.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FeatureKind {
     /// A feature a newer SolidCraft saved that this build can't read ([`crate::newer_file`]): it
@@ -7623,7 +7623,7 @@ pub struct SheetWalls {
     pub unsure: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
     pub name: String,
@@ -8546,7 +8546,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
 }
 
 /// The document.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, Serialize, Deserialize)]
 pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]

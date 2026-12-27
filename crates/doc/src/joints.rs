@@ -108,7 +108,7 @@ pub struct FacePick {
 }
 
 /// Where a joint origin sits on a component's geometry (component coordinates).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Snap {
     /// An explicit frame (origin, z axis, x axis).
@@ -956,7 +956,7 @@ pub struct Fit {
 }
 
 /// A joint between two occurrences.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 pub struct Joint {
     pub id: u64,
     pub name: String,
@@ -1599,7 +1599,7 @@ fn coupled(doc: &Document, st: &ModelState, l: &MotionLink, c: &Coupling) -> Res
 }
 
 /// Joints, joint origins and motion links of a design.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(solidcraft_derive::CloneNoInline, Debug, Default, solidcraft_derive::PartialEqNoInline, Serialize, Deserialize)]
 pub struct Assembly {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joints: Vec<Joint>,
@@ -2237,7 +2237,7 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         bodies.push(h.finish());
         kept.push(b.body.clone());
     }
-    Some(((format!("{:?}", o.snap), comp, bodies), kept))
+    Some(((serde_json::to_string(&o.snap).unwrap_or_default(), comp, bodies), kept))
 }
 
 /// Resolve both directions for Align. A legacy joint may substitute an
@@ -5031,7 +5031,7 @@ fn build<'a>(
             _ => comp,
         };
         found
-            .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
+            .entry((keyed, serde_json::to_string(&(&o.inside, &o.snap)).unwrap_or_default()))
             .or_insert_with(|| origin_frame(doc, st, o, false, &bodies_for, &params).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)

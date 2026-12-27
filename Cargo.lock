@@ -7606,6 +7606,7 @@ dependencies = [
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-control-egui",
+ "solidcraft-derive",
  "solidcraft-engine",
  "solidcraft-engine-app",
  "solidcraft-feature-cell-grid",

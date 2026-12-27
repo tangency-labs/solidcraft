@@ -373,12 +373,28 @@ impl PanelRegistry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SectionLocation {
     Dock { zone: Zone },
     Floating { origin: Point },
     Window { host: HostId, origin: Point, return_to: DockReturn },
+}
+
+impl<'de> Deserialize<'de> for SectionLocation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "dock" => Ok(Self::Dock { zone: crate::de::req(&mut map, "zone")? }),
+            "floating" => Ok(Self::Floating { origin: crate::de::req(&mut map, "origin")? }),
+            "window" => Ok(Self::Window {
+                host: crate::de::req(&mut map, "host")?,
+                origin: crate::de::req(&mut map, "origin")?,
+                return_to: crate::de::req(&mut map, "return_to")?,
+            }),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
 }
 
 impl SectionLocation {
@@ -575,13 +591,26 @@ pub struct PanelInstance {
 
 pub const MAX_EXTENT_PRIORITY_RECORDS: usize = 4 * (MAX_INSTANCES + MAX_SECTIONS);
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum ExtentPriorityTarget {
     Section(SectionId),
     Memory(InstanceId),
     SectionReturn(SectionId),
     MemoryReturn(InstanceId),
+}
+
+impl<'de> Deserialize<'de> for ExtentPriorityTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "type")?.as_str() {
+            "section" => Ok(Self::Section(crate::de::req(&mut map, "id")?)),
+            "memory" => Ok(Self::Memory(crate::de::req(&mut map, "id")?)),
+            "section_return" => Ok(Self::SectionReturn(crate::de::req(&mut map, "id")?)),
+            "memory_return" => Ok(Self::MemoryReturn(crate::de::req(&mut map, "id")?)),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -955,11 +984,22 @@ pub fn next_column_id_with_reservations(layout: &Layout, reserved: &BTreeSet<Col
     Err(error(Rule::CollectionLimit, "column identity allocation exhausted"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Availability {
     Available,
     Unavailable { reason: String },
+}
+
+impl<'de> Deserialize<'de> for Availability {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = crate::de::take_map(deserializer)?;
+        match crate::de::take_tag::<D::Error>(&mut map, "state")?.as_str() {
+            "available" => Ok(Self::Available),
+            "unavailable" => Ok(Self::Unavailable { reason: crate::de::req(&mut map, "reason")? }),
+            other => Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        }
+    }
 }
 
 impl Availability {

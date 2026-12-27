@@ -184,11 +184,31 @@ pub struct ButtonSpec {
     pub enabled: Option<BindableBool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum BindableBool {
     Literal(bool),
     Binding { bind: String },
+}
+
+impl<'de> Deserialize<'de> for BindableBool {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Bool(v) => Ok(Self::Literal(v)),
+            Value::Object(mut map) => {
+                let bind = match map.remove("bind") {
+                    Some(Value::String(s)) => s,
+                    Some(_) => return Err(serde::de::Error::custom("expected string for `bind`")),
+                    None => return Err(serde::de::Error::custom("missing field `bind`")),
+                };
+                if let Some(k) = map.keys().next() {
+                    return Err(serde::de::Error::custom(format!("unknown field `{k}`")));
+                }
+                Ok(Self::Binding { bind })
+            }
+            _ => Err(serde::de::Error::custom("expected boolean or `{ bind: string }`")),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

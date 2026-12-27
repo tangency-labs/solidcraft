@@ -417,7 +417,7 @@ fn context_signature(app: &SolveApp, dialog: Option<&dialogs::Dialog>) -> u64 {
     if let Some(d) = dialog {
         let _ = write!(&mut h, "{:?}{:?}{:?}", d.kind, d.inputs, d.extra);
     }
-    let _ = write!(&mut h, "{:?}{}", app.session.selection, app.session.all_bodies_selected());
+    let _ = write!(&mut h, "{}{}", serde_json::to_string(&app.session.selection).unwrap_or_default(), app.session.all_bodies_selected());
     h.0.finish()
 }
 

@@ -85,18 +85,25 @@ pub fn current() -> Option<Run> {
     CURRENT.try_with(|c| c.borrow().clone()).ok().flatten()
 }
 
+struct Back(Option<Run>);
+impl Back {
+    #[inline(never)]
+    fn enter(run: Option<Run>) -> Self {
+        Back(CURRENT.with(|c| std::mem::replace(&mut *c.borrow_mut(), run)))
+    }
+}
+impl Drop for Back {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let back = self.0.take();
+        let _ = CURRENT.try_with(|c| *c.borrow_mut() = back);
+    }
+}
+
 /// Runs `f` with `run` (or none) over this thread, putting back what was over it after, on a
 /// return or a panic.
 pub fn scoped<R>(run: Option<Run>, f: impl FnOnce() -> R) -> R {
-    struct Back(Option<Run>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            let back = self.0.take();
-            let _ = CURRENT.try_with(|c| *c.borrow_mut() = back);
-        }
-    }
-    let before = CURRENT.with(|c| std::mem::replace(&mut *c.borrow_mut(), run));
-    let _back = Back(before);
+    let _back = Back::enter(run);
     f()
 }
 
@@ -168,14 +175,11 @@ pub fn exported(body: &Brep, record: &b::Brep) {
     }
 }
 
-/// Records operation `op` on `inputs`, whose result `r` made the bodies `outputs` reads from it.
-/// `params` is only built while tracing, after the operation ran.
-pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs: impl FnOnce(&T) -> Vec<u64>, params: impl FnOnce() -> Value) {
-    if !on() {
-        return;
-    }
-    let (outputs, code) = match r {
-        Ok(v) => (Ok(outputs(v)), None),
+#[cold]
+#[inline(never)]
+fn record_call_ids(op: &'static str, inputs: &[&Brep], outcome: std::result::Result<Vec<u64>, &crate::Error>, params: &mut dyn FnMut() -> Value) {
+    let (outputs, code) = match outcome {
+        Ok(ids) => (Ok(ids), None),
         // the kernel call it failed with: the last that failed on this thread, when this
         // operation's error is that call's or was made from it
         Err(e) => {
@@ -197,14 +201,35 @@ pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs
     push(Event::Call { op, inputs: inputs.iter().map(|b| b.id).collect(), params: params(), outputs, code });
 }
 
+/// Records operation `op` on `inputs`, whose result `r` made the bodies `outputs` reads from it.
+/// `params` is only built while tracing, after the operation ran.
+pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs: impl FnOnce(&T) -> Vec<u64>, params: impl FnOnce() -> Value) {
+    if !on() {
+        return;
+    }
+    let mut params = Some(params);
+    let mut build_params = || params.take().map_or(Value::Null, |f| f());
+    record_call_ids(op, inputs, r.as_ref().map(outputs), &mut build_params);
+}
+
 /// [`call`] for an operation that makes one body.
 pub(crate) fn made(op: &'static str, inputs: &[&Brep], r: &Result<Brep>, params: impl FnOnce() -> Value) {
-    call(op, inputs, r, |b| vec![b.id], params);
+    if !on() {
+        return;
+    }
+    let mut params = Some(params);
+    let mut build_params = || params.take().map_or(Value::Null, |f| f());
+    record_call_ids(op, inputs, r.as_ref().map(|b| vec![b.id]), &mut build_params);
 }
 
 /// [`call`] for an operation that may make no body.
 pub(crate) fn maybe(op: &'static str, inputs: &[&Brep], r: &Result<Option<Brep>>, params: impl FnOnce() -> Value) {
-    call(op, inputs, r, |b| b.iter().map(|b| b.id).collect(), params);
+    if !on() {
+        return;
+    }
+    let mut params = Some(params);
+    let mut build_params = || params.take().map_or(Value::Null, |f| f());
+    record_call_ids(op, inputs, r.as_ref().map(|b| b.iter().map(|b| b.id).collect()), &mut build_params);
 }
 
 /// What a pick by points is of.

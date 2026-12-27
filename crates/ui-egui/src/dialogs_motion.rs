@@ -199,7 +199,7 @@ pub enum Mo {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ExplodePreview {
     doc: Arc<Document>,
     model: Arc<ModelState>,
@@ -207,12 +207,18 @@ pub struct ExplodePreview {
     attempted_scale: Option<u64>,
 }
 
+impl std::fmt::Debug for ExplodePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExplodePreview").field("layout", &self.layout).field("attempted_scale", &self.attempted_scale).finish_non_exhaustive()
+    }
+}
+
 type ModelStateKey = (Option<String>, Vec<(String, String)>);
 const MAX_PREVIEW_STATES: usize = 16;
 
 /// Display-only cache for studies with configuration or parameter keyframes: rebuilt once per
 /// distinct `(active_config, active_params)` state while joint keyframes scrub over it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct StudyPreview {
     base_doc: Option<Arc<Document>>,
     base_model: Option<Arc<ModelState>>,
@@ -230,6 +236,20 @@ pub struct StudyPreview {
     /// The step and study key a person stopped solving (the operations row's X): not solved
     /// again by itself until the step, the keys or the design change.
     stopped: Option<(u64, u64)>,
+}
+
+impl std::fmt::Debug for StudyPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudyPreview")
+            .field("base_token", &self.base_token)
+            .field("states", &self.states.len())
+            .field("shown", &self.shown)
+            .field("frames", &self.frames)
+            .field("copy", &self.copy)
+            .field("solving", &self.solving.is_some())
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A scratch copy of the design with the study made on it, for the study's parameters of one
@@ -470,18 +490,30 @@ impl std::fmt::Debug for StudyCopy {
 /// The design and world a study's steps are shown over as frames of a drag (`Session::drag_preview`):
 /// the viewport keeps drawing that world and moves the parts a step moves on the GPU
 /// (`viewport_joint_motions.rs`), so a step places, builds and uploads no body.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct StudyFrames {
     design: Arc<Document>,
     world: Arc<ModelState>,
     pending: BTreeMap<u64, Mat>,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for StudyFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudyFrames").field("pending", &self.pending.len()).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 struct StudyFrame {
     doc: Arc<Document>,
     world: Arc<ModelState>,
     routes: Vec<(String, Vec<Vec3>)>,
+}
+
+impl std::fmt::Debug for StudyFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudyFrame").field("routes", &self.routes.len()).finish_non_exhaustive()
+    }
 }
 
 fn shown_study_frame(app: &SolveApp) -> Option<&StudyFrame> {

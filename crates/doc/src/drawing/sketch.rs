@@ -354,29 +354,33 @@ impl Drawing {
     /// Only the selected record is checked deeply here; unchanged Arcs are NOT a
     /// certificate that other records are valid. Their validation is never skipped
     /// by the outer publication boundary or the file reader/writer.
-    pub fn edit_sheet_sketch<T>(
-        &mut self,
-        design: &crate::Document,
-        sketch: u64,
-        change: impl FnOnce(&mut Sketch) -> Result<T>,
-    ) -> Result<(T, SolvedSheetSketch)> {
+    fn prepare_edit_sheet_sketch(&self, sketch: u64) -> Result<(Arc<SheetSketch>, SheetSketch)> {
         self.validate_structure()?;
         let original = self.sheet_sketch(sketch).cloned().ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
         require(!original.format, || "this sketch is part of its sheet's format, so it can't be edited".into())?;
         check_budget(self.sketches.iter().map(AsRef::as_ref))?;
         check_payload(&original)?;
-        let mut candidate = (*original).clone();
-        let out = change(&mut candidate.sketch)?;
+        let candidate = (*original).clone();
+        Ok((original, candidate))
+    }
+
+    fn finish_edit_sheet_sketch(
+        &mut self,
+        design: &crate::Document,
+        sketch: u64,
+        original: &SheetSketch,
+        candidate: SheetSketch,
+    ) -> Result<SolvedSheetSketch> {
         let records = || self.sketches.iter().map(|record| if record.id == sketch { &candidate } else { record.as_ref() });
         check_budget(records())?;
         if let Some(file) = &self.newer_file {
             file.check_sketch_budget(records())?;
         }
-        let solved = solve_record(design, self, &original, candidate)?;
+        let solved = solve_record(design, self, original, candidate)?;
         // The solve can move a tangent handle far enough that its curve no longer fits; check the result too.
         solved.sketch.validate_spline_handles().map_err(|e| invalid(e.to_string()))?;
         if solved.sketch != original.sketch {
-            let next = SheetSketch { sketch: solved.sketch.clone(), ..(*original).clone() };
+            let next = SheetSketch { sketch: solved.sketch.clone(), ..original.clone() };
             let records = || self.sketches.iter().map(|record| if record.id == sketch { &next } else { record.as_ref() });
             check_budget(records())?;
             if let Some(file) = &self.newer_file {
@@ -385,6 +389,18 @@ impl Drawing {
             let slot = self.sketches.iter_mut().find(|record| record.id == sketch).ok_or_else(|| invalid("sheet sketch disappeared"))?;
             *slot = Arc::new(next);
         }
+        Ok(solved)
+    }
+
+    pub fn edit_sheet_sketch<T>(
+        &mut self,
+        design: &crate::Document,
+        sketch: u64,
+        change: impl FnOnce(&mut Sketch) -> Result<T>,
+    ) -> Result<(T, SolvedSheetSketch)> {
+        let (original, mut candidate) = self.prepare_edit_sheet_sketch(sketch)?;
+        let out = change(&mut candidate.sketch)?;
+        let solved = self.finish_edit_sheet_sketch(design, sketch, &original, candidate)?;
         Ok((out, solved))
     }
 }

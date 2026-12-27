@@ -131,7 +131,7 @@ pub fn check_user_storage(data: &BTreeMap<String, Value>) -> Result<()> {
 }
 
 /// Failures are actionable data at the app boundary, including failures before instantiation.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostError {
     /// An edit was computed against a different history state. Checked in its transaction.
@@ -174,6 +174,75 @@ pub enum HostError {
     /// in its unit. An import the user started has only the memory budget, at the Wasm32 maximum.
     #[error("{}", exhausted(limit, *allowed))]
     Exhausted { limit: String, allowed: u64 },
+}
+
+fn take_req_field<T: serde::de::DeserializeOwned>(map: &mut serde_json::Map<String, Value>, key: &'static str) -> std::result::Result<T, String> {
+    let val = map.remove(key).ok_or_else(|| format!("missing field `{key}`"))?;
+    serde_json::from_value(val).map_err(|e| e.to_string())
+}
+
+fn take_opt_field<T: serde::de::DeserializeOwned>(
+    map: &mut serde_json::Map<String, Value>,
+    key: &'static str,
+) -> std::result::Result<Option<T>, String> {
+    match map.remove(key) {
+        Some(v) => serde_json::from_value(v).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+fn reject_unknown_fields(map: &serde_json::Map<String, Value>) -> std::result::Result<(), String> {
+    if let Some(k) = map.keys().next() {
+        return Err(format!("unknown field `{k}`"));
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for HostError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        let kind: String = take_req_field(&mut map, "kind").map_err(serde::de::Error::custom)?;
+        let out = match kind.as_str() {
+            "stale_revision" => Self::StaleRevision {
+                expected: take_req_field(&mut map, "expected").map_err(serde::de::Error::custom)?,
+                actual: take_req_field(&mut map, "actual").map_err(serde::de::Error::custom)?,
+            },
+            "permission_denied" => Self::PermissionDenied { permission: take_req_field(&mut map, "permission").map_err(serde::de::Error::custom)? },
+            "command_failed" => Self::CommandFailed {
+                command: take_req_field(&mut map, "command").map_err(serde::de::Error::custom)?,
+                reason: take_req_field(&mut map, "reason").map_err(serde::de::Error::custom)?,
+            },
+            "limit_exceeded" => Self::LimitExceeded { limit: take_req_field(&mut map, "limit").map_err(serde::de::Error::custom)? },
+            "invalid_manifest" => Self::InvalidManifest {
+                field: take_req_field(&mut map, "field").map_err(serde::de::Error::custom)?,
+                reason: take_req_field(&mut map, "reason").map_err(serde::de::Error::custom)?,
+            },
+            "invalid_input" => Self::InvalidInput {
+                field: take_req_field(&mut map, "field").map_err(serde::de::Error::custom)?,
+                reason: take_req_field(&mut map, "reason").map_err(serde::de::Error::custom)?,
+            },
+            "user_storage_conflict" => Self::UserStorageConflict { plugin: take_req_field(&mut map, "plugin").map_err(serde::de::Error::custom)? },
+            "trap" => Self::Trap { reason: take_req_field(&mut map, "reason").map_err(serde::de::Error::custom)? },
+            "cancelled" => Self::Cancelled,
+            "interactive_required" => Self::InteractiveRequired { entry: take_req_field(&mut map, "entry").map_err(serde::de::Error::custom)? },
+            "unsupported_capability" => Self::UnsupportedCapability {
+                capability: take_req_field(&mut map, "capability").map_err(serde::de::Error::custom)?,
+                reason: take_req_field(&mut map, "reason").map_err(serde::de::Error::custom)?,
+            },
+            "unsupported" => Self::Unsupported { reason: take_req_field(&mut map, "reason").map_err(serde::de::Error::custom)? },
+            "over_ceiling" => Self::OverCeiling {
+                limit: take_req_field(&mut map, "limit").map_err(serde::de::Error::custom)?,
+                requested: take_req_field(&mut map, "requested").map_err(serde::de::Error::custom)?,
+                allowed: take_req_field(&mut map, "allowed").map_err(serde::de::Error::custom)?,
+            },
+            "exhausted" => Self::Exhausted {
+                limit: take_req_field(&mut map, "limit").map_err(serde::de::Error::custom)?,
+                allowed: take_req_field(&mut map, "allowed").map_err(serde::de::Error::custom)?,
+            },
+            other => return Err(serde::de::Error::custom(format!("unknown variant `{other}`"))),
+        };
+        Ok(out)
+    }
 }
 
 fn over_ceiling(limit: &str, requested: u64, allowed: u64) -> String {
@@ -719,7 +788,7 @@ pub struct FilePermission {
 }
 
 /// Apps decide which named slots exist. Plugins only declare placement preferences.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum UiSlot {
     Menu {
@@ -734,6 +803,27 @@ pub enum UiSlot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_group: Option<bool>,
     },
+}
+
+impl<'de> Deserialize<'de> for UiSlot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        let kind: String = take_req_field(&mut map, "kind").map_err(serde::de::Error::custom)?;
+        let out = match kind.as_str() {
+            "menu" => Self::Menu {
+                name: take_req_field(&mut map, "name").map_err(serde::de::Error::custom)?,
+                label: take_opt_field(&mut map, "label").map_err(serde::de::Error::custom)?,
+            },
+            "ribbon" => Self::Ribbon {
+                name: take_req_field(&mut map, "name").map_err(serde::de::Error::custom)?,
+                label: take_opt_field(&mut map, "label").map_err(serde::de::Error::custom)?,
+                model_group: take_opt_field(&mut map, "model_group").map_err(serde::de::Error::custom)?,
+            },
+            other => return Err(serde::de::Error::custom(format!("unknown variant `{other}`, expected `menu` or `ribbon`"))),
+        };
+        reject_unknown_fields(&map).map_err(serde::de::Error::custom)?;
+        Ok(out)
+    }
 }
 
 fn empty_input_schema() -> Value {
@@ -848,11 +938,33 @@ impl Entry {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(JsonSchema)]
 #[serde(untagged)]
 enum EntryDeclaration {
     Legacy(String),
     Declared(Box<DeclaredEntry>),
+}
+
+impl<'de> Deserialize<'de> for EntryDeclaration {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct EntryDeclarationVisitor;
+        impl<'de> serde::de::Visitor<'de> for EntryDeclarationVisitor {
+            type Value = EntryDeclaration;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an entry name string or entry declaration object")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(EntryDeclaration::Legacy(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(EntryDeclaration::Legacy(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+                DeclaredEntry::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Box::new).map(EntryDeclaration::Declared)
+            }
+        }
+        deserializer.deserialize_any(EntryDeclarationVisitor)
+    }
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -3294,7 +3294,11 @@ fn alignment_primary_key(s: &Session, f: &JointForm, inputs: &[SelInput]) -> u64
     let mut key = std::collections::hash_map::DefaultHasher::new();
     (s.revision, f.editing, f.primary_order, f.between_faces).hash(&mut key);
     for input in inputs.iter().take(f.alignment_base()) {
-        format!("{:?}{:?}", input.items, input.from_face).hash(&mut key);
+        serde_json::to_string(&input.items).ok().hash(&mut key);
+        input.from_face.len().hash(&mut key);
+        for (sel, kind, source) in &input.from_face {
+            (serde_json::to_string(sel).ok(), format!("{kind:?}{source:?}")).hash(&mut key);
+        }
     }
     key.finish()
 }
