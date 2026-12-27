@@ -37,7 +37,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
-use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 use std::f64::consts::{PI, TAU};
 
@@ -361,7 +361,7 @@ impl CarriedFace {
 fn end_trace(
     k: &Kernel,
     b: &Brep,
-    v: VertexId,
+    v: crate::topology::VertexId,
     own: [FaceId; 2],
     frame: [Vec3; 3],
     tol: f64,
@@ -593,7 +593,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
 /// lies further from the line than its vertex's tolerance.
 fn planes_line(
     b: &Brep,
-    ends: [VertexId; 2],
+    ends: [crate::topology::VertexId; 2],
     [(first, n), (second, m)]: [(FaceId, Vec3); 2],
     along: Vec3,
 ) -> Result<Option<(Point3, Vec3, f64)>> {
@@ -1634,7 +1634,7 @@ pub fn carried_loop(
         return Ok(None);
     };
     // A loop: each vertex at two of the edges (an edge closed on itself has none).
-    let mut at_vertex: std::collections::BTreeMap<VertexId, usize> =
+    let mut at_vertex: std::collections::BTreeMap<crate::topology::VertexId, usize> =
         std::collections::BTreeMap::new();
     for &e in &edges {
         let (Some(v0), Some(v1)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
