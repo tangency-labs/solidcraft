@@ -190,9 +190,9 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::knots::Side;
 use crate::query::edge::{PLANES_TOGETHER_ANGLE, SECTOR_CLEAR_ANGLE};
 use crate::query::face::p1::faces_on_other_surfaces;
-use crate::nurbs::knots::Side;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -770,7 +770,7 @@ fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
 ///
 /// Those of the face's and the regions' queries.
 fn bounds_material(b: &Brep, f: FaceId) -> Result<bool> {
-    let [Some(up), Some(down)] = face::p2::face_side_regions(b, f)? else {
+    let [Some(up), Some(down)] = face_side_regions(b, f)? else {
         return Ok(false);
     };
     Ok((b.region(up)?.is_void() == 0) != (b.region(down)?.is_void() == 0))
