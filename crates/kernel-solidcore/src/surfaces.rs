@@ -4087,7 +4087,7 @@ fn sheet_matched(
     let all_closed = sheet_sections_closed(sections)?;
     // No joins given: every piece a curve of its own.
     let joins = joins.filter(|j| !j.is_empty());
-    if joins.is_none() && !shape.is_plain() {
+    if joins.is_none() && shape.needs_runs() {
         return Err(invalid("a loft's connectors and end angles need its sections' runs of one curve"));
     }
     loft_shape::refuse_leave_with_rails(shape, rails.len())?;
@@ -4136,7 +4136,9 @@ pub fn loft_sheet_end_frames(
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
     let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
-    Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, shape.homogeneous_spacing, shape.united_knots)?, reversed))
+    // (ends out of range are the loft's to refuse; its arrows are still shown)
+    let leaves = loft_shape::leaves(shape, reversed).unwrap_or_default();
+    Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, leaves, shape.homogeneous_spacing, shape.united_knots)?, reversed))
 }
 
 fn lofted_sheet(
@@ -6422,17 +6424,36 @@ mod imp {
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
     /// row and arrives at its last, with no end condition (#16528): solidcore's frames
     /// (`solidcore_ops::sweep::loft_sheet_end_frames`) at the middle of each end row's first curve,
-    /// in the order of the rows.
+    /// in the order of the rows. They are read on the knots the sheet with these `leaves` stands on:
+    /// solidcore builds it to find them, and its check here is [`lofted`]'s, with the same way back
+    /// to the rows as given ([`unless_refused`]).
     pub(super) fn lofted_end_frames(
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
         homogeneous_spacing: bool,
         united_knots: UnitedKnots,
     ) -> Result<[crate::LoftEndFrame; 2]> {
         let (curves, degree) = sheet_skin(sections);
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
-        let frames =
-            solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing, united_knots == UnitedKnots::Every)
-                .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
+        let make = |united_knots| {
+            crate::watch::under_stop(|| {
+                solidcore_ops::sweep::loft_sheet_end_frames(
+                    &curves,
+                    degree,
+                    leaves,
+                    [middle; 2],
+                    homogeneous_spacing,
+                    united_knots == UnitedKnots::Every,
+                )
+            })
+            .map_err(|e| failed(format!("surface loft end frames: {e}")))
+        };
+        let frames = unless_refused(united_knots, make, |(frames, sheet)| {
+            if let Some(sheet) = sheet {
+                checked_sheet((sheet, None))?;
+            }
+            Ok(frames)
+        })?;
         Ok(frames.map(loft_shape::end_frame))
     }
 
@@ -7991,6 +8012,31 @@ mod tests {
             let v: f64 = parts.iter().map(|b| measure(b).unwrap().volume).sum();
             assert!(rel(v, 8.0 * 15.0 * 8.0) < 1e-9, "split by wall {face}: {v}");
         }
+    }
+
+    /// How a loft's sections are spaced and put on knots asks nothing of its curves' runs
+    /// (`CodeRabbit` on #35144): two lines 10 long, 10 apart, with no joins given, make the sheet of
+    /// 100 with the exact union of their knots and with the spacing of designs saved before, as the
+    /// plain loft does. A connector or an end angle still needs the runs.
+    #[test]
+    fn a_loft_without_joins_takes_its_saved_spacing_and_knots() {
+        let line = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }];
+        let sections = [(Plane::XY, line.clone()), (Plane::XY.offset(10.0), line)];
+        let shaped = |shape: &LoftShape| loft_sheet_shaped(&sections, &[], &[], crate::RailFit::Scale, true, shape);
+        let plain = LoftShape::default();
+        for shape in
+            [plain.clone(), LoftShape { united_knots: UnitedKnots::Every, ..plain.clone() }, LoftShape { homogeneous_spacing: true, ..plain.clone() }]
+        {
+            let sheet = shaped(&shape).unwrap();
+            assert_eq!(sheet.face_count(), 1, "{shape:?}");
+            assert!(rel(measure(&sheet).unwrap().area, 100.0) < 1e-9, "{shape:?}");
+        }
+        let point = crate::LoftPoint { piece: 0, fraction: 0.5 };
+        let connected = LoftShape { connectors: vec![vec![point; 2]], ..plain.clone() };
+        assert!(shaped(&connected).is_err());
+        let mut turned = plain;
+        turned.leave[0].angle = 0.2;
+        assert!(shaped(&turned).is_err());
     }
 
     #[test]

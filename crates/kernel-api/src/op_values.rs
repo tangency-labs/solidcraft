@@ -418,10 +418,11 @@ impl Default for LoftShape {
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
-    /// sections spaced, and their knots put together, as a new loft's.
-    pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing && self.united_knots == UnitedKnots::No
+    /// Whether it needs the sections' runs of one curve: a connector, or an end that leaves other
+    /// than the loft without it (an angle or strength, or above `g0`). How the sections are spaced
+    /// and put on knots needs none.
+    pub fn needs_runs(&self) -> bool {
+        !(self.connectors.is_empty() && self.leaves_default() && self.free_ends())
     }
 
     /// Whether both ends only pass through their sections (`g0`).

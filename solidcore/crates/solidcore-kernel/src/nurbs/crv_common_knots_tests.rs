@@ -446,8 +446,9 @@ fn a_knot_vector_not_the_curves_is_refused_before_it_is_moved() {
 /// The reduction stops wherever it is cancelled (`CodeRabbit` on #35144): two rows of one cubic
 /// each, cut at 0.25, 0.5, 0.75 and at 0.3, 0.6. It polls once for each of the five knots it
 /// smooths, once for each of the five knots of the union it bounds, and once for each of its four
-/// removal steps (0.3, 0.5 and 0.6 go, then none is left), so 14 times at the least. Counting
-/// changes nothing; cancelled at any one of its polls it stops there; and fuel for every poll is
+/// removal steps (0.3, 0.5 and 0.6 go, then none is left): 14. Its certificates, two of each row,
+/// poll as they cut: one for each knot put in, each piece and each pair, so with 4 and 3 spans in
+/// the rows at least 2 · (4 + 3) pairs more, 28 at the least. Counting changes nothing; cancelled at any one of its polls it stops there; and fuel for every poll is
 /// enough, one unit less is not.
 #[test]
 fn the_reduction_stops_at_any_poll_and_charges_each() {
@@ -461,7 +462,7 @@ fn the_reduction_stops_at_any_poll_and_charges_each() {
     assert!(made.is_some());
     assert_eq!(made, common_knots_within(&given, 1e-6, None).unwrap());
     let polls = counting.polls().unwrap();
-    assert!(polls >= 14, "{polls}");
+    assert!(polls >= 28, "{polls}");
     for n in 1..=polls {
         let token = CancelToken::after_polls(n);
         let r = within(&token);
@@ -547,7 +548,7 @@ fn a_removal_the_control_points_alone_do_not_prove_is_proved() {
     for (c, given) in made.curves.iter().zip(&rows) {
         assert!(c.cpts().len() <= 80, "{} points", c.cpts().len());
         assert_eq!(c.knots(), made.curves[0].knots());
-        assert!(certified_distance_close(given, c).unwrap() <= made.bound);
+        assert!(certified_distance_close(given, c, None).unwrap() <= made.bound);
         far = far.max(certified_distance(given, c).unwrap());
     }
     assert!(far > 5e-6, "the control points alone prove it: {far:e}");

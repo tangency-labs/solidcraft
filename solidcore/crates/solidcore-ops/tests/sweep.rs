@@ -3388,9 +3388,12 @@ fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
 /// four cubics, each cut at places of its own: with the radii and heights of
 /// `a_loft_between_close_circles_of_very_different_size_does_not_fold_back` the net is the exact
 /// union's, point for point; with radii that change little it is lighter than the union's.
+/// The end frames stand on the rows the sheet does (`CodeRabbit` on #35144): the first loft's are
+/// the union's, to the bit, with no sheet on common knots beside them, and the second's come with
+/// that lighter sheet. The same through a loft that leaves at an angle.
 #[test]
 fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
-    use solidcore_ops::sweep::loft_sheet_leaving;
+    use solidcore_ops::sweep::{loft_sheet_end_frames, loft_sheet_leaving};
     rig_fixes();
     let section = |i: usize, z: f64, r: f64| -> Vec<Curve> {
         let handle = r * 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
@@ -3403,10 +3406,10 @@ fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
             })
             .to_vec()
     };
-    let nets = |z: [f64; 4], r: [f64; 4], united: bool| {
-        let sections: Vec<Vec<Curve>> = (0..4).map(|i| section(i, z[i], r[i])).collect();
-        let leaves = [LoftLeave::default(); 2];
-        let (b, _) = loft_sheet_leaving(&sections, 3, leaves, false, united).unwrap();
+    let sections = |z: [f64; 4], r: [f64; 4]| -> Vec<Vec<Curve>> {
+        (0..4).map(|i| section(i, z[i], r[i])).collect()
+    };
+    let net_of = |b: &Body| {
         let (record, _) = b.to_record().unwrap();
         (0..record.faces.len())
             .map(|f| {
@@ -3415,14 +3418,42 @@ fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
             })
             .collect::<Vec<_>>()
     };
+    let leaves = [LoftLeave::default(); 2];
+    let nets = |z: [f64; 4], r: [f64; 4], united: bool| {
+        net_of(
+            &loft_sheet_leaving(&sections(z, r), 3, leaves, false, united)
+                .unwrap()
+                .0,
+        )
+    };
+    let frames = |z: [f64; 4], r: [f64; 4], leaves: [LoftLeave; 2], united: bool| {
+        let middle = LoftEndAt {
+            curve: 0,
+            fraction: 0.5,
+        };
+        loft_sheet_end_frames(&sections(z, r), 3, leaves, [middle; 2], false, united).unwrap()
+    };
     let (z, r) = (
         [0.0, 1.184637, 2.395514, 5.098547],
         [8.471436, 26.839209, 4.137695, 7.776229],
     );
     assert_eq!(nets(z, r, false), nets(z, r, true));
+    let ((own, sheet), (united, _)) = (frames(z, r, leaves, false), frames(z, r, leaves, true));
+    assert!(sheet.is_none());
+    assert_eq!(own, united);
     let (z, r) = ([0.0, 10.0, 20.0, 30.0], [10.0, 9.0, 8.5, 9.0]);
     let points = |united| nets(z, r, united).iter().map(|n| n.2.len()).sum::<usize>();
     assert!(points(false) < points(true), "{}", points(false));
+    let turned = [LoftLeave {
+        angle: 0.2,
+        ..LoftLeave::default()
+    }; 2];
+    for leaves in [leaves, turned] {
+        let built = loft_sheet_leaving(&sections(z, r), 3, leaves, false, false).unwrap();
+        let (_, sheet) = frames(z, r, leaves, false);
+        assert_eq!(net_of(&sheet.unwrap()), net_of(&built.0));
+        assert!(frames(z, r, leaves, true).1.is_none());
+    }
 }
 
 /// tangency-labs/solidcraft#34057: sections whose joints nearly agree, which a loft has moved
@@ -3493,8 +3524,10 @@ fn a_loft_sheet_between_joints_moved_onto_one_knot_is_one_face() {
             curve: 0,
             fraction: 0.5,
         };
-        loft_sheet_end_frames(&sections, 1, [middle; 2], false, united_knots)
+        let leaves = [LoftLeave::default(); 2];
+        loft_sheet_end_frames(&sections, 1, leaves, [middle; 2], false, united_knots)
             .unwrap()
+            .0
             .map(|f| f.foot[0])
     };
     for (x, want) in feet(false).into_iter().zip([5.0, 5.0]) {
