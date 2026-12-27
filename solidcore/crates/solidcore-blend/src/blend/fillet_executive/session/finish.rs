@@ -1122,13 +1122,6 @@ impl FilletSession<'_> {
             (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
             (_, split) => split,
         };
-        // (not upstream) a newly built `ProceduralBlend` face (after radius-corner splits) whose
-        // control net doubles back on itself (`Test #5`) is refused as `NoRoom` instead of failing
-        // the later body validity check as `NotSolid`
-        let status = match (status, &split) {
-            (Ok(()), Ok(())) => self.refuse_folded_blend_faces(k),
-            (status, _) => status,
-        };
         // (not upstream) a smooth edge end on a newly built `ProceduralBlend` face that turns too
         // sharply for `Test #13/#14` as one edge is split cleanly, keeping exact geometry and zero
         // tolerance growth

@@ -27,10 +27,10 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | `FilletSession::cut_end_ribs_at_knees` (crate) | none |
+//! | `FilletSession::cut_sharp_blend_edge_ends` (crate) | none |
 
 use super::trim_at_creases::{drop_on, with_target_env_of};
 use super::FilletSession;
-use crate::blend::fillet_executive::NoRoomReason;
 use crate::blend::fillet_geom::p1::EndRibKnee;
 use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result};
@@ -38,7 +38,6 @@ use crate::geom::attribute::ids;
 use crate::heal::curve_cusps::{edge_reads_sharp, split_sharp_edge_at, split_sharp_edge_ends};
 use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
-use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::{p1, p3};
 use crate::topology::{edge, face, vertex, Brep, EdgeId};
@@ -113,37 +112,74 @@ impl FilletSession<'_> {
         }
     }
 
-    /// Splits any B-spline boundary edge on a newly built `ProceduralBlend` face (excluding
-    /// pre-existing target faces and their split fragments carrying `ids::FILLET_TARGET_FACE`)
-    /// whose smooth end turn is tighter than `SmBSplineCurve::Test #13/#14`'s whole-curve
-    /// threshold ([`split_sharp_edge_ends`]), keeping exact geometry and zero tolerance growth.
+    /// Splits each B-spline edge of a newly built `ProceduralBlend` face whose smooth end turns
+    /// too tightly for the check's tests 13 and 14 as one edge ([`split_sharp_edge_ends`]); its
+    /// geometry and every tolerance stay as they are. Faces the target came in with, and their
+    /// pieces, carry `ids::FILLET_TARGET_FACE` and are left alone.
     ///
-    /// Each edge split validates inside its own rollback boundary (`split_sharp_edge_ends`), so
-    /// an uncertified edge leaves that edge and all earlier splits intact, and any real error
-    /// propagates.
+    /// As [`Self::cut_end_ribs_at_knees`], the cut only improves a blend that is already built:
+    /// where it fails for any reason but cancellation the target is put back as it came in, and
+    /// the result's check reads the edges as they stand.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation (and a spent work budget); the target's snapshot.
     pub(super) fn cut_sharp_blend_edge_ends(&mut self, k: &mut Kernel) -> Result<()> {
-        const OP: &str = "blend::session::cut_sharp_blend_edge_ends";
-        k.check_cancelled(OP)?;
+        let sharp = match self.sharp_blend_edges(k) {
+            Err(e) if !e.is_cancelled() => return Ok(()),
+            sharp => sharp?,
+        };
+        if sharp.is_empty() {
+            return Ok(());
+        }
+        crate::profile::profile_scope!(k, "blend::session::cut_sharp_blend_edge_ends");
+        let saved = self.objects.target.snapshot()?;
+        let records = self.objects.notification_records.clone();
+        let attributes = self.objects.attributes.clone();
+        // certified against the definitions, as the result's check reads them
+        let cut = NetScope::within_mut(k, 0.0, |k| {
+            self.cut_and_rename(k, |session, k| {
+                for &e in &sharp {
+                    k.check_cancelled("blend::session::cut_sharp_blend_edge_ends")?;
+                    with_target_env_of(&mut session.objects, k, |k, b, env, _| {
+                        split_sharp_edge_ends(k, b, e, env)
+                    })?;
+                }
+                Ok(())
+            })
+        });
+        match cut {
+            Err(e) if !e.is_cancelled() => {
+                self.objects.target.restore(saved);
+                self.objects.notification_records = records;
+                self.objects.attributes = attributes;
+                Ok(())
+            }
+            cut => cut,
+        }
+    }
+
+    /// The edges [`Self::cut_sharp_blend_edge_ends`] cuts, read in the session's own `NetScope`
+    /// (the certified nets), so that an edge that passes costs no solve of a definition.
+    fn sharp_blend_edges(&mut self, k: &Kernel) -> Result<Vec<EdgeId>> {
+        const OP: &str = "blend::session::sharp_blend_edges";
         let mut candidates: BTreeSet<EdgeId> = BTreeSet::new();
         for f in p1::faces(self.objects.target, None)? {
             k.check_cancelled(OP)?;
             let key = self.target_identity(EntityRef::Face(f)).key;
-            if self
-                .objects
-                .attributes
+            let attributes = &self.objects.attributes;
+            if attributes
                 .find_attribute(key, ids::FILLET_TARGET_FACE)
                 .is_some()
             {
                 continue;
             }
-            let Some(surface) = face::p2::surface(self.objects.target, f)? else {
-                continue;
-            };
-            if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+            let blend = face::p2::surface(self.objects.target, f)?
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)));
+            if !blend {
                 continue;
             }
             for e in face::p4::edges(self.objects.target, f, None, false, None)? {
-                k.check_cancelled(OP)?;
                 if edge::curve(self.objects.target, e)?
                     .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_)))
                 {
@@ -151,82 +187,28 @@ impl FilletSession<'_> {
                 }
             }
         }
-        // Screen candidates inside the session's enclosing `NetScope` (using the certified blend
-        // net `B`, as `cut_end_ribs_at_knees` does) so smooth blend edges never force extra exact
-        // definition `S` solves.
-        let mut sharp: Vec<EdgeId> = Vec::new();
+        let mut sharp = Vec::new();
         for e in candidates {
             k.check_cancelled(OP)?;
             if edge_reads_sharp(k, self.objects.target, e)? {
                 sharp.push(e);
             }
         }
-        if sharp.is_empty() {
-            return Ok(());
-        }
-        crate::profile::profile_scope!(k, "blend::session::cut_sharp_blend_edge_ends");
-        let recorded = self.objects.target.geometry_owner_keys().clone();
-        let editing = self.objects.target.editing_enabled();
-        self.objects.target.set_editing_enabled(true);
-        // Certify each sharp-edge split against exact definitions `S` (matching `check_brep(Level2)`).
-        let result = NetScope::within_mut(k, 0.0, |k| {
-            for &e in &sharp {
-                k.check_cancelled(OP)?;
-                with_target_env_of(&mut self.objects, k, |k, b, env, _| {
-                    split_sharp_edge_ends(k, b, e, env)
-                })?;
-            }
-            Ok(())
-        });
-        self.objects.target.set_editing_enabled(editing);
-        let naming = self.objects.target.naming();
-        let serial = self.objects.target_serial;
-        let session_owner = |e| p3::topology_ref(serial, e);
-        let restored =
-            super::piecewise::normalize_session_owners(self.objects.target, session_owner, |e| {
-                super::piecewise::naming_owner(naming, recorded.get(&e).copied(), e)
-                    .unwrap_or_else(|| session_owner(e))
-            });
-        result.and(restored)
-    }
-
-    /// Refuses the blend as `NoRoomReason::OffsetFolds` when any newly built `ProceduralBlend`
-    /// face (excluding pre-existing faces carrying `ids::FILLET_TARGET_FACE`, and after radius-
-    /// corner splits have trimmed the blend surfaces) has a control net that doubles back on
-    /// itself (`SmBSplineSurface::Test #5`). `NoRoom` maps to `TooLarge` in the host so the
-    /// caller's fit search names the largest distance that builds instead of failing as `NotSolid`.
-    pub(super) fn refuse_folded_blend_faces(&mut self, k: &Kernel) -> Result<()> {
-        const OP: &str = "blend::session::refuse_folded_blend_faces";
-        k.check_cancelled(OP)?;
-        for f in p1::faces(self.objects.target, None)? {
-            k.check_cancelled(OP)?;
-            let key = self.target_identity(EntityRef::Face(f)).key;
-            if self
-                .objects
-                .attributes
-                .find_attribute(key, ids::FILLET_TARGET_FACE)
-                .is_some()
-            {
-                continue;
-            }
-            let Some(surface) = face::p2::surface(self.objects.target, f)? else {
-                continue;
-            };
-            if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
-                continue;
-            }
-            if fails_net_fold_test(k, surface)? {
-                return self.executive.record_no_room(
-                    NoRoomReason::OffsetFolds,
-                    "Fillet Error: the blend's surface folds back on itself",
-                );
-            }
-        }
-        Ok(())
+        Ok(sharp)
     }
 
     /// [`Self::cut_end_ribs_at_knees`] with any error passed up.
     fn cut_knees_and_rename(&mut self, k: &mut Kernel, knees: &[EndRibKnee]) -> Result<()> {
+        self.cut_and_rename(k, |session, k| session.cut_noted_ribs(k, knees))
+    }
+
+    /// `cut`, which splits edges of the target, with the target's editing on and the new
+    /// edges' owners named as the target's.
+    fn cut_and_rename(
+        &mut self,
+        k: &mut Kernel,
+        cut: impl FnOnce(&mut Self, &mut Kernel) -> Result<()>,
+    ) -> Result<()> {
         // the split's new edge curves are named by the session's identity, as the merge's
         // are, and rebound to the target's naming after it, also after an error (as
         // `split_fillet_faces_at_radius_corners` does)
@@ -235,7 +217,7 @@ impl FilletSession<'_> {
         // other edits of it do)
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
-        let result = self.cut_noted_ribs(k, knees);
+        let result = cut(self, k);
         self.objects.target.set_editing_enabled(editing);
         let naming = self.objects.target.naming();
         let serial = self.objects.target_serial;

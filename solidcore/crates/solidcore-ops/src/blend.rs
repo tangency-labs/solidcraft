@@ -121,7 +121,8 @@ use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
 use crate::body::{
-    finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
+    finish, finish_under, finish_under_or_keep, judged_between_calls, Body, Contract, Expect,
+    FinishJudge, Proof,
 };
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
@@ -4269,6 +4270,7 @@ fn blend_impl_tried(
         }
     };
     let turns = TurnsNoted::from_here();
+    let folds = FoldNoted::from_here();
     let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
@@ -4404,6 +4406,7 @@ fn blend_impl_tried(
         }
         made => made,
     };
+    let made = folds.or_refused_for_room(made);
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -10999,13 +11002,95 @@ fn done(
     contract: Contract,
 ) -> solidcore::Result<Result<()>> {
     let made = std::mem::take(b);
-    Ok(match finish_under(k, made, expect, contract)? {
+    Ok(match finish_under_or_keep(k, made, expect, contract)? {
         Ok((r, _)) => {
             *b = r;
             Ok(())
         }
-        Err(e) => Err(e),
+        Err((e, refused)) => {
+            if matches!(e, Error::NotSolidBecause(crate::SolidTest::Invalid)) {
+                FoldNoted::note(k, &refused)?;
+            }
+            Err(e)
+        }
     })
+}
+
+thread_local! {
+    /// Whether the first result of the blend under way that failed the validity check has a
+    /// blend whose net doubles back ([`FoldNoted`]); `None` where none failed it so far.
+    static FOLD_NOTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// (tangency-labs/solidcraft#40839) Why the first result of a blend that failed the validity
+/// check failed it, from where this is made to where it is dropped, when what an enclosing blend
+/// noted is put back.
+///
+/// Close under the size where a blend's balls or chords fold over one another, the net that
+/// approximates it doubles back before the blend itself does. Such a body fails the check
+/// ([`Error::NotSolidBecause`]) for want of room, not for a fault of the part. It is told apart
+/// only where everything the blend tries has been refused, so each retry of an invalid result
+/// still runs.
+struct FoldNoted(Option<bool>);
+
+impl FoldNoted {
+    /// Nothing noted yet for the blend that starts here.
+    fn from_here() -> Self {
+        Self(FOLD_NOTED.with(|c| c.replace(None)))
+    }
+
+    /// Notes `refused`, a blend's result that failed the check of an input that passed it, so a
+    /// face whose net doubles back is one the blend made.
+    ///
+    /// # Errors
+    /// A stop the caller asked for.
+    fn note(k: &Kernel, refused: &Brep) -> solidcore::Result<()> {
+        use solidcore::surface::surface::assert_valid::fails_net_fold_test;
+        if FOLD_NOTED.with(std::cell::Cell::get).is_some() {
+            return Ok(());
+        }
+        let mut folds = false;
+        for &f in refused.face_list() {
+            k.check_cancelled("ops.blend.fold_noted")?;
+            let Some(surface) = refused.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+                continue;
+            }
+            match fails_net_fold_test(k, surface) {
+                Ok(true) => {
+                    folds = true;
+                    break;
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(false) | Err(_) => {}
+            }
+        }
+        FOLD_NOTED.with(|c| c.set(Some(folds)));
+        Ok(())
+    }
+
+    /// `made`, what everything the blend tries made: a result refused as not valid, because its
+    /// blend's net doubles back, is refused for want of room instead, so that a caller that fits
+    /// the size looks for one that builds.
+    fn or_refused_for_room<T>(&self, made: Result<T>) -> Result<T> {
+        match made {
+            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+                if FOLD_NOTED.with(std::cell::Cell::get) == Some(true) =>
+            {
+                Err(Error::NoRoom)
+            }
+            made => made,
+        }
+    }
+}
+
+impl Drop for FoldNoted {
+    fn drop(&mut self) {
+        // (a thread being torn down keeps nothing)
+        let _ = FOLD_NOTED.try_with(|c| c.set(self.0));
+    }
 }
 
 /// What a Roll-over's result must be to be taken: proved a solid as the untouched `input` is,

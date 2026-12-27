@@ -744,3 +744,38 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
     );
     assert_eq!(body.edits_now(), before + 1, "only the other edit was kept");
 }
+
+/// #40839: a blend whose result fails the validity check because its net doubles back is refused
+/// for want of room only once the try at a looser tolerance is refused too; where that try
+/// builds, it stands. An invalid result of any other cause keeps its own refusal.
+#[test]
+fn a_folded_net_is_refused_for_room_only_after_the_looser_try() {
+    let invalid = || Error::NotSolidBecause(crate::SolidTest::Invalid);
+    for (folds, looser_builds) in [(true, true), (true, false), (false, false)] {
+        let outer = FoldNoted::from_here();
+        FOLD_NOTED.with(|c| c.set(Some(!folds)));
+        let tries = std::cell::Cell::new(0);
+        {
+            let noted = FoldNoted::from_here();
+            let made = or_at_a_looser_tolerance(|| {
+                tries.set(tries.get() + 1);
+                FOLD_NOTED.with(|c| c.set(Some(folds)));
+                if in_looser_try() && looser_builds {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            });
+            let want = match (looser_builds, folds) {
+                (true, _) => Ok(()),
+                (false, true) => Err(Error::NoRoom),
+                (false, false) => Err(invalid()),
+            };
+            assert_eq!(noted.or_refused_for_room(made), want, "folds: {folds}");
+        }
+        assert_eq!(tries.get(), 2, "folds: {folds}");
+        // what the enclosing blend noted is back
+        assert_eq!(FOLD_NOTED.with(std::cell::Cell::get), Some(!folds));
+        drop(outer);
+    }
+}
