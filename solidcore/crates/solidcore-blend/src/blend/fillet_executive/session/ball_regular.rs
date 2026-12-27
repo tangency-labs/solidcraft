@@ -1,6 +1,7 @@
 //! The rolling ball's local regularity along a blend (the blend design's §6): each face
-//! encloses the ball, and every point of its section is progressive; where it is not,
-//! the radius that works.
+//! encloses the ball, and every point of its section is progressive; a reversed circular
+//! spine between straight coaxial meridians instead proves its trimmed section stays
+//! clear of the axis. Where neither is regular, the radius that works.
 //!
 //! Upstream: not in SMLib at the pinned commit. SolidCraft's fork (tangency-labs/smlib#79,
 //! merged at 5e8c9c1) adds `SmBallStation` and `SmFilletSolver::JudgeBallAt` /
@@ -173,9 +174,11 @@ pub struct BallStation {
     pub check: BallCheck,
     /// `m_dRadius`: the ball's radius there.
     pub radius: f64,
-    /// `m_dEnclosed`: the least over the two faces of `1 - r k` (`BIG_DOUBLE`: not judged).
+    /// `m_dEnclosed`: the least over the two faces of `1 - r k` (`BIG_DOUBLE`: not judged);
+    /// on a reversed circular spine, the straight meridians' transverse margin, 1.
     pub enclosed: f64,
-    /// `m_dProgress`: the least of `f_tt / |c'|^2` over the section's points.
+    /// `m_dProgress`: the least of `f_tt / |c'|^2` over the section's points, oriented
+    /// oppositely on a reversed circular spine.
     pub progress: f64,
     /// `m_dWorks`: the radius that works.
     pub works: f64,
@@ -481,6 +484,70 @@ fn largest_curvature_toward_ball(j: &FaceJet) -> f64 {
     (b + (if disc > 0.0 { disc } else { 0.0 }).sqrt()) / (2.0 * c)
 }
 
+/// A circular section beyond the axis of straight meridians. The inward offsets of
+/// coaxial cones/cylinders can pass through their axis without the trimmed round
+/// doing so. The whole ball cuts the supports in the circumferential direction,
+/// but the meridian circle still touches each straight support only at its foot.
+///
+/// Both feet must be in one radial half-plane, opposite the centre. Their vectors
+/// from the centre then have positive radial components. On their minor circular
+/// arc the radial coordinate is at least the lesser endpoint's: cosine has no
+/// interior minimum in that half-plane. Revolving this arc is regular and injective,
+/// although `f_tt` and the circumferential offset factors are negative. A section
+/// crossing the axis (as on an oversized flat-ended pin) has no such proof.
+fn beyond_axis_section(
+    solver: &FilletSolver,
+    jets: &[FaceJet; 2],
+    centre: Point3,
+    tol: f64,
+) -> Result<Option<f64>> {
+    if solver.rolled_faces.iter().any(Option::is_some)
+        || solver.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(None);
+    }
+    let (Some(s0), Some(s1)) = (solver.surface(0)?, solver.surface(1)?) else {
+        return Ok(None);
+    };
+    let (b0, b1) = (s0.surface.base_surface(), s1.surface.base_surface());
+    let ((SurfaceKind::Cone(cone), _) | (_, SurfaceKind::Cone(cone))) = (b0.kind(), b1.kind())
+    else {
+        return Ok(None);
+    };
+    let frame = cone.canonical().origin;
+    let Ok(axis) = frame.z_axis().unitize() else {
+        return Ok(None);
+    };
+    let origin = frame.origin();
+    if !is_rotationally_invariant(b0, origin, axis) || !is_rotationally_invariant(b1, origin, axis)
+    {
+        return Ok(None);
+    }
+    let radial = |p: Point3| {
+        let v = p - origin;
+        v - axis * v.dot(axis)
+    };
+    let r0 = radial(jets[0].s);
+    let Ok(out) = r0.unitize() else {
+        return Ok(None);
+    };
+    let rc = radial(centre);
+    let r1 = radial(jets[1].s);
+    let c = rc.dot(out);
+    let end = r1.dot(out);
+    if !(c.is_finite()
+        && c < -tol
+        && end > tol
+        && r0.length() > tol
+        && (rc - out * c).length() <= tol
+        && (r1 - out * end).length() <= tol)
+    {
+        return Ok(None);
+    }
+    let progress = r0.length().min(end) / -c;
+    Ok((progress.is_finite() && progress > 0.0).then_some(progress))
+}
+
 /// `sm_Solve4`: `A x = b` by Gaussian elimination with partial pivoting; `None` where `A`
 /// is singular to working precision (its determinant over Hadamard's bound at most
 /// `SM_EFF_ZERO`).
@@ -654,6 +721,18 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     };
     if !(station.radius > EFF_ZERO) {
         return Ok(station);
+    }
+
+    if ball && !on_edge && fsg_circular && station.radius.is_finite() && chord.length() > approx_tol
+    {
+        if let Some(progress) = beyond_axis_section(ops.solver(), &jets, c, approx_tol)? {
+            station.check = BallCheck::Regular;
+            // The straight meridians have zero transverse curvature. Orient progress
+            // by the section's radial sheet rather than by containment of the whole ball.
+            station.enclosed = 1.0;
+            station.progress = progress;
+            return Ok(station);
+        }
     }
 
     // 1. each face encloses the ball: 1 - d k > 0 for its offset d

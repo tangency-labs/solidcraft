@@ -67,7 +67,8 @@ pub enum Implicit {
         centre: Vec3,
         /// The unit axis.
         axis: Vec3,
-        /// The major radius R.
+        /// The signed major radius R: negative selects the inner spindle sheet in
+        /// [`Implicit::signed_distance`]; its magnitude is the centre circle's radius.
         major: f64,
         /// The minor radius r.
         minor: f64,
@@ -1378,8 +1379,9 @@ fn bezier_residual<'a>(
             let f = g
                 .mul(&g)
                 .combine(1.0, &radial.mul(&w2), -4.0 * major * major);
-            let s = size + (major + minor) * wmax;
-            (f, s * s * s * (absolute + (major + minor) * wmax), 4)
+            let reach = major.abs() + minor;
+            let s = size + reach * wmax;
+            (f, s * s * s * (absolute + reach * wmax), 4)
         }
     };
     let tol = gamma(4 * degree * (p + 1) * (q + 1) + 16) * scale;

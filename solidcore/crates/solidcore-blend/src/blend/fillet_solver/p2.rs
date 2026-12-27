@@ -481,6 +481,29 @@ fn centre_a_radius_from(
 fn class_section(class: &ExactBlend, centre: Point3) -> Result<(Point3, Point3, Point3)> {
     let c = circle_spine_station(class, centre)
         .ok_or_else(|| fail(SolverFailure::SpineStationNotFound))?;
+    if let Some(station) =
+        crate::blend::fillet_exact::circle_spine_meridian(class, centre).filter(|p| p.x < 0.0)
+    {
+        use crate::blend::fillet_exact::class::{meridian, Meridian};
+        // The nearest quadric foot is on the centre's side of the axis. A reversed
+        // circular spine touches the other side: project in its signed meridian,
+        // then turn the feet into the original supports' half-plane.
+        let (a, d) = (class.point, class.dir);
+        let w = c - a;
+        let radial = -(w - d * w.dot(d)).unitize()?;
+        let foot = |q: &BlendQuadric, side: usize| -> Result<Point3> {
+            let Some(Meridian::Line { p, e }) = meridian(q, a, d) else {
+                return Err(fail(SolverFailure::FootNotFound { side }));
+            };
+            let len2 = e.x * e.x + e.y * e.y;
+            if !len2.is_finite() || len2 <= 0.0 {
+                return Err(fail(SolverFailure::FootNotFound { side }));
+            }
+            let t = ((station.x - p.x) * e.x + (station.y - p.y) * e.y) / len2;
+            Ok(a + radial * (p.x + t * e.x) + d * (p.y + t * e.y))
+        };
+        return Ok((c, foot(&class.faces[0], 0)?, foot(&class.faces[1], 1)?));
+    }
     let [face0, face1] = &class.faces;
     let foot = |q: &BlendQuadric, side: usize| {
         q.foot(c)
@@ -2150,11 +2173,19 @@ impl FilletSolver {
         let near_tan = if center_on_axis {
             curve_pv(k, &curve, ivl.min())?.1
         } else {
+            // Beyond the axis the centre is opposite the round's rails. Its nearest
+            // edge point is half a turn away and has the opposite tangent; use the
+            // rail's half-plane to choose the revolution's direction there.
+            let near = if off_axis(arc_center).dot(off0) < 0.0 {
+                p0
+            } else {
+                arc_center
+            };
             let sols = curve.global_point_solve(
                 k,
                 &ivl,
                 SolverOperation::Minimize,
-                arc_center,
+                near,
                 ANALYTIC_TOL,
                 SolutionRequested::Single,
                 &GlobalPointSolveOptions::<crate::topology::ObjectHandle>::default(),

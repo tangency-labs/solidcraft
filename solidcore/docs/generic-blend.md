@@ -1159,6 +1159,14 @@ The checks are Lukács's, stated exactly [29, 30]:
    condition (4.28).
 3. **Variable rounds use the envelope**, never the great-circle sweep (§2.2).
 
+A constant circular round between straight coaxial meridians can have its centre across
+the axis from both contacts. The circumferential offset factors and `f_tt` are then negative,
+although the retained section need not cross the axis. This sheet is judged by its meridian:
+the circle touches each straight support only at its foot, and its minor arc stays in the
+contacts' radial half-plane, clear of the axis. Revolving that arc is regular and injective.
+The circle class keeps the centre's signed meridian radius to identify this inner spindle
+sheet; a section crossing the axis, curved meridians and variable radii keep the checks above.
+
 A transversality check (spine against the Voronoi surface) was built and then shown redundant with
 the station solve: it can fire only where the two offsets are tangent, where the solve already finds
 no section. It was deleted.

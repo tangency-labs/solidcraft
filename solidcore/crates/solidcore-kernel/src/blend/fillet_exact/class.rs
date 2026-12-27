@@ -1644,9 +1644,10 @@ pub fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian> {
 /// ([`circle_chord_feet`]) and station (`circle_spine_station`), collapsing a genuine positive
 /// remaining radius `R - r` (such as `1e-5` for an `r = 9.99999` fillet on an `R = 10`
 /// cylinder, #29930) to `0` shifts the class surface by `R - r`, up to the full tolerance,
-/// leaving near-full rim rounds without margin for rigid-motion rounding. When the face's
-/// uncollapsed offset still lies on the same side (`face.radius + face.side * off > 0`), keep
-/// that positive radius; otherwise keep the collapsed offset's meridian.
+/// leaving near-full rim rounds without margin for rigid-motion rounding. Keep a sphere's
+/// positive remaining radius and a cylinder's signed remaining radius. A cylinder
+/// offset past its axis then keeps its signed radius, so a line-line crossing retains the
+/// original supports' meridian rather than the other side of the offset cylinder.
 pub fn circle_offset_meridian(
     blend: &ExactBlend,
     i: usize,
@@ -1654,11 +1655,27 @@ pub fn circle_offset_meridian(
     d: Vec3,
 ) -> Option<Meridian> {
     let offset = blend.offsets.get(i)?;
+    // An inward cylinder offset past its axis is still the same signed meridian.
+    // `offset` stores its positive radius for quadric classification, but using that
+    // radius here moves its crossing with a cone to the opposite side of the axis.
+    if offset.kind == QuadricKind::Cylinder {
+        if let (Some(face), Some(inputs)) = (blend.faces.get(i), blend.inputs) {
+            if let Some(&off) = inputs.offsets.get(i) {
+                let rem = face.radius + face.side * off;
+                if face.kind == QuadricKind::Cylinder && rem < 0.0 {
+                    return Some(Meridian::Line {
+                        p: Point2::new(rem, 0.0),
+                        e: Point2::new(0.0, 1.0),
+                    });
+                }
+            }
+        }
+    }
     if matches!(offset.kind, QuadricKind::Line | QuadricKind::Point) {
         if let (Some(face), Some(inputs)) = (blend.faces.get(i), blend.inputs) {
             if let Some(&off) = inputs.offsets.get(i) {
                 let rem = face.radius + face.side * off;
-                if rem > 0.0 {
+                if rem.abs() > 0.0 {
                     match (offset.kind, face.kind) {
                         (QuadricKind::Line, QuadricKind::Cylinder) => {
                             return Some(Meridian::Line {
@@ -1666,7 +1683,7 @@ pub fn circle_offset_meridian(
                                 e: Point2::new(0.0, 1.0),
                             });
                         }
-                        (QuadricKind::Point, QuadricKind::Sphere) => {
+                        (QuadricKind::Point, QuadricKind::Sphere) if rem > 0.0 => {
                             return Some(Meridian::Circle {
                                 c: Point2::new(
                                     across(face.point - a, d).length(),
@@ -1682,6 +1699,26 @@ pub fn circle_offset_meridian(
         }
     }
     meridian(offset, a, d)
+}
+
+/// The circle spine's signed meridian station nearest `near`. Straight support
+/// meridians keep their crossing beyond the axis: its negative radius describes the
+/// inner sheet of a spindle torus. Curved meridians retain their radial half-plane.
+#[must_use]
+pub fn circle_spine_meridian(blend: &ExactBlend, near: Point3) -> Option<Point2> {
+    if blend.spine != BlendSpine::Circle {
+        return None;
+    }
+    let (a, d) = (blend.point, blend.dir);
+    let ma = circle_offset_meridian(blend, 0, a, d)?;
+    let mb = circle_offset_meridian(blend, 1, a, d)?;
+    let signed = matches!(ma, Meridian::Line { .. }) && matches!(mb, Meridian::Line { .. });
+    let at = Point2::new(across(near - a, d).length(), (near - a).dot(d));
+    let dist = |x: &Point2| det::hypot(x.x.abs() - at.x, x.y - at.y);
+    meridians_cross(ma, mb)
+        .into_iter()
+        .filter(|x| x.x >= 0.0 || signed)
+        .min_by(|x, y| dist(x).total_cmp(&dist(y)))
 }
 
 /// The crossings of two meridians (at most two).
@@ -1922,14 +1959,7 @@ pub fn class_surface(
         BlendSpine::Circle => {
             let centre = blend.inputs?.centre;
             let (a, d) = (blend.point, blend.dir);
-            let ma = circle_offset_meridian(blend, 0, a, d)?;
-            let mb = circle_offset_meridian(blend, 1, a, d)?;
-            let near = Point2::new(across(centre - a, d).length(), (centre - a).dot(d));
-            let dist = |x: &Point2| det::hypot(x.x - near.x, x.y - near.y);
-            let spine = meridians_cross(ma, mb)
-                .into_iter()
-                .filter(|x| x.x >= 0.0)
-                .min_by(|x, y| dist(x).total_cmp(&dist(y)))?;
+            let spine = circle_spine_meridian(blend, centre)?;
             Some(Implicit::Torus {
                 centre: a + d * spine.y,
                 axis: d,

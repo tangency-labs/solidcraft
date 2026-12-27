@@ -91,13 +91,14 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric, curves_cross,
-    inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
+    across, classify_faces, coaxial, curve_crosses_quadric, curves_cross, inscribed_radius,
+    lines_meet, meet, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
     arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit,
-    circle_chord_wedge, class_surface, classify_ball_on_collapsed_offset, classify_blend_spine,
-    classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend, QuadricKind,
+    circle_chord_wedge, circle_spine_meridian, class_surface, classify_ball_on_collapsed_offset,
+    classify_blend_spine, classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend,
+    QuadricKind,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
@@ -534,18 +535,11 @@ pub fn circle_spine_station(blend: &ExactBlend, near: Point3) -> Option<Point3> 
         return None;
     }
     let (a, d) = (blend.point, blend.dir);
-    let ma = circle_offset_meridian(blend, 0, a, d)?;
-    let mb = circle_offset_meridian(blend, 1, a, d)?;
     let w = near - a;
     let radial = across(w, d);
-    let at = Point2::new(radial.length(), w.dot(d));
     let radial = radial.unitize().ok()?;
-    let dist = |x: &Point2| det::hypot(x.x - at.x, x.y - at.y);
-    let spine = meridians_cross(ma, mb)
-        .into_iter()
-        .filter(|x| x.x >= 0.0)
-        .min_by(|x, y| dist(x).total_cmp(&dist(y)))?;
-    Some(a + d * spine.y + radial * spine.x)
+    let spine = circle_spine_meridian(blend, near)?;
+    Some(a + d * spine.y + radial * spine.x.abs())
 }
 
 /// [`ball_zone_open_at_an_end`]'s refusal: the radius named (the face's) and whether the
@@ -2953,6 +2947,70 @@ mod tests {
         let n = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let e = classify(plane(Point3::ZERO, n), c, 1.0, Point3::new(3.0, 0.0, -3.0));
         assert_eq!(e.spine, BlendSpine::Conic);
+    }
+
+    #[test]
+    fn a_circle_spine_beyond_its_support_axis_keeps_its_signed_meridian() {
+        use crate::surface::implicit::{ClassSurface, Implicit, LeaderMap};
+        for (axis, radial) in [
+            (Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(0.6, 0.0, 0.8), Vec3::new(0.8, 0.0, -0.6)),
+        ] {
+            for scale in [1.0, 0.5] {
+                let side = cylinder(Point3::ZERO, axis, 5.0 * scale, 1.0);
+                let tip = BlendQuadric {
+                    kind: QuadricKind::Cone,
+                    point: axis * (22.0 * scale),
+                    dir: -axis,
+                    angle: det::atan2(5.0, 12.0),
+                    side: 1.0,
+                    ..BlendQuadric::default()
+                };
+                // The tangent meridian circle has centre (-15, 6) and radius 20:
+                // its feet are (5, 6) and (45/13, 178/13). Its centre circle's
+                // unsigned radius is 15, but the retained torus sheet has major -15.
+                let middle = axis * (6.0 * scale);
+                let centre = middle - radial * (15.0 * scale);
+                let inputs = ClassInputs {
+                    uv: [Point2::new(0.0, 0.0); 2],
+                    offsets: [-20.0 * scale; 2],
+                    centre,
+                    tol: 1e-7,
+                    ball_on_collapsed: true,
+                    radii_can_change: false,
+                };
+                for faces in [[side, tip], [tip, side]] {
+                    let blend = classify_faces(faces, &inputs);
+                    let Some(ClassSurface::Implicit(torus)) =
+                        class_surface(&blend, None, &LeaderMap::default())
+                    else {
+                        panic!("the coaxial supports define an implicit surface");
+                    };
+                    let Implicit::Torus {
+                        centre: got,
+                        major,
+                        minor,
+                        ..
+                    } = torus
+                    else {
+                        panic!("the coaxial supports define a torus");
+                    };
+                    assert!(got.distance(middle) < 1e-10);
+                    assert!((major + 15.0 * scale).abs() < 1e-10);
+                    assert!((minor - 20.0 * scale).abs() < 1e-10);
+                    assert!(
+                        circle_spine_station(&blend, centre)
+                            .unwrap()
+                            .distance(centre)
+                            < 1e-10
+                    );
+                    let first = axis * (6.0 * scale) + radial * (5.0 * scale);
+                    let second = axis * (178.0 / 13.0 * scale) + radial * (45.0 / 13.0 * scale);
+                    assert!(torus.distance(first) < 1e-10);
+                    assert!(torus.distance(second) < 1e-10);
+                }
+            }
+        }
     }
 
     #[test]

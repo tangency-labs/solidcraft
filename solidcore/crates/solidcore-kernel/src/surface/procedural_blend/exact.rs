@@ -176,10 +176,19 @@ fn own_torus(net: &Surface) -> Result<Option<Implicit>> {
             );
             let along = (centre - o).dot(axis);
             let across = (centre - o) - axis * along;
+            // The generator may lie opposite its circle's centre across the axis.
+            // Keep that sign: (rho + R)^2 + z^2 = r^2 is the inner spindle sheet,
+            // whereas a positive major radius names (rho - R)^2 + z^2 = r^2.
+            let radial = *p0 - o - axis * (*p0 - o).dot(axis);
+            let major = if across.dot(radial) < 0.0 {
+                -across.length()
+            } else {
+                across.length()
+            };
             Ok(Some(Implicit::Torus {
                 centre: o + axis * along,
                 axis,
-                major: across.length(),
+                major,
                 minor: (*p0 - centre).length(),
             }))
         }
@@ -641,8 +650,10 @@ impl ExactRound {
         // its axis (an angle, over the torus's reach from its centre), the move of its
         // centre, and the change of its radii
         let turn = det::atan2(d.cross(axis).length(), d.dot(axis).abs());
-        let distance =
-            turn * (big_r + r) + (c - centre).length() + (big_r - major).abs() + (r - minor).abs();
+        let distance = turn * (big_r.abs() + r)
+            + (c - centre).length()
+            + (big_r - major).abs()
+            + (r - minor).abs();
         let within = matches!(
             distance.partial_cmp(&self.inputs.tol),
             Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
