@@ -2143,4 +2143,49 @@ mod tests {
             assert!(!text.contains("selection point"), "spatial midpoint re-pick refusal: {text}");
         }
     }
+
+    /// tangency-labs/solidcore#3771: an upright inside corner of a plate is rounded or chamfered
+    /// although the plate has a hairline hole elsewhere, between a chord and an arc of radius 6
+    /// that stands 3e-5 or 6.6e-5 off it. The kept body was refused at every size ("Face has
+    /// Coincident Edges", SmFace test #33): the blend left its own tolerance, 4e-5, on an end
+    /// face, and each edge of a face is checked at the face's tolerance or above, so the hole's
+    /// two sides lay within theirs of each other.
+    ///
+    /// The outline turns by a, tan a = 4 / 30.8: a round of radius r fills r^2 (tan(a / 2) - a / 2)
+    /// of the corner, a chamfer d the triangle d^2 sin(a) / 2, each 10 high. The plate has 5 walls,
+    /// the hole's 2 and 2 end faces, with 3 edges a wall; the blend trades the corner's edge for a
+    /// face, two edges along it and one at each end.
+    #[test]
+    fn an_inside_corner_is_blended_beside_a_far_hairline_hole() {
+        use solidcore_record::Seg2;
+
+        let a = 4.0_f64.det_atan2(30.8);
+        let round = |r: f64| 10.0 * r * r * ((a / 2.0).det_tan() - a / 2.0);
+        for sagitta in [3e-5_f64, 6.6e-5] {
+            // sagitta = 12 sin^2(half / 2)
+            let half = 2.0 * (sagitta / 12.0).sqrt().det_asin();
+            let (x, y) = (6.0 * half.det_sin(), 20.0 + 6.0 * half.det_cos());
+            let hole = Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(20.0, 20.0), radius: 6.0, start: std::f64::consts::FRAC_PI_2 + half, sweep: -2.0 * half },
+                    Seg2::Line { a: Vec2::new(20.0 + x, y), b: Vec2::new(20.0 - x, y) },
+                ],
+            };
+            let outline = [Vec2::new(0.0, 0.0), Vec2::new(60.8, 0.0), Vec2::new(60.8, 44.0), Vec2::new(30.0, 40.0), Vec2::new(0.0, 40.0)];
+            let plate = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![hole] }], 0.0, 10.0).unwrap().remove(0);
+            crate::validation::check_kept(&plate).unwrap();
+            assert_eq!((plate.face_count(), plate.edge_count()), (9, 21), "the plate keeps its hole {sagitta} wide");
+            for (what, kind, size, want) in [
+                ("fillet", Kind::Round(FilletTurn::Mitre), 0.5, round(0.5)),
+                ("fillet", Kind::Round(FilletTurn::Mitre), 12.5, round(12.5)),
+                ("chamfer", Kind::Chamfer, 1.0, 5.0 * a.det_sin()),
+            ] {
+                let made = imp::blend(&plate, what, kind, &[Vec3::new(30.0, 40.0, 5.0)], &[size]).unwrap();
+                crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{what} {size} beside a hole {sagitta} wide: {e}"));
+                assert_eq!((made.face_count(), made.edge_count()), (10, 24), "{what} {size}");
+                let added = volume(&made) - volume(&plate);
+                assert!((added - want).abs() < 1e-6, "{what} {size}: {added} added, want {want}");
+            }
+        }
+    }
 }

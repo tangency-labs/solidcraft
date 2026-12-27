@@ -23,6 +23,12 @@
 //! practice gives for a part whose solids have materials of their own. A body with no material
 //! writes none of this.
 //!
+//! A product can have curves beside its bodies, or instead of them ([`CurveSet`], a sketch's): each
+//! set is a named `GEOMETRIC_CURVE_SET` in one `GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION`
+//! of the product, linked to its `SHAPE_REPRESENTATION` as its solids and sheets are, so the curves
+//! are placed with the product wherever an assembly uses it ([`super::curves`]). A file without
+//! curves is written as it is without this.
+//!
 //! [`products`] writes products and assemblies, [`bodies`] the bodies of one part, and
 //! [`solidcore_bodies`] solidcore bodies (`solidcore_ops::Body`) as one part, in one call.
 //!
@@ -33,9 +39,10 @@ use std::fmt::Write as _;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
+use solidcore_record::curve_set::CurveSet;
 use solidcore_record::step::protocol::Ap242Edition;
 
-use super::{GeomWriter, Writer, string, topology};
+use super::{GeomWriter, Writer, curves, string, topology};
 use crate::p21::Param;
 use crate::vec::Vec3Geom as _;
 
@@ -146,8 +153,8 @@ pub struct Header {
 /// Why products could not be written.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExportError {
-    /// No product, a root that is not one of them, or no body with a face in the products the
-    /// root reaches.
+    /// No product, a root that is not one of them, or neither a body with a face nor a curve in the
+    /// products the root reaches.
     Nothing,
     /// A child that is not one of the products.
     BadReference,
@@ -162,6 +169,13 @@ pub enum ExportError {
         /// Why the writer refused it.
         reason: String,
     },
+    /// A set of curves with one that does not write.
+    Curves {
+        /// The set's name.
+        name: String,
+        /// Which curve, and why the writer refused it.
+        reason: String,
+    },
     /// A solidcore body whose record could not be made.
     Record {
         /// The body's name.
@@ -174,10 +188,10 @@ pub enum ExportError {
         /// The body's name.
         name: String,
     },
-    /// A body whose geometry holds a number that is not finite (a coordinate, a weight, a knot):
-    /// STEP has no form for it.
+    /// A body or a set of curves whose geometry holds a number that is not finite (a coordinate, a
+    /// weight, a knot): STEP has no form for it.
     NotFinite {
-        /// The body's name.
+        /// The body's or the set's name.
         name: String,
     },
     /// A body's material with a density that is not a finite number above 0.
@@ -203,7 +217,7 @@ impl std::fmt::Display for ExportError {
             Self::BadReference => f.write_str("bad component reference"),
             Self::Recursive => f.write_str("the component tree is recursive"),
             Self::NotRigid => f.write_str("component placements must be rigid (rotation and translation) to export as STEP"),
-            Self::Body { name, reason } => write!(f, "STEP export of '{name}': {reason}"),
+            Self::Body { name, reason } | Self::Curves { name, reason } => write!(f, "STEP export of '{name}': {reason}"),
             Self::Record { name, reason } => write!(f, "STEP export of '{name}': no record: {reason}"),
             Self::Colour { name } => write!(f, "STEP export of '{name}': a colour or opacity is not a number from 0 to 1"),
             Self::NotFinite { name } => write!(f, "STEP export of '{name}': its geometry holds a number that is not finite"),
@@ -283,14 +297,27 @@ pub fn products_with_face_names(
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
 ) -> Result<Exported> {
-    products_naming(products, root, header, face_name, |_, _, _| false)
+    products_naming(products, &[], root, header, face_name, |_, _, _| false)
+}
+
+/// [`products_with_face_ids`] with the curves of each product, `curves[i]` in the frame of
+/// `products[i]`; a product past the end of `curves` has none. A product may have curves and no
+/// body.
+///
+/// # Errors
+///
+/// As [`products`], and [`ExportError::Curves`] for a curve the writer refuses.
+pub fn products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &Header) -> Result<Exported> {
+    products_naming(products, curves, root, header, |_, _, _| String::new(), |_, _, _| false)
 }
 
 /// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
 /// body and record edge index) because something added to the file refers to it: a whole sphere's
-/// seam is otherwise left out ([`topology`]).
+/// seam is otherwise left out ([`topology`]). `curves` are the products' curves, as
+/// [`products_with_curves`] takes them.
 fn products_naming(
     products: &[ExportProduct],
+    curves: &[Vec<CurveSet>],
     root: usize,
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
@@ -314,8 +341,12 @@ fn products_naming(
     }
     let reached: Vec<(usize, &ExportProduct)> = products.iter().enumerate().filter(|(i, _)| reach.get(*i).copied().unwrap_or(false)).collect();
     // Only these are written: bodies in products the root does not reach do not count, and
-    // neither do bodies with no face (they write no shape).
-    if !reached.iter().flat_map(|(_, p)| &p.bodies).any(|b| !b.record.faces.is_empty()) {
+    // neither do bodies with no face (they write no shape) or sets with no curve.
+    let curves_of = |product: usize| curves.get(product).map(Vec::as_slice).unwrap_or_default();
+    let shape = |(i, p): &(usize, &ExportProduct)| {
+        p.bodies.iter().any(|b| !b.record.faces.is_empty()) || curves_of(*i).iter().any(|set| !set.curves.is_empty())
+    };
+    if !reached.iter().any(shape) {
         return Err(ExportError::Nothing);
     }
     for p in products {
@@ -471,18 +502,7 @@ fn products_naming(
             product_edges.push(written.edges);
             product_vertices.push(written.vertices);
             let own = accuracy(b.record);
-            let body_ctx = if own < uncertainty {
-                match finer.iter().find(|(bits, _)| *bits == own.to_bits()) {
-                    Some(&(_, c)) => c,
-                    None => {
-                        let c = context(&mut w, units, own, finer.len() + 2);
-                        finer.push((own.to_bits(), c));
-                        c
-                    }
-                }
-            } else {
-                ctx
-            };
+            let body_ctx = if own < uncertainty { finer_context(&mut w, units, &mut finer, own) } else { ctx };
             if !items.is_empty() {
                 materials.push((b, items.clone(), body_ctx));
             }
@@ -510,6 +530,20 @@ fn products_naming(
         let sheets = sheet_runs.into_iter().rev().map(|run| ("MANIFOLD_SURFACE_SHAPE_REPRESENTATION", run));
         for (kind, (body_ctx, list)) in solids.chain(sheets) {
             let rep = w.add_distinct(kind, &[s(&name), refs(&[list, vec![origin]].concat()), r(body_ctx)]);
+            w.add_distinct("SHAPE_REPRESENTATION_RELATIONSHIP", &[s(""), s(""), r(srep), r(rep)]);
+        }
+        // The curves are exact, so their context states the finest accuracy a file does.
+        let before = w.non_finite();
+        let sets = curves::curve_sets(&mut GeomWriter::new(&mut w), curves_of(pi), MIN_UNCERTAINTY)
+            .map_err(|(name, reason)| ExportError::Curves { name, reason })?;
+        if w.non_finite() != before {
+            let name = curves_of(pi).first().map(|set| set.name.clone()).unwrap_or_default();
+            return Err(ExportError::NotFinite { name });
+        }
+        if !sets.is_empty() {
+            let curve_ctx = if MIN_UNCERTAINTY < uncertainty { finer_context(&mut w, units, &mut finer, MIN_UNCERTAINTY) } else { ctx };
+            let items = refs(&[sets, vec![origin]].concat());
+            let rep = w.add_distinct("GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION", &[s(&name), items, r(curve_ctx)]);
             w.add_distinct("SHAPE_REPRESENTATION_RELATIONSHIP", &[s(""), s(""), r(srep), r(rep)]);
         }
         // The part's material when all its written bodies share one, else each body's own.
@@ -609,6 +643,17 @@ fn context(w: &mut Writer, units: [u64; 3], uncertainty: f64, number: usize) -> 
         ("GLOBAL_UNIT_ASSIGNED_CONTEXT", vec![refs(&units)]),
         ("REPRESENTATION_CONTEXT", vec![s(&format!("Context #{number}")), s("3D Context with UNIT and UNCERTAINTY")]),
     ])
+}
+
+/// The context of what is accurate to `own` mm, finer than the file's own: the one in `finer` (by
+/// the accuracy's bits), written the first time it is asked for.
+fn finer_context(w: &mut Writer, units: [u64; 3], finer: &mut Vec<(u64, u64)>, own: f64) -> u64 {
+    if let Some(&(_, c)) = finer.iter().find(|(bits, _)| *bits == own.to_bits()) {
+        return c;
+    }
+    let c = context(w, units, own, finer.len() + 2);
+    finer.push((own.to_bits(), c));
+    c
 }
 
 /// The material `m` as the properties of `of` (a part's `PRODUCT_DEFINITION` or a
@@ -760,10 +805,25 @@ pub fn bodies_keeping_edges(
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
 ) -> Result<Exported> {
+    bodies_with_curves(bodies, Vec::new(), header, face_name, keep_edge)
+}
+
+/// [`bodies_keeping_edges`] with `curves` beside the bodies in the one part, or instead of them.
+///
+/// # Errors
+///
+/// As [`products_with_curves`].
+pub fn bodies_with_curves(
+    bodies: Vec<ExportBody<'_>>,
+    curves: Vec<CurveSet>,
+    header: &Header,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
-    products_naming(&[p], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
+    products_naming(&[p], &[curves], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.
@@ -1337,6 +1397,130 @@ mod tests {
         assert_eq!(err, ExportError::Nothing);
         assert_eq!(err.to_string(), "nothing to export");
         assert!(bodies(vec![body("Empty", &empty), body("Box", &full)], &header).is_ok());
+    }
+
+    /// One curve of each kind a sketch has, off the main planes: a 30 mm line, a quarter circle of
+    /// radius 10, a whole circle and a whole ellipse, a quarter of an ellipse, a spline of five
+    /// control points and a weighted arc.
+    fn sketch_curves(name: &str) -> CurveSet {
+        use solidcore_record::brep::{Curve, Frame};
+        use solidcore_record::curve_set::SetCurve;
+        let frame = Frame { origin: [5.0, 6.0, 7.0], x_axis: [0.6, 0.0, 0.8], y_axis: [0.0, 1.0, 0.0] };
+        let quarter = [0.0, std::f64::consts::FRAC_PI_2];
+        let turn = [0.0, std::f64::consts::TAU];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let points = vec![[0.0, 0.0, 0.0], [10.0, 5.0, 2.0], [20.0, -5.0, 4.0], [30.0, 5.0, 6.0], [40.0, 0.0, 8.0]];
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let homogeneous = vec![[4.0, 0.0, 1.0, 1.0], [4.0 * half, 4.0 * half, half, half], [0.0, 4.0, 1.0, 1.0]];
+        let curves = [
+            (Curve::Line { start: [1.0, 2.0, 3.0], end: [11.0, 22.0, 23.0] }, [0.0, 1.0]),
+            (Curve::Circle { frame: frame.clone(), radius: 10.0 }, quarter),
+            (Curve::Circle { frame: frame.clone(), radius: 4.0 }, turn),
+            (Curve::Ellipse { frame: frame.clone(), radii: [6.0, 3.0] }, turn),
+            (Curve::Ellipse { frame, radii: [6.0, 3.0] }, quarter),
+            (Curve::Spline { knots, points }, [0.0, 1.0]),
+            (Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous }, [0.0, 1.0]),
+        ];
+        let named = curves.into_iter().enumerate().map(|(i, (curve, interval))| SetCurve { name: format!("c{i}"), curve, interval });
+        CurveSet { name: name.into(), curves: named.collect() }
+    }
+
+    /// #40200: a sketch's curves without a body are one named set of named curves, each the entity
+    /// it is, whose ends and control points read back as they were given; the set is in a
+    /// representation linked to the part's own. A set without curves is nothing to export.
+    #[test]
+    fn curves_without_a_body_are_a_named_curve_set() {
+        use crate::geom::{Curve, Trim};
+        let set = sketch_curves("Rim line");
+        let header = Header { file_name: "rim.step".into(), ..Default::default() };
+        let written = |sets: Vec<CurveSet>| bodies_with_curves(Vec::new(), sets, &header, |_, _| String::new(), |_, _| false);
+        let text = written(vec![set.clone()]).unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |name: &str| ex.entities.iter().filter(|(_, e)| e.name() == name).map(|(id, _)| *id).collect::<Vec<u64>>();
+        let sets = named("GEOMETRIC_CURVE_SET");
+        let [id] = sets[..] else { panic!("{text}") };
+        let params = ex.get(id).unwrap().params();
+        assert_eq!(params[0].as_str(), Some("Rim line"));
+        let members: Vec<u64> = params[1].as_list().unwrap().iter().map(|p| p.as_ref_id().unwrap()).collect();
+        assert_eq!(members.len(), set.curves.len());
+        let [rep] = named("GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION")[..] else { panic!("{text}") };
+        assert!(ex.get(rep).unwrap().params()[1].as_list().unwrap().iter().any(|p| p.as_ref_id() == Some(id)));
+        let [own] = named("SHAPE_REPRESENTATION")[..] else { panic!("{text}") };
+        let linked = |e: &p21::Entity| e.params().get(2..4).is_some_and(|r| r[0].as_ref_id() == Some(own) && r[1].as_ref_id() == Some(rep));
+        assert!(named("SHAPE_REPRESENTATION_RELATIONSHIP").iter().any(|id| linked(ex.get(*id).unwrap())));
+
+        let mut reader = crate::read::Reader::new(&ex, crate::read::Units::default());
+        let read: Vec<_> = members.iter().map(|id| reader.curve(*id).unwrap()).collect();
+        for (i, (id, curve)) in members.iter().zip(&set.curves).enumerate() {
+            // The weighted arc is a complex entity, with its name in a part of its own.
+            let name = format!("c{i}");
+            let named = match ex.get(*id).unwrap().params() {
+                [first, ..] => first.as_str() == Some(&name),
+                [] => text.contains(&format!("REPRESENTATION_ITEM('{name}')")),
+            };
+            assert!(named, "{name}: {text}");
+            let bounded = curves::bounded(&curve.curve, curve.interval, MIN_UNCERTAINTY).unwrap();
+            assert_eq!(*read[i], bounded.step(), "c{i}");
+        }
+        // The line runs its 30 mm from end to end, and the arc a quarter turn on its circle.
+        let ends = |c: &Curve| match c {
+            Curve::Trimmed { trim_1, trim_2, .. } => match (&trim_1[..], &trim_2[..]) {
+                ([Trim::Point(a), Trim::Parameter(s)], [Trim::Point(b), Trim::Parameter(t)]) => (*a, *b, t - s),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        let (a, b, length) = ends(&read[0]);
+        assert_eq!((a, b), ([1.0, 2.0, 3.0], [11.0, 22.0, 23.0]));
+        assert!((length - 30.0).abs() < 1e-12);
+        let (_, _, sweep) = ends(&read[1]);
+        assert!((sweep * 10.0 - 15.707_963_267_948_966).abs() < 1e-12);
+        assert!(matches!(&*read[2], Curve::Circle { .. }) && matches!(&*read[3], Curve::Ellipse { .. }));
+        assert!(matches!(&*read[5], Curve::BSpline(s) if s.points.len() == 5) && matches!(&*read[6], Curve::BSpline(s) if s.weights.is_some()));
+
+        let empty = CurveSet { name: "Points only".into(), curves: Vec::new() };
+        assert_eq!(written(vec![empty]).unwrap_err(), ExportError::Nothing);
+        let mut broken = set;
+        broken.curves[0].interval = [0.0, 0.0];
+        let refused = written(vec![broken]).unwrap_err().to_string();
+        assert!(refused.contains("Rim line") && refused.contains("c0"), "{refused}");
+    }
+
+    /// A spline over an interval that leaves out a span of 1e-13 at one end is without that span's
+    /// 10 mm, and one that misses an end by rounding is the whole spline.
+    #[test]
+    fn a_spline_ends_at_its_interval_beside_a_narrow_span() {
+        use solidcore_record::brep::Curve;
+        let points = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let corner = |t: f64| Curve::Spline { knots: vec![0.0, 0.0, t, 1.0, 1.0], points: points.clone() };
+        let ends = |curve: &Curve, interval: [f64; 2]| {
+            let b = curves::bounded(curve, interval, MIN_UNCERTAINTY).unwrap();
+            (b.start, b.end)
+        };
+        let near_end = 1.0 - 1e-13;
+        assert_eq!(ends(&corner(1e-13), [1e-13, 1.0]), (points[1], points[2]));
+        assert_eq!(ends(&corner(near_end), [0.0, near_end]), (points[0], points[1]));
+        let whole = curves::bounded(&corner(0.5), [0.0, 1.0], MIN_UNCERTAINTY).unwrap();
+        for interval in [[1e-14, 1.0], [0.0, 1.0 - 1e-14], [-1e-14, 1.0 + 1e-14]] {
+            assert_eq!(curves::bounded(&corner(0.5), interval, MIN_UNCERTAINTY).unwrap(), whole, "{interval:?}");
+        }
+    }
+
+    /// Curves beside a body leave the body's entities as they are, and no curves leave the file as
+    /// it is without them.
+    #[test]
+    fn curves_beside_a_body_change_none_of_its_entities() {
+        let record = box_record();
+        let header = Header::default();
+        let write = |sets: Vec<CurveSet>| bodies_with_curves(vec![body("Box", &record)], sets, &header, |_, _| String::new(), |_, _| false).unwrap();
+        let plain = bodies(vec![body("Box", &record)], &header).unwrap();
+        assert_eq!(write(Vec::new()).text, plain);
+        let with = write(vec![sketch_curves("Rim line"), sketch_curves("Second")]).text;
+        for kind in ["MANIFOLD_SOLID_BREP(", "ADVANCED_FACE(", "EDGE_CURVE(", "ADVANCED_BREP_SHAPE_REPRESENTATION("] {
+            assert_eq!(with.matches(kind).count(), plain.matches(kind).count(), "{kind}");
+        }
+        assert_eq!(with.matches("=GEOMETRIC_CURVE_SET(").count(), 2);
+        assert_eq!(with.matches("=GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION(").count(), 1);
     }
 
     /// An unnamed occurrence of a blank-named product is named after the product as written,

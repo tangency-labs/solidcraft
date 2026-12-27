@@ -399,6 +399,57 @@ fn the_vertices_of_an_edge_raised_to_state_its_gap_hold_its_tolerance() {
     }
 }
 
+/// Two sheets that share a vertex and no edge meet there alone (#42380); a box, one sheet and two
+/// sheets clear of one another have no such place. The sheets are a box's bottom and top, with a
+/// corner of the one then put on a corner of the other.
+#[test]
+fn parts_that_share_a_vertex_and_no_edge_meet_there() {
+    use crate::record_check::parts_meeting_at_a_vertex;
+
+    all_fixes();
+    let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let corners = |f: usize| -> Vec<u32> {
+        let uses = |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face as usize == f);
+        record
+            .edges
+            .iter()
+            .filter(uses)
+            .flat_map(|e| e.vertices)
+            .collect()
+    };
+    let level = |z: f64| {
+        let flat = |f: &usize| {
+            let mut at = corners(*f)
+                .into_iter()
+                .map(|v| record.vertices[v as usize].point[2]);
+            at.all(|h| (h - z).abs() < 1e-9)
+        };
+        (0..record.faces.len()).find(flat).unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    assert_eq!(parts_meeting_at_a_vertex(&record), None);
+    assert_eq!(parts_meeting_at_a_vertex(&only(&[top])), None);
+    let mut two = only(&[bottom, top]);
+    assert_eq!(parts_meeting_at_a_vertex(&two), None);
+    let (from, to) = (corners(bottom)[0], corners(top)[0]);
+    for v in two.edges.iter_mut().flat_map(|e| &mut e.vertices) {
+        if *v == from {
+            *v = to;
+        }
+    }
+    assert_eq!(parts_meeting_at_a_vertex(&two), Some(to));
+}
+
 /// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
 /// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
 /// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with

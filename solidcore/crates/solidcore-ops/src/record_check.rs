@@ -148,6 +148,42 @@ pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
     })
 }
 
+/// A vertex where two parts of the record meet that no edge joins: faces that share an edge are one
+/// part, and the vertex is on edges of two of them (a shell can be joined at a vertex alone). The
+/// lowest such vertex, `None` where the parts are clear of one another or there is only one. It goes
+/// by the record's topology only: two vertices in one place are two.
+#[must_use]
+pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
+    use crate::prism::root;
+    let mut parent: Vec<usize> = (0..b.faces.len()).collect();
+    for edge in &b.edges {
+        for pair in edge.uses.windows(2) {
+            let [u, v] = pair else { continue };
+            let (x, y) = (
+                root(&mut parent, u.face as usize),
+                root(&mut parent, v.face as usize),
+            );
+            if let Some(slot) = parent.get_mut(x.max(y)) {
+                *slot = x.min(y);
+            }
+        }
+    }
+    let mut part_at = std::collections::BTreeMap::new();
+    let mut meeting = None::<u32>;
+    for edge in &b.edges {
+        let Some(u) = edge.uses.first() else {
+            continue;
+        };
+        let part = root(&mut parent, u.face as usize);
+        for v in edge.vertices {
+            if *part_at.entry(v).or_insert(part) != part {
+                meeting = Some(meeting.map_or(v, |least| least.min(v)));
+            }
+        }
+    }
+    meeting
+}
+
 /// The faces of a flat sheet that `patches` would only double: closed by them, it would be a shell
 /// of no volume. Each patch is the record edges it runs along. Faces and patches that share an
 /// edge are one piece, read from the edges' uses (a record shell can also be joined at a vertex
