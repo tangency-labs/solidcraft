@@ -14638,10 +14638,11 @@ fn plugin_panel_surface_arrow_after_click_moves_focus_once_and_enter_opens_that_
     use solidcraft_engine::plugin::ui::*;
     let mut panel = plugin_table_snapshot();
     panel.panel.surface = Some(SurfaceSpec { bind: "/view".into(), actions: vec!["pick".into(), "open".into()], on_show: None });
-    let view = serde_json::json!({"id":"jobs","height":90,"elements":[
+    let view = serde_json::json!({"id":"jobs","height":120,"elements":[
         {"id":"a","text":"First","row":"a","action":"pick","double":"open","h":30},
         {"id":"b","text":"Second","row":"b","action":"pick","double":"open","h":30,"y":30},
-        {"id":"c","text":"Third","row":"c","action":"pick","double":"open","h":30,"y":60}
+        {"id":"c","text":"Third","row":"c","action":"pick","h":30,"y":60},
+        {"id":"d","text":"Fourth","row":"d","action":"pick","h":30,"y":90}
     ]});
     panel.data.set_data_for_panel(&panel.panel, &[Datum { path: "/view".into(), value: UiValue::Text(view.to_string()) }]).unwrap();
     panel.data.merge_frame();
@@ -14656,13 +14657,38 @@ fn plugin_panel_surface_arrow_after_click_moves_focus_once_and_enter_opens_that_
     let first = crate::scenario::rect_of("plugin-panel:machining:tools:surface:a").unwrap().center();
     frame(crate::test_support::pointer(first, true));
     frame(crate::test_support::pointer(first, false));
-    for key in [egui::Key::ArrowDown, egui::Key::Enter, egui::Key::ArrowUp, egui::Key::Enter] {
+    use egui::Key::{ArrowDown, ArrowUp, Enter};
+    for key in [ArrowDown, Enter, ArrowDown, Enter, ArrowDown, ArrowUp, ArrowUp, ArrowUp, Enter] {
         frame(crate::test_support::key(key));
     }
     assert_eq!(
         actions.iter().map(|(entry, e)| (entry.as_str(), e.row.as_deref().unwrap())).collect::<Vec<_>>(),
-        [("pick", "a"), ("pick", "b"), ("open", "b"), ("pick", "a"), ("open", "a")]
+        [("pick", "a"), ("pick", "b"), ("open", "b"), ("pick", "c"), ("pick", "d"), ("pick", "c"), ("pick", "b"), ("pick", "a"), ("open", "a")]
     );
+}
+
+#[test]
+fn plugin_panel_surface_retries_initialization_after_a_full_frame_queue() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut h = plugin_panel_harness();
+    let mut panel = plugin_table_snapshot();
+    panel.panel.surface = Some(SurfaceSpec { bind: "/view".into(), actions: vec![], on_show: Some("load".into()) });
+    h.app.session.plugin_state.grants.entry(panel.plugin.clone()).or_default().package_hash = Some(panel.approval.clone());
+    install_plugin_panel(&mut h.app, panel);
+    let queued = |h: &crate::scenario::Harness| h.app.panel_runtime.as_ref().unwrap().plugins.queued_entries_for_test();
+    boundary_frame(&mut h, vec![], |app| {
+        // Fill the queue after sync but before the first render. Stale approvals
+        // are discarded on the next frame without starting a plugin worker.
+        for _ in 0..16 {
+            let event = UiEvent { panel: "tools".into(), event: EventKind::Select, path: "/tools".into(), row: Some("tool-0".into()), value: None };
+            super::queue_selection(app, "machining".into(), "old".into(), "choose".into(), event);
+        }
+    });
+    assert_eq!(queued(&h).len(), 16);
+    h.frames(1);
+    assert_eq!(queued(&h), vec![("load".into(), EventKind::Press, None)]);
+    h.frames(1);
+    assert!(queued(&h).is_empty(), "an accepted initializer runs only once");
 }
 
 #[test]

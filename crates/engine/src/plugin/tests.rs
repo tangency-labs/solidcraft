@@ -1176,6 +1176,15 @@ fn panel_surface_cleared_before_dispatch_refuses_a_drop_even_when_the_fallback_s
     session.merge_plugin_panel_data();
     assert_eq!(action(&session, &drop).unwrap(), panels::PanelAction::Invoke);
     assert!(action(&session, &click).is_err());
+    let binding = DropBinding { view: "jobs".into(), element: "first".into(), reference: String::new() };
+    let check = |s: &Session| binding.check(s, &package, "make", Some(&drop));
+    check(&session).unwrap();
+    // A refresh can keep the row and action while changing what will be inserted.
+    let mut replacement = view.clone();
+    replacement["elements"][0]["drag_preview"] = json!("grant:library/Other.scprt");
+    panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/view".into(), value: ui::UiValue::Text(replacement.to_string()) }]).unwrap();
+    assert!(check(&session).is_err());
+    assert!(session.plugin_panels()[0].data.surface().is_some());
     panels::clear_data(Some(&mut session), "jobs").unwrap();
     // The old view is still on screen, but the command worker already sees the clear.
     assert!(action(&session, &drop).is_err());
@@ -1233,9 +1242,15 @@ fn panel_named_calls_keep_the_explicit_event_envelope_separate_from_entry_params
     session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
     let event = json!({"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null});
     let params = json!({"panel":"application-domain-panel","event":"rebuild"});
-    let call = resolve_call(&session, "sample.make", &json!({"approval":"reviewed","params":params,"ui_event":event})).unwrap().unwrap();
+    let request = json!({"approval":"reviewed","params":params,"ui_event":event});
+    let call = resolve_call(&session, "sample.make", &request).unwrap().unwrap();
     assert_eq!(call["params"], params);
     assert_eq!(call["ui_event"], event);
+    let mut request = request;
+    request["expected_drop"] = json!({"view":"jobs","element":"first","reference":"grant:library/Plate.scprt"});
+    let call = resolve_call(&session, "sample.make", &request).unwrap().unwrap();
+    assert_eq!(call["expected_drop"], request["expected_drop"]);
+    assert_eq!(call["params"], params, "the source guard must not reach the guest");
 }
 
 #[test]
@@ -4816,15 +4831,61 @@ mod native {
         assert_eq!(s.accept_commands(prepared).unwrap()[0].1["result"], before);
         assert!(s.plugin_state.caller_design.is_none());
         assert!(s.doc_info().unsaved);
-        // Direct runs must release the temporary snapshot on refusal as well as success.
+        // Direct runs must clear the id-raise marker on refusal as well as success.
         s.execute("edit.undo", &json!({})).unwrap();
         let grant = s.plugin_state.grants.remove("sample").unwrap();
         let error = f.run(&mut s).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })));
-        assert!(s.plugin_state.caller_design.is_none());
+        assert!(s.plugin_state.caller_design.is_none() && !s.plugin_state.raised_saved_document);
         s.plugin_state.grants.insert("sample".into(), grant);
         assert_eq!(f.run(&mut s).unwrap()["result"], before);
-        assert!(s.plugin_state.caller_design.is_none());
+        assert!(s.plugin_state.caller_design.is_none() && !s.plugin_state.raised_saved_document);
+    }
+
+    #[test]
+    fn nested_plugin_doc_info_uses_the_design_at_each_runs_start_even_after_undo() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let mut inner = manifest();
+        inner["id"] = json!("inner");
+        inner["runtime"]["commands"] = json!(["doc.info"]);
+        inner["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 8 local.get 2 local.get 3 i32.const 0 call $run\n")
+            .replace("solid.box", "doc.info");
+        std::fs::write(f.0.join("sample/plugin.json"), inner.to_string()).unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let path = f.install(&mut s, json!({"command_groups":["doc"]}));
+        let args = json!({"path":path,"approval":read_package(&path).unwrap().approval,"entry":"make","named":true,"params":{}});
+
+        // Both entries forward the nested run's reply. Only "make" adds a box before it.
+        let mut outer = manifest();
+        outer["runtime"]["entries"] = json!(["make", "check"]);
+        outer["runtime"]["commands"] = json!(["solid.box", "plugin.run", "doc.info"]);
+        outer["runtime"]["permissions"] = json!({"command_groups":["doc","plugin"]});
+        let source = component_template()
+            .replace("file.export", "plugin.run")
+            .replace(
+                "      call $box\n      call $box\n",
+                "      local.get 1 i32.const 4 i32.eq if call $box end\n      i32.const 2048 i32.const 10 local.get 2 local.get 3 i32.const 0 call $run\n",
+            );
+        std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let path = f.install(&mut s, json!({"command_groups":["doc","plugin"]}));
+        let approval = read_package(&path).unwrap().approval;
+        let run = |s: &mut Session, entry: &str| {
+            s.execute("plugin.run", &json!({"path":path,"approval":approval,"entry":entry,"params":args})).unwrap()["result"]["result"].clone()
+        };
+        s.execute("file.save_as", &json!({"path":f.0.join("Bracket.sc")})).unwrap();
+        let saved = s.execute("doc.info", &json!({})).unwrap();
+        assert_eq!(saved["unsaved"], false);
+        assert_eq!(run(&mut s, "make")["unsaved"], true);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids);
+        assert_eq!(run(&mut s, "check"), saved);
+        assert!(!s.is_dirty());
+        assert_eq!(run(&mut s, "make")["unsaved"], true);
+        assert!(s.plugin_state.caller_design.is_none() && !s.plugin_state.raised_saved_document);
     }
 
     #[test]

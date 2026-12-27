@@ -682,7 +682,7 @@ pub fn paint_drop(painter: &egui::Painter, at: egui::Pos2) {
 
 /// While a part is dragged: its name in a chip by the pointer, so it is clear what will be
 /// inserted. Tokens: the tooltip frame.
-pub(crate) fn drag_chip(ui: &egui::Ui, name: &str) {
+pub(crate) fn drag_chip(ui: &egui::Ui, name: &str, max_width: Option<f32>) {
     let Some(at) = ui.ctx().pointer_interact_pos() else { return };
     let t = Tokens::get();
     let container = Container::new(ui.ctx(), Surface::Popup);
@@ -693,8 +693,13 @@ pub(crate) fn drag_chip(ui: &egui::Ui, name: &str) {
         .interactable(false)
         .show(ui.ctx(), |ui| {
             container.tooltip_frame(ui.ctx()).show(ui, |ui| {
-                ui.set_max_width(240.0);
-                ui.add(egui::Label::new(egui::RichText::new(name).color(t.form_ink).size(t.font_small)).truncate());
+                let text = egui::RichText::new(name).color(t.form_ink).size(t.font_small);
+                if let Some(width) = max_width {
+                    ui.set_max_width(width);
+                    ui.add(egui::Label::new(text).truncate());
+                } else {
+                    ui.label(text);
+                }
             });
         });
 }
@@ -1259,7 +1264,7 @@ fn list_items(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &
                 }
                 if r.dragged_by(egui::PointerButton::Primary) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    drag_chip(ui, &e.name);
+                    drag_chip(ui, &e.name, None);
                 }
                 if r.double_clicked() {
                     acts.open = Some(e.path.clone());

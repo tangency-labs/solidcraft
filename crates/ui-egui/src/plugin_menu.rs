@@ -3238,12 +3238,17 @@ fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> 
     same
 }
 
+/// Runs awaiting a result still occupy a worker queue slot.
+pub(crate) fn panel_run_slots(app: &SolveApp) -> usize {
+    16usize.saturating_sub(app.plugin_menu.panel_runs.len())
+}
+
 /// Panel actions enter the same namespaced command queue as the control channel.
 pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> Result<(), String> {
     if replace_waiting_change(app, &command, &params) {
         return Ok(());
     }
-    if app.plugin_menu.panel_runs.len() >= 16 {
+    if panel_run_slots(app) == 0 {
         return Err(tr!(app, "prefs.plugin_busy").into());
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));

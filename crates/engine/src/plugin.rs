@@ -153,6 +153,9 @@ pub struct AppState {
     /// The design a plugin run started on, as it was before the run: what `doc.info` reports in it.
     /// Set by the host for that run alone, like `storage_caller`.
     pub caller_design: Option<crate::schema::inspect::DocInfoResult>,
+    /// The command raised the saved document's id counter after Undo. Only its first plugin
+    /// scratch copy needs to adjust its comparison with the saved version.
+    pub(crate) raised_saved_document: bool,
     /// Set when `grants` is kept in the plugins folder's grant store between sessions (the command
     /// line and headless MCP with `--keep-plugin-approvals`): what this session last read from or wrote to it. `None`: the
     /// grants live only in this session, or the app keeps them itself (the desktop app).
@@ -1130,17 +1133,12 @@ fn run_package(
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
-        // After Undo the command may already have captured the caller before raising its id counter.
-        // Only an approved doc entry can read this snapshot.
-        scratch.plugin_state.caller_design = groups.contains("doc").then(|| {
-            session
-                .plugin_state
-                .caller_design
-                .as_ref()
-                .filter(|info| info.document_id == session.document_id)
-                .cloned()
-                .unwrap_or_else(|| session.doc_info())
-        });
+        // The id raise alone is no edit. Adjust only the worker's baseline, so a nested run
+        // sees edits made by its caller, while the caller keeps its own entry snapshot.
+        if std::mem::take(&mut scratch.plugin_state.raised_saved_document) {
+            scratch.saved = scratch.doc.clone();
+        }
+        scratch.plugin_state.caller_design = groups.contains("doc").then(|| scratch.doc_info());
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
         let host = SolidCraftHost {
             session: scratch,
@@ -1230,7 +1228,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
+pub use panels::{DropBinding, PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod run_failures;
 pub mod storage;
 pub mod user_storage;
@@ -1752,7 +1750,7 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
         params.get("approval").and_then(Value::as_str).ok_or_else(|| crate::params::bad(id, "approval from plugin.inspect is required"))?;
     // A key left beside `params` would be dropped and the entry run without it, so it is refused,
     // as plugin.run refuses a key it does not have.
-    const CALL_KEYS: [&str; 4] = ["approval", "params", "ui_event", "expected_design"];
+    const CALL_KEYS: [&str; 5] = ["approval", "params", "ui_event", "expected_design", "expected_drop"];
     if let Some(key) = params.as_object().and_then(|call| call.keys().find(|key| !CALL_KEYS.contains(&key.as_str()))) {
         let shown: String = key.chars().take(64).collect();
         return Err(crate::params::bad(
@@ -1764,11 +1762,10 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
     // Preserve direct calls' input pass-through; tool callers validate their listed schema.
     // `named`: a refusal comes back in words an agent can act on (`tools::explain`).
     let mut call = json!({"path":path,"approval":approval,"entry":entry,"params":inputs,"named":true});
-    if let (Some(event), Some(call)) = (params.get("ui_event"), call.as_object_mut()) {
-        call.insert("ui_event".into(), event.clone());
-    }
-    if let Some(expected) = params.get("expected_design") {
-        call["expected_design"] = expected.clone();
+    for key in ["ui_event", "expected_design", "expected_drop"] {
+        if let Some(value) = params.get(key) {
+            call[key] = value.clone();
+        }
     }
     Ok(Some(call))
 }

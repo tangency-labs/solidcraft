@@ -63,7 +63,7 @@ impl DragPreview {
             return None;
         }
         let loading = start_read(&READING, &self.0, ctx, |reader| {
-            let source = PreviewSource::approved(&app.session, &panel.plugin, &panel.approval, reference)?;
+            let source = PreviewSource::approved(app, &panel.plugin, &panel.approval, reference)?;
             let mesh = Arc::new(OnceLock::new());
             let result = Arc::downgrade(&mesh);
             let input = source.clone();

@@ -1849,7 +1849,9 @@ editable root design sends one event, for example
 ```
 
 The three numbers are world coordinates in millimetres. Escape, releasing over a panel,
-or changing documents cancels the drop. A normal press still has a null value. Inputs and
+or changing documents cancels the drop. The host also refuses a queued drop if the
+view, element, row, action or preview reference changes before the command runs.
+A normal press still has a null value. Inputs and
 dividers cannot be dragged. A drop never opens a document tab. For a parts catalog, resolve
 the row in the plugin and call `component.insert_design` with a grant-relative source path,
 `parent: 0` and the point as `translate`. This requires a declared edit entry, the approved

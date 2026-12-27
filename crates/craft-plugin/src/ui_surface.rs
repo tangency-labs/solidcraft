@@ -140,13 +140,14 @@ pub struct Picture {
 }
 
 fn decode_picture(hex: &str) -> Result<Picture> {
-    if hex.len() > 2 * crate::swatches::MAX_BYTES || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+    if pairs.len() > crate::swatches::MAX_BYTES || !tail.is_empty() {
         return Err(bad("expected at most 64 KiB of PNG data as pairs of hex digits"));
     }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
-        let byte = std::str::from_utf8(pair).ok().and_then(|s| u8::from_str_radix(s, 16).ok());
-        bytes.push(byte.ok_or_else(|| bad("invalid PNG hex data"))?);
+    let digit = |b| char::from(b).to_digit(16).ok_or_else(|| bad("invalid PNG hex data"));
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        bytes.push(((digit(hi)? << 4) | digit(lo)?) as u8);
     }
     let image = crate::swatches::decode("preview.png", &bytes).map_err(bad)?;
     Ok(Picture { size: image.size, rgba: image.rgba })

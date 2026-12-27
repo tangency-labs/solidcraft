@@ -27,11 +27,9 @@ struct SurfaceDrag {
     instance: String,
     document: String,
     approval: String,
-    view: String,
-    element: String,
+    binding: super::DropBinding,
     entry: String,
     row: String,
-    reference: String,
     #[cfg(not(target_arch = "wasm32"))]
     preview: crate::panel_runtime::preview::DragPreview,
 }
@@ -82,14 +80,7 @@ pub(crate) fn surface_drop(app: &crate::SolveApp, ctx: &egui::Context, point_mm:
     let snapshot = integration.plugins.0.try_borrow().ok()?;
     let panel = snapshot.panels.get(&drag.instance)?;
     let view = panel.data.surface()?;
-    if snapshot.document != drag.document
-        || panel.approval != drag.approval
-        || view.id != drag.view
-        || !view
-            .elements
-            .iter()
-            .any(|e| e.id == drag.element && e.row == drag.row && e.drop == drag.entry && e.drag_preview == drag.reference && !e.disabled)
-    {
+    if snapshot.document != drag.document || panel.approval != drag.approval || !drag.binding.matches(view, &drag.row, &drag.entry) {
         return None;
     }
     if ctx.input(|i| i.pointer.primary_released()) {
@@ -98,12 +89,22 @@ pub(crate) fn surface_drop(app: &crate::SolveApp, ctx: &egui::Context, point_mm:
         let event = event(panel, EventKind::Press, &drag.entry, Some(drag.row.clone()), Some(value));
         let plugin = panel.plugin.clone();
         drop(snapshot);
-        super::queue_selection(app, plugin, drag.approval.clone(), drag.entry.clone(), event);
+        super::queue_action(
+            app,
+            super::QueuedAction {
+                document: drag.document.clone(),
+                approval: drag.approval.clone(),
+                plugin,
+                entry: drag.entry.clone(),
+                event,
+                expected_drop: Some(drag.binding.clone()),
+            },
+        );
         ctx.request_repaint();
         return Some(crate::parts_library::Landing { marker: at, preview: None });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let preview = drag.preview.at(app, ctx, panel, &drag.reference, point_mm);
+    let preview = drag.preview.at(app, ctx, panel, &drag.binding.reference, point_mm);
     #[cfg(target_arch = "wasm32")]
     let preview = None;
     Some(crate::parts_library::Landing { marker: at, preview })
@@ -346,11 +347,9 @@ fn zone(ui: &mut Ui, area: Rect, pass: Pass<'_>, name: &str, actions: &mut Actio
                         instance: instance.into(),
                         document: document.into(),
                         approval: panel.approval.clone(),
-                        view: view.id.clone(),
-                        element: item.id.clone(),
+                        binding: super::DropBinding { view: view.id.clone(), element: item.id.clone(), reference: item.drag_preview.clone() },
                         entry: item.drop.clone(),
                         row: item.row.clone(),
-                        reference: item.drag_preview.clone(),
                         #[cfg(not(target_arch = "wasm32"))]
                         preview: Default::default(),
                     },
@@ -358,7 +357,7 @@ fn zone(ui: &mut Ui, area: Rect, pass: Pass<'_>, name: &str, actions: &mut Actio
             }
             if surface_dragged(ui.ctx()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                crate::parts_library::drag_chip(ui, &item.text);
+                crate::parts_library::drag_chip(ui, &item.text, Some(240.0));
             }
             continue;
         }
@@ -374,12 +373,15 @@ fn zone(ui: &mut Ui, area: Rect, pass: Pass<'_>, name: &str, actions: &mut Actio
             continue;
         }
         let focused = response.has_focus() && !Menu::any_open(ui.ctx());
-        let activate =
-            !item.double.is_empty() && (response.double_clicked() || (focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))));
-        if activate || (response.clicked() && !item.action.is_empty()) {
+        // egui synthesizes a click for Enter. On a row it is reserved for
+        // the double binding, even if the row offers selection only.
+        let body_row = name == "body" && (row.is_some() || !item.double.is_empty());
+        let enter = focused && (body_row || !item.double.is_empty()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let activate = !item.double.is_empty() && (response.double_clicked() || enter);
+        if activate || (!enter && response.clicked() && !item.action.is_empty()) {
             let entry = if activate { &item.double } else { &item.action };
             actions.push((entry.clone(), event(panel, EventKind::Press, entry, row, None)));
-        } else if focused && name == "body" && !item.action.is_empty() && !item.double.is_empty() {
+        } else if focused && body_row && !item.action.is_empty() {
             navigate(ui, area, root, panel, view, item, actions);
         }
     }
@@ -404,7 +406,7 @@ fn navigate(ui: &mut Ui, area: Rect, root: Id, panel: &PanelSnapshot, view: &Vie
         .filter(|e| {
             !e.disabled
                 && !e.input
-                && !e.double.is_empty()
+                && (!e.row.is_empty() || !e.double.is_empty())
                 && (e.zone.is_empty() || e.zone == "body")
                 && e.action == current.action
                 && bounds(area, e).is_positive()

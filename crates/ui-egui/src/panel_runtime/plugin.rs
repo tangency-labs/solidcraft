@@ -6,7 +6,7 @@ use std::rc::Rc;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use solidcraft_engine::panels::*;
-use solidcraft_engine::plugin::{PanelSnapshot, ui as model};
+use solidcraft_engine::plugin::{DropBinding, PanelSnapshot, ui as model};
 
 use super::*;
 
@@ -30,7 +30,7 @@ struct Snapshot {
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
-    can_initialize: bool,
+    initialization_slots: usize,
     listener_failures: BTreeMap<String, String>,
     /// Each plugin's last failed run, as the window keeps it (#30451).
     run_failures: solidcraft_engine::plugin::run_failures::RunFailures,
@@ -44,6 +44,7 @@ struct QueuedAction {
     plugin: String,
     entry: String,
     event: model::UiEvent,
+    expected_drop: Option<DropBinding>,
 }
 #[derive(Clone, Default)]
 pub(super) struct PluginState(Rc<RefCell<Snapshot>>);
@@ -229,7 +230,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     let state = integration.plugins.clone();
     let actions = {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
-        snapshot.can_initialize = can_initialize;
+        snapshot.initialization_slots = 0;
         snapshot.document = app.session.document_id.clone();
         snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
         for (plugin, seq) in std::mem::take(&mut snapshot.dismissed) {
@@ -246,7 +247,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         }
         std::mem::take(&mut snapshot.actions)
     };
-    for QueuedAction { document, approval, plugin, entry, event } in actions {
+    for QueuedAction { document, approval, plugin, entry, event, expected_drop } in actions {
         if document != app.session.document_id {
             continue;
         }
@@ -265,13 +266,23 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
                 crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event);
                 continue;
             }
-            let params = json!({"approval":panel.approval,"params":event,"ui_event":event});
+            let mut params = json!({"approval":panel.approval,"params":event,"ui_event":event});
+            if let Some(binding) = expected_drop {
+                params["expected_drop"] = json!(binding);
+            }
             if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params) {
                 app.set_status(reason, true);
             }
         }
     }
-    let panels = state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?.panels.clone();
+    let panels = {
+        let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
+        // Previous-frame actions may have just filled the worker queue.
+        if can_initialize {
+            snapshot.initialization_slots = crate::plugin_menu::panel_run_slots(app);
+        }
+        snapshot.panels.clone()
+    };
     let mut failure = None;
     for (id, panel) in panels {
         // A plugin workspace shows exactly the panels it places; the others wait for a built-in workspace.
@@ -298,7 +309,7 @@ pub(super) fn refresh_document_if_stale(app: &crate::SolveApp) -> PanelResult<()
     }
     let panels = app.session.plugin_panels();
     let mut snapshot = integration.plugins.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
-    snapshot.can_initialize = false;
+    snapshot.initialization_slots = 0;
     snapshot.document = app.session.document_id.clone();
     snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
     snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
@@ -410,11 +421,15 @@ fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height
 }
 
 pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent) {
+    queue_action(app, QueuedAction { document: app.session.document_id.clone(), approval, plugin, entry, event, expected_drop: None });
+}
+
+fn queue_action(app: &crate::SolveApp, action: QueuedAction) {
     if let Some(integration) = app.panel_runtime.as_ref()
         && let Ok(mut state) = integration.plugins.0.try_borrow_mut()
         && state.actions.len() < MAX_ACTIONS
     {
-        state.actions.push_back(QueuedAction { document: app.session.document_id.clone(), approval, plugin, entry, event });
+        state.actions.push_back(action);
     }
 }
 
@@ -513,17 +528,6 @@ impl PanelController for PluginController {
         let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
         ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
         let mut events = Vec::new();
-        if !context.preview_geometry
-            && panel.data.surface().is_none()
-            && let Some(entry) = panel.panel.surface.as_ref().and_then(|s| s.on_show.as_ref())
-            && let ContentOwner::Document(document) = &context.owner
-            && !self.initialized.as_ref().is_some_and(|(id, approval)| *id == document.0 && *approval == panel.approval)
-            && self.state.0.try_borrow().is_ok_and(|snapshot| snapshot.can_initialize)
-        {
-            self.initialized = Some((document.0.clone(), panel.approval.clone()));
-            events.push((entry.clone(), event(&panel, model::EventKind::Press, entry, None, None)));
-            ui.ctx().request_repaint();
-        }
         ui.push_id((&context.workspace.0, &self.id), |ui| {
             if panel.panel.surface.is_some()
                 && let ContentOwner::Document(document) = &context.owner
@@ -543,6 +547,21 @@ impl PanelController for PluginController {
         if !context.preview_geometry {
             let mut snapshot = self.state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel actions borrowed"))?;
             let document = snapshot.document.clone();
+            if panel.data.surface().is_none()
+                && let Some(entry) = panel.panel.surface.as_ref().and_then(|s| s.on_show.as_ref())
+                && let ContentOwner::Document(owner) = &context.owner
+                && owner.0 == document
+                && !self.initialized.as_ref().is_some_and(|(id, approval)| *id == document && *approval == panel.approval)
+                && snapshot.initialization_slots > 0
+            {
+                // Reserve the first event only if both queues have room. A
+                // full frame must not consume the panel's one attempt.
+                if snapshot.actions.len() < MAX_ACTIONS.min(snapshot.initialization_slots) {
+                    events.insert(0, (entry.clone(), event(&panel, model::EventKind::Press, entry, None, None)));
+                    self.initialized = Some((document.clone(), panel.approval.clone()));
+                }
+                ui.ctx().request_repaint();
+            }
             for (entry, event) in events {
                 if snapshot.actions.len() < MAX_ACTIONS {
                     snapshot.actions.push_back(QueuedAction {
@@ -551,6 +570,7 @@ impl PanelController for PluginController {
                         plugin: panel.plugin.clone(),
                         entry,
                         event,
+                        expected_drop: None,
                     });
                 }
             }

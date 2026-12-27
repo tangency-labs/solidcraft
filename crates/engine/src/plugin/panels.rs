@@ -194,6 +194,38 @@ pub(super) fn show_panel(session: Option<&mut Session>, panel: &str, visible: bo
     Ok(())
 }
 
+/// Host-only identity of the source the user released. The guest still receives
+/// only the declared row, action and landing point, even when a preview was shown.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DropBinding {
+    pub view: String,
+    pub element: String,
+    pub reference: String,
+}
+
+impl DropBinding {
+    pub fn matches(&self, view: &ui::surface::View, row: &str, entry: &str) -> bool {
+        view.id == self.view
+            && view
+                .elements
+                .iter()
+                .any(|e| e.id == self.element && e.row == row && e.drop == entry && e.drag_preview == self.reference && !e.disabled)
+    }
+
+    pub(crate) fn check(&self, session: &Session, package: &Package, entry: &str, event: Option<&ui::UiEvent>) -> Result<()> {
+        let stale = || error("this panel drop is no longer available");
+        let event = event.filter(|e| e.event == ui::EventKind::Press && e.path == entry && e.value.is_some()).ok_or_else(stale)?;
+        let row = event.row.as_deref().ok_or_else(stale)?;
+        let current = session.plugin_state.panels.get(&package.manifest.id).filter(|p| p.approval == package.approval);
+        let view = current.and_then(|p| p.data.get(&event.panel)).and_then(ui::PanelData::latest_surface).ok_or_else(stale)?;
+        if !self.matches(view, row, entry) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PanelAction {
     Invoke,
