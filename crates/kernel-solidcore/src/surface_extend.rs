@@ -587,7 +587,7 @@ fn continued(
         // The face grows once past an edge, however many picks are on it: the picks are taken one
         // after another below, and a second one would grow the edge already moved again.
         let mut taken = BTreeSet::new();
-        let at: Vec<Vec3> = at.iter().zip(picked).filter(|(_, (e, _))| taken.insert(*e)).map(|(p, _)| *p).collect();
+        let at: Vec<Vec3> = at.iter().enumerate().filter(|(i, _)| picked.get(*i).is_none_or(|(e, _)| taken.insert(*e))).map(|(_, p)| *p).collect();
         let at = at.as_slice();
         if mode == ExtendMode::Natural {
             within_a_turn(body, at, distance)?;
