@@ -979,7 +979,7 @@ fn a_variable_face_is_set_at_its_default_instance() {
 #[test]
 fn a_variable_face_with_a_thin_default_is_set_regular() {
     let mut bytes = std::fs::read(repo_font("ibm-plex-sans/IBMPlexSans-Variable.ttf")).unwrap();
-    let fvar = table(&mut bytes, b"fvar");
+    let fvar = table(&bytes, b"fvar");
     let be = |b: &[u8], at: usize| usize::from(u16::from_be_bytes([b[at], b[at + 1]]));
     let (axes, count, size) = (fvar + be(&bytes, fvar + 4), be(&bytes, fvar + 8), be(&bytes, fvar + 10));
     let weight = (0..count).map(|i| axes + i * size).find(|&a| &bytes[a..a + 4] == b"wght").unwrap();
