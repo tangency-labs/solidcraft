@@ -1636,7 +1636,7 @@ fn set_law_arc_length(
 /// How far past each end of its edge, as a share of the edge's interval, the law of
 /// [`set_law_arc_length`] follows the curve's continuation: as far as the trace's run-on
 /// reaches (the solver's extension factor, at most a half).
-const LAW_RUN_ON: f64 = 0.5;
+pub(crate) const LAW_RUN_ON: f64 = 0.5;
 
 /// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
 const TURN_SPANS: usize = 64;
@@ -1874,6 +1874,14 @@ impl VariableRadiusFs {
         law_orientation: bool,
     ) -> Result<Self> {
         const OP: &str = OP_VR_CTOR;
+        // A square section is skinned directly from the stations. Share
+        // the angular tolerance between tracing the rails and fitting the
+        // sections as their plane turns along a curved edge.
+        let ang_tol_rad = if law.section == RoundSection::SquareToEdge {
+            0.5 * ang_tol_rad
+        } else {
+            ang_tol_rad
+        };
         let mut curve_based = CurveBasedFs::new_in(
             k,
             pseudo,
@@ -2518,6 +2526,7 @@ impl VariableRadiusFs {
         let mut mu = [zero; 2];
         let mut mv = [zero; 2];
         let mut mt = [zero; 2];
+        let mut in_plane = true;
         for (i, (&off, &o)) in offs.iter().zip(orient.iter()).enumerate() {
             let uv = Point2::new(at(x, off, OP)?, at(x, plus(off, 1, OP)?, OP)?);
             // the face through its offset at distance zero, which reads the face's extension
@@ -2555,13 +2564,9 @@ impl VariableRadiusFs {
             // section's centre `b + r m` only while the face's normal lies in the station's
             // plane (planes, cylinders and cones along their lines, extrusions' sides, faces
             // of revolution about a rim's axis); elsewhere not built yet
-            if (n - mi).length() * r.abs() > self.curve_based.solver.approx_tol_3d {
-                return Err(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a round square to its edge where a face's normal leaves the plane \
-                             square to the edge",
-                });
-            }
+            // On a curved edge the trial feet can lie in different station planes.
+            // Check the offset centres once the station equations agree.
+            in_plane &= (n - mi).length() * r.abs() <= self.curve_based.solver.approx_tol_3d;
             let dm = |dq: Vec3| (dq - mi * mi.dot(dq)) / ql;
             let qu = nu - tt * (nu.dot(tt) / tl2);
             let qv = nv - tt * (nv.dot(tt) / tl2);
@@ -2625,10 +2630,18 @@ impl VariableRadiusFs {
         }
         let centre = b1 + m1 * r;
         let scaled_tol = self.curve_based.solver.conversion_tol * (1.0 + centre.max_dimension());
-        Ok(diff.x.abs() < scaled_tol
+        let found = diff.x.abs() < scaled_tol
             && diff.y.abs() < scaled_tol
             && diff.z.abs() < scaled_tol
-            && plane.abs() < scaled_tol)
+            && plane.abs() < scaled_tol;
+        if found && !in_plane {
+            return Err(SolidError::Unsupported {
+                operation: OP,
+                reason: "a round square to its edge where a face's normal leaves the plane \
+                         square to the edge",
+            });
+        }
+        Ok(found)
     }
 
     /// `GetSurface(rail)`, mutable.
@@ -2682,13 +2695,42 @@ impl VariableRadiusFs {
             None => offset_evaluate_point(k, self.surface_mut(rail_index)?, uv)?,
         };
 
-        let curve: Curve = match &self.curve_based.extended {
-            Some(e) => Curve::from(e.clone()),
-            None => self
-                .curve_based
-                .original
-                .clone()
-                .ok_or_else(|| SolidError::invalid_input(OP, "no original curve"))?,
+        // A major arc can run back towards its opposite end. Normally
+        // drop on the trim and let law_station continue on the tangent.
+        // When both end spans are cut short of their speed maxima,
+        // the continuations accelerate into the gap at both ends. The
+        // tangent then overstates the parameter step. Use the actual
+        // continuation only if it belongs to the nearer end.
+        let curve = match (&self.curve_based.original, &self.curve_based.extended) {
+            (Some(c), Some(ext))
+                if matches!(c.kind(), CurveKind::Ellipse(arc)
+                    if arc.end_angle_deg() - arc.start_angle_deg() > 180.0) =>
+            {
+                let trim = c.natural_interval();
+                let start = c.evaluate(k, trim.min(), 2, true, false)?;
+                let end = c.evaluate(k, trim.max(), 2, false, false)?;
+                let extended = ext.natural_interval();
+                let near_extension = match (start.as_slice(), end.as_slice()) {
+                    ([first, v0, a0, ..], [last, v1, a1, ..])
+                        if v0.dot(*a0) < 0.0 && v1.dot(*a1) > 0.0 =>
+                    {
+                        if pnt.distance(*last) < pnt.distance(*first) {
+                            extended.max() > trim.max()
+                        } else {
+                            extended.min() < trim.min()
+                        }
+                    }
+                    _ => false,
+                };
+                if near_extension {
+                    Curve::from(ext.clone())
+                } else {
+                    c.clone()
+                }
+            }
+            (_, Some(e)) => Curve::from(e.clone()),
+            (Some(c), None) => c.clone(),
+            (None, None) => return Err(SolidError::invalid_input(OP, "no original curve")),
         };
         let ivl = curve.natural_interval();
         let mut sols = curve.global_point_solve(

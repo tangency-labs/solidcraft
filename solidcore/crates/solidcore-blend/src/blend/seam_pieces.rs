@@ -184,7 +184,7 @@ use crate::blend::fillet_corner::g1::ignored;
 use crate::blend::fillet_executive::p2::RunOn;
 use crate::blend::fillet_executive::session::runs_on_across_seams;
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::certified::gamma;
 use crate::geom::extent1d::Extent1d;
@@ -251,6 +251,346 @@ pub fn chain_off_short_seam_pieces(
     along: &[FaceId],
     length: PieceLength,
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
+    let plan = pieces(k, b, edges, reach, along, length)?;
+    move_seams(k, b, edges, plan)
+}
+
+/// The original circular and elliptical arcs requested by a variable round.
+/// A closed result alone does not establish that the whole rim was cut.
+#[derive(Default)]
+pub struct LawRim(Vec<(Curve, Extent1d, f64)>);
+
+impl LawRim {
+    /// A round can leave a point at a zero-radius end, but no interval of
+    /// the original crease. Check overlap in both curves' trimmed domains.
+    ///
+    /// # Errors
+    /// Those of reading the edges and checking conic coincidence.
+    pub fn left_sharp(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        use crate::geom::solution_array::SolutionType;
+        use crate::surface::surface::p4::NoObject;
+
+        for (curve, interval, tolerance) in &self.0 {
+            k.check_cancelled(OP)?;
+            let CurveKind::Ellipse(rim) = curve.kind() else {
+                continue;
+            };
+            for &e in b.edge_list() {
+                let Some(other) = edge::curve(b, e)? else {
+                    continue;
+                };
+                let CurveKind::Ellipse(arc) = other.kind() else {
+                    continue;
+                };
+                let tol = tolerance.max(b.tolerance()).max(edge::tolerance(b, e)?);
+                // Two conics sharing a span have the same centre.
+                if rim.position().origin().distance(arc.position().origin()) > tol {
+                    continue;
+                }
+                let overlap = curve.global_coincidence_checker::<NoObject>(
+                    k,
+                    interval,
+                    other,
+                    &edge::interval(b, e)?,
+                    tol,
+                    false,
+                    [None; 2],
+                )?;
+                if overlap
+                    .solutions
+                    .iter()
+                    .any(|s| s.solution_type == SolutionType::RangeOfValues)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+// Equal cylinders can intersect in an ellipse too. On that knife edge
+// joining across a seam loses the individual curve tolerances needed to
+// prove the round. An oblique rim has a planar cap.
+fn rim_conic(b: &Brep, e: EdgeId) -> Result<Option<&Curve>> {
+    let curve = edge::curve(b, e)?;
+    let Some(CurveKind::Ellipse(arc)) = curve.map(Curve::kind) else {
+        return Ok(None);
+    };
+    if arc.is_circle() {
+        return Ok(curve);
+    }
+    for f in edge::faces(b, e, None)? {
+        if matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            return Ok(curve);
+        }
+    }
+    Ok(None)
+}
+
+/// Join the pieces of a variable round across a seam separating two faces of
+/// one surface. The law needs the physical ends of the edge even when both
+/// pieces are long enough for a round of their own.
+///
+/// # Errors
+/// Those of reading the seam splits and mapping the picks onto the joined faces.
+pub fn join_law_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &mut Vec<EdgeId>,
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<LawRim> {
+    let mut rim = LawRim::default();
+    let mut plan = Pieces::default();
+    // A single pick can have more than one split between it and the
+    // physical end. Follow the conic across both the wall seam and the
+    // ellipse's own origin, in either order.
+    let mut pieces = edges.clone();
+    let mut i = 0;
+    while let Some(&e) = pieces.get(i) {
+        i += 1;
+        let conic = rim_conic(b, e)?;
+        if let Some(c) = conic {
+            rim.0
+                .push((c.clone(), edge::interval(b, e)?, edge::tolerance(b, e)?));
+        } else if edges.len() > 1 {
+            continue;
+        }
+        let follow = conic.is_some();
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        for at in [start, end].into_iter().flatten() {
+            let next = if let Some((next, split)) =
+                across_seam_split(k, b, e, at, k.tolerances.ang_tol_deg)?
+            {
+                if !plan.splits.iter().any(|s| s.edge == split.edge) {
+                    plan.splits.push(split);
+                }
+                next
+            } else if follow {
+                let Some(next) = across_split_point(k, b, e, at, k.tolerances.ang_tol_deg)? else {
+                    continue;
+                };
+                if rim_conic(b, next)?.is_none() {
+                    continue;
+                }
+                if !plan.points.iter().any(|&(v, _)| v == at) {
+                    plan.points.push((at, None));
+                }
+                next
+            } else {
+                continue;
+            };
+            if follow && !pieces.contains(&next) {
+                pieces.push(next);
+            }
+        }
+    }
+    if plan.splits.is_empty() && plan.points.is_empty() {
+        if let [e] = *edges.as_slice() {
+            if degree > 1 && has_tangent_end(k, b, e)? {
+                let law =
+                    crate::blend::fillet_law::FilletLaw::of_radii(degree, knots, radii, false)?;
+                let edge = b.edge(e)?;
+                let Some(curve) = &edge.curve else {
+                    return Ok(rim);
+                };
+                let run_on = crate::blend::fillet_standard_solver::p2::LAW_RUN_ON;
+                if let Some(arc) = law.tangent_arc_for_length(k, curve, &edge.interval, run_on)? {
+                    replace_rim(k, b, e, arc)?;
+                }
+            }
+        }
+        return Ok(rim);
+    }
+    // Join the ellipse's own split points while its pieces still
+    // belong to the same two faces. The wall join can then remove the
+    // seam between the two complete arcs.
+    if !plan.splits.is_empty() && !plan.points.is_empty() {
+        let points = Pieces {
+            points: std::mem::take(&mut plan.points),
+            ..Pieces::default()
+        };
+        if let Some(kept) = move_seams(k, b, edges, points)? {
+            *edges = kept.into_iter().map(|(_, e)| e).collect();
+        }
+    }
+    let reference = match plan.splits.as_slice() {
+        [split] => match split.was.kind() {
+            SurfaceKind::Cone(c) if c.is_cylinder() => Some(c.rev().position().x_axis()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(kept) = move_seams(k, b, edges, plan)? {
+        *edges = kept.into_iter().map(|(_, e)| e).collect();
+        if let (Some(reference), [e]) = (reference, edges.as_slice()) {
+            let law = crate::blend::fillet_law::FilletLaw::of_radii(degree, knots, radii, false)?;
+            if !law
+                .corner_parameters(&b.edge(*e)?.interval, false)?
+                .is_empty()
+            {
+                let reach = radii.iter().copied().fold(0.0_f64, f64::max);
+                rim_parameter(k, b, *e, reference, reach)?;
+            }
+        }
+    }
+    Ok(rim)
+}
+
+// With no seam splits, the tangent continuation belongs to the end
+// face, as at a rounded cut. The law still ends at this vertex.
+fn has_tangent_end(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    if !matches!(edge::curve(b, e)?.map(Curve::kind), Some(CurveKind::Ellipse(a)) if a.is_circle())
+    {
+        return Ok(false);
+    }
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    for at in [start, end].into_iter().flatten() {
+        for next in vertex::edges(b, at, None)? {
+            if next == e || edge::curve(b, next)?.is_none() {
+                continue;
+            }
+            let (tangent, _) = crate::blend::fillet_corner::p1::test_g1_continuity(
+                k,
+                b,
+                Some(at),
+                Some(e),
+                Some(next),
+                k.tolerances.ang_tol_deg,
+            )?;
+            if tangent {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// A law with a slope break reads the edge's native parameter so each side
+// can run on past the break. Joining two arcs fits new equal spans between
+// their ends. That moves the break and puts the wall's knots at different
+// stations from the rim's. Give both the quarters of one full circle,
+// trimmed to the physical ends just as on an unsplit cylinder.
+fn rim_parameter(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    reference: Vec3,
+    reach: f64,
+) -> Result<()> {
+    use crate::curve::ellipse::Ellipse;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+    use crate::topology::brep::seam_turn::edge_arcs;
+    use crate::topology::face::p4;
+    use std::f64::consts::TAU;
+
+    let Some(CurveKind::Ellipse(arc)) = edge::curve(b, e)?.map(Curve::kind) else {
+        return Ok(());
+    };
+    if !arc.is_circle() || arc.inside_out() {
+        return Ok(());
+    }
+    let faces = edge::faces(b, e, None)?;
+    let mut cap = None;
+    let mut wall = None;
+    for &f in &faces {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        match surface.kind() {
+            SurfaceKind::Plane(p) => cap = Some(p.position().x_axis()),
+            SurfaceKind::Cone(c)
+                if c.is_cylinder() && c.rev().anal_uv_domain.u_interval().min() == 0.0 =>
+            {
+                wall = Some((f, surface, c.rev().position()));
+            }
+            _ => {}
+        }
+    }
+    let (Some(cap), Some((f, surface, position))) = (cap, wall) else {
+        return Ok(());
+    };
+    // Carry the cylinder's quarter spans from the cap frame to the cut
+    // frame. Of the four equivalent seams use the one nearest the gap's
+    // centre, provided it clears the entire wall, including other trims.
+    let axis = arc.position().z_axis();
+    let start = arc.evaluate_step_point(arc.start_angle_deg())?;
+    let end = arc.evaluate_step_point(arc.end_angle_deg())?;
+    let gap = axis.cross(end - start).unitize()?;
+    let x =
+        (gap * cap.dot(reference) + axis.cross(gap) * axis.cross(cap).dot(reference)).unitize()?;
+    let y = axis.cross(x);
+    let Some(seam) = [x, y, -x, -y]
+        .into_iter()
+        .max_by(|a, b| a.dot(gap).total_cmp(&b.dot(gap)))
+    else {
+        return Ok(());
+    };
+    // The run-on of a round can cross a seam just outside the trim.
+    // Keep the join's centred seam if a quarter boundary is within reach
+    // of either end, as for a short seam piece.
+    let at = arc.position().origin() + seam * arc.x_radius();
+    let seam = if gap.dot(at - start) <= 0.0 || at.distance(start).min(at.distance(end)) <= reach {
+        gap
+    } else {
+        seam
+    };
+    let Some(by) = angle_about(position, position.origin() + seam) else {
+        return Ok(());
+    };
+    let tol = k.tolerances.ang_tol_deg.to_radians();
+    for boundary in p4::edges(b, f, None, false, None)? {
+        let Some(arcs) = edge_arcs(k, b, position, boundary)? else {
+            return Ok(());
+        };
+        if arcs
+            .iter()
+            .any(|&(a, width)| (by - a + tol).rem_euclid(TAU) <= width + 2.0 * tol)
+        {
+            return Ok(());
+        }
+    }
+    let turned = turned_by(k, surface, position, by)?;
+    let frame = Axis2Placement::new(arc.position().origin(), seam, axis.cross(seam));
+    let mut circle = Ellipse::create_canonical_circle(k, &frame, arc.x_radius(), None, None)?;
+    let turn = Extent1d::from_min_max(0.0, TAU * arc.x_radius());
+    circle.edit_parameterization(k, &turn, true, None)?;
+    let parameter =
+        |p| circle.convert_t_from_step_to_nurbs(k, circle.step_inversion(k, p, false, 0.0).0);
+    let (lo, hi) = (parameter(start)?, parameter(end)?);
+    if lo >= hi {
+        return Ok(());
+    }
+    circle.trim(k, &mut Extent1d::from_min_max(lo, hi), TrimMode::Notify)?;
+    turn_seam(k, b, f, turned)?;
+    replace_rim(k, b, e, circle.into())
+}
+
+fn replace_rim(k: &mut Kernel, b: &mut Brep, e: EdgeId, curve: Curve) -> Result<()> {
+    use crate::topology::brep::p3::edit_brep;
+    use crate::topology::face::p3::create_uv_trim_curves_notified;
+    let faces = edge::faces(b, e, None)?;
+    edit_brep(k, b, |k, b, scope| {
+        edge::replace_3d_curve(b, e, Some(curve), scope.env)?;
+        for face in faces {
+            create_uv_trim_curves_notified(k, b, face, true, None, Some(&mut *scope.env))?;
+        }
+        Ok(())
+    })
+}
+
+fn move_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    plan: Pieces,
+) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
         splits,
@@ -258,7 +598,7 @@ pub fn chain_off_short_seam_pieces(
         through,
         joins,
         points,
-    } = pieces(k, b, edges, reach, along, length)?;
+    } = plan;
     if faces.is_empty()
         && splits.is_empty()
         && through.is_empty()

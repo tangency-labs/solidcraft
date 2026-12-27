@@ -43812,6 +43812,684 @@ fn a_variable_round_of_a_semicircular_rim_builds() {
     );
 }
 
+/// The cut leaves an arc from asin(y/R) to pi - asin(y/R). The seam can be
+/// anywhere on it. Neither the picked piece nor the seam sets the law's ends.
+///
+/// Independent volume integral in polar coordinates (rho, theta) on the top.
+/// Put d = R - rho = u² r(theta), r linear in theta, 0 <= u <= 1. Integrate
+/// 2 u r(theta) rho times the missing height between the two roots of
+/// rho sin(theta) = y. For square sections the height is r - sqrt(2rd - d²).
+/// For the envelope minimise that expression over ball angles phi, taking r
+/// at phi and subtracting 2 rho (R-r) (1-cos(phi-theta)) under the root.
+/// Gauss-Legendre at 24 and 48 points each way agrees to the digits below.
+#[test]
+fn a_variable_round_of_a_trimmed_disc_follows_the_rim_angle() {
+    use solidcore_ops::RoundSection;
+    all_fixes();
+    for (radius, y, radii, rolling, square) in [
+        (
+            7.38,
+            -2.476,
+            [2.1133, 0.6328],
+            12.072_193_525,
+            12.087_126_407,
+        ),
+        (4.17, -0.568, [1.1845, 0.6314], 2.474_219_223, 2.475_915_370),
+        (
+            3.119,
+            -0.159,
+            [0.5334, 0.1613],
+            0.278_844_139,
+            0.278_991_850,
+        ),
+        (
+            10.079,
+            4.428,
+            [1.7704, 1.5111],
+            12.334_276_963,
+            12.334_941_830,
+        ),
+        (6.045, 0.721, [1.5022, 0.53], 3.979_235_719, 3.984_436_599),
+        (
+            5.974,
+            -0.991,
+            [0.9013, 2.6883],
+            14.440_463_493,
+            14.500_079_453,
+        ),
+        (
+            3.615,
+            -1.322,
+            [0.7332, 1.6268],
+            4.135_812_736,
+            4.145_371_925,
+        ),
+    ] {
+        let disc = trimmed_disc(radius, y, 0.6131);
+        let before = volume(&disc);
+        let x = (radius * radius - y * y).sqrt();
+        for (section, expected) in [
+            (RoundSection::RollingBall, rolling),
+            (RoundSection::SquareToEdge, square),
+        ] {
+            let b = disc.copy().unwrap();
+            let e = edge_at(&b, [0.0, radius, 20.0]);
+            blend::fillet_variable_from_section(
+                &b,
+                e,
+                [x, y, 20.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &radii,
+                section,
+            )
+            .unwrap_or_else(|err| panic!("{radius} {section:?}: {err}"));
+            let removed = before - volume(&b);
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{radius} {section:?}"
+            );
+            // The rolling ball has a procedural definition. Square sections
+            // are a fitted skin, measured here to the nearest 0.001 mm³.
+            let accurate = match section {
+                RoundSection::RollingBall => (removed - expected).abs() < 1e-9 * before,
+                RoundSection::SquareToEdge => {
+                    (1000.0 * removed).round() == (1000.0_f64 * expected).round()
+                }
+            };
+            assert!(
+                accurate,
+                "{radius} {section:?}: {removed} against {expected}"
+            );
+            // The volume is invariant under reversal. Check which end got each radius.
+            edge_at(&b, [x, y, 20.0 - radii[0]]);
+            edge_at(&b, [-x, y, 20.0 - radii[1]]);
+        }
+    }
+}
+
+fn trimmed_disc(radius: f64, y: f64, seam: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let disc = extrude(
+        &[Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + 2.0 * PI,
+        }],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let cutter = make_box([-60.0, y - 120.0, -5.0], [120.0, 120.0, 60.0]).unwrap();
+    boolean(disc, cutter, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// Pick the other piece, both pieces, or the single arc when the cut takes
+/// the seam away. Reflecting the law in the YZ plane preserves volume.
+#[test]
+fn a_variable_round_of_a_trimmed_disc_runs_from_either_cut_end() {
+    all_fixes();
+    let (radius, y) = (7.38_f64, -2.476);
+    let x = (radius * radius - y * y).sqrt();
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let radii = [0.6328, 2.1133];
+    for (seam, side) in [(0.0, -1.0), (2.1, -1.0), (4.8, -1.0), (0.6131, 1.0)] {
+        let b = trimmed_disc(radius, y, seam);
+        let before = volume(&b);
+        let e = edge_at(&b, [0.0, radius, 20.0]);
+        let start = [side * x, y, 20.0];
+        if seam == 0.0 {
+            let other = edge_at(&b, [(radius * radius - y * y / 4.0).sqrt(), y / 2.0, 20.0]);
+            blend::fillet_variable_chain_from(&b, &[other, e], start, 1, &knots, &radii).unwrap();
+        } else if side > 0.0 {
+            fillet_variable(&b, e, vertex_at(&b, start), 1, &knots, &radii).unwrap();
+        } else {
+            fillet_variable_from(&b, e, start, 1, &knots, &radii).unwrap();
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let removed = before - volume(&b);
+        edge_at(&b, [side * x, y, 20.0 - radii[0]]);
+        edge_at(&b, [-side * x, y, 20.0 - radii[1]]);
+        assert!(
+            (removed - 12.072_193_525).abs() < 1e-9 * before,
+            "{seam}: {removed}"
+        );
+    }
+}
+
+/// Cut through the cylinder's seam or leave one arc. The same law must
+/// remove the same volume either way, including when its slope changes.
+#[test]
+fn variable_fillet_with_a_mid_radius_on_a_trimmed_rim() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    for (radius, height, bore, y, x, pick, [a, mid, b], at, expected, tolerance) in [
+        (
+            25.174,
+            44.201,
+            0.0,
+            -9.4642,
+            23.327220030685183,
+            [17.036954847614826, 18.533009618524822],
+            [3.0389, 4.5624, 6.3777],
+            0.221,
+            543.6978,
+            0.00005,
+        ),
+        (
+            53.04,
+            126.554,
+            0.0,
+            -21.8468,
+            48.331759017854914,
+            [36.47206299135071, 38.51013140921419],
+            [9.7036, 9.4381, 5.6337],
+            0.796,
+            3717.228,
+            0.0005,
+        ),
+        (
+            10.838,
+            20.678,
+            3.793,
+            -6.649,
+            8.558799156423756,
+            [8.127208388161112, 7.170127461586973],
+            [1.2361, 0.7024, 2.7095],
+            0.657,
+            // The old two-piece round read one piece by length. The
+            // unsplit arc reads both sides in its parameter (18.233071).
+            18.2212,
+            0.001 * 18.2212,
+        ),
+    ] {
+        let mut disc = extrude(
+            &[Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: 0.6131,
+                end: 0.6131 + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if bore > 0.0 {
+            let hole = make_cylinder([0.0, 0.0, -1.0], bore, height + 2.0).unwrap();
+            disc = boolean(disc, hole, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        // Linear pieces and the two Hermite cubics with the secant
+        // slope at each end and the common slope b - a at the middle.
+        for (degree, knots, radii) in [
+            (1, vec![0.0, 0.0, at, 1.0, 1.0], vec![a, mid, b]),
+            (
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, at, at, at, 1.0, 1.0, 1.0, 1.0],
+                vec![
+                    a,
+                    a + (mid - a) / 3.0,
+                    mid - (b - a) * at / 3.0,
+                    mid,
+                    mid + (b - a) * (1.0 - at) / 3.0,
+                    b - (b - mid) / 3.0,
+                    b,
+                ],
+            ),
+        ] {
+            let mut reference = None;
+            // At 90 degrees the cutter takes the seam out of all three.
+            for angle in [90.0, 0.0, 37.0, 180.0, 270.0] {
+                let m = turn_about(2, angle);
+                let turn = |[u, v]: [f64; 2]| {
+                    [m[0][0] * u + m[1][0] * v, m[0][1] * u + m[1][1] * v, height]
+                };
+                let w = 3.0 * radius;
+                let cut = make_box([-w, -w, -1.0], [2.0 * w, w + y, height + 2.0]).unwrap();
+                cut.transform(&m).unwrap();
+                let part = boolean(disc.copy().unwrap(), cut, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let before = volume(&part);
+                let e = edge_at(&part, turn(pick));
+                let start = turn([x, y]);
+                let what = format!("radius {radius}, turn {angle}, degree {degree}");
+                let result = if angle == 0.0 {
+                    let chain = tangent_chain(&part, None, &[e], &[], PI / 90.0)
+                        .unwrap()
+                        .members;
+                    assert_eq!(chain.len(), 2, "{what}");
+                    blend::fillet_variable_chain_from(&part, &chain, start, degree, &knots, &radii)
+                } else {
+                    fillet_variable_from(&part, e, start, degree, &knots, &radii)
+                };
+                result.unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let removed = before - volume(&part);
+                if degree == 1 {
+                    assert!((removed - expected).abs() < tolerance, "{what}: {removed}");
+                }
+                let unsplit = *reference.get_or_insert(removed);
+                assert!(
+                    (removed - unsplit).abs() < 1e-9 * before,
+                    "{what}: {removed} against {unsplit}"
+                );
+            }
+        }
+    }
+}
+
+// Interpolate the specified radii linearly or with the secant slopes of
+// the neighbouring stations (cubic Hermite spans in Bezier form).
+fn rim_law(points: &[(f64, f64)], smooth: bool) -> (usize, Vec<f64>, Vec<f64>) {
+    let degree = if smooth { 3 } else { 1 };
+    let mut knots = vec![0.0; degree + 1];
+    let mut radii = vec![points[0].1];
+    let slope = |i: usize| {
+        let a = points[i.saturating_sub(1)];
+        let b = points[(i + 1).min(points.len() - 1)];
+        (b.1 - a.1) / (b.0 - a.0)
+    };
+    for (i, pair) in points.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        if smooth {
+            let h = b.0 - a.0;
+            radii.extend([a.1 + slope(i) * h / 3.0, b.1 - slope(i + 1) * h / 3.0]);
+        }
+        radii.push(b.1);
+        knots.extend(std::iter::repeat_n(b.0, degree));
+    }
+    knots.push(1.0);
+    (degree, knots, radii)
+}
+
+fn cut_shaft(
+    radius: f64,
+    height: f64,
+    bore: f64,
+    y: f64,
+    angle: f64,
+) -> (Body, impl Fn(f64, f64, f64) -> [f64; 3]) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let mut disc = extrude(
+        &[Curve::Arc {
+            center: [0.0; 3],
+            axis: [0., 0., 1.],
+            reference: [1., 0., 0.],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + 2. * PI,
+        }],
+        [0., 0., 1.],
+        height,
+        0.,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    if bore > 0. {
+        disc = boolean(
+            disc,
+            make_cylinder([0., 0., -1.], bore, height + 2.).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let m = turn_about(2, angle);
+    let turn =
+        move |u: f64, v: f64, z: f64| [m[0][0] * u + m[1][0] * v, m[0][1] * u + m[1][1] * v, z];
+    let w = 3. * radius;
+    let cut = make_box([-w, -w, -1.], [2. * w, w + y, height + 2.]).unwrap();
+    cut.transform(&m).unwrap();
+    let part = boolean(disc, cut, BooleanOp::Subtract).unwrap().unwrap();
+    (part, turn)
+}
+
+// On a long arc the continuation used to seed the trace beyond the
+// opposite end. Check both ends and the integral over the whole arc.
+#[test]
+fn a_variable_round_follows_a_shaft_past_a_shallow_flat() {
+    all_fixes();
+    for (radius, height, bore, y, points, expected) in [
+        (
+            43.971_f64,
+            73.2708,
+            0.0,
+            -41.3736,
+            vec![(0., 1.8371), (1., 0.4127)],
+            Some(76.08),
+        ),
+        (
+            9.7639,
+            11.1767,
+            4.6708,
+            -8.8212,
+            vec![(0., 0.4582), (0.046, 0.6519), (1., 0.7711)],
+            Some(5.604),
+        ),
+        (
+            225.0001,
+            290.9754,
+            0.,
+            -181.292,
+            vec![(0., 2.4484), (0.32, 6.4199), (0.517, 5.0704), (1., 6.5448)],
+            None,
+        ),
+    ] {
+        let (degree, knots, radii) = rim_law(&points, false);
+        let mut reference = None;
+        let angles: &[f64] = if expected.is_some() {
+            &[0., 37., 90., 125., 180.]
+        } else {
+            &[0., 37., 180.]
+        };
+        for &angle in angles {
+            let (part, turn) = cut_shaft(radius, height, bore, y, angle);
+            let before = volume(&part);
+            let x = (radius * radius - y * y).sqrt();
+            let e = edge_at(&part, turn(0., radius, height));
+            let chain = tangent_chain(&part, None, &[e], &[], PI / 90.)
+                .unwrap()
+                .members;
+            let start = turn(x, y, height);
+            let result = if chain.len() > 1 {
+                blend::fillet_variable_chain_from(&part, &chain, start, degree, &knots, &radii)
+            } else {
+                fillet_variable_from(&part, e, start, degree, &knots, &radii)
+            };
+            result.unwrap_or_else(|err| panic!("radius {radius}, angle {angle}: {err:?}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid());
+            edge_at(&part, turn(x, y, height - radii[0]));
+            edge_at(&part, turn(-x, y, height - radii[radii.len() - 1]));
+            let removed = before - volume(&part);
+            if let Some(integral) = expected {
+                assert!(
+                    rel(removed, integral) < 0.001,
+                    "{radius} at {angle}: {removed}"
+                );
+            }
+            let first = *reference.get_or_insert(removed);
+            assert!(
+                (removed - first).abs() < 1e-9 * before,
+                "{radius} at {angle}: {removed} vs {first}"
+            );
+        }
+    }
+}
+
+// The two arcs have different radii and meet tangentially. The law's
+// speed at their join must agree, even with knots inside the long arc.
+#[test]
+fn a_smooth_variable_round_runs_onto_a_rounded_cut_corner() {
+    all_fixes();
+    let (radius, height, y, corner) = (133.5421_f64, 134.2373, -6.6771, 26.7084);
+    let x = (radius * radius - y * y).sqrt();
+    let (degree, knots, radii) = rim_law(
+        &[(0., 4.9066), (0.108, 6.104), (0.589, 9.5317), (1., 16.0251)],
+        true,
+    );
+    let mut reference = None;
+    for angle in [90., 180.] {
+        let (part, turn) = cut_shaft(radius, height, 0., y, angle);
+        let vertical = edge_at(&part, turn(x, y, height / 2.));
+        blend(
+            &part,
+            Blend::Round,
+            &[vertical],
+            &[corner],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let before = volume(&part);
+        let e = edge_at(&part, turn(0., radius, height));
+        let flat = edge_at(&part, turn(0., y, height));
+        let mut chain = tangent_chain(&part, None, &[e], &[], PI / 90.)
+            .unwrap()
+            .members;
+        chain.retain(|&i| i != flat);
+        assert!(chain.len() >= 2);
+        blend::fillet_variable_chain_from(
+            &part,
+            &chain,
+            turn(x, y, height),
+            degree,
+            &knots,
+            &radii,
+        )
+        .unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let removed = before - volume(&part);
+        let first = *reference.get_or_insert(removed);
+        assert!(
+            (removed - first).abs() < 1e-9 * before,
+            "{angle}: {removed} vs {first}"
+        );
+    }
+}
+
+// The flat is tangent to the small arc, so selecting the entire tangent
+// chain would include the flat. Pick the large arc alone, as in the app.
+#[test]
+fn variable_rim_ends_at_a_rounded_cut_corner() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    for (radius, height, y, corner, points, smooth) in [
+        (
+            133.5421_f64,
+            134.2373,
+            -6.6771,
+            26.7084,
+            vec![(0., 4.9066), (0.108, 6.104), (0.589, 9.5317), (1., 16.0251)],
+            true,
+        ),
+        (
+            5.7252,
+            13.8256,
+            -2.6908,
+            1.145,
+            vec![(0., 0.5916), (1., 0.687)],
+            false,
+        ),
+    ] {
+        let (degree, knots, radii) = rim_law(&points, smooth);
+        let x = (radius * radius - y * y).sqrt();
+        let mut reference = None;
+        for angle in [90., 180., 0., 125.128] {
+            let m = turn_about(2, angle);
+            let turn =
+                |u: f64, v: f64, z: f64| [m[0][0] * u + m[1][0] * v, m[0][1] * u + m[1][1] * v, z];
+            for app in [false, true] {
+                let part = if app {
+                    cut_shaft(radius, height, 0., y, angle).0
+                } else {
+                    let disc = make_cylinder([0.; 3], radius, height).unwrap();
+                    let w = 3. * radius;
+                    let cut = make_box([-w, -w, -1.], [2. * w, w + y, height + 2.]).unwrap();
+                    cut.transform(&m).unwrap();
+                    boolean(disc, cut, BooleanOp::Subtract).unwrap().unwrap()
+                };
+                let vertical = edge_at(&part, turn(-x, y, height / 2.));
+                blend(
+                    &part,
+                    Blend::Round,
+                    &[vertical],
+                    &[corner],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+                let before = volume(&part);
+                let e = edge_at(&part, turn(0., radius, height));
+                let start = turn(x, y, height);
+                let what = format!("radius {radius}, angle {angle}, app seam {app}");
+                fillet_variable_from(&part, e, start, degree, &knots, &radii)
+                    .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let removed = before - volume(&part);
+                assert!(removed > 0.);
+                let first = *reference.get_or_insert(removed);
+                assert!(
+                    (removed - first).abs() < 1e-9 * before,
+                    "{what}: {removed} vs {first}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn variable_rim_crosses_both_the_cylinder_seam_and_the_ellipse_origin() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (radius, height, y, tilt) = (96.8305_f64, 307.0909, -34.4515, 23.036_f64);
+    let (degree, knots, radii) = rim_law(
+        &[
+            (0., 12.3474),
+            (0.306, 7.7251),
+            (0.684, 12.7572),
+            (1., 13.3421),
+        ],
+        true,
+    );
+    let mut reference = None;
+    for angle in [0., 90., 180.] {
+        let (part, turn) = cut_shaft(radius, height, 0., y, angle);
+        let w = 3. * radius;
+        let above = make_box([-w, -w, 0.], [2. * w, 2. * w, 2. * w]).unwrap();
+        let mut m = turn_about(0, tilt);
+        m[3][2] = 0.6 * height;
+        above.transform(&m).unwrap();
+        above.transform(&turn_about(2, angle)).unwrap();
+        let part = boolean(part, above, BooleanOp::Subtract).unwrap().unwrap();
+        let z = |v| 0.6 * height + v * det::tan(tilt.to_radians());
+        let before = volume(&part);
+        let e = edge_at(&part, turn(0., radius, z(radius)));
+        let chain = tangent_chain(&part, None, &[e], &[], PI / 90.)
+            .unwrap()
+            .members;
+        let x = (radius * radius - y * y).sqrt();
+        blend::fillet_variable_chain_from(&part, &chain, turn(x, y, z(y)), degree, &knots, &radii)
+            .unwrap_or_else(|err| panic!("{angle}: {err:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let removed = before - volume(&part);
+        assert!(removed > 0.);
+        let first = *reference.get_or_insert(removed);
+        assert!(
+            (removed - first).abs() < 1e-9 * before,
+            "{angle}: {removed} vs {first}"
+        );
+    }
+}
+
+// Cut by z = 20 + y/4 and y = -4. The ellipse can have an extra
+// vertex at its own origin, separate from the seam of the cylinder.
+#[test]
+fn a_variable_round_covers_the_entire_oblique_rim() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let mut reference = [None; 2];
+    for angle in [0., 90., 180.] {
+        let m = turn_about(2, angle);
+        let turn = |u: f64, v: f64| {
+            [
+                m[0][0] * u + m[1][0] * v,
+                m[0][1] * u + m[1][1] * v,
+                20. + 0.25 * v,
+            ]
+        };
+        let part = make_cylinder([0.; 3], 12., 32.).unwrap();
+        let top = make_box([-40., -40., 0.], [80., 80., 40.]).unwrap();
+        let mut tilt = turn_about(0, det::atan2(1., 4.).to_degrees());
+        tilt[3][2] = 20.;
+        top.transform(&tilt).unwrap();
+        top.transform(&m).unwrap();
+        let part = boolean(part, top, BooleanOp::Subtract).unwrap().unwrap();
+        let cut = make_box([-40., -40., -1.], [80., 36., 40.]).unwrap();
+        cut.transform(&m).unwrap();
+        let part = boolean(part, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let x = 128_f64.sqrt();
+        let before = volume(&part);
+        let e = edge_at(&part, turn(0., 12.));
+        let chain = tangent_chain(&part, None, &[e], &[], PI / 90.)
+            .unwrap()
+            .members;
+
+        for (first, smooth) in reference.iter_mut().zip([true, false]) {
+            let part = part.copy().unwrap();
+            let (degree, knots, radii) = rim_law(&[(0., 1.), (0.32, 1.9), (1., 2.5)], smooth);
+            if angle == 0. && smooth {
+                // Even a closed body retaining only half the original
+                // ellipse must fail the coverage check.
+                let (mut k, mut b) = kernel_copy(&part);
+                let mut ids = chain.iter().map(|&i| b.edge_list()[i]).collect();
+                let rim = solidcore::blend::seam_pieces::join_law_edges(
+                    &mut k, &mut b, &mut ids, degree, &knots, &radii,
+                )
+                .unwrap();
+                assert_eq!(ids.len(), 1);
+                let half = make_box([0., -40., -1.], [40., 80., 40.]).unwrap();
+                let left = boolean(part.copy().unwrap(), half, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let (k, b) = kernel_copy(&left);
+                assert!(rim.left_sharp(&k, &b).unwrap());
+            }
+            if angle == 90. {
+                fillet_variable_from(&part, chain[0], turn(x, -4.), degree, &knots, &radii)
+                    .unwrap();
+            } else {
+                blend::fillet_variable_chain_from(
+                    &part,
+                    &chain,
+                    turn(x, -4.),
+                    degree,
+                    &knots,
+                    &radii,
+                )
+                .unwrap();
+            }
+            assert!(part.check(CheckLevel::All).unwrap().is_valid());
+            let removed = before - volume(&part);
+            // Check that the sharp rim is gone on both sides of the axis.
+            let (k, b) = kernel_copy(&part);
+            for u in [-12., 12.] {
+                let [x, y, z] = turn(u, 0.);
+                for &edge in b.edge_list() {
+                    let point = Vec3::new(x, y, z);
+                    assert!(
+                        edge_closest_point(&k, &b, edge, point)
+                            .unwrap()
+                            .closest
+                            .distance
+                            > 1e-6
+                    );
+                }
+            }
+            let expected = *first.get_or_insert(removed);
+            assert!(
+                (removed - expected).abs() < 1e-9 * before,
+                "{angle} smooth {smooth}: {removed} vs {expected}"
+            );
+        }
+    }
+}
+
 /// A variable round of a straight edge reads the same in any direction: the top edge of a
 /// 10 x 10 x 10 prism rounded 1 to 2, the prism square to the axes and turned 45 degrees about
 /// z, takes the same volume to 1e-9. (The turned edge's tangent is a rounding off one unit

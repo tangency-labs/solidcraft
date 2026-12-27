@@ -1,0 +1,1 @@
+blend: variable fillets follow the whole trimmed rim across split walls, keep the arc-length law at spline knots and solve square sections on curved edges

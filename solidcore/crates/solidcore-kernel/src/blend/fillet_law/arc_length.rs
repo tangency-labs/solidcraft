@@ -495,6 +495,69 @@ const MAX_HALVINGS: u32 = 10;
 const LAW_FIT: f64 = 1.0e-12;
 
 impl FilletLaw {
+    /// A cut can leave a short part of a quarter circle at a tangent
+    /// end. The end span's continuation sets both the speed in the
+    /// arc-length fit and the parameter of the tangent end section.
+    /// Give a smooth multi-span law the same equal angular spans as
+    /// joining the pieces across a cylinder seam would give it.
+    /// A slope break instead needs the original edge parameter.
+    ///
+    /// # Errors
+    /// Those of reading the law and constructing the open arc.
+    pub fn tangent_arc_for_length(
+        &self,
+        k: &Kernel,
+        curve: &Curve,
+        interval: &Extent1d,
+        run_on: f64,
+    ) -> Result<Option<Curve>> {
+        let CurveKind::Ellipse(arc) = curve.kind() else {
+            return Ok(None);
+        };
+        if !arc.is_circle()
+            || arc.inside_out()
+            || *interval != curve.natural_interval()
+            || arc.step_interval().length() >= 360.0 - k.tolerances.ang_tol_deg
+            || self.length_knots()?.is_empty()
+            || !self.corner_parameters(interval, false)?.is_empty()
+        {
+            return Ok(None);
+        }
+        // A short trim can leave a full span between two small end
+        // pieces. Keep the existing parameter if even the continued
+        // end spans fit within the width of that supporting span.
+        let (knots, _) = arc.base().knots(Some(interval))?;
+        if let [lo, first, .., last, hi] = knots.as_slice() {
+            let reach = interval.length() * run_on;
+            let end_span = (first - lo).max(hi - last);
+            if knots
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if b - a >= end_span + reach))
+            {
+                return Ok(None);
+            }
+        }
+        let mut regular = arc.clone();
+        regular.make_open_arc_nurb(k, arc.step_interval(), k.tolerances.ang_tol_deg)?;
+        Ok(Some(regular.into()))
+    }
+
+    // A chain has already matched the speeds of its pieces at the
+    // joins. Refitting a partial law that stayed on that parameter can
+    // change the slope at the join.
+    fn length_knots(&self) -> Result<Vec<f64>> {
+        let Some(curve) = self.law_curve() else {
+            return Ok(Vec::new());
+        };
+        if self.edge_map != Extent1d::from_min_max(0.0, 1.0) {
+            return Ok(Vec::new());
+        }
+        let domain = curve.natural_interval();
+        let (mut knots, _) = curve.knots(None)?;
+        knots.retain(|&knot| knot > domain.min() && knot < domain.max());
+        Ok(knots)
+    }
+
     /// Not upstream (T-5031): this law, read along the arc length of `curve` over the edge
     /// interval `interval` (the law running from its end when `reverse`), as a B-spline law
     /// of the edge's own parameter; `None` where the curve's parameter already runs with its
@@ -560,8 +623,13 @@ impl FilletLaw {
                 (t - t0) / length
             }
         };
-        // the pieces' ends: the map's nodes
-        let mut cuts: Vec<f64> = map.node_parameters().map(share_of).collect();
+        // Keep each node's original t. Converting its share back to t can
+        // round across a knot, taking both second derivatives from the same
+        // side. The fit then fails even on a trimmed circular arc.
+        let mut cuts: Vec<_> = map
+            .node_parameters()
+            .map(|t| (share_of(t), t, None))
+            .collect();
         // the law over the edge and as far past its ends as the map follows the curve
         let (lo, hi) = {
             let ends = [share_of(map.first.t), share_of(map.last.t)];
@@ -570,18 +638,37 @@ impl FilletLaw {
                 ends[0].max(ends[1]).min(1.0 + run_on),
             )
         };
-        cuts.extend([lo, 0.0, 1.0, hi]);
-        cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
+        cuts.extend([lo, 0.0, 1.0, hi].map(|x| (x, t_of(x), None)));
+        // A smooth radius can still have two second derivatives at an
+        // interior knot. Split the fit there too, keeping the exact knot
+        // for the one-sided derivatives of the law.
+        for knot in self.length_knots()? {
+            let t = map.inverse(t_of(knot));
+            cuts.push((share_of(t), t, Some(knot)));
+        }
+        cuts.retain(|(x, _, _)| x.is_finite() && (lo..=hi).contains(x));
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cuts.dedup_by(|a, b| {
+            if (a.0 - b.0).abs() > 1.0e-13 {
+                return false;
+            }
+            if a.2.is_none() && b.2.is_some() {
+                b.1 = a.1;
+            }
+            b.2 = b.2.or(a.2);
+            true
+        });
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right
-        let mut at = |share: f64, from_left: bool| -> Result<Node> {
-            let t = t_of(share);
+        let mut at = |(share, t, knot): (f64, f64, Option<f64>), from_left: bool| -> Result<Node> {
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
-            let [r, ru, ruu] = law.evaluate_side(u, interval, reverse, !from_left)?;
+            let [r, ru, ruu] = if let (Some(knot), Some(curve)) = (knot, self.law_curve()) {
+                super::law_values(curve, knot, length, reverse, !from_left)?
+            } else {
+                law.evaluate_side(u, interval, reverse, !from_left)?
+            };
             let (rt, rtt) = (ru * du, ruu * du * du + ru * ddu);
             let slopes = Slopes {
                 ds: rt * sign * length,
@@ -607,11 +694,12 @@ impl FilletLaw {
             start.s = joint.unwrap_or(start.s);
             let end = at(b, true)?;
             joint = Some(end.s);
-            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
+            let mut inside = |x, left| at((x, t_of(x), None), left);
+            if !fit_piece(&mut inside, start, end, 0, &mut pieces, &mut knots)? {
                 return Ok(None);
             }
         }
-        let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
+        let (Some(&(first, ..)), Some(last)) = (cuts.first(), pieces.last()) else {
             return Ok(None);
         };
         // one B-spline of degree 5: each piece's Bezier points, the joints shared
