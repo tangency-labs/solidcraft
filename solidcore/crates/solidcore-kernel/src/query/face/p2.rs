@@ -1028,6 +1028,89 @@ pub fn point_classify_prepared(
     )
 }
 
+/// [`point_classify_prepared`] with the face's `index` ([`point_classify_by_index`]).
+///
+/// # Errors
+///
+/// Those of [`point_classify_prepared`].
+pub(crate) fn point_classify_prepared_by_index(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    index: Option<&FaceClassifyIndex>,
+) -> Result<()> {
+    point_classify_with_topology(
+        k,
+        &mut QueryTopology::Prepared(b),
+        f,
+        uv,
+        pc,
+        opts,
+        None,
+        None,
+        None,
+        index,
+    )
+}
+
+/// Which of two faces each point of `uvs` lies in, worked out beside each other
+/// ([`crate::beside::work_beside`]): 1 for inside the first, 2 for inside the second and not the
+/// first, 0 for neither, as `ClassifyParamOnFaces` asks them in turn, by the faces' `indices`
+/// where they have one. The B-rep is only read. `None` where the caller classifies the points
+/// itself: where nothing is worked out beside, or where a point fails, as one that needs a trim
+/// made does. A repair on one point can affect how a later one is classified, so the caller
+/// then takes all of them, in order.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] for a cancelled kernel.
+pub(crate) fn points_on_faces_beside(
+    k: &Kernel,
+    b: &Brep,
+    faces: [FaceId; 2],
+    uvs: &[Point2],
+    tolerance: f64,
+    indices: [Option<&FaceClassifyIndex>; 2],
+) -> Result<Option<Vec<i32>>> {
+    let ([first, second], [first_index, second_index]) = (faces, indices);
+    let classified = crate::beside::work_beside(k, uvs.len(), |wk, i| -> Result<i32> {
+        let &uv = uvs
+            .get(i)
+            .ok_or_else(|| SolidError::invalid_input(OP_CLASSIFY, "missing split point"))?;
+        wk.work_counters.add_split_face_classification();
+        for (face, side, index) in [(first, 1, first_index), (second, 2, second_index)] {
+            let mut pc = PointClassification::new(tolerance);
+            let options = PointClassifyOptions {
+                src_zone_tol_3d: tolerance,
+                do_boundary_intersections: true,
+                use_uv_classification: true,
+                ..PointClassifyOptions::default()
+            };
+            point_classify_prepared_by_index(wk, b, face, uv, &mut pc, options, index)?;
+            if pc.point_class() == PointClassType::Face {
+                return Ok(side);
+            }
+        }
+        Ok(0)
+    });
+    let Some(classified) = classified else {
+        return Ok(None);
+    };
+    if classified.iter().any(|(side, _)| side.is_err()) {
+        k.check_cancelled("classify split points")?;
+        return Ok(None);
+    }
+    let mut sides = Vec::with_capacity(uvs.len());
+    for (side, counted) in classified {
+        k.work_counters.add_counted(&counted);
+        sides.push(side?);
+    }
+    Ok(Some(sides))
+}
+
 pub(crate) fn point_classify_requested(
     k: &Kernel,
     b: &Brep,
@@ -1744,6 +1827,16 @@ fn point_classify_with_topology(
     let index = index.filter(|index| {
         tgt_loops.is_none_or(<[LoopId]>::is_empty) && index.walk.holds(f, tgt_loops_only)
     });
+    // (not upstream) else the one kept with the outline of a face with many edges
+    let outline = if index.is_none()
+        && vertex_index.is_none()
+        && tgt_loops.is_none_or(<[LoopId]>::is_empty)
+    {
+        super::outline_memo::outline(k, b, f)
+    } else {
+        None
+    };
+    let index = index.or_else(|| outline.as_ref()?.by_loops(k, b, tgt_loops_only));
 
     {
         // begin Scope for TargetPoint/Vertex intersection
@@ -1751,10 +1844,16 @@ fn point_classify_with_topology(
         // every vertex within max(face_tol, max_vertex_tol, pc.tol) of surf_pt is returned
         // in `face_vertices` order (non-finite tolerances or query coords fall back to all
         // indexed vertices), so a miss requires no full linear fallback scan.
-        // (the vertices of the caller's own index of the face are of the face as it is)
+        // (the vertices of the caller's own index of the face, and those of a kept outline,
+        // are of the face as it is; an outline without an index, for want of a trim, still
+        // has the vertices)
+        let own_vertices = index.map(|index| &index.vertices).or_else(|| {
+            let outline = outline.as_ref().filter(|_| !tgt_loops_only)?;
+            Some(outline.vertex_index())
+        });
         let vertex_index =
             vertex_index.filter(|index| !tgt_loops_only && index.face == f && index.is_fresh(b));
-        let verts = match index.map(|index| &index.vertices).or(vertex_index) {
+        let verts = match own_vertices.or(vertex_index) {
             Some(index) => {
                 if index.buckets.is_empty() && index.tail_vertices.is_empty() {
                     Vec::new()
@@ -1928,7 +2027,10 @@ fn point_classify_with_topology(
                 type_inner = PointContainment::Outside;
                 continue;
             }
-            if !is_outer && near.is_none() && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
+            // (a long loop with a kept index is not listed again: the few edge uses near the
+            // point are walked as fast)
+            let is_short = near.as_ref().is_none_or(|(eus, _)| eus.len() < 32);
+            if !is_outer && is_short && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
                 continue; // neither in nor on this InnerLoop
             }
             let near = near.as_ref().map(|(eus, near)| NearWalk::new(eus, near));
@@ -4202,8 +4304,13 @@ fn curve_on_classify_body<O: ClassObject>(
                 )?;
             } else {
                 let edges = if let Some((own_e, ref vs)) = own_endpoints {
-                    let all_edges =
-                        face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+                    // (not upstream) from the kept outline of a face with many edges
+                    let all_edges = match super::outline_memo::outline(k, objects.brep(), f)
+                        .filter(|_| tgt_loops.is_empty())
+                    {
+                        Some(outline) => outline.edges().to_vec(),
+                        None => face_edges(objects.brep(), f, false, Some(&tgt_loops))?,
+                    };
                     let mut kept = Vec::new();
                     for e in all_edges {
                         if e == own_e {
