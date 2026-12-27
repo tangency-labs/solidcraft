@@ -22769,3 +22769,22 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// tangency-labs/solidcraft#41462: a hole of radius 9 along x that ends at x = 8, where its flat end
+/// touches a bore of radius 8 along z, in a block 40 x 40 x 60. A lip in the bore ends its wall at
+/// y = 0.0125, 1e-5 past the touch. The two bodies are the application's own. The piece of the hole's
+/// rim from the touch to the wall's end was drawn beside the edge that is there already, and the cut
+/// was refused ("keeps faces that bound no material").
+#[test]
+fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
+    all_fixes();
+    let part = include_bytes!("data/issue_41462_bore_with_a_lip.smb").to_vec();
+    let hole = include_bytes!("data/issue_41462_hole.smb").to_vec();
+    let [part, hole] = [part, hole].map(|smb| Body::from_smb(smb, false).unwrap());
+    let cut = boolean(part, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // integrated over the hole's width, without the kernel
+    assert!(near(volume(&cut), 80_150.573_578), "{}", volume(&cut));
+    assert_eq!(cut.counts().unwrap()[0], 16);
+}
