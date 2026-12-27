@@ -2051,11 +2051,12 @@ struct Told<'a> {
 /// of them is there) if that edge is not one of the deck's. If it is, there is the solid past a hole
 /// and past the foot of a post, and the void past the end of a post that goes no higher than the
 /// moved faces; it can be either where the post runs out level, where nothing tells whether the
-/// edge is one of the deck's, and where a hole would go on past it ([`Deck::may_go_past`]). Where there is no such edge there is the void. From there back, each
-/// of the `walls` under the deck has the void before it and the solid behind: for certain one that
-/// is beside the moved faces elsewhere and ends no lower than the wall asked about, at `height` over
-/// the old plane (one that ends lower may have ended at a step before that wall); any other may, or
-/// may have ended under the deck.
+/// edge is one of the deck's, and where a hole would go on past it ([`Deck::may_go_past`]). Where
+/// there is no such edge there is the void. From there back, each of the `walls` under the deck has
+/// the void before it and the solid behind: for certain one that is beside the moved faces
+/// elsewhere and ends no lower than the wall asked about, at `height` over the old plane (one that
+/// ends lower may have ended at a step before that wall); any other may, or may have ended under
+/// the deck.
 fn can_be(
     k: &Kernel,
     b: &mut Brep,
