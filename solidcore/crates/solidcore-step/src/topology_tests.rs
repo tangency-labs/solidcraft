@@ -4323,6 +4323,120 @@ fn a_faceted_brep_of_poly_loops_is_a_closed_solid() {
     faces_away(&s.brep, 0, |_| [2.0, 2.0, 2.0]);
 }
 
+/// A FACETED_BREP of flat faces over `points`, each of the `cycles` counter-clockwise seen from
+/// outside: a CARTESIAN_POINT for each corner, a POLY_LOOP for each face, in a file stating
+/// `uncertainty` (mm). With `planes` each face is a FACE_SURFACE on the plane of its first three
+/// corners, otherwise a FACE, which has no surface of its own.
+fn faceted(points: &[V], cycles: &[&[usize]], planes: bool, uncertainty: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let ids: Vec<u64> = points.iter().map(|&p| w.pt(p)).collect();
+    let mut faces = Vec::new();
+    for cycle in cycles {
+        let corners: Vec<u64> = cycle.iter().map(|&i| ids[i]).collect();
+        let l = w.add(format!("POLY_LOOP('',({}))", list(&corners)));
+        let bound = w.add(format!("FACE_OUTER_BOUND('',#{l},.T.)"));
+        faces.push(if planes {
+            let [p, q, r] = [points[cycle[0]], points[cycle[1]], points[cycle[2]]];
+            let x = sub3(q, p);
+            let plane = w.plane(p, crate::geom::cross(x, sub3(r, q)), x);
+            w.add(format!("FACE_SURFACE('',(#{bound}),#{plane},.T.)"))
+        } else {
+            w.add(format!("FACE('',(#{bound}))"))
+        });
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("FACETED_BREP('facets',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// #13795: a 10 mm cube as a FACETED_BREP is one closed solid of 1000 mm³, whether its faces name
+/// their planes or are plain FACEs on the planes of their POLY_LOOPs.
+#[test]
+fn a_faceted_cube_has_the_volume_of_its_edges() {
+    let points = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+    for planes in [true, false] {
+        let s = one_solid(&faceted(&points, &cycles, planes, 1e-7));
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "planes {planes}");
+        faces_away(&s.brep, 0, |_| [5.0; 3]);
+        let (volume, check) = volume_and_check(&s);
+        assert!((volume - 1000.0).abs() < 1e-6 && check.is_valid(), "planes {planes}: {volume} {check}");
+    }
+}
+
+/// #13795: a side of a POLY_LOOP shorter than the tolerance the file states is an edge of the
+/// solid, as a short EDGE_CURVE is, and the solid is read at the tolerance that side sets. STEP
+/// Tools' `clip` and `socks` hold sides of 0.055 and 0.0056 mm in files stating 0.1 mm: every
+/// face with one was refused, and each closed solid came in as an open surface.
+///
+/// A 10 mm cube whose top steps up by `step` along y = 5 has 1000 + 50 `step` mm³.
+#[test]
+fn a_faceted_brep_keeps_the_sides_shorter_than_its_files_tolerance() {
+    let cycles: [&[usize]; 8] =
+        [&[0, 3, 2, 1], &[4, 5, 6, 7], &[7, 6, 9, 8], &[8, 9, 10, 11], &[0, 1, 5, 4], &[2, 3, 11, 10], &[1, 2, 10, 9, 6, 5], &[0, 4, 7, 8, 11, 3]];
+    for step in [0.05, 0.002, 0.0002] {
+        let h = 10.0 + step;
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 5.0, 10.0],
+            [0.0, 5.0, 10.0],
+            [0.0, 5.0, h],
+            [10.0, 5.0, h],
+            [10.0, 10.0, h],
+            [0.0, 10.0, h],
+        ];
+        for planes in [true, false] {
+            let s = one_solid(&faceted(&points, &cycles, planes, 0.1));
+            assert_eq!(counts(&s.brep), [2, 1, 8, 18, 12], "step {step}, planes {planes}: {:?}", s.notes);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - (1000.0 + 50.0 * step)).abs() < 1e-6 && check.is_valid(), "step {step}, planes {planes}: {volume} {check}");
+        }
+    }
+}
+
+/// #13795: a facet all of whose sides are shorter than the tolerance the file states is a face of
+/// the solid too. A 10 mm cube less the corner at (10, 10, 10), cut `cut` along each edge, has
+/// 1000 - `cut`³ / 6 mm³.
+#[test]
+fn a_faceted_brep_keeps_a_facet_smaller_than_its_files_tolerance() {
+    let cycles: [&[usize]; 7] = [&[0, 3, 2, 1], &[4, 5, 8, 7, 6], &[0, 1, 5, 4], &[1, 2, 9, 8, 5], &[2, 3, 6, 7, 9], &[3, 0, 4, 6], &[8, 9, 7]];
+    for cut in [0.05, 0.002] {
+        let near = 10.0 - cut;
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [0.0, 10.0, 10.0],
+            [near, 10.0, 10.0],
+            [10.0, near, 10.0],
+            [10.0, 10.0, near],
+        ];
+        for planes in [true, false] {
+            let s = one_solid(&faceted(&points, &cycles, planes, 0.1));
+            assert_eq!(counts(&s.brep), [2, 1, 7, 15, 10], "cut {cut}, planes {planes}: {:?}", s.notes);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - (1000.0 - cut * cut * cut / 6.0)).abs() < 1e-6 && check.is_valid(), "cut {cut}, planes {planes}: {volume} {check}");
+        }
+    }
+}
+
 /// A 20 × 20 × 5 plate with a hole of radius 3 through it; with `marked`, its square bounds are
 /// FACE_OUTER_BOUNDs, otherwise every bound is a FACE_BOUND and the hole is listed first.
 fn plate(marked: bool) -> p21::Exchange {
