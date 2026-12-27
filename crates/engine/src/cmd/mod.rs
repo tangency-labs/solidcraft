@@ -60,6 +60,7 @@ pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
+mod annotation_sketch;
 mod annotation_zone;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
@@ -70,6 +71,7 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
+mod check_body;
 pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
@@ -79,6 +81,7 @@ mod compare_picture;
 mod compare_picture_tests;
 mod component;
 pub(crate) use clipboard_foreign::length_with_unit;
+pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -281,6 +284,7 @@ pub use joints::automatic_joint_name;
 pub use joints::automatic_joint_suffix;
 pub use joints::drive_preview;
 pub use joints::joint_name_for_kind;
+pub use joints::kept_by_expressions;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
@@ -386,6 +390,7 @@ pub mod motion_warm;
 mod named_selection;
 mod net_edits;
 mod notes;
+pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
@@ -411,9 +416,9 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
-pub(crate) use clipboard::CopiedProfile;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
+pub(crate) use clipboard::{CopiedProfile, MadeIn};
 pub(crate) use component::base_transform;
 pub(crate) use component::matrix::rigid as rigid_matrix;
 pub(crate) use component::matrix::tolerance as matrix_tolerance;
@@ -846,6 +851,10 @@ impl CommandSpec {
         {
             return Ok(());
         }
+        // Look At on a plane of the section, named in the call, needs nothing selected.
+        if self.id == "view.normal_to" && p.get("section").is_some_and(|v| !v.is_null()) {
+            return mode::gate(s, self);
+        }
         self.allowed(s)
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
@@ -1061,6 +1070,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
+    v.extend(check_body::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
