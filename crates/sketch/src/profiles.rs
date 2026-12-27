@@ -682,6 +682,8 @@ fn restore_exact(
     let mut runs: Vec<Run> = Vec::new();
     // The node each run ends at.
     let mut ends_at: Vec<Option<usize>> = Vec::new();
+    // The parameters of the chords each run starts and ends on.
+    let mut chords_at: Vec<[(f64, f64); 2]> = Vec::new();
     let mut i = 0;
     while i < n {
         let k0 = key(r + i);
@@ -693,8 +695,8 @@ fn restore_exact(
         let plain: Vec<Seg2> = run.iter().filter_map(|x| segs.get(*x).copied()).collect();
         ends_at.push(run.last().and_then(|x| nodes.get(*x)).map(|e| e.1));
         let full = k0.and_then(directed);
-        // The chords the run starts and ends on.
-        let chords_at = (chord(r + i).unwrap_or((0.0, 1.0)), chord(r + j - 1).unwrap_or((0.0, 1.0)));
+        let on = [r + i, r + j - 1].map(|x| chord(x).unwrap_or((0.0, 1.0)));
+        chords_at.push(on);
         // A run over every piece in order is the whole segment only from end to end: one that
         // starts or stops at a crossing inside its first or last piece (a split piece keeps its
         // tag) has as many pieces but is a part of it (#17462).
@@ -711,15 +713,15 @@ fn restore_exact(
             _ => false,
         };
         runs.push(match full {
-            Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), chords_at },
+            Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false) },
             Some(seg) => {
                 let (a, b) = (plain.first().map(Seg2::start).unwrap_or_default(), plain.last().map(Seg2::end).unwrap_or_default());
-                let (t0, t1) = (place_on(&seg, a, chords_at.0), place_on(&seg, b, chords_at.1));
+                let (t0, t1) = (place_on(&seg, a, on[0]), place_on(&seg, b, on[1]));
                 // Ends that are the segment's own ends need no search.
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false), chords_at } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
             }
             None => Run::Plain(plain),
         });
@@ -767,11 +769,11 @@ fn restore_exact(
             // The chords' crossing isn't the curves': only the piece holding it stays a chord.
             _ => {
                 without.push(a);
-                if let Some(x) = runs.get_mut(a) {
-                    x.give_up_end();
+                if let (Some(x), Some(on)) = (runs.get_mut(a), chords_at.get(a)) {
+                    x.give_up_end(on[1]);
                 }
-                if let Some(x) = runs.get_mut(b) {
-                    x.give_up_start();
+                if let (Some(x), Some(on)) = (runs.get_mut(b), chords_at.get(b)) {
+                    x.give_up_start(on[0]);
                 }
             }
         }
@@ -839,8 +841,7 @@ enum Cut {
 enum Run {
     Plain(Vec<Seg2>),
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
-    /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up;
-    /// `chords_at` are the parameters of the chords those two lie on.
+    /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up.
     Exact {
         seg: Seg2,
         t0: f64,
@@ -848,7 +849,6 @@ enum Run {
         fixed: (bool, bool),
         plain: Vec<Seg2>,
         chords: (bool, bool),
-        chords_at: ((f64, f64), (f64, f64)),
     },
 }
 
@@ -922,12 +922,13 @@ impl Run {
         }
     }
     /// No exact crossing at the end: the exact curve stops at the last piece's start, a chord after.
-    fn give_up_end(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords, chords_at } = self
+    /// That piece lies on the chord between the parameters `on`.
+    fn give_up_end(&mut self, on: (f64, f64)) {
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
             && !fixed.1
         {
             let t = match plain.as_slice() {
-                [_, .., last] => place_on(seg, last.start(), chords_at.1),
+                [_, .., last] => place_on(seg, last.start(), on),
                 _ => *t0,
             };
             if t - *t0 > 1e-9 {
@@ -938,12 +939,13 @@ impl Run {
         }
     }
     /// No exact crossing at the start: a chord, then the exact curve from the first piece's end.
-    fn give_up_start(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords, chords_at } = self
+    /// That piece lies on the chord between the parameters `on`.
+    fn give_up_start(&mut self, on: (f64, f64)) {
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
             && !fixed.0
         {
             let t = match plain.as_slice() {
-                [first, .., _] => place_on(seg, first.end(), chords_at.0),
+                [first, .., _] => place_on(seg, first.end(), on),
                 _ => *t1,
             };
             if *t1 - t > 1e-9 {
