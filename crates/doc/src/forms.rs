@@ -117,6 +117,8 @@ impl FormResult {
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionReport {
     pub sampled_deviation_mm: f64,
+    /// The tolerance of the fit used: the one asked for, or that of the second fit ([`convert`]).
+    pub tolerance_mm: f64,
     pub subdivision_level: usize,
     pub patches: usize,
     pub patch_roots: Vec<usize>,
@@ -238,14 +240,19 @@ pub fn validate_frozen_controls(definition: &Definition) -> Result<()> {
     }
     Ok(())
 }
+/// The Form's CAD body, fitted within `tolerance`. Where the body check refuses that fit, the Form
+/// is fitted once more at a fifth of the tolerance, and that body is used if it passes.
 pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport)> {
-    convert_with(definition, tolerance, StarFit::Independent)
-}
-/// [`convert`], with the roots at smooth star points fitted as `stars` says. Only an offset of the
-/// finished Form asks for another fit than [`convert`]'s (#24961).
-pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
-    let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
+    let (body, report, _) = convert_source(definition, tolerance)?;
     Ok((body, report))
+}
+/// The Form fitted once, at `tolerance`, with the roots at smooth star points fitted as `stars`
+/// says, and whether the check at the feature's end will refuse it. Only an offset of the finished
+/// Form asks for another fit than [`convert`]'s (#24961).
+pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport, bool)> {
+    let mut refused = false;
+    let (body, report, _) = convert_once(definition, tolerance, false, stars, &mut refused)?;
+    Ok((body, report, refused))
 }
 /// Exact skin and logical guide routes from the very same source fit.
 pub fn convert_with_guides(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides)> {
@@ -259,14 +266,14 @@ pub fn convert_with_selection(
     definition: &Definition,
     tolerance: f64,
 ) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides, SelectionFrames)> {
-    let (body, report, source) = convert_source_with_preview(definition, tolerance, true, StarFit::Independent)?;
+    let (body, report, source) = convert_source_with_preview(definition, tolerance, true)?;
     let mut frames = SelectionFrames::from_faces(definition, &source);
     let guides = selection_guides::from_source(definition, source);
     frames.add_guides(definition, &guides);
     Ok((body, report, guides, frames))
 }
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
-    convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
+    convert_source_with_preview(definition, tolerance, false)
 }
 /// Every edge of the Form's faces (its refined layout's, when it has one) is shared by two.
 fn cage_closed(definition: &Definition) -> Result<bool> {
@@ -291,12 +298,66 @@ pub fn check_result(definition: &Definition) -> Result<()> {
     Ok(())
 }
 
+/// [`convert`]'s two fits.
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
     compact_preview: bool,
-    stars: StarFit,
 ) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
+    let mut refused = false;
+    let first = convert_once(definition, tolerance, compact_preview, StarFit::Independent, &mut refused);
+    refused |= first.as_ref().is_err_and(check_refused);
+    if !refused || stopped() {
+        return first;
+    }
+    let mut refused_again = false;
+    match convert_once(definition, tolerance / 5.0, compact_preview, StarFit::Independent, &mut refused_again) {
+        Ok(finer) if !refused_again => Ok(finer),
+        Err(error) if stopped() => Err(error),
+        // The user reads why the fit at the tolerance asked for was refused.
+        _ => first,
+    }
+}
+
+/// Whether the work on this thread was asked to stop: no second fit starts then.
+pub(crate) fn stopped() -> bool {
+    crate::kernel::stop_token().is_some_and(|token| token.is_cancelled()) || crate::kernel::watch::cancelled() || crate::progress::cancelled()
+}
+
+/// Whether `error` is the check of a fitted sheet or of the body refusing it. A finer fit can cure
+/// that, and nothing else [`convert_once`] fails with: a definition, the fit's own budget, a stop.
+pub(crate) fn check_refused(error: &DocError) -> bool {
+    let words = error.to_string();
+    ["SMLib's check refuses the result", "failed native validation", "failed native validity", "Forms CAD solid failed validation"]
+        .iter()
+        .any(|refusal| words.contains(refusal))
+}
+
+/// `sheets` sewn into one body. An evaluation leaves a refusal of the stitch's check to the end of
+/// the feature, so it is asked for here and told in `refused`.
+fn sew(sheets: &[crate::kernel::Body], refused: &mut bool) -> Result<crate::kernel::Body> {
+    let sheets: Vec<_> = sheets.iter().collect();
+    let body = crate::kernel::stitch(&sheets, 1e-7)?;
+    let check = crate::kernel::check_kept(&body);
+    if crate::kernel::kept_check_intact(&body) {
+        return Ok(body);
+    }
+    *refused |= check.is_err_and(|error| check_refused(&error.into()));
+    // The check took what the stitch left for the feature's own check: sewn again, the body has it.
+    Ok(crate::kernel::stitch(&sheets, 1e-7)?)
+}
+
+/// One fit of the Form at `tolerance`, sewn. `refused` is set where the body is made but the check
+/// at the feature's end will refuse it ([`sew`]).
+fn convert_once(
+    definition: &Definition,
+    tolerance: f64,
+    compact_preview: bool,
+    stars: StarFit,
+    refused: &mut bool,
+) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
+    #[cfg(test)]
+    tests::fit_started();
     validate_definition(definition)?;
     #[cfg(test)]
     let timing = std::time::Instant::now();
@@ -313,7 +374,7 @@ fn convert_source_with_preview(
     }
     let site =
         definition.hierarchy.as_ref().map(|h| h.validated_boundary_collapse()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?.flatten();
-    let collapsed = site.map(|site| collapse::stitch(&mut source, site)).transpose()?;
+    let collapsed = site.map(|site| collapse::stitch(&mut source, site, refused)).transpose()?;
     let FittedSource { fit, sheets, trimmed_roots, quad_caps } = &source;
     #[cfg(test)]
     solidcraft_geom::note!("Forms fit ({} patches): {:?}", fit.patches.len(), timing.elapsed());
@@ -333,7 +394,7 @@ fn convert_source_with_preview(
     let (mut body, patch_roots, sampled_deviation) = match prepared {
         Some(preview) => preview,
         None => {
-            let body = crate::kernel::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7)?;
+            let body = sew(sheets, refused)?;
             let owners = stitched_roots(&body, sheets, &sheet_roots)?;
             (body, owners, fit.sampled_deviation)
         }
@@ -374,6 +435,7 @@ fn convert_source_with_preview(
         body,
         ConversionReport {
             sampled_deviation_mm: sampled_deviation,
+            tolerance_mm: tolerance,
             subdivision_level: fit.subdivision_level,
             patches: patch_roots.len(),
             root_surfaces: fit.patches.len() + quad_caps.len(),
@@ -2968,6 +3030,205 @@ mod tests {
         let (definition, warnings, _) = opened(&saved(&short));
         assert_eq!((definition.symmetry.as_ref(), warnings), (Some(&short), Vec::new()));
         assert!(convert(&definition, 0.05).unwrap_err().to_string().contains("invalid saved symmetry"));
+    }
+    thread_local! {
+        /// Fits [`convert_once`] made on this thread, and who cancels as the second one starts.
+        static FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static CANCEL_SECOND: std::cell::RefCell<Option<std::sync::Arc<crate::progress::Progress>>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn fit_started() {
+        FITS.with(|fits| fits.set(fits.get() + 1));
+        if FITS.get() == 2 {
+            CANCEL_SECOND.with_borrow(|progress| progress.iter().for_each(|progress| progress.cancel()));
+        }
+    }
+    /// `f`'s result and the fits it made on this thread.
+    fn fits<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        FITS.set(0);
+        let result = f();
+        (result, FITS.get())
+    }
+    /// A flat sheet of `segments` faces with its points at `positions`, thickened with sharp rims.
+    fn thick_sheet(segments: [usize; 3], positions: &[[f64; 3]], creased: &[usize], thickness: f64) -> Definition {
+        let parameters = Parameters { kind: "face".into(), dimensions: [100.0, 100.0, 1.0], segments, ..Default::default() };
+        let mut cage = parameters.build().unwrap();
+        assert_eq!(cage.points.len(), positions.len());
+        cage.points = positions.iter().map(|&[x, y, z]| solidcraft_kernel::api::Vec3::new(x, y, z)).collect();
+        cage.vertex_creases = creased.iter().map(|&vertex| solidcraft_feature_forms::VertexCrease { vertex, sharpness: 7.2307 }).collect();
+        plain_form(parameters, cage.thicken(thickness, true).unwrap())
+    }
+    /// A wavy sheet of 380 x 470 mm, thickened by 8 mm (#40710). Fitted at 0.05 mm, a curve at its
+    /// rounded rim corner has a cusp and SMLib's check refuses the body; at a fifth it passes.
+    fn wavy_sheet() -> Definition {
+        let positions = [
+            [-191.2064, -231.224, -41.916],
+            [-58.8096, -237.8992, 40.6448],
+            [-65.3144, -119.1216, -18.8184],
+            [-189.308, -113.7368, 19.4072],
+            [59.788, -239.0744, 16.4416],
+            [66.572, -121.1, -7.6128],
+            [192.4544, -234.7472, -50.9496],
+            [186.6984, -120.2536, 23.5896],
+            [-66.7536, 4.2584, -53.808],
+            [-192.1608, 1.9424, 55.4904],
+            [62.3752, 2.8048, -21.7664],
+            [189.2096, 0.2136, 67.4504],
+            [-67.316, 114.1432, -18.8184],
+            [-191.2368, 120.3592, 19.4072],
+            [60.9328, 118.4176, -7.6128],
+            [192.316, 121.2552, 23.5896],
+            [-64.5472, 233.0088, 40.6448],
+            [-190.6616, 238.5912, -41.916],
+            [68.0512, 239.3416, 16.4416],
+            [192.8832, 238.9408, -50.9496],
+        ];
+        thick_sheet([3, 4, 1], &positions, &[], 8.0)
+    }
+
+    fn form_feature(definition: &Definition, operation: crate::Operation) -> crate::FeatureKind {
+        crate::FeatureKind::Form { definition: Box::new(definition.clone()), tolerance: "0.05 mm".into(), operation, targets: Vec::new() }
+    }
+
+    /// Every way to the body takes the second fit, and says its tolerance and deviation: the live
+    /// preview as an edit does, and a saved Form, where the evaluation leaves the check of the
+    /// first fit to the end of the feature.
+    #[test]
+    fn a_form_the_check_refuses_is_fitted_once_more_at_a_fifth_of_the_tolerance() {
+        let definition = wavy_sheet();
+        let ((body, report, ..), made) = fits(|| convert_with_selection(&definition, 0.05).unwrap());
+        assert_eq!((made, report.tolerance_mm, report.solid), (2, 0.01, true));
+        assert!(report.sampled_deviation_mm <= 0.01, "{report:?}");
+        // 380 x 470 x 8 mm is 1.43e6 mm³ flat; the waves add a few percent.
+        let volume = crate::kernel::measure_mass(&body).unwrap().volume;
+        assert!((1.43e6..1.5e6).contains(&volume), "{volume}");
+
+        let mut document = crate::Document::new("Wavy");
+        document.add_feature(form_feature(&definition, crate::Operation::NewBody), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&crate::Document::from_json(&document.to_json()).unwrap());
+        assert_eq!(model.results[0].error, None);
+        assert!(model.state().bodies[0].body.same_content(&body));
+    }
+
+    /// A box joined with another, and the sheet joined with that other one, which is part of the
+    /// box now.
+    fn sheet_joined_to_a_post(x: f64) -> crate::Document {
+        let mut document = crate::Document::new("Post");
+        for z in [0.0, 150.0] {
+            let parameters = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 200.0], segments: [1; 3], ..Default::default() };
+            let mut cage = parameters.build().unwrap();
+            cage.points.iter_mut().for_each(|point| *point = solidcraft_kernel::api::Vec3::new(point.x + x, point.y, point.z + z));
+            document.add_feature(form_feature(&plain_form(parameters, cage), crate::Operation::NewBody), None).unwrap();
+        }
+        let combine = crate::FeatureKind::Combine {
+            target: "Body1".into(),
+            tools: vec!["Body2".into()],
+            tool_features: Vec::new(),
+            operation: crate::Operation::Join,
+            keep_tools: false,
+            offset: None,
+            offset_edges: Default::default(),
+            offset_faces: Vec::new(),
+            offset_radius: None,
+            placement: Vec::new(),
+        };
+        document.add_feature(combine, None).unwrap();
+        let mut sheet = form_feature(&wavy_sheet(), crate::Operation::Join);
+        if let crate::FeatureKind::Form { targets, .. } = &mut sheet {
+            *targets = vec!["Body2".into()];
+        }
+        document.add_feature(sheet, None).unwrap();
+        document
+    }
+
+    /// The box is a post through the sheet: the check takes the two joined with the sheet's first
+    /// fit, whose cusp the sheet brings along, and that body stays as it was. Clear of the sheet,
+    /// the sheet stays a body of its own, which the check refuses: it is fitted once more. What
+    /// the first try noted is not said twice.
+    #[test]
+    fn a_combined_form_is_fitted_again_only_where_its_result_is_refused() {
+        // Two fits are the boxes'. A second fit of the sheet comes after a first one made again.
+        for (x, bodies, sheet_fits) in [(0.0, 1, 1), (1000.0, 2, 3)] {
+            let document = sheet_joined_to_a_post(x);
+            let mut model = crate::Model::new();
+            let ((), made) = fits(|| model.evaluate(&document));
+            assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results[3].error);
+            assert_eq!((model.state().bodies.len(), made), (bodies, 2 + sheet_fits), "box at {x}");
+            let note = model.results[3].warning.clone().unwrap_or_default();
+            assert_eq!(note.matches("`Body2` is part of `Body1` now").count(), 1, "box at {x}: {note}");
+        }
+    }
+
+    /// Cancel, given while the sheet's first fit is checked with the box, starts no other fit.
+    #[test]
+    fn cancel_during_the_check_of_a_combined_form_starts_no_second_fit() {
+        struct AtTheCheck;
+        impl crate::kernel::watch::Watch for AtTheCheck {
+            fn cancelled(&self) -> bool {
+                let mut checks = 0;
+                crate::eval::cost_tests::count(|counts| checks = counts.kept_checks);
+                FITS.get() == 3 && checks > 0
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let document = sheet_joined_to_a_post(1000.0);
+        let ((), made) = fits(|| {
+            crate::eval::cost_tests::counted(|| {
+                crate::kernel::watch::scoped(Some(std::sync::Arc::new(AtTheCheck)), || crate::Model::new().evaluate(&document));
+            });
+        });
+        assert_eq!(made, 3);
+    }
+
+    /// A sheet of 283 x 48 mm: the check refuses its fit at 0.01 mm, and at 0.002 mm there is none
+    /// within the refinement budget, which would have the user type a larger tolerance.
+    #[test]
+    fn a_form_refused_twice_says_why_the_first_fit_was() {
+        let positions = [
+            [-144.7892, -23.7532, 0.0535],
+            [2.4076, -24.0056, 0.1934],
+            [-0.2072, 0.0522, -0.5908],
+            [-139.8014, -0.0223, -0.1633],
+            [142.5997, -23.6902, -0.415],
+            [140.59, 0.0719, 1.2675],
+            [1.5057, 23.518, 0.2289],
+            [-142.6379, 23.8489, 0.0633],
+            [139.8927, 24.3004, -0.491],
+        ];
+        let definition = thick_sheet([2, 2, 1], &positions, &[6, 1], -3.0308);
+        let first = convert_with(&definition, 0.01, StarFit::Independent).unwrap_err().to_string();
+        assert!(first.contains("failed native validation"), "{first}");
+        let (error, made) = fits(|| convert(&definition, 0.01).unwrap_err().to_string());
+        assert_eq!((error, made), (first, 2));
+    }
+
+    #[test]
+    fn a_form_a_finer_fit_cannot_cure_is_fitted_once() {
+        let sphere = Parameters { kind: "sphere".into(), dimensions: [50.0; 3], ..Default::default() };
+        let over_budget = plain_form(sphere.clone(), sphere.build().unwrap());
+        let mut no_cage = over_budget.clone();
+        no_cage.cage.faces[0][0] = usize::MAX;
+        for (definition, tolerance, why) in [(&over_budget, 0.001, "CAD fit validation budget"), (&no_cage, 0.05, "invalid vertex")] {
+            let (error, made) = fits(|| convert(definition, tolerance).unwrap_err().to_string());
+            assert!(made == 1 && error.contains(why), "{made}: {error}");
+        }
+        let (_, made) = fits(|| convert(&over_budget, 0.05).unwrap());
+        assert_eq!(made, 1);
+    }
+
+    /// Cancel, given as the second fit starts, ends it: without it that fit gives a body. The error
+    /// is what the stopped fit ended with, not the refusal before it. Given at the start, there is
+    /// no second fit.
+    #[test]
+    fn cancel_stops_the_second_fit_of_a_form() {
+        let definition = wavy_sheet();
+        let progress = std::sync::Arc::new(crate::progress::Progress::default());
+        CANCEL_SECOND.set(Some(progress.clone()));
+        let (error, made) = fits(|| crate::progress::watch(progress.clone(), || convert(&definition, 0.05)).unwrap_err());
+        CANCEL_SECOND.set(None);
+        assert!(made == 2 && !check_refused(&error), "{made}: {error}");
+        let (error, made) = fits(|| crate::progress::watch(progress, || convert(&definition, 0.05)).unwrap_err());
+        assert!(made == 1 && !check_refused(&error), "{made}: {error}");
     }
     #[test]
     fn sharp_thickened_sheet_is_a_valid_cad_solid_of_the_requested_height() {

@@ -2403,8 +2403,15 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     };
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
-        if let Some(healed) = heal_from_extensions(body, &removed, &supports, Closing::OneLoop)? {
-            return Ok(Some(healed));
+        match heal_from_extensions(body, &removed, &supports, Closing::OneLoop) {
+            Ok(Some(healed)) => return Ok(Some(healed)),
+            // A whole inside corner picked, its rounds and their ball (#41735): only flat faces
+            // are left round the gap, and the planes close it at their one sharp corner.
+            Err(KernelError::Failed(why)) if removed == *del && !stopped() && neighbours.iter().all(plane) => {
+                log::debug!("delete_faces: extending the walls of a rounded corner failed: {why}");
+            }
+            Err(e) => return Err(e),
+            Ok(None) => {}
         }
     }
     if neighbours.len() == 2 && neighbours.iter().any(|f| matches!(surf_of(rec, *f), Some(Surf::Sphere { .. }))) && neighbours.iter().any(plane) {
@@ -3740,6 +3747,83 @@ mod tests {
         // The corner gains an octant of three intersecting cylinders less the ball octant.
         let gained = radius.det_powi(3) * (2.0 - 2.0_f64.sqrt() - std::f64::consts::PI / 6.0);
         assert!((healed.volume_at(1e-8).unwrap() - input.volume_at(1e-8).unwrap() - gained).abs() < 1e-4);
+    }
+
+    /// Rounds the edges at `corner` of `part` by `radius` and deletes what the fillet made there, the
+    /// three rounds and the face between them: the part as it was.
+    fn a_rounded_corner_comes_off(part: &crate::Body, corner: &[Vec3; 3], radius: f64, what: &str) {
+        use crate::history::FaceOrigin;
+        let rounded = fillet(part, corner, radius).unwrap();
+        let history = rounded.history().unwrap();
+        let copied = |f: usize| history.faces[f].origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. }));
+        let made: Vec<usize> = (0..rounded.face_count()).filter(|&f| !copied(f)).collect();
+        assert_eq!(made.len(), 4, "{what}: three rounds and the face between them");
+        let sharp = delete_faces(&rounded, &made).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(sharp.face_count(), part.face_count(), "{what}");
+        let (got, want) = (sharp.volume_at(1e-8).unwrap(), part.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+    }
+
+    /// The three rounds of one inside corner with the ball between them (#41735): only flat faces
+    /// are left round the gap. In a tray open on two sides, a pocket closed all round, and a pocket
+    /// whose walls meet at 45 degrees. The volumes before the rounds are worked out by hand.
+    #[test]
+    fn the_rounds_of_one_inside_corner_come_off_with_their_ball() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 60.0, 40.0)).unwrap();
+        let cut = |x: f64, slant: f64| {
+            let ring = [Vec2::new(4.0, 4.0), Vec2::new(x, 4.0), Vec2::new(x + slant, x), Vec2::new(4.0 + slant, x)];
+            let region = Region2 { outer: Loop2::polygon(&ring), holes: Vec::new() };
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY };
+            let tool = crate::extrude(&plane, &[region], 0.0, 40.0).unwrap().remove(0);
+            boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap()
+        };
+        let floor = Vec3::new(4.0, 4.0, 4.0);
+        let square = [floor + Vec3::Z * 16.0, floor + Vec3::X * 20.0, floor + Vec3::Y * 20.0];
+        // up the 45 degree wall, 28 mm along each way
+        let slanted = [floor + Vec3::Z * 16.0, floor + Vec3::X * 14.0, floor + Vec3::new(14.0, 14.0, 0.0)];
+        let cases = [
+            ("a tray", cut(64.0, 0.0), square, 144_000.0 - 56.0 * 56.0 * 36.0),
+            ("a pocket", cut(54.0, 0.0), square, 144_000.0 - 50.0 * 50.0 * 36.0),
+            ("a slanted pocket", cut(32.0, 28.0), slanted, 144_000.0 - 28.0 * 28.0 * 36.0),
+        ];
+        for (what, part, corner, by_hand) in cases {
+            assert!((part.volume_at(1e-8).unwrap() - by_hand).abs() < 1e-6 * by_hand, "{what}");
+            for radius in [1.0, 3.0] {
+                a_rounded_corner_comes_off(&part, &corner, radius, &format!("{what}, {radius} mm"));
+            }
+        }
+    }
+
+    /// The same between two walls that cross on a plate with an arched top (#41744): the upright
+    /// sharp edge ends where it crosses the arch, and the arch's own edge at the plate's side runs on
+    /// round its circle to the sharp corner there.
+    #[test]
+    fn the_rounds_of_a_corner_on_an_arched_top_come_off() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        // the arch through (0, 4), (45, 4 + rise) and (90, 4)
+        let rise = 5.128_247_301_f64;
+        let radius = (45.0 * 45.0 + rise * rise) / (2.0 * rise);
+        let centre = Vec2::new(45.0, 4.0 + rise - radius);
+        let start = (4.0 - centre.y).det_atan2(45.0);
+        let outline = vec![
+            Seg2::Line { a: Vec2::new(0.0, 4.0), b: Vec2::ZERO },
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(90.0, 0.0) },
+            Seg2::Line { a: Vec2::new(90.0, 0.0), b: Vec2::new(90.0, 4.0) },
+            Seg2::Arc { center: centre, radius, start, sweep: std::f64::consts::PI - 2.0 * start },
+        ];
+        let plane = Plane { origin: Vec3::new(0.0, 90.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2 { segs: outline }, holes: Vec::new() };
+        let mut part = crate::extrude(&plane, &[region], 0.0, 90.0).unwrap().remove(0);
+        for (from, to) in [([0.0, 43.0], [90.0, 47.0]), ([43.0, 0.0], [47.0, 90.0])] {
+            let wall = box_solid(Vec3::new(from[0], from[1], 1.0), Vec3::new(to[0], to[1], 30.0)).unwrap();
+            part = boolean(&part, &wall, BoolOp::Union).unwrap().unwrap();
+        }
+        let top = |x: f64| centre.y + (radius * radius - (x - 45.0) * (x - 45.0)).sqrt();
+        let corner = [Vec3::new(43.0, 43.0, 20.0), Vec3::new(20.0, 43.0, top(20.0)), Vec3::new(43.0, 20.0, top(43.0))];
+        for size in [1.0, 3.0, 8.0] {
+            a_rounded_corner_comes_off(&part, &corner, size, &format!("{size} mm"));
+        }
     }
 
     #[test]

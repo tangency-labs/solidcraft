@@ -45,6 +45,7 @@ pub mod fillet_standard_solver;
 pub mod fillet_tangent_rollover;
 pub mod find_rounds;
 pub mod fit_search;
+pub mod flared_mouths;
 pub use solidcore_kernel::blend::foot_blend;
 pub mod foot_touching_rim;
 pub use solidcore_kernel::blend::hcr;
