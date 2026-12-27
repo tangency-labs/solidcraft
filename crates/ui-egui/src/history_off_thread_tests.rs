@@ -4093,7 +4093,7 @@ fn paste_new_computes_off_the_window_thread_and_then_selects_the_copies() {
     assert_eq!(component_names(&h).len(), before.len() + 2, "{:?}", status(&h));
     assert_eq!(h.app.session.doc.features.len(), 2 * features, "both histories came along");
     assert_eq!(h.app.session.undo.len(), undo + 2, "a step for each copy");
-    assert_eq!(status(&h), Some(("Pasted a new copy of Left, Right".into(), false)));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
     let picked: Vec<String> = h
         .app
         .session
