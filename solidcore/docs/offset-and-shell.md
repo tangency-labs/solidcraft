@@ -1356,6 +1356,16 @@ refusal can build the shell without them
 (`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
 without the rules therefore keeps its result. No other operation takes them.
 
+**The try over meeting branches** (`session::stepping_over_meetings`). The insides of two
+neighbouring walls of a loft can cross in two curves that meet. The march along one of them takes
+that point for a step onto the other and comes to it in ever smaller steps (`ssi.md`, the tangent
+curve tracer); with the step standing instead, some shells build that were refused, and others are
+refused that built. So a shell is made as above first. Only where all of that is refused, and a
+march turned aside at such a point, is it made once more by the usual rules with the marches going
+on there. Where that is refused too, the first refusal is the answer. The thinner walls that
+SolidCraft tries for its message are not made again so, and its fast run leaves this try to the
+certified run.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling

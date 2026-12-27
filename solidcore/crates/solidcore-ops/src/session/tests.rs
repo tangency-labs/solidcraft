@@ -1585,6 +1585,47 @@ fn balls_are_not_read_again_where_that_changes_nothing() {
     }
 }
 
+/// solidcraft#41868: that a march turned aside where two branches meet is told, from this thread and
+/// from the ones it works on, whatever else is settled inside, and so is the second try's going on
+/// there. Nothing in that is noted for a third.
+#[test]
+fn a_march_turned_aside_at_a_meeting_is_told_and_the_second_try_steps_over_it() {
+    let meetings = || CONTACTS.with(|c| c.borrow().meetings().clone());
+    let seen = || {
+        settling_node_ends(
+            || map_parallel(vec![(); 4], |()| Ok(meetings().are_stepped_over())).unwrap(),
+            |_| true,
+        )
+    };
+    let own = Meetings::default();
+    let outer = ContactReadings::default().with_meetings(own.clone());
+    with_readings(outer, || {
+        assert_eq!(noting_meetings(seen), (vec![false; 4], false));
+        assert!(!own.turned_aside());
+        let noted = || {
+            settling_node_ends(
+                || {
+                    map_parallel(vec![(); 4], |()| {
+                        meetings().note_turned_aside();
+                        Ok(1)
+                    })
+                    .unwrap()
+                    .len()
+                },
+                |_| true,
+            )
+        };
+        assert_eq!(noting_meetings(noted), (4, true));
+        assert!(own.turned_aside(), "the attempt around it is told too");
+        stepping_over_meetings(|| {
+            assert!(later_try(), "no other later try inside the second");
+            assert_eq!(noting_meetings(seen), (vec![true; 4], false));
+            assert_eq!(noting_meetings(noted), (4, false));
+        });
+        assert!(!meetings().are_stepped_over() && !later_try());
+    });
+}
+
 /// #37299: an operation that is refused with an edge's two crossings of a face kept apart, or whose
 /// answer is disproved, is done once more with one vertex for both, on this thread and on the ones it
 /// works on. The first answer is given where none were kept apart, where it stands and is not

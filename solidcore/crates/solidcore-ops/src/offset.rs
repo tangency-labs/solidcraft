@@ -799,7 +799,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
 /// refused shell of a body with a curved wall at a corner of four faces is made once more by the
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
-/// too, the first refusal is the answer.
+/// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
+/// once more by the usual rules with the marches going on there
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
+/// the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -813,16 +816,23 @@ pub fn shell_with(
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let left = shells_leaving_a_closing_hair();
-    let mut first = by(ShellRules::Usual);
-    let invalid = matches!(
-        first,
-        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
-    );
-    if invalid && shells_leaving_a_closing_hair() != left {
-        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+    let (first, turned_aside) = crate::session::noting_meetings(|| {
+        let left = shells_leaving_a_closing_hair();
+        let mut first = by(ShellRules::Usual);
+        let invalid = matches!(
+            first,
+            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+        );
+        if invalid && shells_leaving_a_closing_hair() != left {
+            first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+        }
+        crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+    });
+    if !turned_aside {
+        return first;
     }
-    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+    crate::session::settling_by(first, over, stands)
 }
 
 std::thread_local! {

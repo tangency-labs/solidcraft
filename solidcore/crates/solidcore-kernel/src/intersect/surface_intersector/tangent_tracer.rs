@@ -998,6 +998,8 @@ impl<'a> TangentTracer<'a> {
     /// `cur` it is seldom found. Two branches that pass each other a hair apart have a point with
     /// parallel normals between them too, and there the surfaces do not meet ([`Self::meets`]).
     ///
+    /// Only a second try of an operation steps over it ([`Self::steps_over`]).
+    ///
     /// The contact is not one of the march's nodes: with those of a loft's walls moved in added to
     /// them, the curves traced from each got its Shell refused, as the small steps did.
     ///
@@ -1018,6 +1020,26 @@ impl<'a> TangentTracer<'a> {
         Ok(len(m.p - cur.p) <= step
             && len(m.p - nxt.p) <= step
             && self.meets(k, &m.x)? != Some(false))
+    }
+
+    /// Whether the march is to go on over the step from `cur` to `nxt`, which its direction says left
+    /// the branch: only where two branches meet on it ([`Self::branches_meet_between`]) and the
+    /// operation is made again to step over such points ([`crate::kernel::Meetings`]). By default the
+    /// step is halved there as at any other, and that is noted, once for the operation: a failure to
+    /// tell whether the branches meet is then no failure of the march.
+    ///
+    /// # Errors
+    ///
+    /// Stepping over: those of [`Self::branches_meet_between`].
+    fn steps_over(&self, k: &Kernel, cur: &TcPt, nxt: &TcPt) -> Result<bool> {
+        let meetings = k.contact_readings().meetings();
+        if meetings.are_stepped_over() {
+            return self.branches_meet_between(k, cur, nxt);
+        }
+        if !meetings.turned_aside() && matches!(self.branches_meet_between(k, cur, nxt), Ok(true)) {
+            meetings.note_turned_aside();
+        }
+        Ok(false)
     }
 
     /// `March`: marches from `p0` in direction `t0`, appending the points (not `p0`)
@@ -1177,9 +1199,9 @@ impl<'a> TangentTracer<'a> {
             }
             // Not the fork's (solidcraft#38652): a crossing curve's direction is known, and a step
             // that left its branch for the one beside it is seen by it. The march goes on by it
-            // only from the first such step: elsewhere its points stay the fork's. Not a step over
-            // a point where two branches meet: the direction turns about there on each of them
-            // (solidcraft#41868).
+            // only from the first such step: elsewhere its points stay the fork's. Where two
+            // branches meet the direction turns about on each of them: a second try of the
+            // operation goes on over such a point (solidcraft#41868).
             let mut heading = tn;
             if let (false, Some(way)) = (self.tangent, crossing_way(&nxt)) {
                 let side = |way: Vec3, t: Vec3| if way.dot(t) < 0.0 { -1.0 } else { 1.0 };
@@ -1187,7 +1209,7 @@ impl<'a> TangentTracer<'a> {
                 let came = crossing_way(&cur).filter(|_| !cur_is_node);
                 if h > h_min
                     && came.is_some_and(|w| side(w, t) * ahead < 0.0)
-                    && !self.branches_meet_between(k, &cur, &nxt)?
+                    && !self.steps_over(k, &cur, &nxt)?
                 {
                     h *= 0.5;
                     beside = true;
@@ -1808,7 +1830,7 @@ fn unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
 mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
-    use crate::kernel::ContactReadings;
+    use crate::kernel::{ContactReadings, Meetings};
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NurbSurface;
@@ -2126,9 +2148,11 @@ mod tests {
     }
 
     /// The points of a crossing march over `[-1, 1]^2` from `x = -0.5` towards positive `x` along the
-    /// branch where `z = x y + lift` meets the plane `z = 0`.
-    fn marched_along_a_saddle(lift: f64) -> Vec<TcPt> {
-        let k = Kernel::default();
+    /// branch where `z = x y + lift` meets the plane `z = 0`, points where two branches meet taken as
+    /// `meetings` says.
+    fn marched_along_a_saddle(lift: f64, meetings: &Meetings) -> Vec<TcPt> {
+        let mut k = Kernel::default();
+        k.set_contact_readings(ContactReadings::default().with_meetings(meetings.clone()));
         let saddle = Surface::from(
             BSplineSurface::create_bilinear_surface(
                 Vec3::new(-1.0, -1.0, 1.0 + lift),
@@ -2162,14 +2186,14 @@ mod tests {
 
     /// solidcraft#41868: `z = x y` meets the plane `z = 0` in the two axes. The direction of the
     /// crossing turns about on each of them where they cross, and the march along one goes over that
-    /// point as over any other: it took it for a step onto the branch beside it, came to it in ever
-    /// smaller steps and left it in as small ones, 47 points for 22. solidcraft#38652: with `z = x y +
-    /// 2e-5` the two branches pass each other 0.013 apart, and a step across is one: the march turns
+    /// point as over any other where it is told to. By default it takes it for a step onto the branch
+    /// beside it, comes to it in ever smaller steps and leaves it in as small ones, 47 points for 22,
+    /// and that is noted for a second try. solidcraft#38652: with `z = x y + 2e-5` the two branches pass each other 0.013 apart, and a step across is one: the march turns
     /// with its own, towards positive `y`. With 5e-8, a twentieth of the tolerance, too: the solve
     /// takes the point between them for a contact, and the surfaces do not meet there.
     #[test]
     fn a_march_goes_over_a_meeting_of_branches_and_not_across_a_neck() {
-        let over = marched_along_a_saddle(0.0);
+        let over = marched_along_a_saddle(0.0, &Meetings::stepped_over());
         let last = over.last().unwrap().p;
         assert!((last.x - 1.0).abs() < 1e-6, "{last:?}");
         assert!(over.iter().all(|p| p.p.y.abs() < 1e-9), "{last:?}");
@@ -2178,11 +2202,21 @@ mod tests {
         assert!(over.len() <= 25, "{} points", over.len());
 
         for lift in [2e-5, 5e-8] {
-            let beside = marched_along_a_saddle(lift);
-            let last = beside.last().unwrap().p;
-            assert!((last.y - 1.0).abs() < 1e-6, "{lift}: {last:?}");
-            assert!(beside.iter().all(|p| p.p.x < 0.0), "{lift}: {last:?}");
+            for meetings in [Meetings::stepped_over(), Meetings::default()] {
+                let beside = marched_along_a_saddle(lift, &meetings);
+                let last = beside.last().unwrap().p;
+                assert!((last.y - 1.0).abs() < 1e-6, "{lift}: {last:?}");
+                assert!(beside.iter().all(|p| p.p.x < 0.0), "{lift}: {last:?}");
+                assert!(!meetings.turned_aside(), "{lift}: no branches meet");
+            }
         }
+
+        let first = Meetings::default();
+        let aside = marched_along_a_saddle(0.0, &first);
+        let last = aside.last().unwrap().p;
+        assert!((last.x - 1.0).abs() < 1e-6, "{last:?}");
+        assert!(aside.len() > 40, "{} points", aside.len());
+        assert!(first.turned_aside());
     }
 
     /// The plane `z = 0` over `[cx - 1, cx + 1] x [cy - 1, cy + 1]`, as a plane.

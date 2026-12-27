@@ -425,7 +425,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
-    let attempt = |t: f64, further: bool| {
+    let as_drawn = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
         let mut first = by(t, ShellRules::Usual);
         let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
@@ -450,6 +450,29 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
         let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
         solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
+    };
+    // Last, where a march along a crossing curve turned aside at a point where two branches meet, the
+    // shell is made once more by the usual rules with the marches going on there (#41868): neither
+    // way builds every loft's shell, so what builds without it keeps its body. Once, and not for the
+    // thinner walls a refusal tries; a fast run leaves it to the certified run, as above.
+    let attempt = |t: f64, further: bool| {
+        if !further {
+            return as_drawn(t, further);
+        }
+        let (first, turned_aside) = solidcore_ops::session::noting_meetings(|| as_drawn(t, further));
+        if !turned_aside || stands(&first) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        let over = || solidcore_ops::session::stepping_over_meetings(|| by(t, ShellRules::Usual));
+        solidcore_ops::session::settling_by(first, over, stands).map_err(|refusal| {
             let (error, failure) = *refusal;
             Box::new((crate::failure::remember(error, code), failure))
         })
