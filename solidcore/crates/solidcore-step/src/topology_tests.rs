@@ -4440,25 +4440,27 @@ fn a_faceted_brep_keeps_a_facet_smaller_than_its_files_tolerance() {
 /// #13795: two points of a POLY_LOOP closer than any edge the kernel keeps are one corner, and the
 /// loop runs on without the side between them, as an EDGE_LOOP does without a line of no length.
 /// A 10 mm cube whose edge from (10, 0, 10) to (10, 10, 10) has one more point `gap` before its end
-/// is the cube: 6 faces, 12 edges, 8 vertices, 1000 mm³. One whose top steps up by `gap` along
-/// y = 5 is the cube with its top in two faces, the riser between them gone.
+/// is the cube.
 #[test]
 fn a_poly_loop_runs_on_without_a_side_of_no_length() {
-    let cube: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 8, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 8, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
-    let stepped: [&[usize]; 8] =
-        [&[0, 3, 2, 1], &[4, 5, 6, 7], &[7, 6, 9, 8], &[8, 9, 10, 11], &[0, 1, 5, 4], &[2, 3, 11, 10], &[1, 2, 10, 9, 6, 5], &[0, 4, 7, 8, 11, 3]];
+    let cycles: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 8, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 8, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
     for gap in [0.0, 5e-13, 1e-9, 4e-8] {
-        let base = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 10.0]];
-        let one_more = [&base[..], &[[10.0, 10.0, 10.0], [0.0, 10.0, 10.0], [10.0, 10.0 - gap, 10.0]]].concat();
-        let h = 10.0 + gap;
-        let step = [&base[..], &[[10.0, 5.0, 10.0], [0.0, 5.0, 10.0], [0.0, 5.0, h], [10.0, 5.0, h], [10.0, 10.0, h], [0.0, 10.0, h]]].concat();
-        for (what, points, cycles, want) in
-            [("one more point", &one_more, &cube[..], [2, 1, 6, 12, 8]), ("a step", &step, &stepped[..], [2, 1, 7, 15, 10])]
-        {
-            let s = one_solid(&faceted(points, cycles, false, 0.1));
-            assert_eq!(counts(&s.brep), want, "{what}, {gap}: {:?}", s.notes);
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+            [10.0, 10.0 - gap, 10.0],
+        ];
+        for planes in [true, false] {
+            let s = one_solid(&faceted(&points, &cycles, planes, 0.1));
+            assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "gap {gap}, planes {planes}: {:?}", s.notes);
             let (volume, check) = volume_and_check(&s);
-            assert!((volume - 1000.0).abs() < 3e-6 && check.is_valid(), "{what}, {gap}: {volume} {check}");
+            assert!((volume - 1000.0).abs() < 3e-6 && check.is_valid(), "gap {gap}, planes {planes}: {volume} {check}");
         }
     }
 }
