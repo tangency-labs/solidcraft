@@ -119,8 +119,19 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveBodies" => {
             let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
+            // A refused list leaves the old selection, which must not be moved in its place.
+            if let Err(e) = app.run("select.set", json!({ "items": items })) {
+                app.set_status(e, true);
+                return true;
+            }
+            // Move/Copy adds the bodies of the components picked in the Browser. A group's menu
+            // moves the group alone, so an earlier pick lets go (#36443). A body's menu keeps it:
+            // a body and a component picked together move together.
+            if p.get("only").and_then(Value::as_bool) == Some(true) {
+                app.tree.picked_components.clear();
+            }
             app.start("solid.move");
+            crate::dialogs_move::start_at_menu_point(app);
         }
         "ui.rename" => {
             let several: Option<Vec<String>> =
@@ -179,7 +190,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let default_name = crate::export_name::default_for_bodies(app, bodies);
             let name = crate::export_name::offered_for_component(app, body, id_of(p, "component"), &default_name);
             // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
-            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
+            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
                 .into_iter()
                 .filter(|f| *f != "3dm" || !cfg!(target_arch = "wasm32"))
                 .collect();
@@ -198,9 +209,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             });
         }
         "ui.groupFeatures" => {
-            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            if !ids.is_empty() {
-                crate::timeline_folders::group(app, &ids, p.get("parent").and_then(ObjectId::from_json), at);
+            let list = |key: &str| p.get(key).and_then(Value::as_array).into_iter().flatten();
+            let ids: Vec<u64> = list("features").filter_map(Value::as_u64).collect();
+            let groups: Vec<ObjectId> = list("groups").filter_map(ObjectId::from_json).collect();
+            if !ids.is_empty() || !groups.is_empty() {
+                crate::timeline_folders::group(app, &ids, &groups, p.get("parent").and_then(ObjectId::from_json), at);
             }
         }
         "ui.repairLink" => {
@@ -294,6 +307,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("canvas.edit", params);
             }
             crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+        }
+        key if key.starts_with("ui.editJointLimits:") => {
+            if let Some(id) = key.strip_prefix("ui.editJointLimits:").and_then(|id| id.parse().ok())
+                && let Some(dialog) = crate::dialogs_assembly::edit_joint_limits(app, id)
+            {
+                app.view_windows.start_tool_panel(app.docs.current_tab());
+                app.tool = None;
+                app.dialog = Some(dialog);
+            }
         }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
@@ -434,6 +456,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         // carry) goes to the status line: nothing else would show why the menu changed nothing.
         "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p.clone()),
         "body.remove_history" => remove_history(app, p.clone()),
+        // Repair Part checks and heals the whole part: off the window thread when it takes a while.
+        crate::refused_part::REPAIR if item.params.is_some() => match p.get("body").and_then(Value::as_str) {
+            Some(body) => crate::refused_part::repair(app, body),
+            None => return false,
+        },
         _ => return false,
     }
     true

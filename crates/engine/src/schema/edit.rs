@@ -145,7 +145,8 @@ pub struct RedoResult {
 /// `edit.checkpoint`: remembers the design, the active sketch and the undo history, to go back
 /// to with `edit.restore_checkpoint`. Ordinary user checkpoints keep the last 16 (oldest dropped
 /// first); `internal: true` takes a temporary internal checkpoint that does not count toward or
-/// evict the 16 user slots.
+/// evict the 16 user slots. `held: true` is for a tool that goes back to it itself: no other
+/// checkpoint pushes it out, and it pushes out none.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckpointParams {
@@ -153,6 +154,12 @@ pub struct CheckpointParams {
     /// user's 16 milestone slots. Default: false.
     #[serde(default)]
     pub internal: Option<bool>,
+    /// True to take the checkpoint a tool itself goes back to while it runs: an internal one that
+    /// takes no place of the others, ordinary or internal, and that none of them pushes out. Drop
+    /// it at the end (`edit.restore_checkpoint` with `forget`): the last 16 held are kept. Default:
+    /// false.
+    #[serde(default)]
+    pub held: Option<bool>,
 }
 
 /// What `edit.checkpoint` and `edit.restore_checkpoint` return.
@@ -160,6 +167,9 @@ pub struct CheckpointParams {
 pub struct CheckpointResult {
     /// The checkpoint's id.
     pub checkpoint: u64,
+    /// `edit.checkpoint` with `held` only: true, as the checkpoint is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<bool>,
     /// `edit.restore_checkpoint` only: true when the design went back to it, false when it was
     /// dropped (`forget`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,7 +644,8 @@ pub struct TimelineDeleteResult {
 /// Show bodies kept as they were saved as this version of SolidCraft rebuilds them. When a design
 /// opens and a body comes out differently from the saved one, the saved one is kept by two features
 /// (`Remove <body>` and `<body> Saved Model`), and edits of earlier features do not show in it. This
-/// deletes the two, as one undo step.
+/// deletes the two, as one undo step. A body a join keeps as one because it was saved so becomes
+/// the separate bodies its pieces are.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineUseRebuiltParams {
@@ -1513,9 +1524,9 @@ impl JsonSchema for CommandParams {
 }
 
 /// Make a new timeline folder holding features, joints and other folders, inside another folder
-/// or at the top level. The features and joints leave any other folder they were in. Each folder
-/// must hold one unbroken run of features, so the features given must be next to each other in
-/// the history. One undo step.
+/// or at the top level. Features that are all in one folder get theirs inside that folder. The
+/// features and joints leave any other folder they were in. Each folder must hold one unbroken
+/// run of features, so the features given must be next to each other in the history. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineGroupParams {
@@ -1534,7 +1545,8 @@ pub struct TimelineGroupParams {
     /// The folder's name. Default: `Folder` and the number of folders there will be.
     #[serde(default)]
     pub name: Option<FolderName>,
-    /// The folder to put the new one in, by id. Default: the top level. `null` is read as absent.
+    /// The folder to put the new one in, by id; `null` is the top level. Default: the innermost
+    /// folder that already holds all of `features` and `groups`, or the top level when none does.
     #[serde(default)]
     pub parent: Option<ParentFolder>,
 }
@@ -1645,6 +1657,9 @@ pub struct TimelineGroupRenamed {
 
 /// Move features, joints and folders into a timeline folder, or to the top level. They leave the
 /// folders they were in, and each folder must still hold one unbroken run of features. Features
+/// that are not next to the folder they go into move to its end, or to its start when they stand
+/// before it or the end would break a feature; they are then active or rolled back as the features
+/// there. Refused when a feature that worked would fail in both places. Features
 /// moved to the top level from the middle of a folder go right after that folder; refused when a
 /// feature that worked would fail there, or when an active one would end up behind the history
 /// marker. Give at least one of `features`, `joints` and `groups`. One undo step.
@@ -1914,6 +1929,11 @@ pub struct TimelineRedefineParams {
     /// Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
+    /// Read every axis, direction, origin and translation in `params` in the world, also one
+    /// with the same numbers as the saved one. Default: false, which keeps a value sent back as
+    /// `timeline.inspect` prints it (in the component's coordinates) as saved.
+    #[serde(default)]
+    pub world: Option<bool>,
 }
 
 /// What `timeline.redefine` returns.
@@ -1927,7 +1947,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
-    /// What the feature's command noticed building it. Absent when there is nothing.
+    /// What the feature's command noticed building it. Also, where a value in `params` reads
+    /// differently in the world and in the component's coordinates: that it was kept as saved, or
+    /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
@@ -1941,6 +1963,10 @@ pub struct TimelineRedefined {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Why the feature fails to build, when the edit was kept with the feature in its failed
+    /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Choose what a click on the model picks while no dialog or tool takes the pick: faces, edges
@@ -2074,7 +2100,7 @@ mod tests {
         assert_keys(input_schema_for::<DialogOkParams>(), &[]);
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
-        assert_keys(input_schema_for::<CheckpointParams>(), &["internal"]);
+        assert_keys(input_schema_for::<CheckpointParams>(), &["held", "internal"]);
         assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
@@ -2097,7 +2123,7 @@ mod tests {
         );
         assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "after", "allow_errors", "before", "feature", "position"]);
         assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "after", "allow_errors", "before", "features", "position"]);
-        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params"]);
+        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params", "world"]);
         assert_keys(input_schema_for::<SelectModeParams>(), &["mode"]);
     }
 
