@@ -16,7 +16,7 @@ fn a_loft_s_shell_refused_by_0_74_0_builds_when_opened_and_keeps_the_saved_loft(
         let got = volume(s);
         assert!(rel(got, want) < 1e-6, "{got} against {want}");
     };
-    let solid = 1730.594_772;
+    let solid = 1730.594772;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-refused-0.74.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
