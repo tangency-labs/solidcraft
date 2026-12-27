@@ -3303,13 +3303,34 @@ pub fn plan_chamfer_cut(
 pub struct SizedChamferCut {
     /// The cut.
     pub run: RunOut,
-    /// Points of the chamfer's face, across it at the edge's middle.
-    pub on_chamfer: [Point3; 3],
+    /// The chamfer's two ends at the edge's middle, and from the middle to the edge's end.
+    across: [Point3; 2],
+    half: Vec3,
     /// The surfaces of the edge's two faces.
     walls: [Implicit; 2],
     /// Whether the executives have offsets for this chamfer
     /// ([`crate::blend::chamfer_section::offsets`]); where not, they build another size.
     pub held: bool,
+}
+
+/// Where along its edge a chamfer's face is read, from the middle: at the middle first, then ever
+/// nearer the edge's ends. The chamfer of an edge that meets this one can reach past the middle of a
+/// short edge and take the face there.
+const ALONG: [f64; 7] = [0.0, -0.5, 0.5, -0.875, 0.875, -0.97, 0.97];
+
+/// Where across it a chamfer's face is read, as parts of the way from one end to the other.
+const ACROSS: [f64; 5] = [0.5, 0.25, 0.75, 0.05, 0.95];
+
+impl SizedChamferCut {
+    /// Points of the chamfer's face, across it at places all along the edge.
+    pub fn on_chamfer(&self) -> impl Iterator<Item = Point3> + '_ {
+        let [p, q] = self.across;
+        ALONG.into_iter().flat_map(move |along| {
+            ACROSS
+                .into_iter()
+                .map(move |part| p + (q - p) * part + self.half * along)
+        })
+    }
 }
 
 /// The plane, cylinder or other analytic surface `f` is on, where its surface is of that kind.
@@ -3527,7 +3548,8 @@ pub fn plan_sized_chamfer_cut(
     };
     let sized = SizedChamferCut {
         run,
-        on_chamfer: [on(0.25), on(0.5), on(0.75)],
+        across: [on(0.0), on(1.0)],
+        half: (end - start) * 0.5,
         walls,
         held: cut.held,
     };
