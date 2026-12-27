@@ -46,8 +46,8 @@ use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
 use super::{
-    blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, Contract, Corners,
-    EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, ChamferCorner, Contract,
+    Corners, EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
 };
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -229,8 +229,16 @@ fn apart(
                 };
                 let at = vertex::edges(b, v, None)?;
                 let picks = at.iter().filter(|x| picked.contains(x)).count();
-                if open != OpenEnds::No && picks == 1 {
-                    continue;
+                if open != OpenEnds::No {
+                    // the bodies intersected are a mitre: where three chamfers meet that is only
+                    // what is asked for with that corner, where more do it never is
+                    let facet = options.chamfer_corner == ChamferCorner::Facet;
+                    if picks > 3 || (picks == 3 && facet) {
+                        return Ok(Ok(None));
+                    }
+                    if picks == 1 {
+                        continue;
+                    }
                 }
                 if mitres && (at.len() != 3 || picks != 2) {
                     return Ok(Ok(None));
