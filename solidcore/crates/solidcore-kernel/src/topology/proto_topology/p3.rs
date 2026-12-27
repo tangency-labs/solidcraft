@@ -3618,6 +3618,211 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         Ok(inside)
     }
+
+    /// Not upstream (tangency-labs/solidcraft#41733): deletes every proto edge that says once
+    /// more, as a curve of the faces beside them, what two edges that coincide say already
+    /// ([`Self::is_beside_coincident_edges`]). Returns the curves deleted.
+    ///
+    /// Two edges that follow each other to within their tolerances are one edge over the whole
+    /// stretch they share. The crossing of the one's face with the face beside the other runs
+    /// there too, but no closer to an edge than its face does. Where the gaps come near the
+    /// tolerance (a tool swept along a pocket's curved rim ran up to 7.6e-6 beside it, and its
+    /// wall met the pocket's floor up to 2.5e-5 beside the rim) that crossing leaves the
+    /// tolerance of one edge, or of both, for a stretch in the middle, and is then a curve in a
+    /// face. Imprinted, it splits both edges at its ends and is related to one part of the edge
+    /// that the whole one is related to. Such a curve ends on the two edges and meets no other,
+    /// or only others like it: one that another curve reaches is part of the intersection.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`]; those of
+    /// the closest point that are unported.
+    pub(crate) fn drop_curves_beside_coincident_edges(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+    ) -> Result<Vec<O>> {
+        let mut coincident: Vec<EdgeDefId> = Vec::new();
+        for &pe in self.proto_edges() {
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            for &ed in e.edge_definitions() {
+                let d = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                if edge_pair(d.src_topo(1), d.src_topo(2)).is_some() {
+                    coincident.push(ed);
+                }
+            }
+        }
+        let mut beside = Vec::new();
+        if !coincident.is_empty() {
+            for &pe in self.proto_edges() {
+                k.check_cancelled(
+                    "topology::proto_topology::p3::drop_curves_beside_coincident_edges",
+                )?;
+                if self.is_beside_coincident_edges(k, geometry, pe, &coincident)? {
+                    beside.push(pe);
+                }
+            }
+        }
+        // a curve that another one reaches, which is not of them, stays
+        loop {
+            let mut kept = Vec::with_capacity(beside.len());
+            for &pe in &beside {
+                let e = self
+                    .proto_edge(pe)
+                    .ok_or(dangling("proto edge is deleted"))?;
+                let mut alone = true;
+                for pv in [e.start_proto_vertex(), e.end_proto_vertex()] {
+                    alone = alone
+                        && pv.and_then(|pv| self.proto_vertex(pv)).is_some_and(|v| {
+                            v.proto_edges().iter().all(|other| beside.contains(other))
+                        });
+                }
+                if alone {
+                    kept.push(pe);
+                }
+            }
+            let settled = kept.len() == beside.len();
+            beside = kept;
+            if settled {
+                break;
+            }
+        }
+        let mut deleted_curves = Vec::new();
+        if !beside.is_empty() {
+            self.take_out_proto_edges(&beside, &mut deleted_curves)?;
+        }
+        Ok(deleted_curves)
+    }
+
+    /// Whether `pe` runs beside two coincident edges, one of each B-rep: every definition of it
+    /// is in a face of one B-rep at least; every point its ends stand for is on one of the two
+    /// edges and on the other or in a face, one of them on both; and its ends and its middle are
+    /// within the two edges' tolerances, taken twice (the curve is within the tolerance of the
+    /// one, and that one of the other), of the curve one of the definitions `coincident` says
+    /// the two edges share, between its ends
+    /// ([`Self::drop_curves_beside_coincident_edges`]).
+    fn is_beside_coincident_edges(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        pe: ProtoEdgeId,
+        coincident: &[EdgeDefId],
+    ) -> Result<bool> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let (Some(start), Some(end)) = (e.start_proto_vertex(), e.end_proto_vertex()) else {
+            return Ok(false);
+        };
+        if e.edge_definitions().is_empty() {
+            return Ok(false);
+        }
+        for &ed in e.edge_definitions() {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            if [1, 2]
+                .into_iter()
+                .all(|w| as_kind(d.src_topo(w), ClassObjectKind::Face).is_none())
+            {
+                return Ok(false);
+            }
+        }
+        // the points the ends stand for
+        let mut places: Vec<(Option<O>, Option<O>)> = Vec::new();
+        for pv in [start, end] {
+            let v = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            for &vd in v.vertex_definitions() {
+                let d = self
+                    .vertex_def(vd)
+                    .ok_or(dangling("vertex definition is deleted"))?;
+                places.push((d.src_topo(1), d.src_topo(2)));
+            }
+        }
+        let Some((edge1, edge2)) = places.iter().find_map(|&(a, b)| edge_pair(a, b)) else {
+            return Ok(false);
+        };
+        let on_or_in = |at: Option<O>, edge: O| {
+            as_topology(at) == Some(edge) || as_kind(at, ClassObjectKind::Face).is_some()
+        };
+        if !places.iter().all(|&(a, b)| {
+            on_or_in(a, edge1)
+                && on_or_in(b, edge2)
+                && (as_topology(a) == Some(edge1) || as_topology(b) == Some(edge2))
+        }) {
+            return Ok(false);
+        }
+        let mut points = None;
+        for &ed in coincident {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            if edge_pair(d.src_topo(1), d.src_topo(2)) != Some((edge1, edge2)) {
+                continue;
+            }
+            let points = if let Some(points) = points {
+                points
+            } else {
+                let middle = e.xsect_interval().evaluate(0.5);
+                let Some(middle) = self
+                    .proto_edge_evaluate(k, geometry, pe, middle, true, false)?
+                    .0
+                else {
+                    return Ok(false);
+                };
+                *points.insert([
+                    self.proto_edge_end_position(k, geometry, pe, true)?,
+                    middle,
+                    self.proto_edge_end_position(k, geometry, pe, false)?,
+                ])
+            };
+            let reach = 2.0 * xsect_tol(geometry, edge1, edge2)?;
+            let curve = curve_of(geometry, d.xsect_curve_3d())?;
+            let over = d.xsect_interval();
+            let near = self.raw_tolerance();
+            let mut beside = true;
+            for p in points {
+                beside = beside
+                    && closest_on(k, curve, &over, p, near)?
+                        .is_some_and(|(t, gap)| gap <= reach && over.contains_value(t, -EFF_ZERO));
+            }
+            if beside {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The two edges `a` and `b` name, one of each B-rep; `None` unless both are edges.
+fn edge_pair<O: ClassObject>(a: Option<O>, b: Option<O>) -> Option<(O, O)> {
+    as_kind(a, ClassObjectKind::Edge).zip(as_kind(b, ClassObjectKind::Edge))
+}
+
+/// The parameter of the point of `curve` over `over` closest to `p`, and its distance; `None`
+/// where the search finds none. A point within `tol` of an end of `over` is that end.
+///
+/// # Errors
+///
+/// Those of the search that are unported or cancelled.
+fn closest_on(
+    k: &Kernel,
+    curve: &Curve,
+    over: &Extent1d,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<(f64, f64)>> {
+    match curve.drop_point(k, over, p, None, tol, None, SolverOperation::Minimize) {
+        Ok(at) => Ok(Some((at.parameter, at.distance))),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The dimension `sm_TopoDimension` returns, as the `ULONG` upstream stores it

@@ -2562,6 +2562,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         if closed {
             deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
         }
+        // Not upstream (tangency-labs/solidcraft#41733): the crossing of two faces that runs
+        // beside their coincident edges is no edge of its own.
+        deleted.extend(mgr.drop_curves_beside_coincident_edges(k, &*brep)?);
 
         // all done
         Ok(deleted)
