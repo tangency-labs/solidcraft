@@ -1,0 +1,1 @@
+offset: a round opened by a later cut and held as two faces comes off when one of them is picked, where Delete Face refused it (#25617)
