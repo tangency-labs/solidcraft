@@ -419,25 +419,159 @@ fn a_pick_on_one_of_two_coplanar_faces_rebuilds_that_one() {
     }
 }
 
-/// A target that faces down. Alone, the rebuilt face takes the target's sense; in a sheet it keeps
-/// the sheet's, so all its faces face one way (Thicken and Offset read that): the normal of the
-/// floor, up before, is up after, and no two faces of the result face apart.
+/// The normal of face `f` of `b` at `p` on it, by the side the body uses the face on, along Z.
+fn faces_up(b: &Body, f: usize, p: Vec3) -> bool {
+    let r = b.record();
+    let s = solidcore_ops::eval_surface::ExactSurface::new(r.faces[f].parameters()).unwrap();
+    let uv = s.project(p, None, f64::INFINITY).unwrap();
+    let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
+    (su.cross(sv).z > 0.0) == face_sides(r)[f]
+}
+
+/// The rebuilt face of a sheet is the one the match makes of that face alone (which is what releases
+/// up to 0.74.0 gave): the same surface, its control points numbered alike, used on the same side,
+/// so an Edit Face or an Offset saved on it still fits. Over the floor facing up and down, the target
+/// facing up and down, the upright on the kept side x = 0 and on the side y = 0 the match rebuilds,
+/// and either stitched first: 16 sheets. The face faces as the target does, and the upright faces
+/// one way with it, turned over where the target faces against the floor. In 0.74.0 (measured with
+/// its CLI) the face is used against its surface in 8 of the 16, which SMLib's sewing swaps.
 #[test]
-fn a_rebuilt_face_faces_as_its_sheet_does() {
-    let down = face(v(15.0, 10.0, 0.0), X, v(0.0, -1.0, 0.0), 15.0, 10.0);
-    let sheet = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
-    let up = |b: &Body, f: usize| {
-        let r = b.record();
-        let s = solidcore_ops::eval_surface::ExactSurface::new(r.faces[f].parameters()).unwrap();
-        let uv = s.project(v(5.0, 5.0, 0.0), None, f64::INFINITY).unwrap();
-        let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
-        (su.cross(sv).z > 0.0) == crate::surfaces::face_sides(r)[f]
-    };
-    let before = up(&sheet, sheet.face_at(v(5.0, 5.0, 0.0), 1e-6).unwrap());
-    let (out, _, warning) = matched(&sheet, v(5.0, 5.0, 0.0), &down, v(15.0, 5.0, 0.0));
-    assert_eq!(warning, None);
-    assert_eq!(solidcore_ops::record_check::faces_facing_apart(out.kernel_record()), None);
-    assert_eq!(up(&out, out.face_at(v(5.0, 5.0, 0.0), 1e-6).unwrap()), before);
+fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    let floors = [(true, floor()), (false, face(v(0.0, 10.0, 0.0), X, down, 10.0, 10.0))];
+    let targets = [(true, target_from(15.0)), (false, face(v(15.0, 10.0, 0.0), X, down, 15.0, 10.0))];
+    let uprights = [("kept", face(Vec3::ZERO, Y, Z, 10.0, 10.0)), ("side", face(Vec3::ZERO, X, Z, 10.0, 10.0))];
+    let (pick, edge) = (v(5.0, 5.0, 0.0), v(15.0, 5.0, 0.0));
+    let mut against = 0;
+    for (floor_up, floor) in &floors {
+        for (target_up, target) in &targets {
+            for (at, upright) in &uprights {
+                for bodies in [[floor, upright], [upright, floor]] {
+                    let sheet = sewn_up(&bodies, 1);
+                    let f = sheet.face_at(pick, 1e-6).unwrap();
+                    let (single, warning) = match_surface_with_warning(&alone(&sheet, f), &[pick], target, &[edge], Continuity::G1).unwrap();
+                    assert_eq!(warning, None);
+                    let (out, rebuilt, warning) = matched(&sheet, pick, target, edge);
+                    let case = format!("floor up {floor_up}, target up {target_up}, upright on the {at} side");
+                    assert_eq!(warning, None, "{case}");
+                    assert!((rebuilt - 150.0).abs() < 1e-6, "{case}: {rebuilt}");
+                    assert_eq!(shared_count(&out), 1, "{case}");
+                    let now = origins(&out).unwrap().iter().position(|g| *g == f).unwrap();
+                    assert_eq!(out.record().faces[now].parameters(), single.record().faces[0].parameters(), "{case}: the surface");
+                    assert_eq!(face_sides(out.record())[now], face_sides(single.record())[0], "{case}: the side");
+                    assert_eq!(faces_up(&out, now, pick), *target_up, "{case}: faces as the target does");
+                    assert_eq!(solidcore_ops::record_check::faces_facing_apart(out.kernel_record()), None, "{case}");
+                    against += usize::from(!face_sides(out.record())[now]);
+                }
+            }
+        }
+    }
+    assert!((1..16).contains(&against), "both kinds are among them: {against} of 16 used against their surface");
+}
+
+/// The quarter (100, 0) to (0, 60) of an ellipse about the origin: a conic with its apex at (100, 60)
+/// and weight cos 45°. Its length is 127.635 mm: a quarter of π·160·(1 + 3h/(10 + √(4 − 3h))), h =
+/// (40/160)², Ramanujan's second formula, exact to 1e-6 here.
+const QUARTER: Seg2 =
+    Seg2::Conic { a: Vec2::new(100.0, 0.0), apex: Vec2::new(100.0, 60.0), b: Vec2::new(0.0, 60.0), w: std::f64::consts::FRAC_1_SQRT_2 };
+
+/// The wall over [`QUARTER`] from `z0` to `z1`.
+fn quarter_wall(z0: f64, z1: f64) -> Body {
+    crate::extrude_sheet(&Plane::XY, &[vec![QUARTER]], z0, z1).unwrap()
+}
+
+/// The floor inside [`QUARTER`], and the wall standing on that arc from z = 0 to 25.
+fn wall_on_a_quarter() -> Body {
+    let (o, a, b) = (Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(0.0, 60.0));
+    let outer = Loop2 { segs: vec![Seg2::Line { a: o, b: a }, QUARTER, Seg2::Line { a: b, b: o }] };
+    let floor = crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let sheet = crate::stitch(&[&floor, &quarter_wall(0.0, 25.0)], 1e-6).unwrap();
+    assert_eq!(shared_count(&sheet), 1);
+    sheet
+}
+
+/// The wall of [`wall_on_a_quarter`] matched at its foot to an edge 5 mm higher: it is rebuilt over
+/// z ∈ [5, 25], 20 · 127.635 = 2552.70 mm², and leaves the floor, which is said. solidcore can't
+/// prove an arc this long to lie on itself within the sewing distance in the halvings it allows
+/// (about 1420 of 1024), which was read as an arc elsewhere, so nothing was said.
+#[test]
+fn a_face_left_along_a_long_curved_edge_is_said() {
+    let sheet = wall_on_a_quarter();
+    let on = v(100.0 * std::f64::consts::FRAC_1_SQRT_2, 60.0 * std::f64::consts::FRAC_1_SQRT_2, 0.0);
+    let (out, rebuilt, warning) = matched(&sheet, on + Z * 15.0, &quarter_wall(-15.0, 5.0), on + Z * 5.0);
+    assert_eq!(warning, Some(came_apart(1)));
+    assert!((rebuilt - 2552.70).abs() < 0.05, "{rebuilt}");
+    assert_eq!(shared_count(&out), 0);
+}
+
+/// How an edge runs against the long arc of [`wall_on_a_quarter`]: on it for the arc itself and for
+/// a part of it; off it for the arcs 1 and 2 mm higher, no point of them nearer than that, and for the
+/// floor's straight sides, which only end on it. The same arc with its parameter doubled is another
+/// record of the same curve: whatever is proved of it, it is not said to be off.
+#[test]
+fn an_edge_on_a_long_arc_is_told_from_one_off_it() {
+    let sheet = wall_on_a_quarter();
+    let r = sheet.record();
+    let arc = r.edges.iter().position(|e| e.uses.len() == 2).unwrap();
+    let tol = 10.0 * sheet.tolerance();
+    let on = |e: &b::Edge| runs_on(&sheet, &[arc], e, tol).unwrap();
+    let whole = r.edges[arc].clone();
+    let [t0, t1] = whole.interval;
+    assert_eq!(on(&whole), RunsOn::On);
+    assert_eq!(on(&b::Edge { interval: [t0 + 0.25 * (t1 - t0), t0 + 0.75 * (t1 - t0)], ..whole.clone() }), RunsOn::On);
+
+    let higher = quarter_wall(1.0, 2.0);
+    let curved = |b: &Body| b.record().edges.iter().filter(|e| edge_ends(e)[0].dist(edge_ends(e)[1]) > 100.0).cloned().collect::<Vec<_>>();
+    let arcs = curved(&higher);
+    assert_eq!(arcs.len(), 2, "its foot and its top");
+    for e in &arcs {
+        assert_eq!(on(e), RunsOn::Off);
+    }
+    let straight = r.edges.iter().filter(|e| edge_ends(e).iter().any(|p| p.length() < 1e-9)).collect::<Vec<_>>();
+    assert_eq!(straight.len(), 2, "the floor's sides from the origin");
+    for e in straight {
+        assert_eq!(on(e), RunsOn::Off);
+    }
+
+    let mut curve = whole.parameters().clone();
+    match &mut curve {
+        b::Curve::Spline { knots, .. } | b::Curve::RationalSpline { knots, .. } => knots.iter_mut().for_each(|k| *k *= 2.0),
+        other => panic!("the arc is a spline: {other:?}"),
+    }
+    let again = b::Edge { curve, nurbs: None, interval: [2.0 * t0, 2.0 * t1], ..whole };
+    assert_ne!(on(&again), RunsOn::Off);
+}
+
+/// The two ends of an edge.
+fn edge_ends(e: &b::Edge) -> [Vec3; 2] {
+    let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
+    e.interval.map(|t| c.point(t).unwrap())
+}
+
+/// Three matches in a row on the round tube of [`a_full_round_kept_side_stays_joined`], its top to
+/// z = 15, 20 and 25: it stays on its disc, and the edge they share is never held wider than the
+/// first match sews (ten times the sheet's tolerance), so the distance does not grow match by match.
+#[test]
+fn matches_in_a_row_do_not_widen_the_kept_edge() {
+    let circle = Loop2::circle(Vec2::new(0.0, 0.0), 10.0);
+    let wall = |z0: f64, z1: f64| crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&circle.segs), z0, z1).unwrap();
+    let disc = crate::patch_region(&Plane::XY, &Region2 { outer: circle.clone(), holes: vec![] }).unwrap();
+    let mut sheet = crate::stitch(&[&disc, &wall(0.0, 10.0)], 1e-6).unwrap();
+    let d = 10.0 * sheet.tolerance();
+    for top in [15.0, 20.0, 25.0] {
+        let (out, warning) =
+            match_surface_with_warning(&sheet, &[v(-10.0, 0.0, 5.0)], &wall(top, top + 10.0), &[v(-10.0, 0.0, top)], Continuity::G1).unwrap();
+        let widest = out.record().edges.iter().filter(|e| e.uses.len() == 2 && e.uses[0].face != e.uses[1].face).map(|e| e.tolerance);
+        let widest = widest.fold(0.0, f64::max);
+        println!("top {top}: the shared edge is held within {widest:e}, the sheet within {:e}", out.tolerance());
+        assert_eq!(warning, None, "top {top}");
+        assert_eq!(shared_count(&out), 1, "top {top}");
+        assert!(widest <= d, "top {top}: {widest:e} over {d:e}");
+        // 2π·10·top and the disc, the tube's curve within d of the circle (a turn of 2π)
+        let whole = 100.0 * std::f64::consts::PI + 20.0 * std::f64::consts::PI * top;
+        assert!((area(&out) - whole).abs() < 3.0 * 2.0 * std::f64::consts::PI * d * (top + 10.0), "top {top}: {} for {whole}", area(&out));
+        sheet = out;
+    }
 }
 
 /// An upright face across the way, at x = 12 from z = −5 to 5, in the body but joined to nothing:

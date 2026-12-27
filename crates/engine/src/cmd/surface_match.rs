@@ -509,6 +509,64 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// Features saved on a matched face of a sheet, by the 0.74.0 release CLI, whose match gave that
+    /// face alone. In each design three 10 × 10 floors with an upright 10 × 10 face stitched on
+    /// (`A` on the side y = 0, `D` and `E` on x = 0, 40 mm apart along y) have their edge x = 10
+    /// matched to x = 15, the target facing up in one design and down in the other. Then the matched
+    /// face of `A` and `D` is offset by 2 mm (`Off A`, `Off D`) and one inner point of its net raised
+    /// by 1 mm (Edit Face), and that of `E` is split at x = 7. 0.74.0 used the face of `A` against its
+    /// surface for the target facing up, that of `D` for the one facing down: such a face comes back
+    /// from the sewing with its net the other way round, on which Edit Face would refuse the saved
+    /// edit, or raise another point.
+    ///
+    /// The raised face is (x(v), y, N(y)·B(v)), its area ∫∫|Sᵤ × Sᵥ| = 151.507105 mm² (N the cubic
+    /// B-spline of the point over its knots 1/32 apart, B = 3v²(1 − v), x from the four points 15,
+    /// 14⅙, ⅚, 0; Gauss quadrature); an offset plane keeps its 150 mm², 2 mm to the side the target
+    /// faces. Opened, all is as saved; rebuilt (Undo), each sheet has its upright too, 100 mm² more,
+    /// and every feature is where it was.
+    #[test]
+    fn features_on_a_matched_face_saved_by_0_74_0_stay_on_it() {
+        let raised = 151.507_105;
+        for (file, side) in [("match-then-features-target-up-0.74.0.sc", 2.0), ("match-then-features-target-down-0.74.0.sc", -2.0)] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+            let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut s, "doc.open", json!({"path": path}));
+            let holds = |s: &mut Session, when: &str, upright: f64| {
+                assert_eq!(failing(s), Vec::<String>::new(), "{file} {when}");
+                let m = run(s, "inspect.measure", json!({}));
+                let of =
+                    |name: &str| m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name)).unwrap_or_else(|| panic!("{name}: {m}"));
+                let areas = [("A", raised + upright), ("D", raised + upright), ("E", 150.0 + upright), ("Off A", 150.0), ("Off D", 150.0)];
+                for (name, want) in areas {
+                    let area = of(name)["area_mm2"].as_f64().expect("an area");
+                    println!("{file} {when}: {name} {area} mm²");
+                    assert!((area - want).abs() < 1e-4, "{file} {when}: {name} has {area} mm² for {want}");
+                }
+                for name in ["Off A", "Off D"] {
+                    for end in ["min", "max"] {
+                        let z = of(name)["bbox"][end][2].as_f64().expect("a height");
+                        assert!((z - side).abs() < 1e-6, "{file} {when}: {name} lies at z = {z}");
+                    }
+                }
+                for (name, y, at) in [("A", 5.0, 8.125), ("D", 45.0, 41.875)] {
+                    let r = run(s, "model.control_net", json!({"body": name, "face": [7, y, 0]}));
+                    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+                    let up: Vec<[f64; 3]> = rows.into_iter().flatten().filter(|p| p[2].abs() > 1e-6).collect();
+                    let [p] = up.as_slice() else { panic!("{file} {when}: {name}'s raised points: {up:?}") };
+                    let off = p.iter().zip([5.0 / 6.0, at, 1.0]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                    assert!(off < 1e-9, "{file} {when}: {name}'s raised point is {p:?}");
+                }
+            };
+            holds(&mut s, "as opened", 0.0);
+            let said = s.settle_recheck(true).join(" ");
+            assert!(said.contains("came out differently") && said.contains("Undo"), "{file}: {said}");
+            holds(&mut s, "kept as saved", 0.0);
+            run(&mut s, "edit.undo", json!({}));
+            holds(&mut s, "rebuilt", 100.0);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
     /// The sheet of [`sheet_and_slope`] with its Ø6 hole filled by a disc, the two stitched in the
     /// order `bodies`, and the coplanar sheet `Next` whose edge x = 25 a match picks. The body has
     /// the first one's name and, as the stitch numbers them, the last one's face first: its area

@@ -180,8 +180,9 @@ pub fn match_surface_with_warning(
         }
     };
     if record.faces.len() > 1 {
-        // Among the sheet's other faces the rebuilt one keeps the sense it had there: read at the
-        // middle of the kept side, where the two faces share their tangent plane.
+        // Whether the rebuilt face, which has the target's sense, faces against the one it takes
+        // the place of among the sheet's other faces, which are then turned to it: read at the
+        // middle of the kept side, where the two share their tangent plane.
         let sense = |r: &b::Brep, f: usize| {
             let (n, _) = Patch::of(r, f).ok()?.normal_near(mid_far)?;
             Some(if crate::surfaces::face_sides(r).get(f) == Some(&false) { n * -1.0 } else { n })
@@ -202,7 +203,7 @@ pub fn match_surface_with_warning(
 /// Whether failure `e` is a stop rather than the match's answer: the kernel failed inside, or
 /// the work on this thread was stopped. It is passed on, never read as a trim that cannot be
 /// kept.
-pub(crate) fn stops(e: &KernelError) -> bool {
+fn stops(e: &KernelError) -> bool {
     crate::surface_extend::halts(e) || matches!(e, KernelError::Stopped(_))
 }
 
