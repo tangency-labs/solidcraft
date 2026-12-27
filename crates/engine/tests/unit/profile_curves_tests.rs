@@ -2106,6 +2106,28 @@ fn a_curve_pick_keeps_the_pieces_of_a_spline_hole_out() {
 }
 
 #[test]
+fn drawn_material_keeps_a_thin_spline_hole_when_the_chords_miss_it() {
+    // Both cubics have x = 3t. Integrate 9 * 0.000025 * t(1-t)² up to
+    // the end of the lens, or to t = 0.28 where the rectangle cuts it.
+    for (split, expected) in [(false, 64. - 0.00001875), (true, 64. - 2. * (3.5 - 0.84) - 0.000005872944)] {
+        let mut s = crate::session();
+        start_curved_lens(&mut s, [0.0025, 0.002525]);
+        if split {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0.84,-1],"p1":[3.5,1]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[0];
+        let square = ss.profiles.iter().position(|p| p.area > 58.).unwrap();
+        for selection in [ProfileSel::DrawnMaterial, ProfileSel::DrawnMaterialFilled] {
+            let material = solidcraft_doc::select_profiles(ss, &selection).unwrap();
+            assert_eq!(material.len(), 1);
+            assert!((material[0].area() - expected).abs() < 1e-8);
+            assert_eq!(solidcraft_doc::profile_selection_indices(ss, &selection).unwrap(), [square]);
+        }
+    }
+}
+
+#[test]
 fn drawn_material_can_locate_a_curved_lens_when_its_chords_miss_it() {
     let mut s = crate::session();
     start_curved_lens(&mut s, [0.023, 0.0231]);

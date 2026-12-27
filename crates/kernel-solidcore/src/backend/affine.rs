@@ -121,6 +121,10 @@ impl Affine for Solidcore {
         prism::loop_holds(lp, p)
     }
 
+    fn loop_winding(&self, lp: &Loop2, p: Vec2) -> Option<i64> {
+        prism::loop_winding(lp, p)
+    }
+
     fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
         Some(match prism::loop_placement(a, b, tol)? {
             prism::LoopPlacement::Inside => LoopPlacement::Inside,

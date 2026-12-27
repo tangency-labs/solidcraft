@@ -173,6 +173,8 @@ pub trait Affine: Backend {
     /// Whether `lp` holds `p` by the even-odd rule, decided exactly: `None` when `p` is on the
     /// loop or within rounding of it.
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool>;
+    /// Signed turns around `p`, positive counterclockwise. None on or within rounding of the loop.
+    fn loop_winding(&self, lp: &Loop2, p: Vec2) -> Option<i64>;
     /// Where the closed loop `a` lies against `b` (both in one frame), two loops within `tol`
     /// of each other counting as meeting. `None` for a loop with a segment other than a line
     /// or an arc, an empty loop, a `tol` that is not positive and finite, or a placement the

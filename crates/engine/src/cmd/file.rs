@@ -6371,8 +6371,19 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             plane.sketch = fresh.sketch;
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
+        let sketches = s.doc.sketch_pmi(&s.model);
+        let (bytes, warnings, mut report) = solidcraft_io::export_step_with_pmi(
+            &state,
+            &bodies,
+            Some(&names),
+            persistent,
+            &name,
+            &s.doc.metadata,
+            edition,
+            &now,
+            &sketches,
+            &s.doc.units,
+        )?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
@@ -12445,8 +12456,8 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     /// #39055: a rebuild that finds one body more names those after it one on. The bodies kept as
-    /// saved are not in the design a second time under their new names, and a body the saved
-    /// design never had stays.
+    /// saved are not in the design a second time under their new names. A body the saved design
+    /// never had, of a step that built when it was saved, is left out too (#37589).
     #[test]
     fn a_rebuild_with_one_body_more_leaves_no_saved_body_in_twice() {
         let dir = tempfile::tempdir().unwrap();
@@ -12468,7 +12479,7 @@ Shape { geometry Box { size 2 2 2 } }",
             let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
             let said = reply["warnings"].to_string();
             assert!(said.contains("came out differently") && !said.contains("could not be kept"), "{reply}");
-            opened
+            (opened, said)
         };
         let (a, b, c) = ((0.0, 10.0, 10.0), (20.0, 5.0, 6.0), (30.0, 4.0, 5.0));
         let now = plates(&[a, b, c]);
@@ -12477,7 +12488,7 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let mut opened = open("one-more.sc", &now, &saved);
+        let (mut opened, _) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
@@ -12485,10 +12496,15 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
 
-        // Saved without the last, the first wider: the last is no saved body, and stays.
-        let mut kept = rounded(&open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b])));
+        // Saved without the last, the first wider: the last is no saved body, and is left out. It is
+        // named, and Undo brings it in.
+        let (mut opened, said) = open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b]));
+        let mut kept = rounded(&opened);
         kept.sort_by(f64::total_cmp);
-        assert_eq!(kept, [20.0, 30.0, 120.0]);
+        assert_eq!(kept, [30.0, 120.0]);
+        assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
     }
 
     /// A design opened from a model another build saved, whose rebuild here gives a body another
@@ -13913,7 +13929,15 @@ Shape { geometry Box { size 2 2 2 } }",
             }
             s
         };
-        let size = |s: &Session| serde_json::to_vec(&saved_geometry(s, &s.doc).unwrap().records).unwrap().len();
+        // Each feature's time counts as 0: how many digits a measured time has changes from run to run.
+        let size = |s: &Session| {
+            let mut records = saved_geometry(s, &s.doc).unwrap().records;
+            for feature in records["features"].as_array_mut().unwrap() {
+                assert!(feature["ms"].is_number(), "{feature}");
+                feature["ms"] = json!(0);
+            }
+            serde_json::to_vec(&records).unwrap().len()
+        };
         let (few, s) = (design(4), design(12));
         let markings = &s.model.state().threads;
         assert_eq!(markings.len(), 12, "one marking per cylinder");

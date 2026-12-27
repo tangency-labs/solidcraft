@@ -2037,7 +2037,7 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
 /// without it, what it goes round an odd number of times, as designs saved before that did.
 pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered: bool) -> Vec<bool> {
     let none = vec![false; profiles.len()];
-    let loops = drawn_loops(sk);
+    let loops = drawn_loops(sk, profiles);
     if loops.is_empty() {
         return none;
     }
@@ -2078,21 +2078,31 @@ pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered:
     let polys: Vec<Ring<Vec2>> = loops.iter().map(|(_, lp)| lp.polyline(1e-3)).collect();
     let boxes: Vec<Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
     let inside = |pl: &Ring<Vec2>, probe: Vec2| if fill_twice_covered { pl.contains_nonzero(probe) } else { pl.contains(probe) };
-    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| inside(pl, probe));
     profiles
         .iter()
         .zip(&arounds)
         .map(|(p, around)| {
             let Some(around) = around else { return false };
-            let probe = p.region.interior_point();
-            if around.iter().any(|l| holds(*l, probe)) {
+            let Some(probe) = p.interior_probe() else { return false };
+            let holds = |l: usize| {
+                // Chords can miss a thin spline region or cover a gap.
+                // Count turns on the curves for both fill rules.
+                if p.has_exact_outer()
+                    && let Some((_, lp)) = loops.get(l)
+                    && let Some(turns) = solidcraft_kernel::affine::loop_winding(lp, probe)
+                {
+                    return if fill_twice_covered { turns != 0 } else { turns % 2 != 0 };
+                }
+                boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| inside(pl, probe))
+            };
+            if around.iter().any(|l| holds(*l)) {
                 return false;
             }
             // A loop of the group that does not bound the profile may still hold it: the middle
             // square of a 3 x 3 grid of overlapping squares holds the centre cell (#24857).
             let Some(&first) = around.iter().next() else { return false };
             let Some(others) = members.get(&find(&mut group, first)) else { return false };
-            !others.iter().any(|l| !around.contains(l) && holds(*l, probe))
+            !others.iter().any(|l| !around.contains(l) && holds(*l))
         })
         .collect()
 }
@@ -2100,7 +2110,16 @@ pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered:
 /// The sketch's closed drawn loops, each as its curves and the loop they make: closed curves on
 /// their own, and runs of open curves end to end through corners where exactly two curve ends
 /// meet (ends within [`ENDPOINT_JOIN_TOL`] are one corner).
-fn drawn_loops(sk: &Sketch) -> Vec<(Vec<usize>, Loop2)> {
+fn drawn_loops(sk: &Sketch, profiles: &[Profile]) -> Vec<(Vec<usize>, Loop2)> {
+    let exact: HashSet<_> = profiles.iter().filter(|p| p.has_exact_outer()).flat_map(|p| &p.outer_curves).collect();
+    let segments = |ci: usize| {
+        if sk.curves.get(ci).is_some_and(|c| exact.contains(&c.id))
+            && let Some(segs) = sk.exact_segs(ci)
+        {
+            return segs;
+        }
+        sk.segs(ci)
+    };
     let mut out = Vec::new();
     // Corners: positions of curve ends, found through a grid of cells ENDPOINT_JOIN_TOL wide.
     let mut corners: Vec<Vec2> = Vec::new();
@@ -2130,7 +2149,7 @@ fn drawn_loops(sk: &Sketch) -> Vec<(Vec<usize>, Loop2)> {
         }
         match c.kind.ends() {
             None => {
-                let segs = sk.segs(ci);
+                let segs = segments(ci);
                 if !segs.is_empty() {
                     out.push((vec![ci], Loop2 { segs }));
                 }
@@ -2192,7 +2211,7 @@ fn drawn_loops(sk: &Sketch) -> Vec<(Vec<usize>, Loop2)> {
         for (k, reversed) in run {
             let Some(&(ci, _, _)) = open.get(k) else { continue };
             curves.push(ci);
-            let piece = sk.segs(ci);
+            let piece = segments(ci);
             if reversed {
                 segs.extend(piece.iter().rev().map(Seg2::reversed));
             } else {
@@ -6662,6 +6681,65 @@ mod tests {
 
     #[cfg(feature = "solidcore")]
     #[test]
+    fn a_gap_below_a_spline_lens_stays_open_under_both_fill_rules() {
+        let mut sk = Sketch::new();
+        for h in [0.002, 0.0025] {
+            cubic(&mut sk, [(0., 0.), (1., h), (2., 0.), (3., 0.)]);
+        }
+        // The notch opens into the gap below the lower cubic. At x = 0.75
+        // its height is 0.00084375, but its chord is at 0.000375.
+        let path = [(0.5, -1.), (1., -1.), (1., 1.), (0.8, 1.), (0.8, 0.), (0.7, 0.), (0.7, 1.), (0.5, 1.)];
+        for (&(x, y), &(u, v)) in path.iter().zip(path.iter().cycle().skip(1)) {
+            sk.add_line(Vec2::new(x, y), Vec2::new(u, v), None, None, None).unwrap();
+        }
+        let ps = find_profiles(&sk);
+        let gap = profile_at_point(&ps, Vec2::new(0.75, 0.00042)).unwrap();
+        for filled in [false, true] {
+            assert!(every_enclosed_gap(&sk, &ps, filled)[gap]);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_spline_loop_that_covers_a_region_twice_keeps_the_saved_fill_rule() {
+        // The small rectangle lies below the cubic and above its chords.
+        // A ray to the right crosses the side at x = 1.05 and the cubic
+        // in the same direction. The pair on the left cuts the same component.
+        for reverse in [false, true] {
+            let mut sk = Sketch::new();
+            let mut top = [(0., 0.), (1., 0.0025), (2., 0.), (3., 0.)];
+            let mut path = [
+                (3., 0.),
+                (3., -2.),
+                (0.95, -2.),
+                (0.95, 0.00098),
+                (1.05, 0.00098),
+                (1.05, 0.00076),
+                (0.85, 0.00076),
+                (0.85, -3.),
+                (0., -3.),
+                (0., 0.),
+            ];
+            if reverse {
+                top.reverse();
+                path.reverse();
+            }
+            cubic(&mut sk, top);
+            for x in [0.89, 0.91] {
+                cubic(&mut sk, [(0.9, -0.1), (x, 0.), (0.9, 0.1), (0.9, 0.2)]);
+            }
+            for (&(x, y), &(u, v)) in path.iter().zip(path.iter().skip(1)) {
+                sk.add_line(Vec2::new(x, y), Vec2::new(u, v), None, None, None).unwrap();
+            }
+            let ps = find_profiles(&sk);
+            let index = profile_at_point(&ps, Vec2::new(1., 0.00087)).unwrap();
+            assert!(every_enclosed_gap(&sk, &ps, false)[index]);
+            assert!(!every_enclosed_gap(&sk, &ps, true)[index]);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
     fn a_lens_from_a_shared_end_to_a_nearby_crossing_keeps_both_sides() {
         for reverse in [false, true] {
             let mut sk = Sketch::new();
@@ -6679,6 +6757,9 @@ mod tests {
             // Integrate (x1 - x2) dy up to the first crossing. Pick halfway across at t = 0.1.
             let i = profile_at_point(&found.profiles, Vec2::new(0.000037245, 0.00003159)).unwrap();
             assert!((found.profiles[i].area - 1.174_617_6e-10).abs() < 1e-18);
+            for filled in [false, true] {
+                assert!(!every_enclosed_gap(&sk, &found.profiles, filled)[i]);
+            }
         }
     }
 

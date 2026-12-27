@@ -1162,6 +1162,13 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
 }
 
+/// Signed turns around `p`, positive counterclockwise. Returns `None` on
+/// the loop or within rounding of it, as [`loop_holds`] does.
+#[must_use]
+pub fn loop_winding(lp: &Loop2, p: Vec2) -> Option<i64> {
+    convert::loop2(lp).winding(convert::vec2(p))
+}
+
 /// The certified lower bound of how far `region`'s outer loop reaches from `from` along the plane
 /// direction `d`, taken exactly ([`solidcore::prism::reach::region_reach_lower`]: line ends, arc
 /// supporting circles, free-form control hulls, outward rounding). `None` for a value that is not
@@ -1696,7 +1703,7 @@ impl Answer for Vec<PlanarFaceOn> {}
 impl Answer for Vec<SectionRegion> {}
 impl Answer for Vec<Region2> {}
 
-/// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
+/// Every planar face of `body` lying in `plane` (its boundary within `tolerance` of it), with its
 /// outward unit normal and its regions in the plane's coordinates ([`sheet::planar_face_regions`]),
 /// in the record's face order. Nothing is changed.
 ///
@@ -1720,18 +1727,8 @@ pub fn planar_faces_on(
             let Some(normal) = normal else {
                 return Ok(false);
             };
-            let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
-            for &e in &loops.edges {
-                let ends = [
-                    solidcore::topology::edge::start_vertex(b, e)?,
-                    solidcore::topology::edge::end_vertex(b, e)?,
-                ];
-                for v in ends.into_iter().flatten() {
-                    let level = kp::height(&frame, b.vertex(v)?.point);
-                    if level.is_nan() || level.abs() > tolerance {
-                        return Ok(false);
-                    }
-                }
+            if !sheet::boundary_in_plane(k, b, face, &frame, tolerance)? {
+                return Ok(false);
             }
             let natural =
                 measure::outward_is_natural(b, face).ok_or(solidcore::SolidError::Unsupported {
