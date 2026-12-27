@@ -1,1 +1,1 @@
-blend: straight edges between flat faces round in closed form also where a face beside them has holes, posts or pockets, so a thousand posts' edges take seconds; faces come out turned outward, and a round that overlaps the one before it on a cut wall is built, where it was refused (#35335)
+blend: 24 or more straight edges between flat faces round in closed form also where a face beside them has holes, posts or pockets, so a thousand posts' edges take seconds; the faces of such a body come out turned outward, as the fillet sessions left them (#35335)

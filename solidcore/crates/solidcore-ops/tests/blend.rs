@@ -46571,3 +46571,48 @@ fn overlapping_rounds_on_a_step_in_a_notch_or_pocket_build() {
         }
     }
 }
+
+/// Pockets 8 x 8 x 5 in a plate, their upright edges rounded with 2 and then their floors' with 1,
+/// one pocket or six: the plate's top has a loop for each pocket, and rounds of many edges on such
+/// a face are built another way than those of a few (#35335). The later round builds on both.
+///
+/// The upright rounds fill `(4 - pi) 2^2` of a pocket's area over its depth, the floor's rounds
+/// `1 - pi / 4` along 4 straight sides of 4, and round the 4 corners, one whole turn, the same
+/// section from 1 to 2 off the axis: `2 pi (1 - pi / 4 + 1 / 2 - 1 / 3)`.
+#[test]
+fn floors_of_rounded_pockets_round_after_a_few_or_many_uprights() {
+    all_fixes(); // as the application rounds
+    for (nx, ny) in [(1, 1), (3, 2)] {
+        let (w, l) = (12.0 * f64::from(nx), 12.0 * f64::from(ny));
+        let mut b = make_box([0.0; 3], [w, l, 8.0]).unwrap();
+        let (mut uprights, mut floors) = (Vec::new(), Vec::new());
+        for (i, j) in (0..nx).flat_map(|i| (0..ny).map(move |j| (i, j))) {
+            let (x, y) = (12.0 * f64::from(i) + 6.0, 12.0 * f64::from(j) + 6.0);
+            let tool = make_box([x - 4.0, y - 4.0, 3.0], [8.0, 8.0, 6.0]).unwrap();
+            b = solidcore_ops::boolean::boolean(b, tool, solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let turn = 2.0 + det::sqrt(2.0);
+            for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                uprights.push([x + 4.0 * sx, y + 4.0 * sy, 5.5]);
+                floors.push([x + turn * sx, y + turn * sy, 3.0]);
+            }
+            for (dx, dy) in [(4.0, 0.0), (-4.0, 0.0), (0.0, 4.0), (0.0, -4.0)] {
+                floors.push([x + dx, y + dy, 3.0]);
+            }
+        }
+        for (points, r) in [(&uprights, 2.0), (&floors, 1.0)] {
+            let edges: Vec<usize> = points.iter().map(|&p| edge_at(&b, p)).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{nx} x {ny}, radius {r}: {e:?}"));
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{nx} x {ny}: {}", report.text);
+        let section = 1.0 - PI / 4.0;
+        let pocket =
+            (64.0 - 4.0 * (4.0 - PI)) * 5.0 - 16.0 * section - 2.0 * PI * (section + 1.0 / 6.0);
+        let want = w * l * 8.0 - f64::from(nx * ny) * pocket;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{nx} x {ny}: {got}, want {want}");
+    }
+}
