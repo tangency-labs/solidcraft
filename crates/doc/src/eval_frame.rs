@@ -3134,6 +3134,24 @@ pub fn member_line_ids(st: &ModelState, kind: &FeatureKind) -> Result<Vec<String
     member_parts(st, kind).map(|(ids, _)| ids)
 }
 
+/// [`member_line_ids`] of `f` as it is built in `st`: without the pieces of a line that passes a crossing whole
+/// ([`Plan::passing`]), known only once its tubes are laid out. What a copy's bodies pair up with by position.
+pub fn built_line_ids(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<String>> {
+    let FeatureKind::FrameMember { corner, corners, groups, .. } = &f.kind else {
+        return Err(DocError::Invalid("not a frame member feature".into()));
+    };
+    if corner.is_none() || !groups.is_empty() || paths::uses(st, &f.kind)? {
+        return member_line_ids(st, &f.kind);
+    }
+    let Layout { segments, sketch_x, drawn, planes, boxes, .. } = layout(doc, &doc.evaluation_values(), f, st)?;
+    let corners = overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, None)?;
+    let (plan, crossing) = plans(*corner, &segments, &planes, &corners, &drawn, &boxes)?;
+    Ok(match plan.or(crossing) {
+        Some(plan) => plan.pieces.into_iter().map(|p| p.id).collect(),
+        None => segments.into_iter().map(|s| s.0).collect(),
+    })
+}
+
 /// [`member_line_ids`], and which of them are later pieces of a cut line ([`LaterPieces`]).
 pub fn member_parts(st: &ModelState, kind: &FeatureKind) -> Result<(Vec<String>, LaterPieces)> {
     if paths::uses(st, kind)? {
@@ -3223,6 +3241,7 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
     if !f.body_names.is_empty() {
         // Position pairs a body with a member only when every member made one; a piece left with no body shifts
         // the rest, and the caller then matches by shape.
+        let ids = built_line_ids(doc, st, f)?;
         let made = st.bodies.iter().filter(|b| b.feature == f.id).count();
         let at = |body: &str| f.body_names.iter().position(|name| name == body).and_then(|i| ids.get(i)).cloned();
         return Ok(bodies.iter().map(|b| if made == ids.len() { at(b) } else { None }).collect());
