@@ -15374,20 +15374,28 @@ fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]]) -> u64 {
     add(format!("CLOSED_SHELL('',({}))", faces.join(",")))
 }
 
-/// A 20 x 10 x 5 mm block (volume 1000) in a file stating `accuracy`, whose corner at (20, 0) and then
-/// the one at (20, 10) is cut by a side for each `(leg, off)`: `leg` * sqrt(2) wide, its two top corners
-/// `off` above the top PLANE. With `wall`, the block has a 1 mm high hollow at half its height, whose
-/// upright corner line runs `wall` mm inside both faces that meet at the corner (20, 0).
-fn block_with_narrow_sides(sides: &[(f64, f64)], wall: Option<f64>, accuracy: f64) -> String {
-    let mut outline = vec![([0.0, 0.0], 0.0)];
-    for (k, &(leg, off)) in sides.iter().enumerate() {
-        let cut = if k == 0 { [[20.0 - leg, 0.0], [20.0, leg]] } else { [[20.0, 10.0 - leg], [20.0 - leg, 10.0]] };
-        outline.extend(cut.map(|p| (p, off)));
+/// A 20 x 10 x 5 mm block (volume 1000) in a file stating `accuracy`, with a corner cut by a side for
+/// each `(corner, leg, off)`: the corner counted from (0, 0) counter-clockwise, the side `leg` * sqrt(2)
+/// wide, its two top corners `off` above the top PLANE. With `wall`, the block has a 1 mm high hollow at
+/// half its height, whose upright corner line runs `wall` mm inside both faces at the corner (20, 0).
+fn block_with_narrow_sides(sides: &[(usize, f64, f64)], wall: Option<f64>, accuracy: f64) -> String {
+    let mut outline = Vec::new();
+    // each corner with the way its outline comes in and the way it goes on
+    let corners = [
+        ([0.0, 0.0], [0.0, -1.0], [1.0, 0.0]),
+        ([20.0, 0.0], [1.0, 0.0], [0.0, 1.0]),
+        ([20.0, 10.0], [0.0, 1.0], [-1.0, 0.0]),
+        ([0.0, 10.0], [-1.0, 0.0], [0.0, -1.0]),
+    ];
+    for (k, &([x, y], came, on)) in corners.iter().enumerate() {
+        match sides.iter().find(|s| s.0 == k) {
+            Some(&(_, leg, off)) => {
+                outline.push(([x - leg * came[0], y - leg * came[1]], off));
+                outline.push(([x + leg * on[0], y + leg * on[1]], off));
+            }
+            None => outline.push(([x, y], 0.0)),
+        }
     }
-    if sides.len() < 2 {
-        outline.push(([20.0, 10.0], 0.0));
-    }
-    outline.push(([0.0, 10.0], 0.0));
     let mut corners: Vec<[f64; 3]> = outline.iter().map(|&([x, y], _)| [x, y, 0.0]).collect();
     corners.extend(outline.iter().map(|&([x, y], off)| [x, y, 5.0 + off]));
     let (mut s, mut next) = (String::from(HEAD), 200);
@@ -15413,7 +15421,7 @@ fn block_with_narrow_sides(sides: &[(f64, f64)], wall: Option<f64>, accuracy: f6
 
 /// [`block_with_narrow_sides`] with one side and no hollow.
 fn block_with_a_narrow_side_off_its_top(leg: f64, off: f64, accuracy: f64) -> String {
-    block_with_narrow_sides(&[(leg, off)], None, accuracy)
+    block_with_narrow_sides(&[(1, leg, off)], None, accuracy)
 }
 
 /// The bodies of `text`'s import as its check left them (healed where they are), and what it says.
@@ -15497,18 +15505,21 @@ fn a_sound_narrow_side_stays() {
     }
 }
 
-/// Two corners cut off one block: the narrow side that fails the check goes, and the other, 2.1 gaps
-/// wide, which the check passes alone, stays, though its tolerance is longer than it is wide.
+/// Two corners cut off one block, across from each other: the narrow side that fails the check goes, and
+/// the other, 2.1 gaps wide, which passes, stays, though its tolerance is longer than it is wide. Beside
+/// each other, one top edge ends at both, and the tolerance it needs would reach across the sound side:
+/// then both stay, and the part still needs repair.
 #[test]
 fn a_sound_narrow_side_stays_beside_one_that_is_healed() {
-    let text = block_with_narrow_sides(&[(3e-3, 1e-2), (1.2e-2, 8e-3)], None, 1e-3);
-    let (bodies, issues) = healed_import(&text);
-    assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("a side at most 4.24e-3 mm wide")), "{issues:?}");
-    assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{issues:?}");
-    let body = &bodies[0].body;
-    assert_eq!(body.face_count(), 7);
-    let wide = body.record().vertices.iter().filter(|v| v.point[0] > 19.9 && v.point[1] > 9.9).count();
-    assert_eq!(wide, 4, "the sound side's four corners");
+    for (corner, faces) in [(3, 7), (2, 8)] {
+        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (corner, 1.2e-2, 8e-3)], None, 1e-3));
+        let healed = issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("a side at most 4.24e-3 mm wide"));
+        assert_eq!((bodies[0].body.face_count(), healed), (faces, faces == 7), "{corner}: {issues:?}");
+        assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), !healed, "{corner}: {issues:?}");
+        let [x, y] = if corner == 3 { [0.0, 10.0] } else { [20.0, 10.0] };
+        let there = bodies[0].body.record().vertices.iter().filter(|v| (v.point[0] - x).abs() < 0.1 && (v.point[1] - y).abs() < 0.1).count();
+        assert_eq!(there, 4, "the sound side's four corners");
+    }
 }
 
 /// The heal widens the upright edges at the side along all their 5 mm, to a tube of 0.0042 mm. Where a
@@ -15517,7 +15528,7 @@ fn a_sound_narrow_side_stays_beside_one_that_is_healed() {
 #[test]
 fn a_narrow_side_stays_where_a_widened_edge_would_reach_a_wall() {
     for (wall, faces) in [(0.5, 12), (3.5e-3, 13)] {
-        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(3e-3, 1e-2)], Some(wall), 1e-3));
+        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2)], Some(wall), 1e-3));
         let healed = issues.iter().any(|i| i.detail.contains("made one edge"));
         assert_eq!((bodies[0].body.face_count(), healed), (faces, faces == 12), "{wall}: {issues:?}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), !healed, "{wall}: {issues:?}");
