@@ -4929,8 +4929,9 @@ fn plate_turned_in_at_both_ends() -> Session {
 /// side, which is `y tan 5` in after `y`. A chamfer's is `(d - x)^2 / 2` there.
 fn off_the_turned_in_plate(round: bool, d: f64, past: u32) -> f64 {
     let m = 5_f64.to_radians().det_tan();
+    let left = d - 5.0 * m;
     if !round {
-        return 10.0 * d * d / 2.0 + f64::from(past) * (d.powi(3) - (d - 5.0 * m).powi(3)) / (6.0 * m);
+        return 10.0 * d * d / 2.0 + f64::from(past) * (d * d * d - left * left * left) / (6.0 * m);
     }
     // from x in to the round's end: the integral of d - sqrt(d^2 - w^2) over w from 0 to d - x
     let section = |x: f64| {
@@ -5068,7 +5069,10 @@ fn a_blend_stops_at_its_edges_end_or_runs_on_as_asked() {
 /// takes (2 - x)^2 / 2 there, until x is 2 at cos t = 3/5.
 #[test]
 fn the_automatic_end_beside_a_round_runs_on_and_stop_does_not() {
-    let at = |t: f64| (5.0 * t.det_cos() - 3.0).powi(2) / 2.0 * 5.0 * t.det_cos();
+    let at = |t: f64| {
+        let deep = 5.0 * t.det_cos() - 3.0;
+        deep * deep / 2.0 * 5.0 * t.det_cos()
+    };
     let steps = 2000_u32;
     let h = 0.6_f64.det_acos() / f64::from(steps);
     let inner: f64 = (1..steps).map(|i| at(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();

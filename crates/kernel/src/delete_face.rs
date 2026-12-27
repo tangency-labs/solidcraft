@@ -522,6 +522,17 @@ fn refused(body: &Body, e: LocalError) -> KernelError {
                 named(by)
             ))
         }
+        // The new edges beside the gap run into one another at a corner in a way scx does not close.
+        LocalError::Unsupported(scx_local::LocalCause::Delete(
+            scx_local::DeleteUnsupported::Junction { vertex } | scx_local::DeleteUnsupported::Pinched { vertex },
+        )) => {
+            let at = body.scx().ok().and_then(|b| b.vertex(vertex).map(|v| v.point()));
+            let place = at.map(|p| format!(" at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
+            KernelError::Failed(format!(
+                "Delete Face: the faces beside the gap meet{place} in a way that can't be closed yet. Try picking the other faces at that corner too, or take the feature off in the timeline"
+            ))
+            .at(at.map(|p| crate::failure::location::Site::at([p.x, p.y, p.z])).unwrap_or_default())
+        }
         LocalError::Unsupported(why) => KernelError::Failed(format!("Delete Face: not supported yet: {why:?}")),
         e => KernelError::Failed(format!("Delete Face: {e}")),
     }
@@ -2160,7 +2171,8 @@ mod tests {
         let err = delete_faces(&both, &flats).expect_err("refused");
         // scx refuses the junction itself as unsupported, and the pin refuses this input too
         // (scx reply 1207b, PF1366): a typed refusal either way, never a body.
-        assert!(format!("{err:?}").contains("Junction"), "{err:?}");
+        let said = err.to_string();
+        assert!(said.contains("the faces beside the gap meet at (") && said.contains("in a way that can't be closed yet"), "{said}");
     }
 
     /// A cut across a shaft's sloping notch: the shaft's corners would move to the notch wall's
