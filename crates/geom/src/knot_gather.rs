@@ -113,7 +113,7 @@ pub fn gather_knots<T>(
 /// farther apart than the control polygon is long. So the move is at most
 /// `|P' - P| + |w' - w| / w_min * length`. A weight that is not positive, or a point that is not
 /// finite, is no point's equal.
-pub fn one_point_within(points: &[HPoint], most: f64) -> impl Fn(&HPoint, &HPoint) -> bool {
+pub fn one_point_within(points: &[HPoint], most: f64) -> impl Fn(&HPoint, &HPoint) -> bool + use<> {
     let least = points.iter().map(|p| p.w).fold(f64::INFINITY, f64::min);
     let places: Vec<Vec3> = points.iter().filter_map(|p| p.project()).collect();
     let whole = least > 0.0 && places.len() == points.len();

@@ -105,9 +105,9 @@ pub fn ease_in_out(t: f64) -> f64 {
 
 /// Whether any part of a pointer step reaches the dial's central circle.
 pub fn dial_enters_circle(centre: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64) -> bool {
-    let point = |p: [f64; 2]| Vec3::new(p[0], p[1], 0.0);
-    // By its path: imported, the trait's `dot`, `dist` and others would clash with `Vec3Ops`.
-    let distance = cad_geom::vec_geom::Vec3Geom::dist_to_segment(point(centre), point(from), point(to));
+    let t = crate::pick::nearest_on_screen_segment((centre[0], centre[1]), (from[0], from[1]), (to[0], to[1]));
+    let near = |i: usize| from[i] + t * (to[i] - from[i]) - centre[i];
+    let distance = near(0).hypot(near(1));
     // Not `<=`: a point that isn't a number has to count as inside, so that `dial_turn` gives 0.
     !(distance > radius.max(0.0))
 }

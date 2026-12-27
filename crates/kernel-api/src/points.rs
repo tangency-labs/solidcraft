@@ -3,6 +3,8 @@
 //! tool's flat faces sit back to back on a target. The values are plain numbers and the record's
 //! bodies, so the application holds no kernel type.
 
+use crate::Vec3;
+
 /// What a search for the deepest penetration of two bodies found (main's `body_values::Penetration`,
 /// here with the port's other plain answers since kernel-api's `body_values` moved to the kernel).
 #[derive(Clone, Copy, Debug, PartialEq)]
