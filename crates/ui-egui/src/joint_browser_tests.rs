@@ -843,7 +843,8 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
     }
     // A link to the design's Bolt (an assistant's answer) shows it in the top row, once.
     let bolt = id(&h, "Bolt");
-    crate::browser::toggle(&mut h.app, "c0/joints", crate::browser::rows_start_open(&h.app));
+    let open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle(&mut h.app, "c0/joints", open);
     h.frames(3);
     assert_eq!(rows("Bolt"), 0, "the top row is closed");
     crate::browser::reveal_joint(&mut h.app, bolt);
