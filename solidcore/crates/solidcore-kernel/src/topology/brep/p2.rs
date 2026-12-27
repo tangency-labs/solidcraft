@@ -2658,7 +2658,14 @@ fn ray_fire_split_vote<'e>(
     // the ray point: Orientation is Opposite.
     // (Not upstream) A vertex whose votes name more than one region leaves the start's region
     // unknown, not the hit: a caller that reads the hit alone keeps it.
-    let region = match local_curve_sector(k, b, &line, &ivl, OrientType::Opposite, &intersection) {
+    let region = match local_curve_sector(
+        k,
+        b.reborrow(),
+        &line,
+        &ivl,
+        OrientType::Opposite,
+        &intersection,
+    ) {
         Err(e)
             if split_vote == SplitVertexVote::KeepHit
                 && matches!(e.query_failure(), Some(QueryFailure::VertexSectorsDisagree)) =>
@@ -2667,10 +2674,102 @@ fn ray_fire_split_vote<'e>(
         }
         sectored => sectored?,
     };
+
+    // Not upstream (solidcraft#42130): where two solids of the B-rep lie on each other, the ray
+    // meets a face of both at one place, and the hit is either's. Beside the one is void, and the
+    // start can be in the other all the same: it is, if that one's face has it on its material side.
+    let in_void = match region {
+        Some(r) => b.region(r)?.is_void() == 1,
+        None => false,
+    };
+    if in_void {
+        let of_hit = solids_at(&b, intersection.object())?;
+        let one_place = hit_tol.max(b.tolerance());
+        for ii in 0..solutions.len() {
+            let this = *solutions.get(ii).ok_or(null_deref("solution index"))?;
+            let distance = this.start.solution_value;
+            let object = cache_entity(this.objects[0].ok_or(null_deref("null solution object"))?)?;
+            let EntityRef::Face(face) = object else {
+                continue;
+            };
+            // a face of the solid that was hit is another side of it, met near its edge
+            if (distance - best.start.solution_value).abs() > one_place
+                || solids_at(&b, Some(object))?
+                    .iter()
+                    .any(|r| of_hit.contains(r))
+            {
+                continue;
+            }
+            let at = start + distance * ray;
+            let mut other = PointClassification::new(ray_zone_tol_3d);
+            if qface1::point_inside_face_edit(k, b.reborrow(), face, at, one_place)? {
+                other.load_from_intersection(ray_zone_tol_3d, object, &this.start, 0, distance)?;
+            } else {
+                // on that face's boundary (a tube's seam) the edge's sectors tell the side, not
+                // the face
+                qface1::point_3d_classify_edit(
+                    k,
+                    b.reborrow(),
+                    face,
+                    at,
+                    one_place,
+                    true,
+                    &mut other,
+                    qface1::Point3dClassifyOptions::default(),
+                )?;
+                let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
+                    (other.point_class(), other.object())
+                else {
+                    continue;
+                };
+                if ray_grazes_edge(k, &b, e, other.t_param(), ray, hit_tol)? {
+                    continue;
+                }
+                other.set_gap_3d(distance);
+            }
+            let beside = native_failure(local_curve_sector(
+                k,
+                b.reborrow(),
+                &line,
+                &ivl,
+                OrientType::Opposite,
+                &other,
+            ))?;
+            let Some(Some(r)) = beside else {
+                continue;
+            };
+            if b.region(r)?.is_void() == 0 {
+                return Ok(RayFireResult {
+                    region: Some(r),
+                    intersection: other,
+                });
+            }
+        }
+    }
     Ok(RayFireResult {
         region,
         intersection,
     })
+}
+
+/// The regions of material at the face, the edge or the vertex `object`: those its faces bound.
+/// Not upstream.
+fn solids_at(b: &Brep, object: Option<EntityRef>) -> Result<Vec<RegionId>> {
+    let faces = match object {
+        Some(EntityRef::Face(f)) => vec![f],
+        Some(EntityRef::Edge(e)) => edge::faces(b, e, None)?,
+        Some(EntityRef::Vertex(v)) => vertex::faces(b, v)?,
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for f in faces {
+        for r in face2::face_side_regions(b, f)?.into_iter().flatten() {
+            if b.region(r)?.is_void() == 0 && !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `ray` (a unit direction) meets edge `e` of `b` at its curve parameter `t` too close
