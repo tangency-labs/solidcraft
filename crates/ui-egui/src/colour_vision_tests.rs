@@ -491,6 +491,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
     for (name, paper, ink, lines) in [
         ("white sheet lines", ("paper_white", t.paper_white), ("paper_ink", t.paper_ink), ("paper_lines", t.paper_lines)),
         ("dark sheet lines", ("paper_dark", t.paper_dark), ("paper_dark_ink", t.paper_dark_ink), ("paper_dark_lines", t.paper_dark_lines)),
+        ("warm white sheet lines", ("paper_warm_white", t.paper_warm_white), ("paper_ink", t.paper_ink), ("paper_lines", t.paper_lines)),
     ] {
         let kinds = sheet_line_names(lines.0);
         let mut members: Vec<(&'static str, Color32)> = kinds.iter().zip(lines.1).map(|(n, c)| (*n, c)).collect();

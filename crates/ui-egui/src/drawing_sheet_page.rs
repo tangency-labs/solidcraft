@@ -17,7 +17,7 @@
 //! - **100 % is true size**: one paper millimetre is (96 / 25.4) × calibration / UI zoom points, so
 //!   the UI scale never changes it ([`true_size`]). The calibration is a preference, set against a
 //!   100 mm bar ([`calibration_bar`]).
-//! - **Sheet colour** (White unless chosen: Follows the theme, Blueprint, Prussian Blue) is a screen preference
+//! - **Sheet colour** (White unless chosen: Follows the theme, Warm white, Blueprint, Prussian Blue) is a screen preference
 //!   (D25 of `docs/design/drawing-ui/decisions.md`). The paper keeps its colour on a neutral stage
 //!   that moves away from it to stand off ([`stage_and_paper`]), and has a very slight rounded corner
 //!   (D29). Nothing here
@@ -146,6 +146,9 @@ pub enum SheetColour {
     White,
     /// White paper with every line in its ink, as before each kind of line had its colour (#18989).
     WhiteOneInk,
+    /// A warm off-white paper, easier on the eyes for long sessions (#32556), with White's ink and
+    /// line colours.
+    WarmWhite,
     Blueprint,
     /// Prussian Blue (Historical): a deeper blue with softer light lines.
     PrussianBlue,
@@ -153,8 +156,8 @@ pub enum SheetColour {
 
 impl SheetColour {
     /// In the order Preferences lists them.
-    pub const ALL: [SheetColour; 5] =
-        [SheetColour::Auto, SheetColour::White, SheetColour::WhiteOneInk, SheetColour::Blueprint, SheetColour::PrussianBlue];
+    pub const ALL: [SheetColour; 6] =
+        [SheetColour::Auto, SheetColour::White, SheetColour::WhiteOneInk, SheetColour::WarmWhite, SheetColour::Blueprint, SheetColour::PrussianBlue];
 
     /// The colour stored as `s`. `auto` was the default's name while the default followed the
     /// theme: a setting saved then was never chosen, and reads as today's default, White.
@@ -171,6 +174,7 @@ impl SheetColour {
             SheetColour::Auto => "theme",
             SheetColour::White => "white",
             SheetColour::WhiteOneInk => "white_one_ink",
+            SheetColour::WarmWhite => "warm_white",
             SheetColour::Blueprint => "blueprint",
             SheetColour::PrussianBlue => "prussian_blue",
         }
@@ -181,6 +185,7 @@ impl SheetColour {
             SheetColour::Auto => "ui.sheet_page.colour.auto",
             SheetColour::White => "ui.sheet_page.colour.white",
             SheetColour::WhiteOneInk => "ui.sheet_page.colour.white_one_ink",
+            SheetColour::WarmWhite => "ui.sheet_page.colour.warm_white",
             SheetColour::Blueprint => "ui.sheet_page.colour.blueprint",
             SheetColour::PrussianBlue => "ui.sheet_page.colour.prussian_blue",
         }
@@ -191,6 +196,7 @@ impl SheetColour {
         match self {
             SheetColour::Auto if dark => (t.paper_dark, t.paper_dark_ink),
             SheetColour::Auto | SheetColour::White | SheetColour::WhiteOneInk => (t.paper_white, t.paper_ink),
+            SheetColour::WarmWhite => (t.paper_warm_white, t.paper_ink),
             SheetColour::Blueprint => (t.paper_blueprint, t.paper_blueprint_ink),
             SheetColour::PrussianBlue => (t.paper_prussian_blue, t.paper_prussian_blue_ink),
         }
@@ -201,7 +207,7 @@ impl SheetColour {
     pub fn lines(self, t: &Tokens, dark: bool) -> Option<[Color32; 5]> {
         match self {
             SheetColour::Auto if dark => Some(t.paper_dark_lines),
-            SheetColour::Auto | SheetColour::White => Some(t.paper_lines),
+            SheetColour::Auto | SheetColour::White | SheetColour::WarmWhite => Some(t.paper_lines),
             SheetColour::WhiteOneInk | SheetColour::Blueprint | SheetColour::PrussianBlue => None,
         }
     }

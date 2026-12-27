@@ -7493,6 +7493,37 @@ fn a_sheet_colours_its_lines_unless_it_is_one_ink() {
     assert_eq!(SheetColour::parse("white_one_ink"), Some(SheetColour::WhiteOneInk));
 }
 
+/// Warm white (#32556) is a choice after the white papers, not the default: its own warm paper with
+/// the white sheet's ink and line colours, in either theme, kept as it is on the light stage. Chosen
+/// over the control channel, the sheet shows it.
+#[test]
+fn warm_white_is_a_warm_paper_with_the_white_sheets_lines() {
+    let at = SheetColour::ALL.iter().position(|c| *c == SheetColour::WarmWhite);
+    assert_eq!(at, SheetColour::ALL.iter().position(|c| *c == SheetColour::WhiteOneInk).map(|i| i + 1), "listed after White, one ink");
+    assert_eq!(SheetColour::parse("warm_white"), Some(SheetColour::WarmWhite));
+    assert_eq!(crate::prefs::Prefs::default().drawing_sheet_colour, "white", "a new choice changes no default");
+    for t in [Tokens::light(), Tokens::dark()] {
+        for dark in [false, true] {
+            assert_eq!(SheetColour::WarmWhite.paper(&t, dark), (t.paper_warm_white, t.paper_ink), "dark {dark}");
+            assert_eq!(SheetColour::WarmWhite.lines(&t, dark), Some(t.paper_lines), "dark {dark}");
+        }
+        assert_ne!(t.paper_warm_white, t.paper_white);
+    }
+    let light = Tokens::light();
+    assert_eq!(stage_and_paper(light.paper_warm_white, light.viewport_top).1, light.paper_warm_white, "the stage moves, not the paper");
+
+    let (mut h, _) = plate_sheet();
+    assert_eq!(h.call("ui.prefs", json!({"drawing_sheet_colour": "warm_white"}))["ok"], true);
+    h.frames(2);
+    let t = Tokens::get();
+    let p = page(&mut h);
+    assert_eq!(p["sheet_colour"], "warm_white");
+    assert_eq!(p["paper"], json!(hex(stage_and_paper(t.paper_warm_white, t.viewport_top).1)));
+    assert_eq!(p["ink"], json!(hex(t.paper_ink)));
+    let lines = line_colours(&h.app.preferences, &t, SheetColour::White, false).map(|c| c.map(hex).to_vec());
+    assert_eq!(p["lines"], json!(lines), "the white sheet's line colours");
+}
+
 /// A sheet's line colours (#18991): yours where you chose one, else the theme file's, else
 /// SolidCraft's ([`SheetLines`]); a one-ink sheet stays one ink whatever you chose.
 #[test]

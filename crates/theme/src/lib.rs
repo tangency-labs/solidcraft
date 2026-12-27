@@ -1485,9 +1485,11 @@ pub struct Tokens {
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,
-    /// Screen paper and ink for the four drawing sheet appearances.
+    /// Screen paper and ink for the drawing sheet appearances.
     pub paper_white: Color32,
     pub paper_ink: Color32,
+    /// The warm white sheet's paper (#32556), drawn with White's ink and line colours.
+    pub paper_warm_white: Color32,
     pub paper_blueprint: Color32,
     pub paper_blueprint_ink: Color32,
     pub paper_prussian_blue: Color32,
@@ -2126,6 +2128,27 @@ mod tests {
             }
         }
         assert_eq!(PaperLine::ALL.map(PaperLine::index), [0, 1, 2, 3, 4]);
+    }
+
+    /// The warm white sheet (#32556) is warm, not White, and each kind of line and the ink read on it
+    /// at least as well as on White, in both bases and every colour vision mode (WCAG: 3:1 for a
+    /// line, 4.5:1 for text). It draws the white sheet's lines, so it keeps their contrast.
+    #[test]
+    fn warm_white_paper_keeps_each_sheet_lines_contrast() {
+        for dark in [false, true] {
+            for mode in ColorVision::ALL {
+                let t = Tokens::themed(dark, mode);
+                let (warm, white) = (t.paper_warm_white, t.paper_white);
+                assert!(warm != white && warm.r() > warm.b(), "{warm:?} is a warm off-white");
+                assert!(contrast_ratio(t.paper_ink, warm) >= contrast_ratio(t.paper_ink, white).max(4.5), "the ink");
+                for kind in PaperLine::ALL {
+                    let colour = t.paper_lines[kind.index()];
+                    let (ratio, least) = (contrast_ratio(colour, warm), if kind.is_text() { 4.5_f64 } else { 3.0 });
+                    let on_white = contrast_ratio(colour, white);
+                    assert!(ratio >= least.max(on_white), "dark {dark}, {mode:?}: {kind:?} {ratio:.2} < {least} or White's {on_white:.2}");
+                }
+            }
+        }
     }
 
     #[test]

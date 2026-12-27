@@ -47,7 +47,7 @@ macro_rules! design_preferences {
             /// The on-screen drawing canvas pattern: datum_cloud, grid or none (default none, a plain background).
             drawing_sheet_backdrop: String = "none".into(), PAGE_DESIGN;
             /// The drawing sheet's colour on screen: `auto` (follows the theme: White in a light theme, the
-            /// theme's dark sheet in a dark one), `white`, `blueprint` or `prussian_blue`
+            /// theme's dark sheet in a dark one), `white`, `white_one_ink`, `warm_white`, `blueprint` or `prussian_blue`
             /// (`crate::drawing_sheet_page::SheetColour`). Screen only: printed
             /// and exported sheets are always white, and nothing reaches the design or undo.
             drawing_sheet_colour: String = "white".into(), PAGE_DESIGN;
