@@ -1055,10 +1055,11 @@ pub(crate) fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
 /// The vertices of `r` where sheets of two or more of `groups` (faces joined by edges,
 /// [`connected_faces`]) meet, each with its point and the faces that use it: a sheet held to the
 /// others by a vertex alone (stitched at a point, or by the two ends of an edge two others share).
-/// The groups are sewn apart, and these put them back together ([`crate::surfaces::sheet_held`]).
-/// A group with no edge of one face is closed: closed groups that touch at a vertex are shells of
-/// their own, as the record keeps them.
-fn held_between(r: &brep::Brep, groups: &[Vec<usize>]) -> Vec<Held> {
+/// The groups are sewn apart, and these put them back together ([`crate::surfaces::sheet_held`];
+/// a stitch's operands' likewise, [`crate::surfaces::stitch`]). A group with no edge of one face
+/// is closed: closed groups that touch at a vertex are shells of their own, as the record keeps
+/// them.
+pub(crate) fn held_between(r: &brep::Brep, groups: &[Vec<usize>]) -> Vec<Held> {
     let mut group: Vec<Option<usize>> = vec![None; r.faces.len()];
     for (g, faces) in groups.iter().enumerate() {
         for f in faces {
