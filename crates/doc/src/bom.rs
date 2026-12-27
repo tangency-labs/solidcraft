@@ -185,10 +185,32 @@ pub enum Mass {
 pub enum Unknown {
     /// Nothing in it has a body.
     NothingToWeigh,
-    /// A body in it can't be measured, or measures inside out (a negative volume).
+    /// A body in it can't be measured, is open, or measures inside out (a negative volume).
     Unmeasurable,
     /// The definitions the row gathers (one part number) weigh differently.
     Differs,
+}
+
+/// The bodies that add to a mass and have no material it can be worked out with (#22084): the mass then
+/// counts them at the default density, which says nothing of a real part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unmade {
+    /// The first few by name ([`Unmade::NAMED`]), each with the material assigned to it, when there is one: the
+    /// design hasn't got it, or it has no usable density.
+    pub bodies: Vec<(String, Option<String>)>,
+    /// How many more there are.
+    pub more: usize,
+    /// The materials assigned to all of them, each once; none when one of them has none at all.
+    pub materials: Option<Vec<String>>,
+}
+
+impl Unmade {
+    /// How many bodies are named.
+    pub const NAMED: usize = 3;
+
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
 }
 
 /// A value of a row typed in by hand for its component, in place of the one worked out.
@@ -454,6 +476,8 @@ pub struct Tree<'a> {
     weighed: BTreeMap<(u64, Holds), Weighed>,
     /// The materials of what one of each definition stands for, each once, in body order.
     made_of: BTreeMap<(u64, Holds), Vec<String>>,
+    /// Every body here that has no material to weigh it by, with the one assigned to it ([`Unmade`]), once asked.
+    unmade: Option<HashMap<&'a str, Option<&'a str>>>,
     /// What one placement of each definition with a quantity counts: `None` when it doesn't
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
@@ -739,6 +763,7 @@ impl<'a> Tree<'a> {
             assemblies_off,
             weighed: BTreeMap::new(),
             made_of: BTreeMap::new(),
+            unmade: None,
             amounts,
             sheets: &state.surface_sheets,
         }
@@ -1215,13 +1240,24 @@ impl<'a> Tree<'a> {
         if !self.doc.adds_mass(&body.name) {
             return Some((0.0, 1));
         }
+        // A surface body encloses nothing until it is stitched. A closed one's faces still add up
+        // to a volume, but Measure and the mass properties give it none.
+        if body.is_closed_sheet() {
+            return Some((0.0, 1));
+        }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
         let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
             Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
             None => 0.0,
         };
-        // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        // A negative volume (a body inside out) is unknown, never a negative mass. So is what an
+        // open body's faces add up to, which changes with where it lies (Measure and the mass
+        // properties give it none); only one that adds up to nothing at all weighs 0 g.
+        let open = !body.is_closed() && !body.is_closed_sheet();
+        body.volume()
+            .map(|v| (v - holes) * scale)
+            .filter(|v| if open { *v == 0.0 } else { *v >= 0.0 })
+            .map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 
@@ -1422,6 +1458,58 @@ impl Tree<'_> {
         self.warm_volumes(&[(id, Holds::All)]);
         let mass = agree(&[self.weigh(id, Holds::All, 0)?]);
         Ok((mass, self.made_of(id, Holds::All, 0)?))
+    }
+
+    /// The bodies in component `id` (0: the design) that have no material to weigh them by: those its mass
+    /// counts ([`Tree::component`]).
+    pub fn unmade_in(&mut self, id: u64) -> Unmade {
+        self.unmade(&[id], Holds::All)
+    }
+
+    /// The bodies `row` stands for that have no material to weigh them by.
+    pub fn unmade_in_row(&mut self, row: &Row) -> Unmade {
+        self.unmade(&row.components, row.stands_for)
+    }
+
+    /// The bodies the masses of `components` count as `holds` says that have no material, each once, a
+    /// component's own before those of what it holds.
+    fn unmade(&mut self, components: &[u64], holds: Holds) -> Unmade {
+        let doc = self.doc;
+        let all = self.bodies.values().flatten().map(|body| body.name.as_str());
+        let unmade = self.unmade.take().unwrap_or_else(|| {
+            let creators = crate::document::BodyCreators::indexed(doc);
+            let counts = all.filter(|body| doc.adds_mass(body) && doc.body_material_with(body, &creators) == crate::DEFAULT_MATERIAL);
+            let assigned =
+                |body: &&str| doc.resolved_body_material_with(body, &creators).filter(|m| !m.eq_ignore_ascii_case(crate::DEFAULT_MATERIAL));
+            counts.map(|body| (body, assigned(&body))).collect()
+        });
+        let mut out = Unmade { materials: Some(Vec::new()), ..Unmade::default() };
+        let mut seen: HashSet<u64> = HashSet::new();
+        // Read from the last: what each holds goes on in its own order.
+        let mut next: Vec<u64> = if unmade.is_empty() { Vec::new() } else { components.iter().rev().copied().collect() };
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for body in self.own_bodies(id) {
+                let Some(assigned) = unmade.get(body.name.as_str()) else { continue };
+                match (assigned, &mut out.materials) {
+                    (Some(material), Some(materials)) => push_once(materials, (*material).to_string()),
+                    (None, materials) => *materials = None,
+                    (Some(_), None) => {}
+                }
+                if out.bodies.len() < Unmade::NAMED {
+                    out.bodies.push((body.name.clone(), assigned.map(str::to_string)));
+                } else {
+                    out.more += 1;
+                }
+            }
+            if holds != Holds::Own {
+                next.extend(self.adding(id, holds).iter().rev().map(|member| member.component));
+            }
+        }
+        self.unmade = Some(unmade);
+        out
     }
 }
 
