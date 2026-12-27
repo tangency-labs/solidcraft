@@ -3236,6 +3236,37 @@ fn a_new_link_takes_no_name_a_suppressed_link_holds() {
     }
 }
 
+/// Nor the name of a body that a join left apart, or a cut split off: it is kept on the join, or on the cut,
+/// and a Move of the linked body stays on that body when the join is back.
+#[test]
+fn a_new_link_takes_no_name_a_suppressed_join_or_cut_holds() {
+    for cut in [false, true] {
+        let dir = scratch(&format!("held-by-{}", if cut { "cut" } else { "join" }));
+        let path = dir.join("part.sc");
+        save_child(&path, "Block", 5);
+        let mut host = Session::default();
+        run(&mut host, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+        // A block that touches the bar along one edge, or a slot across it: `Bar (1)`.
+        let (operation, size, corner) = if cut { ("cut", [1, 30, 30], [6, -10, -10]) } else { ("join", [8, 10, 10], [20, 10, 0]) };
+        let mut second = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "name": "Second"});
+        second["operation"] = json!(operation);
+        second["targets"] = json!(["Bar"]);
+        run(&mut host, "solid.box", second);
+        run(&mut host, "body.rename", json!({"body": "Bar (1)", "name": "Block"}));
+        let mut all = boxes(&host);
+        run(&mut host, "timeline.suppress", json!({"feature": "Second", "suppressed": true}));
+        let linked = run(&mut host, "component.insert_design", json!({"path": path, "translate": [100, 0, 0], "structure": true}));
+        assert_eq!(stored_names(&host, &linked), ["Block (2)"], "cut: {cut}");
+        run(&mut host, "solid.move", json!({"bodies": ["Block (2)"], "translate": [0, 0, 50]}));
+        run(&mut host, "timeline.suppress", json!({"feature": "Second", "suppressed": false}));
+        all.extend(mm(&[[100, 0, 50, 105, 2, 52]]));
+        all.sort_unstable();
+        assert_eq!(boxes(&host), all, "cut: {cut}");
+        assert_eq!(source_names(&host, &linked), ["Block"], "cut: {cut}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Update Links matches bodies by the file's names, so the numbered body follows its source.
 #[test]
 fn update_links_keeps_the_name_a_new_link_took_past_a_suppressed_one() {

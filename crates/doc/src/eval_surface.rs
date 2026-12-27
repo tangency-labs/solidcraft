@@ -390,7 +390,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => at,
             };
             // The hold line as the points the round meets `a` along, from the feature's frame.
-            let mut line = super::rail_polylines_within(doc, st, std::slice::from_ref(line), f.component, near, HOLD_LINE_CHORD)?
+            let mut line = super::rail_polylines_within(doc, st, std::slice::from_ref(line), f.component, near, HOLD_LINE_CHORD, &[])?
                 .into_iter()
                 .next()
                 .unwrap_or_default();
@@ -760,6 +760,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Never silent: a tangent extension that bends with the surface says so.
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
+            }
+            // Nor a sheet that a side of this one lay on and no longer does (#37159).
+            for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
+                if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
+                    append_warning(warning, side_comes_away(&part, body, &beside.name));
+                }
             }
             // Never silent: an extension that runs through another face of the sheet is built, as
             // it may be trimmed afterwards, and says where (#39926).
@@ -1320,9 +1326,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
                 let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
-                let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
+                let planes = [crate::eval::rail_plane(&ss.plane)];
+                let body = crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
+                })?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
                 push_sheet(st, f, traced);
                 stays_a_surface(st, *stays_surface && *edge_path_stays);
@@ -1343,26 +1351,30 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // The path runs on from the end nearest the middle of the curves.
             let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
             let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
+            let planes = [crate::eval::rail_plane(&ss.plane)];
             let body = match path_points(&curves_in(ps, path), start)? {
                 Some(path) => {
                     let pts = kernel::point_path_points(&path);
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, pts.first().copied().unwrap_or(start))?;
-                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    if *spline_as_samples {
-                        kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
-                    } else if *whole_curves {
-                        let one = one_curve(ss);
-                        kernel::sweep_sheet_point_path_whole_curves(&ss.plane, &chains, &path, &ctl, &|s, t| one.joins(s, t))?
-                    } else {
-                        kernel::sweep_sheet_point_path_with(&ss.plane, &chains, &path, &ctl)?
-                    }
+                    let path_start = pts.first().copied().unwrap_or(start);
+                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        Ok(if *spline_as_samples {
+                            kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
+                        } else if *whole_curves {
+                            let one = one_curve(ss);
+                            kernel::sweep_sheet_point_path_whole_curves(&ss.plane, &chains, &path, &ctl, &|s, t| one.joins(s, t))?
+                        } else {
+                            kernel::sweep_sheet_point_path_with(&ss.plane, &chains, &path, &ctl)?
+                        })
+                    })?
                 }
                 None => {
                     let segs = path_segments_at(&curves_in(ps, path), start, Some(&ss.plane))?;
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
-                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?
+                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
+                    })?
                 }
             };
             let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
@@ -1548,16 +1560,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     return Err(DocError::Invalid("a loft's crown must be between -0.9 and 3".into()));
                 }
                 // The loft through the sections' own curves.
-                let made = (|| -> Result<_> {
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
-                    let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let planes: Vec<_> = secs
+                    .iter()
+                    .filter_map(|s| match s {
+                        kernel::SpaceLoftSection::Planar { plane, .. } => Some(crate::eval::rail_plane(plane)),
+                        kernel::SpaceLoftSection::Space(_) => None,
+                    })
+                    .collect();
+                let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
                         kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
                     } else {
                         kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
                     })
-                })();
+                });
                 let body = match made {
                     Ok(body) => body,
                     // With rails main refused what the exact loft refuses, and still does. The
@@ -1614,13 +1632,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 kernel::loft_sheet_planar_g1(pair, at, end_crown, *faced)?
             } else {
-                let rails = if rails.is_empty() {
-                    Vec::new()
-                } else {
-                    // The rails run from the end at the first section.
-                    let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    crate::eval::rail_polylines(doc, st, rails, f.component, start)?
-                };
+                // The rails run from the end at the first section.
+                let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
+                let planes: Vec<_> = secs.iter().map(|(p, _)| crate::eval::rail_plane(p)).collect();
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
@@ -1631,7 +1645,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                    Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
+                })?
             };
             let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.
@@ -3855,6 +3871,39 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
+/// a side of it may lie on: they are read as they are. The feature's placement key reads the same
+/// ones ([`crate::eval`], `placement_digest`), for each extension of a walk that evaluates none, so
+/// a body's component comes from the walk's `components`, never from a search of the timeline.
+pub(super) fn sheets_beside<'a>(doc: &Document, st: &'a ModelState, of: &ModelBody, components: &FeatureComponents) -> Vec<&'a ModelBody> {
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
+    // In one component, two bodies are shown apart only by moves of their own.
+    let moved = |b: &ModelBody| doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY);
+    let Some(back) = crate::mat_inverse(&moved(of)) else { return Vec::new() };
+    let component = component_of(of);
+    st.bodies
+        .iter()
+        .filter(|b| b.name != of.name && component_of(b) == component)
+        .filter(|b| crate::is_identity(&crate::mat_mul(&back, &moved(b))) && b.body.is_surface())
+        .collect()
+}
+
+/// What Surface Extend says where the extended sheet `sheet` has come away from the sheet
+/// `beside` that a side of it lay on ([`kernel::side_parted`], #37159): where, to a thousandth of a mm, and
+/// what to do if the two should stay together. The extension is built as asked.
+fn side_comes_away(part: &kernel::SidePart, sheet: &str, beside: &str) -> String {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let gap = if part.gap < 0.001 { "less than 0.001".to_string() } else { mm(part.gap) };
+    let at = part.at;
+    format!(
+        "`{sheet}` no longer meets `{beside}` along its extended side: at [{}, {}, {}] it is {gap} mm away. \
+         To keep them together, extend `{sheet}` before it is trimmed to `{beside}`",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )
 }
 
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows
