@@ -1057,12 +1057,8 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
     press(&mut h, "measure:keep:angle");
     assert_eq!(kept_in_design(&h).last(), Some(&("Angle 1".to_owned(), "angle".to_owned())));
     let point = cad_values::Vec3::new(30.0, 0.0, 10.0);
-    let index = {
-        let st = crate::open_meshing::session_world(&h.app.session);
-        let mesh = st.body("Plate").unwrap().mesh();
-        mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
-    };
-    pick(&mut h, Sel::Edge { body: "Plate".into(), index, point });
+    let edge = crate::dialogs::edge_sel_on(&h.app.session, Some("Plate"), point).unwrap();
+    pick(&mut h, edge);
     press(&mut h, "measure:keep:measure_item_0_0");
     assert_eq!(kept_in_design(&h).last(), Some(&("Length 1".to_owned(), "length".to_owned())));
     crate::kept_measurements::settle(&mut h);
