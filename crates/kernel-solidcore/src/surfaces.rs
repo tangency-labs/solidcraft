@@ -687,16 +687,62 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 /// point off them, one whose nearest point lies inside it comes before one whose nearest point is
 /// an end; else the first.
 pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    nearest_edge(record, p, reach, false)
+}
+
+/// [`nearest_record_edge`] for a surface built on a rim (Ruled Surface, Surface Patch, Surface
+/// Extend): of edges as near, the seam of a turned or an extruded face
+/// ([`crate::smooth_edges::runs_down_its_face`]) comes last. Where a cone's seam meets its rim, the
+/// point is the rim's (#41013). The seam of a coil or a bent pipe runs along it, as a path a user
+/// may pick, and is taken as any other edge.
+pub(crate) fn nearest_rim_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    nearest_edge(record, p, reach, true)
+}
+
+/// [`nearest_record_edge`], or with `rims_first` [`nearest_rim_edge`].
+fn nearest_edge(record: &Brep, p: Vec3, reach: f64, rims_first: bool) -> Option<(f64, usize)> {
     // As near: within a billionth of the body's size.
     let on = reach * 2e-8 + 1e-9;
-    let mut best: Option<(f64, bool, usize)> = None;
+    let mut best: Option<NearEdge> = None;
     for (i, e) in record.edges.iter().enumerate() {
-        let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
-        if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
-            best = Some((d, inside, i));
+        // An edge whose box is farther than the reach, or than the best so far, is not the nearest:
+        // the closest point is solved only for the few edges near `p`.
+        let mut held = solidcraft_geom::Aabb3::EMPTY;
+        if crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut held).is_some()
+            && held.distance_to(p) > best.as_ref().map_or(reach, |b| b.distance.min(reach)) + on
+        {
+            continue;
+        }
+        let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
+        let found = NearEdge { distance, inside, index: i };
+        if best.as_ref().is_none_or(|b| found.comes_before(b, on, rims_first.then_some(record))) {
+            best = Some(found);
         }
     }
-    best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+    best.filter(|b| b.distance <= reach).map(|b| (b.distance, b.index))
+}
+
+/// An edge as [`nearest_edge`] compares it with the others.
+struct NearEdge {
+    distance: f64,
+    /// Whether its nearest point lies inside it, not at an end.
+    inside: bool,
+    index: usize,
+}
+
+impl NearEdge {
+    /// Whether this edge is taken over `best`, found before it. Given the `record` they are of,
+    /// distances within `on` are equal, and only then is it asked which of the two is a seam.
+    fn comes_before(&self, best: &NearEdge, on: f64, record: Option<&Brep>) -> bool {
+        if let Some(record) = record.filter(|_| (self.distance - best.distance).abs() <= on) {
+            let seam = |e: &NearEdge| crate::smooth_edges::runs_down_its_face(record, e.index);
+            let best_is_seam = seam(best);
+            if seam(self) != best_is_seam {
+                return best_is_seam;
+            }
+        }
+        self.distance < best.distance - on || (self.distance > on && self.distance <= best.distance + on && self.inside && !best.inside)
+    }
 }
 
 /// The distance from `p` to edge `e`, and whether the nearest point lies inside the edge, not at
@@ -737,6 +783,18 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// chain, are refused.
 pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
     chained(body, picked_edges(body, at, false)?)
+}
+
+/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`nearest_rim_edge`]).
+pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
+    let mut edges: Vec<usize> = Vec::new();
+    for p in at {
+        let (_, e) = nearest_rim_edge(body.record(), *p, body.size() * 0.05 + 1e-6).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    chained(body, edges)
 }
 
 /// [`picked_chain`] where a pick takes the whole edge the user sees: every piece a seam of a
@@ -819,36 +877,28 @@ fn chained(body: &Body, edges: Vec<usize>) -> Result<(Chain, bool)> {
 
 /// Index of the face nearest a point, by the exact distance to each trimmed face, as Trim's keep
 /// picks are read. A display triangle's corners are no measure of how near its face is: a point
-/// on a long face beside its edge lies nearer the corners of the narrow face across that edge. A
-/// body solidcore can't measure is picked by [`nearest_face`].
-pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
-    picked_face_each(body, &[p])?.first().copied().ok_or_else(|| invalid("no face there"))
-}
-
-/// [`picked_face`] of each of `at`, the kernel asked for all of them together.
-fn picked_face_each(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
-    let exact = crate::surface_trim::exact_nearest_faces(body, at)?;
-    at.iter().zip(exact).map(|(p, face)| face.map_or_else(|| nearest_face(body, *p), Ok)).collect()
-}
-
-/// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
-/// body) the face with a display triangle's corner or middle nearest it: how [`copy_faces`]
-/// reads its picks, and [`picked_face`] a body solidcore can't measure. A triangle's corners and
-/// centroid alone pick a small end face for a point far inside a big flat face of two triangles.
+/// on a long face beside its edge lies nearer the corners of the narrow face across that edge. So
+/// a pick on a body the kernel can't measure is an error.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
-    if let Some((_, f)) = body.nearest_face(p) {
-        return Ok(f);
+    nearest_face_each(body, &[p])?.first().copied().ok_or_else(|| invalid("no face there"))
+}
+
+/// [`nearest_face`] of each of `at`, measured together. A body of one face has no other to pick,
+/// so nothing is measured there.
+fn nearest_face_each(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
+    if at.iter().any(|p| !p.is_finite()) {
+        return Err(invalid("no face there: the picked point is not finite"));
     }
-    let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
-    let mut best: Option<(f64, u32)> = None;
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let Some([a, b, c]) = m.tri(t) else { continue };
-        let d = ((a + b + c) / 3.0).dist(p).min(a.dist(p)).min(b.dist(p)).min(c.dist(p));
-        if best.is_none_or(|(x, _)| d < x) {
-            best = Some((d, *f));
-        }
+    if body.face_count() == 1 {
+        return Ok(vec![0; at.len()]);
     }
-    best.map(|(_, f)| f as usize).ok_or_else(|| invalid("no face there"))
+    let exact = crate::surface_trim::exact_nearest_faces(body, at)?;
+    // A body another kernel holds may answer where solidcore refuses its record.
+    let faces: Option<Vec<usize>> = at.iter().zip(exact).map(|(p, face)| face.or_else(|| body.nearest_face(*p).map(|(_, f)| f))).collect();
+    faces.ok_or_else(|| match body.ops_body_result("face pick", || invalid("face pick: a mesh body has no exact faces")) {
+        Err(why) => why,
+        Ok(_) => KernelError::Failed("no face there: the kernel can't measure the distance from the picked point to the body's faces".into()),
+    })
 }
 
 /// One closed free rim selected through exact curve evaluations, in record edge order.
@@ -983,8 +1033,8 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
 }
 
 /// The faces picked by points on them (each once, in the order picked); every face when no point
-/// is given. `faces_at` reads the points, a face for each.
-fn picked_faces(body: &Body, at: &[Vec3], faces_at: impl Fn(&Body, &[Vec3]) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
+/// is given.
+fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
     if at.len() > 10_000 {
         return Err(invalid("too many faces picked"));
     }
@@ -992,7 +1042,7 @@ fn picked_faces(body: &Body, at: &[Vec3], faces_at: impl Fn(&Body, &[Vec3]) -> R
         return Ok((0..body.face_count()).collect());
     }
     let mut chosen = Vec::new();
-    for i in faces_at(body, at)? {
+    for i in nearest_face_each(body, at)? {
         if !chosen.contains(&i) {
             chosen.push(i);
         }
@@ -1002,14 +1052,10 @@ fn picked_faces(body: &Body, at: &[Vec3], faces_at: impl Fn(&Body, &[Vec3]) -> R
 
 /// Faces of a body copied out as a surface body (faces picked by points on them). Its history is
 /// over `[body]`: the faces and their edges are the body's.
-///
-/// The points are read by display triangles ([`nearest_face`]), not by exact distance: a surfacing
-/// weld is built again from its picks at every open and saves nothing to tell how they were read,
-/// so another reading would move the beads of saved welds without a word.
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("copy faces")?;
     crate::checks::copy_faces(at)?;
-    let chosen = picked_faces(body, at, |body, at| at.iter().map(|p| nearest_face(body, *p)).collect())?;
+    let chosen = picked_faces(body, at)?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
@@ -1363,7 +1409,7 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 }
 
 /// The faces of `solid` that a seam with `sheet` runs across, copied out as one surface body: the
-/// face picked at `at` ([`picked_face`]) and every face joined to it by an edge through faces
+/// face picked at `at` ([`nearest_face`]) and every face joined to it by an edge through faces
 /// the sheet cuts through ([`faces_cut`]) or the seam runs straight on into ([`Seam::runs_into`]: a
 /// sheet that only rests on the next face of a split one, or ends inside it); a face the sheet only
 /// touches (from the side cut away, or along an edge it ends on, as a wall of the pocket the sheet
@@ -1375,7 +1421,7 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
     solid.require_brep("faces a seam crosses")?;
     sheet.require_brep("faces a seam crosses")?;
-    let start = picked_face(solid, at)?;
+    let start = nearest_face(solid, at)?;
     let all: Vec<usize> = (0..solid.face_count()).collect();
     let rim: Vec<usize> = sheet.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(k, _)| k).collect();
     let touch = (solid.size() + sheet.size()) * 1e-6 + 1e-9;
@@ -1627,7 +1673,7 @@ fn rounds_of(body: &Body) -> Result<Vec<usize>> {
 /// The faces nearest `a` and `b`, when neither is one of `rounds` and they lie on different
 /// `pieces`.
 fn picks_off_the_rounds(body: &Body, a: Vec3, b: Vec3, rounds: &[usize], pieces: &Pieces) -> Result<(usize, usize)> {
-    let (fa, fb) = (picked_face(body, a)?, picked_face(body, b)?);
+    let (fa, fb) = (nearest_face(body, a)?, nearest_face(body, b)?);
     if rounds.contains(&fa) || rounds.contains(&fb) {
         return Err(invalid("pick a point on each surface that is farther from the seam than the radius"));
     }
@@ -1648,7 +1694,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     if r.faces.len() < 2 {
         return Err(invalid("the body has one face: nothing to unstitch"));
     }
-    let chosen = picked_faces(body, at, picked_face_each)?;
+    let chosen = picked_faces(body, at)?;
     let pieces = chosen.iter().map(|f| taken(body, r, &[(*f, false)])).collect::<Result<Vec<_>>>()?;
     let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !chosen.contains(f)).map(|f| (f, false)).collect();
     let rest = if rest.is_empty() { None } else { Some(taken(body, r, &rest)?) };
@@ -1733,7 +1779,7 @@ pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Bod
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("reverse normal")?;
     crate::checks::reverse_faces(body.is_surface())?;
-    let chosen = picked_faces(body, at, picked_face_each)?;
+    let chosen = picked_faces(body, at)?;
     let r = body.record();
     taken(body, r, &(0..r.faces.len()).map(|f| (f, chosen.contains(&f))).collect::<Vec<_>>())
 }
@@ -6303,9 +6349,22 @@ pub fn emboss_slab_under(
     Ok(crate::ops::join_pieces(slabs)?.ok_or(NoCroppedSlab::NoPiece))
 }
 
+/// The same body with its edges listed the other way round, its loops naming each by its new place.
+#[cfg(test)]
+pub(crate) fn list_edges_backwards(record: &mut Brep) {
+    let last = u32::try_from(record.edges.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    record.edges.reverse();
+    for l in record.faces.iter_mut().flat_map(|f| f.loops.iter_mut()) {
+        if let b::Loop::Edges { edges } = l {
+            edges.iter_mut().for_each(|used| used.edge = last - used.edge);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smooth_edges::{closes_smoothly, runs_down_its_face};
     use crate::{box_solid, cylinder, measure, trim};
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
@@ -6357,6 +6416,130 @@ mod tests {
                 let back = loft_space_paired(&both, &joins, &[], (1 - k, pair[1 - k].piece, pair[1 - k].fraction), false).unwrap().unwrap();
                 assert_eq!(back[k].piece, 1, "{back:?}");
                 assert!((back[k].fraction - asked).abs() < 1e-6, "{asked}: {pair:?} {back:?}");
+            }
+        }
+    }
+
+    /// A pick skips the edges whose box is too far, and takes the same edge at the same distance as
+    /// measuring every edge does: on a rod with a cross hole (circles, lines and splines), at points
+    /// on each edge, beside it, at its ends, and out of reach of all of them.
+    #[test]
+    fn a_pick_that_skips_far_edges_takes_the_edge_that_measuring_all_of_them_gives() {
+        let rod = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 60.0).unwrap();
+        let drill = cylinder(Vec3::new(-20.0, 0.7, 30.0), Vec3::new(1.0, 0.0, 0.0), 3.0, 40.0).unwrap();
+        let body = crate::boolean(&rod, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let (record, reach) = (body.record(), body.size() * 0.05 + 1e-6);
+        let on = reach * 2e-8 + 1e-9;
+        let every = |p: Vec3, rims: Option<&Brep>| {
+            let mut best: Option<NearEdge> = None;
+            for (index, e) in record.edges.iter().enumerate() {
+                let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
+                let found = NearEdge { distance, inside, index };
+                if best.as_ref().is_none_or(|b| found.comes_before(b, on, rims)) {
+                    best = Some(found);
+                }
+            }
+            best.filter(|b| b.distance <= reach).map(|b| (b.distance, b.index))
+        };
+        let mut found = 0;
+        for e in &record.edges {
+            let c = ExactCurve::read(e.parameters()).unwrap();
+            for u in [0.0, 0.001, 0.2, 0.5, 0.9, 1.0] {
+                let q = c.point(e.interval[0] + (e.interval[1] - e.interval[0]) * u).unwrap();
+                for off in [0.0, 1e-4, 0.5, 2.0, 1000.0] {
+                    let p = q + Vec3::new(0.6, -0.48, 0.64) * off;
+                    let got = nearest_record_edge(record, p, reach);
+                    assert_eq!(got, every(p, None), "{p:?}");
+                    assert_eq!(nearest_rim_edge(record, p, reach), every(p, Some(record)), "{p:?}");
+                    found += usize::from(got.is_some());
+                }
+            }
+        }
+        assert!(found >= 12 * record.edges.len(), "{found} picks of {} edges", record.edges.len());
+        assert_eq!(nearest_record_edge(record, Vec3::new(1000.0, 0.0, 0.0), reach), None);
+    }
+
+    /// Where a seam ends on a rim, both are at no distance: the pick takes the rim, whichever comes
+    /// first in the body's list (#41013). On a cone, a turned vase of three
+    /// cones, a cylinder and a ball cut flat at both ends, and on a tube open at both ends, whose rims have one face.
+    /// Off the rim along the seam, the seam is nearer and is taken.
+    #[test]
+    fn a_pick_where_a_seam_meets_a_rim_takes_the_rim() {
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let turned = |pts: &[[f64; 2]]| crate::build::revolve_about_axis(o, -z, pts).pop().unwrap();
+        let cone = turned(&[[0.0, 0.0], [13.685, 0.0], [6.883555, 20.722], [0.0, 20.722]]);
+        let vase = turned(&[[0.0, 0.0], [8.0, 0.0], [12.0, 9.0], [5.0, 20.0], [7.0, 24.0], [0.0, 24.0]]);
+        let post = cylinder(o, z, 5.0, 10.0).unwrap();
+        let ball = crate::sphere(o, 10.0).unwrap();
+        let slab = cylinder(Vec3::new(0.0, 0.0, -6.0), z, 30.0, 14.0).unwrap();
+        let ball = crate::boolean(&ball, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for (name, body) in [("cone", cone), ("vase", vase), ("cylinder", post), ("ball", ball), ("tube", tube)] {
+            let reach = body.size() * 0.05 + 1e-6;
+            let mut record = crate::native::brep_record(&body).unwrap();
+            let seams: Vec<[Vec3; 3]> = record
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| runs_down_its_face(&record, *i))
+                .map(|(_, e)| {
+                    let c = ExactCurve::read(e.parameters()).unwrap();
+                    let [a, b] = e.interval;
+                    [a, b, 0.5 * (a + b)].map(|t| c.point(t).unwrap())
+                })
+                .collect();
+            assert_eq!(seams.len(), if name == "vase" { 3 } else { 1 }, "{name}");
+            for _ in 0..2 {
+                for [a, b, middle] in &seams {
+                    let taken = |p: Vec3| nearest_rim_edge(&record, p, reach).unwrap().1;
+                    for end in [a, b] {
+                        let rim = taken(*end);
+                        assert!(!closes_smoothly(&record, rim), "{name} at {end:?}: {:?}", record.edges.get(rim));
+                    }
+                    assert!(closes_smoothly(&record, taken(*middle)), "{name}");
+                }
+                list_edges_backwards(&mut record);
+            }
+        }
+    }
+
+    /// The side of an extruded closed curve is one face that meets itself at an upright edge, 10 high.
+    /// The curve is a quartic from (0, 0) round (12, 0) and back, leaving along (0, -1) and coming back
+    /// along (-x, -5): it turns by atan(x / 5) at (0, 0). Smooth, or off by 0.23 degrees, the upright edge is a
+    /// seam and the pick at its ends takes the outline. A corner of 1.15 degrees, 45 degrees or the drop's 90 is
+    /// a real edge: there the pick takes the first of the edges, as between any others, whatever their order.
+    #[test]
+    fn a_sharp_edge_between_a_face_and_itself_is_picked_as_any_other_edge() {
+        for (x, corner) in [(0.0, false), (0.02, false), (0.1, true), (5.0, true), (f64::INFINITY, true)] {
+            let last = if x.is_finite() { Vec2::new(x, 5.0) } else { Vec2::new(5.0, 0.0) };
+            let mut p = [Vec2::new(0.0, 0.0); solidcore_record::MAX_BEZIER_CTRL];
+            for (slot, q) in p.iter_mut().zip([Vec2::new(0.0, 0.0), Vec2::new(0.0, -5.0), Vec2::new(12.0, 0.0), last, Vec2::new(0.0, 0.0)]) {
+                *slot = q;
+            }
+            let outline = Region2 { outer: solidcore_record::Loop2 { segs: vec![Seg2::Bezier { n: 4, p }] }, holes: Vec::new() };
+            let body = crate::build::extrude(&Plane::XY, &[outline], 0.0, 10.0).unwrap().pop().unwrap();
+            let reach = body.size() * 0.05 + 1e-6;
+            let mut record = crate::native::brep_record(&body).unwrap();
+            for _ in 0..2 {
+                let own: Vec<usize> = (0..record.edges.len())
+                    .filter(|&i| matches!(record.edges.get(i).map(|e| e.uses.as_slice()), Some([a, b]) if a.face == b.face))
+                    .collect();
+                let [upright] = own.as_slice() else { panic!("{x}: {own:?}") };
+                assert_eq!(closes_smoothly(&record, *upright), !corner, "{x}");
+                assert_eq!(runs_down_its_face(&record, *upright), !corner, "{x}");
+                for z in [0.0, 10.0] {
+                    let at = Vec3::new(0.0, 0.0, z);
+                    let first = |seam: bool| {
+                        let there = |i: &usize| record.edges.get(*i).and_then(|e| edge_from_point(e, at, 1e-9)).is_some_and(|(d, _)| d < 1e-9);
+                        (0..record.edges.len()).filter(there).find(|i| seam || i != upright)
+                    };
+                    let taken = nearest_rim_edge(&record, at, reach).map(|(_, i)| i);
+                    assert!(taken.is_some());
+                    assert_eq!(taken, first(corner), "{x} at {z}");
+                }
+                assert_eq!(nearest_rim_edge(&record, Vec3::new(0.0, 0.0, 5.0), reach).map(|(_, i)| i), Some(*upright), "{x}");
+                list_edges_backwards(&mut record);
             }
         }
     }
@@ -8181,6 +8364,28 @@ mod tests {
                 "{what}: {:?}",
                 m.bbox
             );
+        }
+    }
+
+    /// A square sheet of side s in z = 0 trimmed by the wall of a cylinder of radius s/2 to the disc
+    /// that touches all its sides, thickened by s/10 (#34865): `pi (s/2)² s/10` at every size. The
+    /// fitted lift of the disc's trims is refused at 20000 and 200000 mm, and at 32768 mm lost
+    /// 2.6e-5 of the volume with no message.
+    #[test]
+    fn thicken_a_large_square_sheet_trimmed_to_a_disc() {
+        use std::f64::consts::PI;
+        for s in [20.0, 2000.0, 16384.0, 19999.0, 20000.0, 20001.0, 32768.0, 200_000.0] {
+            let r = 0.5 * s;
+            let corners = [Vec2::new(0.0, 0.0), Vec2::new(s, 0.0), Vec2::new(s, s), Vec2::new(0.0, s)];
+            let square = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }).unwrap();
+            let tool = copy_faces(&cylinder(Vec3::new(r, r, -s), Vec3::Z, r, 2.0 * s).unwrap(), &[Vec3::new(s, r, 0.0)]).unwrap();
+            let disc = crate::trim_sheet_keep(&square, &tool, crate::TrimKeep::Side(Vec3::new(r, r, 0.0))).unwrap();
+            for t in [0.1 * s, -0.1 * s] {
+                let body = thicken(&disc, t, false).unwrap_or_else(|e| panic!("side {s}, thickness {t}: {e}"));
+                assert!(body.validity().is_empty(), "side {s}, thickness {t}: {:?}", body.validity());
+                let (volume, want) = (measure(&body).unwrap().volume, PI * r * r * t.abs());
+                assert!(rel(volume, want) < 1e-7, "side {s}, thickness {t}: {volume} against {want}");
+            }
         }
     }
 

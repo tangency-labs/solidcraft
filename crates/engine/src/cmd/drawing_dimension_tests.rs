@@ -2010,6 +2010,49 @@ fn a_round_cut_away_on_one_side_reads_its_radius_on_the_side_that_is_left() {
     assert!(tip(&half) - tip(&whole) > 35.0 - 1e-6, "{} then {}", tip(&whole), tip(&half));
 }
 
+/// The edge an outline traces (#33716): a fillet seen square and a torus seen along its axis draw
+/// their outline where a tangent edge runs, and that edge is named; a whole cylinder's outline runs
+/// along none.
+#[test]
+fn an_outline_of_a_blend_traces_an_edge_and_a_whole_cylinders_none() {
+    // The outline line of `make`'s part nearest `at` in a 1:1 view, the edge it traces there, and
+    // the radius or length that edge measures.
+    let traced = |make: &[(&str, Value)], look: &str, at: Vec2, kind: &str| -> Option<f64> {
+        let mut s = Session::default();
+        for (command, params) in make {
+            run(&mut s, command, params.clone());
+        }
+        run(&mut s, "drawing.create", json!({}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": look, "scale": "1:1", "position_mm": [200, 150]}));
+        let sheet = s.doc.drawings[0].sheets[0].id;
+        let view = s.doc.drawings[0].views[0].id;
+        let hit = crate::drawing_scene::line_at(&mut s, sheet, at, 0.5).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
+        let solidcraft_kernel::hlr::Source::Silhouette { face } = hit.source else { panic!("an outline at {at:?}: {hit:?}") };
+        let index = super::traced_edge(&s, view, &hit.body.body, face, &hit.body.path, &hit.path, at, false)?;
+        let edge = json!({"body": hit.body.body, "index": index, "path": hit.body.path});
+        let kind = if kind == "radial" { json!({"radial": {"edge": edge}}) } else { json!({"length": {"edge": edge}}) };
+        let added = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(view), "kind": kind}));
+        added["value"].as_f64()
+    };
+    // A 40 x 20 plate, its +y top edge filleted: the outline at the top of its view from above.
+    let plate = [
+        ("solid.box", json!({"length": 40, "width": 20, "height": 8, "corner": [0, -10, 0], "body_name": "Plate"})),
+        ("solid.fillet", json!({"edges": [[20, 10, 8]], "radius": 2, "tangent_chain": false})),
+    ];
+    let value = traced(&plate, "top", Vec2::new(210.0, 160.0), "length").unwrap();
+    assert!((value - 40.0).abs() < 1e-6, "{value}");
+    // A disc with its top rim filleted: the outline is the rim where the torus runs into the side.
+    let disc = [
+        ("solid.cylinder", json!({"radius": 10, "height": 6, "base": [0, 0, 0], "axis": "Z", "body_name": "Disc"})),
+        ("solid.fillet", json!({"edges": [[10, 0, 6]], "radius": 2, "tangent_chain": false})),
+    ];
+    let value = traced(&disc, "top", Vec2::new(190.0, 150.0), "radial").unwrap();
+    assert!((value - 20.0).abs() < 1e-6, "Ø: {value}");
+    // A rod seen side on: its outline lines run between its rims, along no edge.
+    let rod = [("solid.cylinder", json!({"radius": 6, "height": 40, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))];
+    assert_eq!(traced(&rod, "front", Vec2::new(200.0, 156.0), "length"), None);
+}
+
 /// A cone's included angle, between its two silhouettes: a Ø20 pin's top rim chamfered 2 across
 /// and 2 down is a cone of half-angle 45°, so the front view, whose plane holds its axis, reads
 /// 90.00°, with the 2 decimals every dimension starts with, saved by its face's name. Chamfered 1 across and 3 down it reads 2·atan(1/3), 36.87°;

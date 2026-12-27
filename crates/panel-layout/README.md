@@ -21,7 +21,7 @@ refusal is a `PanelError` with a machine-readable `Rule`.
 | `PanelRegistry` | The registered kinds: `register`, `get`, `specs`, `set_side_widths`, `set_bottom_heights`, `set_bottom_height_actions`, `is_side_strip` |
 | `Layout`, `Section`, `Column`, `PanelInstance`, `SectionLocation`, `PlacementMemory`, `DockReturn`, `ReturnTab` | The arrangement: open panels, the sections (tab groups) they sit in, side columns, and where a panel returns to. `Layout::empty(workspace)` starts one; `validate` checks one |
 | `LayoutService` | The one owner of the live layout: `new(registry, layout, capabilities)`, `prepare` and `commit` (a validated candidate, then the change), `set_availability`, and the `ActionSink` trait's `dispatch`, `inspect` and `project` |
-| `LayoutAction`, `Mutation`, `Destination`, `RelativePlacement` | What a caller asks for: `Inspect`, `Apply` a list of mutations (open, close, move, activate, collapse, resize, set a floating rect, ...) or `Replace` the whole layout |
+| `LayoutAction`, `Mutation`, `Destination`, `RelativePlacement` | What a caller asks for: `Inspect`, `Apply` a list of mutations (open, close, move, activate, collapse, resize, set a floating rect, ...) or `Replace` the whole layout. `ClaimDefaultHeight` records an app-provided opening height separately from a user's resize |
 | `LayoutReply`, `HostEffect`, `InteractionState`, `HostCapabilities` | What comes back: the layout, its revision, the focused and peeked panels, and the effects the host carries out (focus, a native window to create or release) |
 | `Availability`, `AvailabilityMap`, `presented_tab` | Which open panels can be shown right now; live context, never saved |
 | `ContextualPanelAction`, `LayoutTarget` | Keyboard actions on the focused panel, and stable names for a command's target |
@@ -72,3 +72,7 @@ fn place_a_card(registry: PanelRegistry) -> PanelResult<Vec<u8>> {
 
 `tests/placement.rs` runs this path as a host outside SolidCraft would: a floating card is
 dragged, docked on the right, saved and restored into a fresh service.
+
+An application-provided default side height is replaceable until the user resizes that
+panel. The provenance is stored with its instance; records written before that distinction
+existed have no marker and retain their saved height.
