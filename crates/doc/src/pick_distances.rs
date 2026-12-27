@@ -45,6 +45,10 @@ pub struct SavedWith {
     /// with any distances (a tolerance) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
+    /// The one sheet the picks are on, as [`sheet_id`] tells it: the same points may be on another one
+    /// that the feature was given instead. `None` where nothing says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Value>,
     /// `None` in a file that doesn't say: its distances are taken as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<SavedInputs>,
@@ -78,6 +82,8 @@ struct Own<'a> {
     picks: Vec<Vec3>,
     /// [`SavedWith::settings`], as they are now.
     settings: BTreeMap<String, Value>,
+    /// [`SavedWith::sheet`], as it is now.
+    sheet: Option<Value>,
     /// Whether the feature goes by a distance at all (an extension up to a target doesn't).
     by_distance: bool,
     /// How many of the feature's inputs are its other distances: the last ones.
@@ -85,10 +91,12 @@ struct Own<'a> {
     saved_with: Option<&'a SavedWith>,
 }
 
-/// `None` for a feature with one distance.
-fn own(feature: &Feature) -> Option<Own<'_>> {
+/// `None` for a feature with one distance. `earlier`: the features before it in the design.
+fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
     match &feature.kind {
-        FeatureKind::SurfaceOffset { faces, distance, face_distances, distances_saved_with, chain, corners, .. } if !face_distances.is_empty() => {
+        FeatureKind::SurfaceOffset { faces, body, distance, face_distances, distances_saved_with, chain, corners, .. }
+            if !face_distances.is_empty() =>
+        {
             // `corners` is named where it isn't what a new offset has; not saved at all, the faces move apart
             let apart = corners.unwrap_or(OffsetCorners::Apart) == OffsetCorners::Apart;
             let settings = [("chain", chain.then_some(json!(true))), ("corners", apart.then(|| json!(OffsetCorners::Apart)))];
@@ -96,6 +104,7 @@ fn own(feature: &Feature) -> Option<Own<'_>> {
                 distance,
                 picks: crate::plain(faces),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                sheet: Some(sheet_id(body.as_ref().map_or("", |body| body.0.as_str()), earlier)),
                 by_distance: true,
                 sizes: face_distances.len(),
                 saved_with: distances_saved_with.as_ref(),
@@ -105,10 +114,18 @@ fn own(feature: &Feature) -> Option<Own<'_>> {
     }
 }
 
+/// A sheet by the feature that made it, `[id, its place among that feature's bodies]`, so that a new
+/// name leaves it the same sheet, and that feature's component after them where it isn't the root;
+/// by its name where no feature says it made one of that name.
+fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
+    let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
+    maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
+}
+
 /// The kinds of `features` that have distances an older build keeps but doesn't read, each once: a
 /// model saved with the design says it was computed with them ([`crate::SavedModel::reads_own_distances`]).
 pub(crate) fn kinds(features: &[Feature]) -> BTreeSet<&'static str> {
-    features.iter().filter(|f| own(f).is_some()).map(|f| f.kind.kind_key()).collect()
+    features.iter().filter(|f| own(f, &[]).is_some()).map(|f| f.kind.kind_key()).collect()
 }
 
 /// The most distances a message names.
@@ -150,6 +167,7 @@ impl Own<'_> {
             distance: self.distance.clone(),
             picks: self.picks.iter().copied().map(Position).collect(),
             settings: self.settings.clone(),
+            sheet: self.sheet.clone(),
             inputs: Some(saved_inputs(feature, self.sizes, units)),
         }
     }
@@ -160,6 +178,7 @@ impl Own<'_> {
         self.saved_with.is_none_or(|was| {
             self.by_distance
                 && was.settings == self.settings
+                && (was.sheet.is_none() || was.sheet == self.sheet)
                 && shown(&was.distance) == shown(self.distance)
                 && was.picks.len() == self.picks.len()
                 && was.picks.iter().zip(&self.picks).all(|(a, b)| !distinct_points(a.0, *b, SAME_PICK))
@@ -189,11 +208,12 @@ pub(crate) fn settle(design: &mut Document) -> Vec<String> {
     // of the features whose distances are kept, by their place in the timeline
     let mut kept: Vec<(usize, SavedInputs)> = Vec::new();
     for i in 0..design.features.len() {
-        let Some(feature) = design.features.get_mut(i) else { continue };
+        let (earlier, rest) = design.features.split_at_mut(i);
+        let Some(feature) = rest.first_mut() else { continue };
         let inputs = inputs_said(&feature.kind).cloned();
-        match settle_one(feature) {
+        match settle_one(feature, earlier) {
             Some(dropped) => said.push(format!("{}: {dropped}", feature.name)),
-            None if own(feature).is_some() => kept.extend(inputs.map(|inputs| (i, inputs))),
+            None if own(feature, earlier).is_some() => kept.extend(inputs.map(|inputs| (i, inputs))),
             None => {}
         }
     }
@@ -245,9 +265,9 @@ fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize
     kept.iter().filter(|(i, saved)| elsewhere(saved) && !reads_the_same(*i)).map(|(i, _)| *i).collect()
 }
 
-/// [`settle`] one feature.
-fn settle_one(feature: &mut Feature) -> Option<String> {
-    let stale = own(feature).is_some_and(|own| !own.as_saved());
+/// [`settle`] one feature, `earlier` the features before it.
+fn settle_one(feature: &mut Feature, earlier: &[Feature]) -> Option<String> {
+    let stale = own(feature, earlier).is_some_and(|own| !own.as_saved());
     if stale {
         return Some(drop_sizes(&mut feature.kind));
     }
@@ -273,9 +293,12 @@ fn sizes_it_had(kind: &FeatureKind) -> String {
 /// Settle a feature given on its own, as a design's file has it (`timeline.add`): `saved_with` is
 /// what the file says its distances go with. What to say of those dropped, which a feature read as
 /// a design of its own would lose with that design's warnings.
+///
+/// They go with its picks, which it has with it. The sheet is not compared: the note tells it by the
+/// feature that made it, and nothing says that this is a step of the design that feature is in.
 pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<String> {
-    put_note(&mut feature.kind, saved_with);
-    settle_one(feature)
+    put_note(&mut feature.kind, SavedWith { sheet: None, ..saved_with });
+    settle_one(feature, &[])
 }
 
 /// Leave out of `raw`, a feature of a newer build's file, the distances [`settle`] dropped from
@@ -305,8 +328,9 @@ pub fn in_file(design: &Document) -> Cow<'_, Document> {
     }
     let mut noted = design.clone();
     for i in 0..noted.features.len() {
-        let Some(feature) = noted.features.get_mut(i) else { continue };
-        let note = own(feature).map(|own| own.note(feature, &design.units));
+        let (earlier, rest) = noted.features.split_at_mut(i);
+        let Some(feature) = rest.first_mut() else { continue };
+        let note = own(feature, earlier).map(|own| own.note(feature, &design.units));
         if let Some(note) = note {
             put_note(&mut feature.kind, note);
         }

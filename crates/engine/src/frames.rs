@@ -9,7 +9,7 @@
 //! Nothing changes while every placement is the identity (the common case, and every design
 //! without moved components).
 
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use cad_values::Vec3;
 use serde_json::{Map, Value};
@@ -461,56 +461,82 @@ pub(crate) fn match_saved_picks(given: &[Vec3], saved: &[Vec3], frames: &[Mat]) 
 
 /// [`match_saved_picks`] with the saved picks `shown` through `m`: the pairs within rounding,
 /// nearest first, each pick in one pair. Picks at the very same point are matched together, in
-/// order, and each given point holds only the nearest saved one still free, never every pair: a
-/// point picked thousands of times costs what one does.
+/// order: a point picked thousands of times costs what one does.
+///
+/// Two points that are each other's nearest are a pair whatever becomes of the rest. They are found by
+/// going from a point to its nearest, from there to that one's nearest and so on, each time to a
+/// nearer pair, until one leads back. A pair taken leaves the way to it standing, so the searches are
+/// as many as the points, however many of them are near one another.
 fn nearest_picks(given: &[Vec3], saved: &[Vec3], shown: &[Vec3], m: &Mat) -> Vec<Option<usize>> {
-    use std::cmp::Reverse;
     let placed = Vec3::new(m[3][0], m[3][1], m[3][2]).len();
     let (given_points, mut given_left) = picks_by_point(given);
     let (saved_points, mut saved_left) = picks_by_point(saved);
-    // (where it is shown, saved point, reach), by x: a given point is compared only with those
-    // near it along x
-    let mut by_x: Vec<(Vec3, usize, f64)> = saved_points
+    // where each saved point is shown, and its reach
+    let places: Vec<(Vec3, f64)> = saved_points
         .iter()
         .zip(&saved_left)
-        .enumerate()
-        .filter_map(|(i, (p, picks))| {
-            let q = *shown.get(*picks.front()?)?;
-            Some((q, i, (64.0 * f64::EPSILON * (p.len() + q.len() + placed)).max(1e-9)))
+        .map(|(p, picks)| {
+            let q = picks.front().and_then(|k| shown.get(*k)).copied().unwrap_or(*p);
+            (q, (64.0 * f64::EPSILON * (p.len() + q.len() + placed)).max(1e-9))
         })
         .collect();
-    by_x.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
-    let widest = by_x.iter().map(|(_, _, reach)| *reach).fold(0.0, f64::max);
-    // The nearest saved point with a pick left, for given point `j`. Distances are not negative,
+    // both by x: a point is compared only with those near it along x (twice the reach, so that
+    // rounding leaves out no pair from one side alone)
+    let given_by_x = sorted_by_x(given_points.iter().map(|p| p.x));
+    let saved_by_x = sorted_by_x(places.iter().map(|(q, _)| q.x));
+    let window = 2.0 * places.iter().map(|(_, reach)| *reach).fold(0.0, f64::max);
+    // Given point `j` and saved point `i` as a pair, the nearest first. Distances are not negative,
     // so their bits sort as they do.
-    let nearest = |j: usize, left: &[VecDeque<usize>]| -> Option<Reverse<(u64, usize, usize)>> {
-        let p = *given_points.get(j)?;
-        let start = by_x.partition_point(|(q, _, _)| q.x < p.x - widest);
-        by_x.iter()
-            .skip(start)
-            .take_while(|(q, _, _)| q.x <= p.x + widest)
-            .filter(|(_, i, _)| left.get(*i).is_some_and(|picks| !picks.is_empty()))
-            .filter_map(|(q, i, reach)| Some(q.dist(p)).filter(|d| d <= reach).map(|d| (d.to_bits(), j, *i)))
-            .min()
-            .map(Reverse)
+    let pair = |j: usize, i: usize| -> Option<(u64, usize, usize)> {
+        let (p, (q, reach)) = (given_points.get(j)?, places.get(i)?);
+        Some(q.dist(*p)).filter(|d| d <= reach).map(|d| (d.to_bits(), j, i))
     };
-    let mut next: BinaryHeap<_> = (0..given_points.len()).filter_map(|j| nearest(j, &saved_left)).collect();
     let mut from = vec![None; given.len()];
-    while let Some(Reverse((_, j, i))) = next.pop() {
-        let (Some(new), Some(old)) = (given_left.get_mut(j), saved_left.get_mut(i)) else { continue };
-        while let (Some(&a), Some(&b)) = (new.front(), old.front()) {
-            if let Some(slot) = from.get_mut(a) {
-                *slot = Some(b);
+    for start in 0..given_points.len() {
+        // a given point, its nearest saved one, that one's nearest given one, …
+        let mut way = vec![start];
+        while let Some(&end) = way.last() {
+            let from_given = way.len() % 2 == 1;
+            let (here, there, there_by_x) =
+                if from_given { (&given_left, &saved_left, &saved_by_x) } else { (&saved_left, &given_left, &given_by_x) };
+            let left = |picks: &[VecDeque<usize>], k: usize| picks.get(k).is_some_and(|picks| !picks.is_empty());
+            let x = if from_given { given_points.get(end).map(|p| p.x) } else { places.get(end).map(|(q, _)| q.x) };
+            let nearest = x.filter(|_| left(here, end)).and_then(|x| {
+                let first = there_by_x.partition_point(|(there, _)| *there < x - window);
+                let near = there_by_x.iter().skip(first).take_while(|(there, _)| *there <= x + window).map(|(_, k)| *k);
+                near.filter(|k| left(there, *k)).filter_map(|k| if from_given { pair(end, k) } else { pair(k, end) }).min()
+            });
+            // only where it starts: any further point has the one before it
+            let Some((_, j, i)) = nearest else { break };
+            let next = if from_given { i } else { j };
+            if way.len().checked_sub(2).and_then(|before| way.get(before)) != Some(&next) {
+                way.push(next);
+                continue;
             }
-            new.pop_front();
-            old.pop_front();
-        }
-        // picks left over once that saved point's are taken go to the next nearest
-        if !new.is_empty() {
-            next.extend(nearest(j, &saved_left));
+            way.truncate(way.len() - 2);
+            if let (Some(new), Some(old)) = (given_left.get_mut(j), saved_left.get_mut(i)) {
+                while let (Some(&a), Some(&b)) = (new.front(), old.front()) {
+                    if let Some(slot) = from.get_mut(a) {
+                        *slot = Some(b);
+                    }
+                    new.pop_front();
+                    old.pop_front();
+                }
+            }
+            // picks left over once that saved point's are taken go to the next nearest
+            if way.is_empty() {
+                way.push(start);
+            }
         }
     }
     from
+}
+
+/// Each of `xs` with its place among them, sorted by x.
+fn sorted_by_x(xs: impl Iterator<Item = f64>) -> Vec<(f64, usize)> {
+    let mut sorted: Vec<_> = xs.enumerate().map(|(k, x)| (x, k)).collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sorted
 }
 
 /// The points of `picks`, each once, in the order they first come, and the picks at each.

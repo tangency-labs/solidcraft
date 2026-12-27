@@ -152,6 +152,12 @@ fn edge_reach(
         return Ok((end, false));
     };
     let other_offset = eu::face(b, radial)?.map_or(offset, other_offset);
+    if !other_offset.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a neighbour's offset is not finite",
+        ));
+    }
     let other = eu3::evaluate_binormal(k, b, radial, parameter, false, &options)?;
     let n_own = own.face_normal.unitize()?;
     let n_other = other.face_normal.unitize()?;
@@ -210,7 +216,8 @@ pub fn extension_reach(
 ///
 /// # Errors
 ///
-/// Those of [`extension_reach`].
+/// Those of [`extension_reach`]; [`SolidError::InvalidInput`] for a neighbour's offset that is not
+/// finite.
 pub fn extension_reach_with(
     k: &Kernel,
     b: &mut Brep,
@@ -8281,12 +8288,26 @@ mod tests {
         assert_eq!(tangent, 2.0);
     }
 
-    /// A moved input is refused: an offset that is not finite.
+    /// A moved input is refused: an offset that is not finite, of the face or of a neighbour. Finite
+    /// ones that differ are not: a box's face by 0.25 beside neighbours by 0.5 reaches 0.5 past each
+    /// edge, and 0.5·√2 from each corner.
     #[test]
     fn a_non_finite_offset_is_refused() {
         let mut k = Kernel::default();
         let (mut brep, faceuses) = box_faceuses(&mut k, false);
-        assert!(extension_reach(&k, &mut brep, faceuses[0].1, f64::NAN, &[], 1e-3).is_err());
+        let fu = faceuses[0].1;
+        assert!(extension_reach(&k, &mut brep, fu, f64::NAN, &[], 1e-3).is_err());
+        for other in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let refused = extension_reach_with(&k, &mut brep, fu, 0.25, &|_| other, 1e-3);
+            assert!(
+                matches!(refused, Err(SolidError::InvalidInput { .. })),
+                "{other}: {refused:?}"
+            );
+        }
+        let reach = extension_reach_with(&k, &mut brep, fu, 0.25, &|_| 0.5, 1e-3)
+            .unwrap()
+            .unwrap();
+        assert!((reach - 0.5 * sqrt(2.0)).abs() < 1e-12, "{reach}");
     }
 
     /// The box's face whose plane has unit normal `n` (outward), with its upward face use.

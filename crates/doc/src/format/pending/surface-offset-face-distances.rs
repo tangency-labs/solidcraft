@@ -6,8 +6,10 @@
 //! `distance`, the first face's.
 //! With them, the feature also saves `distances_saved_with`: the `distance` and the `faces` they go
 //! with, and in `settings` its `chain` and `corners` where they aren't a new feature's (each pick's
-//! face alone, `extended`; one saved without `corners` says `apart`, as it builds). An older build
-//! writes both back as they came, whatever it did to the feature; where its distance, faces or those
+//! face alone, `extended`; one saved without `corners` says `apart`, as it builds), and as `sheet` its
+//! `body`: the id of the feature that made that one and its place among that feature's bodies, then that
+//! feature's component where it isn't the root, or its name where no feature made it. An older build
+//! writes both back as they came, whatever it did to the feature; where its distance, faces, sheet or those
 //! settings are not the same any more, this build drops the list with a warning, and every face
 //! moves by `distance`, as that build showed. Where they are the same, the model that build saved
 //! with the design (every face moved by `distance`) is not taken for the feature's, nor kept as the
