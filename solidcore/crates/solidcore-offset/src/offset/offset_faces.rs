@@ -200,6 +200,7 @@ use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
+mod cut_rounds;
 mod holes;
 pub mod lumps;
 mod pockets;
@@ -6974,7 +6975,9 @@ impl OffsetFacesExecutive {
         if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
-            let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
+            let how = Move::By { distance, tol };
+            self.refuse_cut_rounds(k, b, faces, &blends, how, tol)?;
+            let first = match self.follow(k, b, blends, how) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(e) => e,
@@ -7022,6 +7025,7 @@ impl OffsetFacesExecutive {
         tol: f64,
     ) -> Result<()> {
         let mut blends = self.collect(k, b, faces, tol)?;
+        self.refuse_cut_rounds(k, b, faces, &blends, how, tol)?;
         blends.retain(|x| !picked.iter().any(|p| p.blend == x.blend));
         let first_picked = blends.len();
         blends.extend(picked);
