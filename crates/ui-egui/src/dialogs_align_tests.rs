@@ -74,6 +74,141 @@ fn cumulative_snap_clears_the_preview_without_changing_the_design() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// Two bores 30 mm apart on a copy turned a quarter turn. The seat can face either way
+/// without changing either centreline. A datum, in contrast, has an explicit direction.
+#[test]
+fn two_bores_and_a_seat_in_every_order() {
+    use super::cumulative::with_axis_senses;
+    use cad_geom::affine::{IDENTITY, apply_point};
+    use cad_geom::rigid_match::{Reference::*, fit_from, holds};
+    let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+    let bores = [(Line([0.; 3], z), Line([50., 20., 0.], z)), (Line([30., 0., 0.], z), Line([50., 50., 0.], z))];
+    for normal in [z, [0., 0., -1.]] {
+        let seat = (Plane([0., 0., 5.], z), Plane([50., 20., 22.], normal));
+        let refs = [bores[0], bores[1], seat];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut start = IDENTITY;
+            let mut pairs = Vec::new();
+            let mut axes = Vec::new();
+            for index in order {
+                if index != 2 {
+                    axes.push(pairs.len());
+                }
+                pairs.push(refs[index]);
+                let (p, _) = with_axis_senses(&mut pairs, &axes, &|trial| {
+                    let result = fit_from(&start, trial, [x, y], 1e-7, 1e-5)?;
+                    assert!(holds(&result.0.matrix, trial, 1e-7, 1e-5));
+                    Some(result)
+                })
+                .unwrap();
+                start = p.matrix;
+                assert_eq!(p.slides, usize::from(!pairs.contains(&seat)) + 2 * usize::from(axes.is_empty()));
+                assert_eq!(p.turns, usize::from(axes.len() < 2));
+            }
+            for (point, want) in [([0., 0., 5.], [50., 20., 22.]), ([30., 0., 5.], [50., 50., 22.]), ([0., 0., 6.], [50., 20., 22. + normal[2]])] {
+                let got = apply_point(&start, point);
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-7), "{order:?} {got:?}");
+            }
+        }
+    }
+    let fit = |p: &[_]| fit_from(&IDENTITY, p, [x, y], 1e-7, 1e-5);
+    let mut wrong_spacing = [bores[0], (bores[1].0, Line([50., 51., 0.], z))];
+    assert!(with_axis_senses(&mut wrong_spacing, &[0, 1], &fit).is_none());
+    let mut directed = [bores[0], (Plane([0.; 3], z), Plane([0.; 3], z).reversed())];
+    assert!(with_axis_senses(&mut directed, &[], &fit).is_none());
+}
+
+/// Every ordered triple of point, axis and plane pairs, with the copy tipped far enough
+/// that a model edge's canonical direction can change sign. Check every prefix, too.
+#[test]
+fn matching_a_rotated_copy_keeps_each_prefix() {
+    use super::cumulative::with_axis_senses;
+    use cad_geom::affine::{self, IDENTITY};
+    use cad_geom::rigid_match::{Reference::*, fit_from, holds};
+    let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+    let turn = affine::rotation([0.; 3], [2., -3., 1.], 2.4).unwrap();
+    let copy = affine::then(&turn, &affine::translation_of([50., 20., 17.])).unwrap();
+    let picks = |p, d| [Point(p), Line(p, d), Plane(p, d)];
+    for a in picks([2., 7., 6.], z) {
+        for b in picks([21., 24., 16.], x) {
+            for c in picks([10., -3., 11.], y) {
+                let mut start = IDENTITY;
+                let mut pairs = Vec::new();
+                let mut axes = Vec::new();
+                for from in [a, b, c] {
+                    let to = match from.moved(&copy) {
+                        Line(p, d) => {
+                            axes.push(pairs.len());
+                            Line(p, affine::canonical_axis_direction(d))
+                        }
+                        other => other,
+                    };
+                    pairs.push((from, to));
+                    start = with_axis_senses(&mut pairs, &axes, &|trial| {
+                        let (pose, _) = fit_from(&start, trial, [x, y], 1e-7, 1e-5)?;
+                        assert!(holds(&pose.matrix, trial, 1e-7, 1e-5));
+                        Some(pose.matrix)
+                    })
+                    .unwrap_or_else(|| panic!("no fit for {pairs:?}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_next_pick_reaches_the_other_plate_and_flip_keeps_both_bores() {
+    use super::cumulative::skip_body;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":5,"body_name":"Plate"})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.cylinder", json!({"radius":4,"height":7,"base":[x,20,-1],"operation":"cut"})).unwrap();
+    }
+    let reply = h.app.run("solid.move", json!({"bodies":["Plate"],"copy":true,"matrix":[0,-1,0,120,1,0,0,0,0,0,1,20]})).unwrap();
+    let copy = reply["created_bodies"][0].as_str().unwrap();
+    h.app.cam.distance = 280.;
+    h.settle();
+    h.app.session.selection.clear();
+    h.app.start("solid.align");
+    align_click(&mut h, "Cumulative snap");
+    let undo = h.app.session.undo.len();
+    for y in [15., 45.] {
+        click_edge(&mut h, Vec3::new(y + 4., 20., 5.));
+        assert_eq!(h.app.dialog.as_ref().unwrap().active, 2);
+        // Mix a circular rim and a cylindrical wall on the second bore.
+        if y == 15. {
+            click_edge(&mut h, Vec3::new(104., y, 25.));
+        } else {
+            pick_body_face(&mut h, 2, copy, Vec3::new(104., y, 22.));
+        }
+        align_click(&mut h, "action:keep_match");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 1);
+        assert!(skip_body(d, copy));
+        assert!(!skip_body(d, "Plate"));
+    }
+    let triad = super::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(triad.rings, [false; 3]);
+    pick_body_face(&mut h, 1, "Plate", Vec3::new(30., 10., 5.));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 2);
+    assert!(skip_body(d, "Plate"));
+    assert!(!skip_body(d, copy));
+    pick_body_face(&mut h, 2, copy, Vec3::new(110., 30., 25.));
+    let extent = [Vec3::new(15., 20., 0.), Vec3::new(45., 20., 5.)];
+    assert_box(placed(&h, extent), [100., 15., 25.], [100., 45., 30.]);
+    align_click(&mut h, "Flip");
+    assert_box(placed(&h, extent), [100., 15., 20.], [100., 45., 25.]);
+    align_click(&mut h, "action:keep_match");
+    align_click(&mut h, "action:flip_kept_3");
+    assert_box(placed(&h, extent), [100., 15., 25.], [100., 45., 30.]);
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_box(bounds_of(&h, "Plate"), [0., 0., 0.], [60., 40., 5.]);
+}
+
 /// The Undo or Redo key while the dialog is open.
 fn undo_key(h: &mut Harness, key: &str) {
     h.step(&json!({"key": key, "cmd": true})).unwrap();

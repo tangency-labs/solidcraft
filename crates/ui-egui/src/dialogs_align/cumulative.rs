@@ -22,12 +22,35 @@ struct Moving {
 #[derive(Clone, Debug)]
 struct Match {
     pair: (Reference, Reference),
+    // A bore has a centreline, not a forward end. A datum or a chosen frame does have one.
+    geometric_axis: bool,
     /// Where this match put the part, and what it leaves free from there.
     pose: Placement,
     free: Free,
     /// How far the part has gone on since, along and about U, V and W: the dialog's fields.
     slide: [String; 3],
     turn: [String; 3],
+}
+
+// Try the chosen directions first. Only a line inferred from two pieces of body geometry
+// can face the other way. Try the newest one first, so a second bore takes up the free turn
+// without turning the plate over. Every trial checks *all* pairs, including the bore spacing.
+// A kept line leaves at most a slide and a turn, so at most three kept lines can be independent.
+pub(super) fn with_axis_senses<T>(
+    pairs: &mut [(Reference, Reference)],
+    axes: &[usize],
+    accept: &impl Fn(&[(Reference, Reference)]) -> Option<T>,
+) -> Option<T> {
+    let Some((&index, rest)) = axes.split_first() else { return accept(pairs) };
+    if let Some(result) = with_axis_senses(pairs, rest, accept) {
+        return Some(result);
+    }
+    let (_, target) = pairs.get_mut(index)?;
+    *target = target.reversed();
+    let result = with_axis_senses(pairs, rest, accept);
+    let (_, target) = pairs.get_mut(index)?;
+    *target = target.reversed();
+    result
 }
 
 impl Match {
@@ -65,6 +88,13 @@ pub(crate) struct Draft {
     about: usize,
     /// The slides and turns, as numbers and as text, when the drag on a handle began.
     drag: Option<([[f64; 3]; 2], [[String; 3]; 2])>,
+}
+
+/// Once a match is kept, the two parts can overlap. Let the ray reach the correct
+/// side of the next pair even when the other plate is in front of it.
+pub(crate) fn skip_body(d: &Dialog, name: &str) -> bool {
+    let Some(moving) = d.align_matches.as_ref().and_then(|draft| draft.moving.as_ref()) else { return false };
+    matches!(d.active, 1 | 2) && moving.bodies.iter().any(|b| b == name) != (d.active == 1)
 }
 
 pub(crate) fn picking_frame(d: &Dialog) -> bool {
@@ -294,15 +324,19 @@ impl Draft {
         self.drag.is_some()
     }
 
+    fn geometric_axes(&self) -> Vec<usize> {
+        self.kept.iter().enumerate().filter_map(|(i, m)| m.geometric_axis.then_some(i)).collect()
+    }
+
     /// Where the kept matches and the motion since the last one put the part.
     fn current(&self, app: &SolveApp) -> Result<Option<Mat>, String> {
         let Some(last) = self.kept.last() else { return Ok(None) };
         let [slide, turn] = last.numbers(app)?;
-        let pairs: Vec<_> = self.kept.iter().map(|m| m.pair).collect();
+        let mut pairs: Vec<_> = self.kept.iter().map(|m| m.pair).collect();
         let lean = self.moving.as_ref().map_or(0., |m| m.lean(app));
         last.free
             .moved(&last.pose.matrix, slide, turn)
-            .filter(|pose| holds(pose, &pairs, TOLERANCE_MM, lean))
+            .filter(|pose| with_axis_senses(&mut pairs, &self.geometric_axes(), &|p| holds(pose, p, TOLERANCE_MM, lean).then_some(())).is_some())
             .map(Some)
             .ok_or_else(|| tr!("align.breaks_match").to_owned())
     }
@@ -339,6 +373,11 @@ impl Draft {
             to = to.reversed();
         }
         let mut pairs: Vec<_> = self.kept.iter().map(|m| m.pair).collect();
+        let geometric_axis = matches!(from, Reference::Line(..)) && body(a).is_some() && body(b).is_some();
+        let mut axes = self.geometric_axes();
+        if geometric_axis && !self.flip {
+            axes.push(pairs.len());
+        }
         pairs.push((from, to));
         // The part's own X and Y give U: those of a picked frame or a component, else the model's.
         let own = if is_frame(a) {
@@ -349,25 +388,33 @@ impl Draft {
         .unwrap_or(solidcraft_engine::doc::IDENTITY);
         let start = self.current(app)?.unwrap_or(solidcraft_engine::doc::IDENTITY);
         let lean = objects.lean(app);
-        let (pose, free) = fit_from(&start, &pairs, [xyz(own[0]), xyz(own[1])], TOLERANCE_MM, lean).ok_or_else(|| {
-            // Find the earliest prefix the new pair contradicts. Each accepted
-            // match removes a freedom, so at most six prefixes are possible.
-            let mut prefix = vec![(from, to)];
-            let conflict = self.kept.iter().position(|m| {
-                prefix.push(m.pair);
-                fit(&prefix, TOLERANCE_MM, lean).is_none()
-            });
-            match conflict {
-                Some(i) => tr!("align.conflict", number = &(i + 1).to_string()),
-                None => tr!("align.pick_pair").to_owned(),
-            }
-        })?;
+        let (pose, free) =
+            with_axis_senses(&mut pairs, &axes, &|p| fit_from(&start, p, [xyz(own[0]), xyz(own[1])], TOLERANCE_MM, lean)).ok_or_else(|| {
+                // Find the earliest prefix the new pair contradicts. Each accepted
+                // match removes a freedom, so at most six prefixes are possible.
+                let mut prefix = vec![(from, to)];
+                let mut allowed = Vec::new();
+                if geometric_axis && !self.flip {
+                    allowed.push(0);
+                }
+                let conflict = self.kept.iter().position(|m| {
+                    if m.geometric_axis {
+                        allowed.push(prefix.len());
+                    }
+                    prefix.push(m.pair);
+                    with_axis_senses(&mut prefix, &allowed, &|p| fit(p, TOLERANCE_MM, lean)).is_none()
+                });
+                match conflict {
+                    Some(i) => tr!("align.conflict", number = &(i + 1).to_string()),
+                    None => tr!("align.pick_pair").to_owned(),
+                }
+            })?;
         if self.kept.last().is_some_and(|m| (m.pose.turns, m.pose.slides) == (pose.turns, pose.slides)) {
             return Err(tr!("align.redundant").to_owned());
         }
         let zero = |text: String| std::array::from_fn(|_| text.clone());
         let slide = zero(crate::length_input::model(&app.session.doc, 0.));
-        Ok((objects, Match { pair: (from, to), pose, free, slide, turn: zero(crate::dialogs_move::deg(0.)) }))
+        Ok((objects, Match { pair: (from, to), geometric_axis, pose, free, slide, turn: zero(crate::dialogs_move::deg(0.)) }))
     }
 
     // Rebuild every affected prefix so Undo restores the inverted direction.
@@ -380,14 +427,22 @@ impl Draft {
         if matches!(m.pair.0, Reference::Point(_)) {
             return None;
         }
-        m.pair.1 = m.pair.1.reversed();
+        // A later face can have turned a bore over. Flip the direction on screen,
+        // which need not be the canonical direction stored at the first pick.
+        if !m.geometric_axis || holds(&self.kept.last()?.pose.matrix, &[m.pair], TOLERANCE_MM, lean) {
+            m.pair.1 = m.pair.1.reversed();
+        }
         let mut pairs = Vec::new();
+        let mut axes = Vec::new();
         for (i, m) in kept.iter_mut().enumerate() {
+            if m.geometric_axis && i != index {
+                axes.push(i);
+            }
             pairs.push(m.pair);
             if i < index {
                 continue;
             }
-            if turns_over(&pairs, &m.pose) {
+            if turns_over(&pairs, &m.pose) && !holds(&m.pose.matrix, &pairs, TOLERANCE_MM, lean) {
                 m.pose.matrix = m.free.turned_over(&m.pose.matrix, self.about)?;
                 // Turned over, the part has gone round W the other way.
                 let [.., angle] = m.numbers(app).ok()?[1];
@@ -397,14 +452,13 @@ impl Draft {
                     *text = crate::dialogs_move::deg(-angle);
                 }
             } else {
-                let (pose, free) = fit_from(&m.pose.matrix, &pairs, [[1., 0., 0.], [0., 1., 0.]], TOLERANCE_MM, lean)?;
+                let (pose, free) =
+                    with_axis_senses(&mut pairs, &axes, &|p| fit_from(&m.pose.matrix, p, [[1., 0., 0.], [0., 1., 0.]], TOLERANCE_MM, lean))?;
                 m.pose = pose;
                 // The handles go along with the part. U, V and W keep their directions.
                 m.free.centre = free.centre;
             }
-            if !holds(&m.pose.matrix, &pairs, TOLERANCE_MM, lean) {
-                return None;
-            }
+            with_axis_senses(&mut pairs, &axes, &|p| holds(&m.pose.matrix, p, TOLERANCE_MM, lean).then_some(()))?;
         }
         Some(kept)
     }
@@ -722,6 +776,9 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         render(host, [Field::hint("pair_hint", hint)]);
     }
     let (mut add, mut undo, mut clear) = (false, false, false);
+    if kept && !full && !stale && draft.kept.last().is_some_and(|m| m.pose.slides + m.pose.turns > 0) {
+        render(host, [Field::hint("next_pair", tr!("align.wrong_side"))]);
+    }
     if !kept || next.is_some() {
         render(host, [Field::action("keep_match", tr!("align.keep"), next.is_some(), &mut add)]);
     }
